@@ -1,6 +1,6 @@
 # Stability & deprecation
 
-What 2.x promises, in one place — the consumer-facing copy of the policy
+What 3.x promises, in one place — the consumer-facing copy of the policy
 [CONTRIBUTING.md](https://github.com/Alexis-Technologies/wrpc/blob/main/CONTRIBUTING.md#stability-and-deprecation)
 holds for contributors.
 
@@ -64,7 +64,7 @@ The [wire protocol](./protocol#stability) is documented at **revision 2**,
 in three tiers: the packet core, which never breaks inside a major — 2.0
 added one thing to it, the framed messages that carry bytes as bytes, and
 that is what the revision named on the wire negotiates: `wrpc.v2` on a
-WebSocket and `wrpc-version: 2` on HTTP between two 2.x ends, `wrpc.v1`
+WebSocket and `wrpc-version: 2` on HTTP between two 2.0+ ends, `wrpc.v1`
 with a 1.0 peer, [with nothing to configure](./protocol#versioning); the
 carrier conventions, additive under the same rule, of which the ones a 1.0
 peer never saw are badged `since 2.0` and listed with what happens when the

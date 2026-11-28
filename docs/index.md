@@ -104,7 +104,7 @@ features:
     linkText: Client guide
   - icon: 🔁
     title: Upgrade in any order
-    details: The wire protocol is a versioned reference. Revision 2 is negotiated per connection, so a 2.x client or server still speaks 1.0 to a 1.0 peer — and the published 1.0 is tested against this one, both ways.
+    details: The wire protocol is a versioned reference. Revision 2 is negotiated per connection, so a 2.0+ client or server still speaks 1.0 to a 1.0 peer — and the published 1.0 is tested against this one, both ways.
     link: /reference/protocol#versioning
     linkText: Read the protocol
 ---

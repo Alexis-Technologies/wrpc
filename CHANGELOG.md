@@ -279,6 +279,9 @@ narrower promise — see
 - **CONTRIBUTING** releases with `pnpm publish`, behind `prepublishOnly`,
   and checks the packing list with `pnpm pack --dry-run`; the tarball
   smoke keeps npm in its temporary consumer.
+- **The wire protocol's promise is revision 2's**, not the 2.x line's: 3.0
+  changed the JavaScript API and not the wire, so the protocol, stability
+  and guide pages say "a 2.0+ end" where they said "a 2.x end".
 
 ### Tooling
 

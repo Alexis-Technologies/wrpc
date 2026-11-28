@@ -102,7 +102,7 @@ into.
 
 Two request bodies fastify does not parse reach those routes as raw bytes: an
 [attachments](../streams#attachments) frame (`application/octet-stream` — a call whose
-arguments hold bytes, between two 2.x ends) and a sealed request
+arguments hold bytes, between two 2.0+ ends) and a sealed request
 (`application/wrpc-sealed`). The plugin registers a buffer parser for each,
 **unless the app already has one** — fastify would otherwise answer `415`
 before wRPC saw the call. An app that parses `application/octet-stream`

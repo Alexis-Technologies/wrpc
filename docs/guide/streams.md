@@ -409,7 +409,7 @@ worker port, an HTTP body under `application/octet-stream` — except SSE,
 which is text-only: it speaks [revision 1](./sse#what-it-cannot-do) to
 every client, so bytes on it travel as the JSON objects 1.0 made of them.
 
-On by default between two 2.x ends. The frame is
+On by default between two 2.0+ ends. The frame is
 [revision 2](../reference/protocol#versioning) of the protocol, negotiated
 per connection, so a 1.0 peer is never sent one: its bytes arrive — and are
 sent — as the plain objects 1.0 made of them, and `client.revision` (on the

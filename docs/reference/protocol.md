@@ -11,16 +11,16 @@ client code work over any, and behind a worker.
 
 ## Stability
 
-**This page is the wire protocol at revision 2** — what `@alexify/wrpc@2.x`
-speaks, next to revision 1, which it still speaks to a 1.0 peer
-([Versioning](#versioning)). An independent implementation written against
-it keeps working for the life of the major version. It has three tiers, and
-the promise differs by tier:
+**This page is the wire protocol at revision 2** — what `@alexify/wrpc` has
+spoken since 2.0 (3.0 changed the JavaScript API, not the wire), next to
+revision 1, which it still speaks to a 1.0 peer ([Versioning](#versioning)).
+An independent implementation written against it keeps working for the life
+of the revision. It has three tiers, and the promise differs by tier:
 
 - **The core** — the [packets](#packets), their fields and their meanings,
   the error codes, batch frames, binary chunks,
   [introspection](#introspection), [sessions](#sessions) and
-  [reconnect](#reconnect) — **does not change** inside 2.x. A new optional
+  [reconnect](#reconnect) — **does not change** inside revision 2. A new optional
   field may be added; an existing one will not change shape or disappear.
   Unknown packet types are answered with a `callback` carrying code 500 and
   unknown fields are ignored, which is what makes an additive change safe
@@ -35,7 +35,7 @@ the promise differs by tier:
   negotiation on `ping`/`pong`, the [SSE](#server-sent-events) channel
   handshake, the [rooms](#rooms) envelope, the [WebRTC](#webrtc) framing and
   signaling messages, the [compression](#compression) rule. Additive within
-  2.x under the same rule as the core. Most of them are new since 1.0 —
+  revision 2 under the same rule as the core. Most of them are new since 1.0 —
   every `##` section 1.0 did not have carries a <Badge type="info" text="since 2.0" />
   — and none of them asks anything of a 1.0 client or server: the table
   under [Changes since 1.0](#changes-since-1-0) says what happens when the
@@ -59,11 +59,11 @@ tier of this page is a major version, with the reasoning in the
 The wire carries a revision marker. **Revision 1** (`wrpc.v1`) is what 1.0
 speaks. **Revision 2** (`wrpc.v2`) is revision 1 plus the
 [framed messages](#binary-chunks): a packet whose byte values travel as
-bytes. A 2.x peer speaks both, and the rule is one line — **a framed message
+bytes. A 2.0+ peer speaks both, and the rule is one line — **a framed message
 is sent only where the peer said it reads one**. Everywhere else a packet
 holding bytes travels as the JSON 1.0 made of it (`{ "0": 137, … }` for a
 typed array, `{ "type": "Buffer", "data": [ … ] }` for a Node `Buffer`), so
-a 1.0 client and a 1.0 server keep working against 2.x with nothing to set.
+a 1.0 client and a 1.0 server keep working against 2.0+ with nothing to set.
 
 On a WebSocket the revision is negotiated as a subprotocol:
 
@@ -82,16 +82,16 @@ both ends.
 The rules that keep this compatible in every direction:
 
 - A **1.0 client** offers `wrpc.v1` alone, and gets it. A **1.0 server**
-  picks `wrpc.v1` out of a 2.x client's offer. Either way the connection
+  picks `wrpc.v1` out of a 2.0+ client's offer. Either way the connection
   speaks revision 1.
 - A peer that offers **nothing** gets no subprotocol and the connection
   speaks revision 1 — the pre-marker handshake stays valid forever.
 - An end that sends and reads no framed messages — `attachments: false`, or
   an injected packet codec — has nothing of revision 2 to offer: it offers,
-  or selects, `wrpc.v1` alone. Two 2.x ends whose options disagree therefore
+  or selects, `wrpc.v1` alone. Two 2.0+ ends whose options disagree therefore
   settle on revision 1 instead of one refusing the other's frames. The price
   is that a `wrpc.v1` selection is **ambiguous**: it is what a 1.0 server
-  answers and what a 2.x server without frames answers, and nothing on the
+  answers and what a 2.0+ server without frames answers, and nothing on the
   handshake tells them apart. It matters only for what a 1.0 server does not
   read — a browser's [carrier tokens](#connection-metadata) — and there a
   client chooses its carrier rather than relying on the guess.
@@ -106,7 +106,7 @@ The rules that keep this compatible in every direction:
   read, never selected.
 
 The other carriers have no subprotocol, and each says the revision where it
-can. Between two 2.x ends, the four that negotiate it look like this:
+can. Between two 2.0+ ends, the four that negotiate it look like this:
 
 ```mermaid
 sequenceDiagram
@@ -164,7 +164,7 @@ with no packet in it — a proxy's error page — changes nothing.)
 **Worker port.** A `MessagePort` has no handshake, and the two ends are
 deployed apart — a tab that loaded before a release, a Service Worker that
 outlives its pages. The page's first packet is a `ping` naming the revision
-it speaks, and a 2.x end answers with its own:
+it speaks, and a 2.0+ end answers with its own:
 
 ```json
 { "type": "ping", "v": 2 }
@@ -1031,7 +1031,7 @@ client treats as opaque and presents back whole in one header; the server
 splits it at the LAST dot (the secret holds none; the id may). It rides the
 field 1.0 named `channel` on purpose: a 1.0 client presents whatever that
 field held, so it presents the secret without knowing there is one — and a
-1.0 server's `channel` is the bare id, which a 2.x client presents just the
+1.0 server's `channel` is the bare id, which a 2.0+ client presents just the
 same. **The secret is the credential.** A client cannot propose its own id, and a GET or POST naming
 an id without the channel's secret answers `409` — the same answer as for an
 id the server does not hold, so a guessed id learns nothing; `409` is the
