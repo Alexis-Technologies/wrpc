@@ -18,7 +18,7 @@ There is no build step: `src/` ships as-is.
 ```bash
 pnpm test              # node --test, recursive over tests/
 pnpm test:coverage     # c8 over src/ — thresholds 95 lines / 95 statements / 90 branches / 95 functions
-pnpm test:ci           # test:coverage as CI runs it: a 5 min per-test timeout and a forced exit, so a leak fails instead of hanging
+pnpm test:ci           # test:coverage as CI runs it: a 5 min per-test timeout, never a forced exit (it loses test reports)
 pnpm test:coverage:floors  # per-file floors, a directory at a time — run right after test:coverage, it reads what that left
 pnpm test:types        # tsd against the .d.ts files
 pnpm check:dts         # every hand-written .d.ts through the repo's own tsc (7.x)
@@ -114,9 +114,11 @@ Three always-on jobs and four service jobs (`.github/workflows/ci.yml`):
 - **lint** (Node 22) — `lint`, `format:check`, `check:dts`, `size`
 - **test** (Node 22.0.0 — the floor of `engines` exactly — 22, 24 and 26,
   installed without build scripts) —
-  `test:ci` (`test:coverage` with
-  `--test-timeout=300000 --test-force-exit`: a file that outlives its tests
-  fails in minutes instead of hanging to the job's timeout),
+  `test:ci` (`test:coverage` with `--test-timeout=300000` and never
+  `--test-force-exit`, which exits a file while its report is still in the
+  pipe — [nodejs/node#64833](https://github.com/nodejs/node/issues/64833) —
+  so a run counted fewer tests and passed; a leak hangs to the job's
+  timeout instead),
   `test:coverage:floors`, `test:types`
 - **docs** (Node 22) — `docs:build`, which fails on dead links, after the
   install `vercel.json` runs for the deploy (`--ignore-scripts`: the site

@@ -321,6 +321,12 @@ narrower promise — see
 - **CI** runs the test job on the exact `engines` floor, Node 22.0.0,
   besides 22, 24 and 26, and a `ci-success` job fails when any other job
   failed, was cancelled or was skipped.
+- **`test:ci` no longer forces the exit.** `--test-force-exit` exits a test
+  file while its report is still in the pipe to the runner
+  ([nodejs/node#64833](https://github.com/nodejs/node/issues/64833), open
+  on 22, 24 and 26), so a run counted fewer tests and passed: 3297 of 3370
+  on Node 22.0.0. A leak hangs to the job's timeout instead, and a guard
+  keeps the flag out of every script.
 - **`pnpm check:dts`** runs the repo's own TypeScript (7.x) over every
   hand-written `.d.ts` (`tsconfig.dts.json`, strict, node types), in CI's
   lint job and in `prepublishOnly`; `tsd` checks the tests with 5.9.

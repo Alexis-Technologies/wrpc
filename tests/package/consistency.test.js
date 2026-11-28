@@ -345,6 +345,18 @@ describe('package.json', () => {
       );
     }
   });
+
+  // --test-force-exit exits a test file while its report is still in the
+  // pipe to the runner (nodejs/node#64833, open on 22, 24 and 26): the run
+  // counts fewer tests and exits 0. On Node 22.0.0 it cut
+  // tests/adapters/common.test.js to 9 of its 18 tests and the whole run to
+  // 3297 of 3370. A leak hangs to the job's timeout instead; that is the
+  // price of a verdict that counts every test.
+  it('should never force the test runner to exit', () => {
+    for (const [name, script] of Object.entries(pkg.scripts)) {
+      assert.ok(!script.includes('--test-force-exit'), `${name} forces the exit: ${script}`);
+    }
+  });
 });
 
 describe('the hand-written types', () => {

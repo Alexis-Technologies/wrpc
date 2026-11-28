@@ -181,7 +181,7 @@
   "scripts": {
     "test": "node --test",
     "test:coverage": "c8 --all --include 'src/**' --check-coverage --lines 95 --statements 95 --branches 90 --functions 95 --reporter text --reporter lcov node --test",
-    "test:ci": "c8 --all --include 'src/**' --check-coverage --lines 95 --statements 95 --branches 90 --functions 95 --reporter text --reporter lcov node --test --test-timeout=300000 --test-force-exit",
+    "test:ci": "c8 --all --include 'src/**' --check-coverage --lines 95 --statements 95 --branches 90 --functions 95 --reporter text --reporter lcov node --test --test-timeout=300000",
     "test:coverage:floors": "node scripts/coverage-floors.js",
     "check:dts": "tsc -p tsconfig.dts.json",
     "test:types": "tsd",
