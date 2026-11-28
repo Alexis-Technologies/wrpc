@@ -13,6 +13,10 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [3.0.0] - 2026-11-28
+
+### Changed (breaking)
+
 - **An error's `name` is its class's.** A refused option or argument read
   `TypeError: …`; it reads `ConfigError: …` or `ArgumentError: …` now. The
   class still extends `TypeError`, so `instanceof TypeError` holds, but code
@@ -318,6 +322,10 @@ narrower promise — see
   `node:assert/strict`. The contract suites register their cases in the
   caller's `describe`, and an integration suite run without its server
   lists every case as skipped instead of one parent test.
+- **The Autobahn echo target runs without a heartbeat.** The engine pings
+  every open connection from one sweep, and the fuzzing client answers
+  inside a frame it sends in chops, so 6.4.3 failed (1002 in place of
+  1007) whenever the sweep landed on it.
 - **CI** runs the test job on the exact `engines` floor, Node 22.0.0,
   besides 22, 24 and 26, and a `ci-success` job fails when any other job
   failed, was cancelled or was skipped.
@@ -5519,7 +5527,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/Alexis-Technologies/wrpc/compare/v2.0.0...v2.0.1
