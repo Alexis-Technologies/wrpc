@@ -75,7 +75,6 @@ declare const failure: encryption.OpenError;
 declare const refusal: encryption.EncryptionRefusedError;
 expectType<'ALX_ERR_ENCRYPTION_REFUSED'>(refusal.code);
 expectType<number>(refusal.statusCode);
-expectType<number>(refusal.status);
 expectType<'ALX_ERR_OPEN'>(failure.code);
 expectType<string | undefined>(failure.reason);
 expectAssignable<encryption.OpenError>(new encryption.OpenError(undefined, { reason: 'replay' }));

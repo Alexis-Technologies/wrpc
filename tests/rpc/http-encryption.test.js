@@ -193,10 +193,7 @@ describe('http encryption', () => {
     await assert.rejects(client.call('data/echo', { n: 1 }), (error) => error.code === 409);
     assert.strictEqual(errors.length, 1);
     assert.ok(errors[0] instanceof EncryptionRefusedError);
-    assert.deepStrictEqual(
-      [errors[0].code, errors[0].statusCode, errors[0].status],
-      ['ALX_ERR_ENCRYPTION_REFUSED', 409, 409],
-    );
+    assert.deepStrictEqual([errors[0].code, errors[0].statusCode], ['ALX_ERR_ENCRYPTION_REFUSED', 409]);
     assert.match(errors[0].message, /clock/);
   });
 

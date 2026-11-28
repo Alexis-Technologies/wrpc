@@ -238,7 +238,8 @@ describe('error codes', () => {
     assert.equal(new OpenError(undefined, { reason: 'replay' }).reason, 'replay');
     assert.equal(Object.hasOwn(new OpenError(), 'reason'), false);
     const refused = new EncryptionRefusedError('z', { statusCode: 409 });
-    assert.deepEqual([refused.statusCode, refused.status], [409, 409], 'status is the 2.x name');
+    assert.equal(refused.statusCode, 409);
+    assert.equal(Object.hasOwn(refused, 'status'), false, 'the 2.x name is gone since 3.0');
   });
 
   it('should count an assertion refusal under the metric label its code ends with', () => {

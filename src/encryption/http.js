@@ -223,15 +223,13 @@ const sealedFetch = ({ hpke, kdf, cipher, serverKey, now = Date.now }) => {
   };
 };
 
-// `options.statusCode` is that outer status; `status` is the same number
-// under its 2.x name, kept until 3.0.
+// `options.statusCode` is that outer status.
 class EncryptionRefusedError extends Error {
   constructor(message, options = {}) {
     super(message, options);
     this.name = 'EncryptionRefusedError';
     this.code = 'ALX_ERR_ENCRYPTION_REFUSED';
     this.statusCode = options.statusCode;
-    this.status = options.statusCode;
   }
 }
 

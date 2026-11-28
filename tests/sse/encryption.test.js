@@ -272,7 +272,7 @@ describe('sse encryption', () => {
         logger: false,
         fetch: late,
       }),
-      (error) => error instanceof EncryptionRefusedError && error.status === 409,
+      (error) => error instanceof EncryptionRefusedError && error.statusCode === 409,
     );
   });
 

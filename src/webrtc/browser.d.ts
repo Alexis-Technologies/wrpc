@@ -567,9 +567,6 @@ export type AssertionErrorCode =
   | 'ALX_ERR_ASSERTION_ISSUER'
   | 'ALX_ERR_ASSERTION_MISSING';
 
-/** @deprecated The 2.x name of {@link AssertionErrorCode}; removed in 3.0. */
-export type AssertionRefusal = AssertionErrorCode;
-
 /** Why an assertion was refused; `code` names the check that failed. */
 export declare class AssertionError extends Error {
   readonly name: 'AssertionError';

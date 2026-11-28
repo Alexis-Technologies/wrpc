@@ -55,8 +55,6 @@ export declare class EncryptionRefusedError extends Error {
   readonly code: 'ALX_ERR_ENCRYPTION_REFUSED';
   /** The outer, unauthenticated status the server answered with. */
   readonly statusCode: number;
-  /** @deprecated `statusCode` under its 2.x name; removed in 3.0. */
-  readonly status: number;
   constructor(message: string, options: ErrorOptions & { statusCode: number });
 }
 

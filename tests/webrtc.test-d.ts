@@ -286,7 +286,6 @@ peer.join('quiet', { relink: false });
 // Assertion refusals and the carrier's own faults carry ALX_ERR_ codes
 declare const refused: webrtc.AssertionError;
 expectType<webrtc.AssertionErrorCode>(refused.code);
-expectAssignable<webrtc.AssertionRefusal>(refused.code);
 expectAssignable<webrtc.AssertionError>(new webrtc.AssertionError('x', { code: 'ALX_ERR_ASSERTION_EXPIRED' }));
 declare const fault: webrtc.TransportError;
 expectType<webrtc.TransportErrorCode>(fault.code);

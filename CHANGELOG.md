@@ -42,6 +42,11 @@ narrower promise — see
   `new OpenError()` is `(message?, { reason })`;
   `new EncryptionRefusedError(status)` is `(message, { statusCode })`.
   `ConfigError`, `ArgumentError` and `CliError` already took that form.
+- **`EncryptionRefusedError` reads `statusCode`**, the name every wRPC
+  error gives an HTTP status; its 2.x `status` is gone.
+- **The `AssertionRefusal` type is `AssertionErrorCode`**, the union a
+  WebRTC assertion refusal's `code` is typed with (`./webrtc`); the 2.x
+  name is gone.
 - **Every string code is an `ALX_ERR_` one.** The codes 2.x gave the
   errors of a peer's bytes are renamed: `FramingError`'s `empty`,
   `reserved`, `kind`, `too-large`, `fragments`, `utf8`, `message-size`
@@ -114,8 +119,9 @@ narrower promise — see
 - Code that matched `error.name === 'Error'` on a call's rejection or a
   server-side refusal checks `error instanceof WrpcError`, or the numeric
   `code`, which is unchanged.
-- `EncryptionRefusedError` reads `statusCode`; `status` still holds the
-  same number until 3.0.
+- Code that read `EncryptionRefusedError#status` reads `statusCode`, the
+  same number; a type that named `AssertionRefusal` names
+  `AssertionErrorCode`.
 - Code that matched an operational error by its message matches its code:
   `/Not connected/` is `error.code === 'ALX_ERR_CLOSED'`,
   `/Cancelled by the caller/` on `ctx.signal.reason` is
@@ -141,8 +147,7 @@ narrower promise — see
   the types and the table equal.
 - **`FramingErrorCode`, `DeflateErrorCode` and `ParseErrorCode`** unions
   type the `code` of the errors a peer's bytes raise, and
-  `AssertionErrorCode` an assertion refusal's (`AssertionRefusal`, its 2.x
-  name, is a deprecated alias until 3.0).
+  `AssertionErrorCode` an assertion refusal's.
 - **`WrpcError` for a handler to throw**: `throw new WrpcError('No such
   document', { code: 404 })` answers the peer 404, with `details`, `expose`
   and `cause` in `options` and 500 when no `code` is given — the class the
