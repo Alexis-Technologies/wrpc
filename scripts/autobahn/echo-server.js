@@ -15,15 +15,21 @@
  * frames from the peer) and resume() on 'drain' — pure TCP backpressure,
  * which is safe because the Autobahn fuzzer reads echoes promptly.
  *
- * Options: pingInterval 30s, maxBuffer 64 MiB (Autobahn sends cases up to
- * 16 MiB), perMessageDeflate enabled (cases 12/13).
+ * Options: no heartbeat (see PING_INTERVAL), maxBuffer 64 MiB (Autobahn sends
+ * cases up to 16 MiB), perMessageDeflate enabled (cases 12/13).
  */
 
 const http = require('node:http');
 const { WebsocketServer } = require('../../src/websocket/ws.js');
 
 const PORT = Number(process.env.PORT ?? 9001);
-const PING_INTERVAL = 30000;
+// The heartbeat is one sweep that pings every open connection, and the
+// fuzzing client answers a ping at once — in the middle of a frame it is
+// sending in chops (6.4.3, 6.4.4), so its pong lands inside that frame's
+// payload and the rest reads as a frame with RSV bits set (1002, not the
+// 1007 the case expects). The suite grades the client's frames, not the
+// server's pings: the longest timer delay keeps the sweep out of every run.
+const PING_INTERVAL = 2 ** 31 - 1;
 const MAX_BUFFER = 64 * 1024 * 1024;
 
 const server = http.createServer((req, res) => {
