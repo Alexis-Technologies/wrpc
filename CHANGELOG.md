@@ -340,7 +340,9 @@ narrower promise — see
   suite does — fastify-uws' own copy has no binary for Node 26, which
   failed the file under `WRPC_INTEGRATION_STRICT` — and the zstd codec's
   options and decode run through the `zlib` seam, so Node 22.0.0, which has
-  no zstd, meets the per-file coverage floor of `src/compression/`.
+  no zstd, meets the per-file coverage floor of `src/compression/`. The
+  hosted engine harness listens on 127.0.0.1, where its peers dial: on
+  macOS a `::` listener could share its port with another test process's.
 - **`pnpm check:dts`** runs the repo's own TypeScript (7.x) over every
   hand-written `.d.ts` (`tsconfig.dts.json`, strict, node types), in CI's
   lint job and in `prepublishOnly`; `tsd` checks the tests with 5.9.

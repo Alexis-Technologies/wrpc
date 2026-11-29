@@ -21,13 +21,16 @@ const { ProtocolClient } = require('../websocket/protocol-client.js');
 const { waitFor } = require('../helpers/wait.js');
 const { recorder } = require('../helpers/recorder.js');
 
-// Hosted engines attach to a node http server the suite owns.
+// Hosted engines attach to a node http server the suite owns. It listens on
+// the address the peers dial: on macOS a `::` listener can be handed a port
+// another test process holds on 127.0.0.1, and a peer then reaches that
+// server instead (a non-101 answer, "handshake rejected").
 const hostedHarness = (createEngine) => ({
   createEngine,
   async boot(engine, attachOptions = {}) {
     const httpServer = http.createServer();
     const source = engine.attach({ server: httpServer, pingInterval: 5000, ...attachOptions });
-    await new Promise((resolve) => httpServer.listen(0, resolve));
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
     const { port } = httpServer.address();
     const teardown = async () => {
       engine.close();
