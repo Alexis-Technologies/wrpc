@@ -8,14 +8,16 @@ const { EventEmitter } = require('node:events');
 const { WrpcClient, RpcServer, defineRouter, procedure } = require('../../index.js');
 const { wrpcFastify, findUwsApp } = require('../../src/adapters/fastify.js');
 const { ProtocolClient } = require('../websocket/protocol-client.js');
-const { optional, quiet } = require('./boots.js');
+const { optional, quiet, requireUws } = require('./boots.js');
 const { waitFor } = require('../helpers/wait.js');
 
 const fastify = optional('fastify');
-// Deliberately NOT requireUws(): pnpm resolves a second uWebSockets.js copy
-// for fastify-uws, and loading two builds of the native addon into one
-// process segfaults on exit. This file only ever touches the copy
-// fastify-uws itself loads.
+// requireUws() first: it pins fastify-uws to this package's uWebSockets.js
+// build, so the process loads ONE copy of the native addon (two segfault on
+// exit) — and the newer one. fastify-uws' own copy has no binary for Node 26,
+// which failed the whole file under WRPC_INTEGRATION_STRICT; the swap suite
+// already runs fastify-uws over the pinned build.
+requireUws();
 const fastifyUws = optional('fastify-uws');
 
 const noFastify = fastify ? false : 'fastify unavailable';

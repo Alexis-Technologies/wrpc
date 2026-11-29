@@ -335,6 +335,12 @@ narrower promise — see
   on 22, 24 and 26), so a run counted fewer tests and passed: 3297 of 3370
   on Node 22.0.0. A leak hangs to the job's timeout instead, and a guard
   keeps the flag out of every script.
+- **The suites pass on every Node of the CI matrix.** The fastify suite
+  runs fastify-uws over this package's uWebSockets.js build, as the swap
+  suite does — fastify-uws' own copy has no binary for Node 26, which
+  failed the file under `WRPC_INTEGRATION_STRICT` — and the zstd codec's
+  options and decode run through the `zlib` seam, so Node 22.0.0, which has
+  no zstd, meets the per-file coverage floor of `src/compression/`.
 - **`pnpm check:dts`** runs the repo's own TypeScript (7.x) over every
   hand-written `.d.ts` (`tsconfig.dts.json`, strict, node types), in CI's
   lint job and in `prepublishOnly`; `tsd` checks the tests with 5.9.

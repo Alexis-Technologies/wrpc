@@ -99,6 +99,32 @@ describe('compression codecs', () => {
     assert.strictEqual(nativeCompressor({ algorithm: 'zstd', zlib: fake }).id, 'zstd');
   });
 
+  // Node 22.0.0 has no zstd, so the family's options and decode ran nowhere
+  // on CI's floor and the per-file floor failed there; the seam runs them
+  // on every Node.
+  it('should hand node:zlib the zstd level, the pledged size and the cap, on any Node', () => {
+    const calls = [];
+    const fake = {
+      ...zlib,
+      constants: { ...zlib.constants, ZSTD_c_compressionLevel: 100 },
+      zstdCompressSync: (bytes, options) => {
+        calls.push(['compress', options]);
+        return bytes;
+      },
+      zstdDecompressSync: (bytes, options) => {
+        calls.push(['decompress', options]);
+        return bytes;
+      },
+    };
+    const codec = nativeCompressor({ algorithm: 'zstd', level: 5, zlib: fake });
+    const input = text(10);
+    assert.deepStrictEqual(codec.decode(codec.encode(input), 64), input);
+    assert.deepStrictEqual(calls, [
+      ['compress', { params: { 100: 5 }, pledgedSrcSize: input.length }],
+      ['decompress', { maxOutputLength: 64 }],
+    ]);
+  });
+
   it('should take a platform algorithm by name as the `codec` of normalizeCompression, with `async`', () => {
     const brotli = normalizeCompression({ codec: 'brotli' }, 'x');
     assert.strictEqual(brotli.id, 'brotli');
