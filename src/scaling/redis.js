@@ -2,6 +2,7 @@
 
 const { DEFAULT_PREFIX } = require('./memory.js');
 const { createLoggerWriter } = require('../logging.js');
+const { ConfigError, ArgumentError } = require('../errors.js');
 
 // Redis backplane, modelled on the ioredis API — `publish(channel, message)`,
 // `subscribe(channel)` plus an `'message'(channel, message)` event, and
@@ -23,7 +24,7 @@ const isFunction = (value) => typeof value === 'function';
 
 const checkPub = (pub) => {
   if (!pub || !isFunction(pub.publish)) {
-    throw new TypeError('createRedisAdapter: options.pub must be a client with publish(channel, message)');
+    throw new ConfigError('createRedisAdapter: options.pub must be a client with publish(channel, message)');
   }
   return pub;
 };
@@ -31,7 +32,7 @@ const checkPub = (pub) => {
 const resolveSub = (pub, sub) => {
   const client = sub ?? (isFunction(pub.duplicate) ? pub.duplicate() : null);
   if (!client || !isFunction(client.subscribe) || !isFunction(client.on)) {
-    throw new TypeError(
+    throw new ConfigError(
       'createRedisAdapter: options.sub must be a client with subscribe(channel) and on(event, listener), ' +
         'or options.pub must support duplicate()',
     );
@@ -76,7 +77,9 @@ const createRedisAdapter = (options = {}) => {
     // Snapshot is load-bearing, unlike the one dropped in scaling/memory.js:
     // these handlers run SYNCHRONOUSLY, so one that subscribes or unsubscribes
     // during dispatch would otherwise perturb a live Set iterator.
-    for (const handler of Array.from(set)) {
+    const snapshot = Array.from(set);
+    for (let i = 0; i < snapshot.length; i++) {
+      const handler = snapshot[i];
       try {
         handler(message);
       } catch (error) {
@@ -130,7 +133,7 @@ const createRedisAdapter = (options = {}) => {
 
     subscribe(channel, handler) {
       if (!isFunction(handler)) {
-        throw new TypeError('createRedisAdapter: subscribe handler must be a function');
+        throw new ArgumentError('createRedisAdapter: subscribe handler must be a function');
       }
       if (closed) return () => {};
       const name = key(channel);
@@ -194,7 +197,8 @@ const createRedisAdapter = (options = {}) => {
     close() {
       if (closed) return;
       closed = true;
-      for (const name of Array.from(handlers.keys())) unsubscribe(name);
+      const names = Array.from(handlers.keys());
+      for (let i = 0; i < names.length; i++) unsubscribe(names[i]);
       handlers.clear();
       subscribing.clear();
       detach(subscriber, 'message', onMessage);

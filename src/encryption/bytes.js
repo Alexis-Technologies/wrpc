@@ -1,11 +1,17 @@
 'use strict';
 
+const { ConfigError } = require('../errors.js');
+
 // Byte plumbing for @alexify/wrpc/encryption — browser-safe and require-free
 // (no Buffer: this file is bundled for a page). Everything here is a cold
 // path: key parsing, handshake assembly, labels. The per-message paths build
 // their frames by hand where they live.
 
 const encoder = new TextEncoder();
+
+const BASE64 = /^[A-Za-z0-9+/_-]*={0,2}$/;
+
+const HEX = /^(?:[0-9a-fA-F]{2})*$/;
 
 const utf8 = (text) => encoder.encode(text);
 
@@ -52,14 +58,12 @@ const toBase64Url = (bytes) => {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 };
 
-const BASE64 = /^[A-Za-z0-9+/_-]*={0,2}$/;
-
 /** base64 or base64url, padded or not → bytes; null when it is neither. */
 const fromBase64 = (text) => {
   if (typeof text !== 'string' || !BASE64.test(text)) return null;
   const bare = text.replace(/=+$/, '');
   if (bare.length % 4 === 1) return null;
-  let binary;
+  let binary = '';
   try {
     binary = atob(bare.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (bare.length % 4)) % 4));
   } catch {
@@ -69,8 +73,6 @@ const fromBase64 = (text) => {
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
 };
-
-const HEX = /^(?:[0-9a-fA-F]{2})*$/;
 
 const fromHex = (text) => {
   if (typeof text !== 'string' || !HEX.test(text)) return null;
@@ -113,7 +115,7 @@ const counterNonce = (counter, out = new Uint8Array(12)) => {
  */
 const randomSource = (crypto = globalThis.crypto) => {
   if (!crypto || typeof crypto.getRandomValues !== 'function') {
-    throw new TypeError('encryption: crypto.getRandomValues is required (a secure context in a browser)');
+    throw new ConfigError('encryption: crypto.getRandomValues is required (a secure context in a browser)');
   }
   return (length) => crypto.getRandomValues(new Uint8Array(length));
 };
@@ -121,7 +123,7 @@ const randomSource = (crypto = globalThis.crypto) => {
 /** `crypto.subtle`, or the refusal every WebCrypto-backed factory shares. */
 const requireSubtle = (subtle, name) => {
   if (!subtle || typeof subtle.importKey !== 'function') {
-    throw new TypeError(`${name}: WebCrypto (crypto.subtle) is required — a secure context in a browser`);
+    throw new ConfigError(`${name}: WebCrypto (crypto.subtle) is required — a secure context in a browser`);
   }
   return subtle;
 };

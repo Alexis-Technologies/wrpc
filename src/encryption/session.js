@@ -25,6 +25,8 @@
 const { FRAME_MARK, FRAME_HANDSHAKE, FRAME_SEALED } = require('../wire.js');
 const { concat, utf8 } = require('./bytes.js');
 const { isPromise } = require('../compression/ids.js');
+const { ConfigError } = require('../errors.js');
+const { EncryptionError } = require('./contracts.js');
 
 const HELLO_VERSION = 1;
 const INNER_TEXT = 0;
@@ -43,19 +45,28 @@ const MAX_HELD_BYTES = 4 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const encoder = new TextEncoder();
 
-/** The part of the first handshake message before the Noise bytes — and of the prologue. */
-const helloHeader = (name, kid) => {
-  const nameBytes = utf8(name);
-  const kidBytes = utf8(kid);
-  if (nameBytes.length > 255 || kidBytes.length > 255) throw new TypeError('encryption: protocol name or kid too long');
-  return concat(Uint8Array.of(HELLO_VERSION, nameBytes.length), nameBytes, Uint8Array.of(kidBytes.length), kidBytes);
-};
-
 // The label of THIS framing, bound into the handshake — not the revision of
 // the packet core a connection negotiated (wire.js): the session format has
 // its own version byte and changes on its own, so a core revision must not
 // change the bytes two peers hash here.
 const PROLOGUE_LABEL = 'wrpc.v1';
+
+// Node's own string writer, where there is one: it sizes the buffer exactly,
+// where encodeInto needs room for three bytes per UTF-16 unit — 4.8 µs
+// against 10.7 on a 16 KB packet, 0.4 against 1.0 on 1 KB
+// (bench/encryption.js, the inner-frame rows). A `typeof` guard, so a
+// browser bundle neither needs nor polyfills it.
+const NodeBuffer = typeof Buffer === 'undefined' ? null : Buffer;
+
+/** The part of the first handshake message before the Noise bytes — and of the prologue. */
+const helloHeader = (name, kid) => {
+  const nameBytes = utf8(name);
+  const kidBytes = utf8(kid);
+  if (nameBytes.length > 255 || kidBytes.length > 255) {
+    throw new ConfigError('encryption: protocol name or kid too long');
+  }
+  return concat(Uint8Array.of(HELLO_VERSION, nameBytes.length), nameBytes, Uint8Array.of(kidBytes.length), kidBytes);
+};
 
 const prologueOf = (kind, header) => concat(utf8(`${PROLOGUE_LABEL}\0${kind}\0`), header);
 
@@ -87,13 +98,6 @@ const asBytes = (data) => {
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 };
-
-// Node's own string writer, where there is one: it sizes the buffer exactly,
-// where encodeInto needs room for three bytes per UTF-16 unit — 4.8 µs
-// against 10.7 on a 16 KB packet, 0.4 against 1.0 on 1 KB
-// (bench/encryption.js, the inner-frame rows). A `typeof` guard, so a
-// browser bundle neither needs nor polyfills it.
-const NodeBuffer = typeof Buffer === 'undefined' ? null : Buffer;
 
 // One message as the plaintext of a sealed frame: the inner kind, then the
 // text as UTF-8 or the bytes as they are.
@@ -127,7 +131,9 @@ const sealedFrame = (sealed) => {
 
 // A sealed frame's plaintext back into what was sent: a string, or bytes.
 const messageOf = (inner) => {
-  if (inner.length === 0 || inner[0] > INNER_BYTES) throw new Error('encryption: malformed sealed message');
+  if (inner.length === 0 || inner[0] > INNER_BYTES) {
+    throw new EncryptionError('encryption: malformed sealed message', { code: 'ALX_ERR_ENCRYPTION_FRAME' });
+  }
   return inner[0] === INNER_TEXT ? decoder.decode(inner.subarray(1)) : inner.subarray(1);
 };
 
@@ -157,25 +163,27 @@ class SecureChannel {
   }
 
   open(bytes) {
-    if (!isFrame(bytes, FRAME_SEALED)) throw new Error('encryption: not a sealed frame');
+    if (!isFrame(bytes, FRAME_SEALED)) {
+      throw new EncryptionError('encryption: not a sealed frame', { code: 'ALX_ERR_ENCRYPTION_FRAME' });
+    }
     const inner = this.#receive.decrypt(bytes.subarray(2));
     return isPromise(inner) ? inner.then(messageOf) : messageOf(inner);
   }
 }
 
 module.exports = {
-  SecureChannel,
-  innerOf,
-  helloHeader,
-  prologueOf,
-  parseHello,
-  frame,
-  isFrame,
-  asBytes,
   FRAME_HANDSHAKE,
   FRAME_SEALED,
   DEFAULT_REKEY_AFTER,
   DEFAULT_HANDSHAKE_TIMEOUT,
   MAX_HELD,
   MAX_HELD_BYTES,
+  helloHeader,
+  prologueOf,
+  isFrame,
+  frame,
+  parseHello,
+  asBytes,
+  innerOf,
+  SecureChannel,
 };

@@ -24,6 +24,7 @@
 const { WrpcClient, ClientTransport, connectUrl } = require('./core.js');
 const { normalizeCompression } = require('../compression/index.js');
 const { WtChannel, closeQuietly, normalizeBackpressure } = require('../webtransport/channel.js');
+const { ConfigError, ClosedError } = require('../errors.js');
 
 // The `WebTransportOptions` handed to the constructor as-is.
 const INIT_KEYS = ['serverCertificateHashes', 'congestionControl', 'allowPooling', 'requireUnreliable', 'protocols'];
@@ -109,7 +110,7 @@ class ClientWtTransport extends ClientTransport {
   async #open(options) {
     const wt = options.wt ? { ...this.#options, ...options.wt } : this.#options;
     const WebTransport = wt.WebTransport ?? globalThis.WebTransport;
-    if (typeof WebTransport !== 'function') throw new Error(UNAVAILABLE);
+    if (typeof WebTransport !== 'function') throw new ConfigError(UNAVAILABLE);
     const encryption = options.encryption ?? null;
     // Per-message compression (src/compression): connect()'s `compression`,
     // else the `wt` bag's — and none under encryption.
@@ -143,11 +144,11 @@ class ClientWtTransport extends ClientTransport {
     );
     try {
       await session.ready;
-      if (attempt !== this.#attempt) throw new Error('Connection terminated');
+      if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
       const stream = await session.createBidirectionalStream();
-      if (attempt !== this.#attempt) throw new Error('Connection terminated');
+      if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
       await this.#attach(session, stream, wt, compression, encryption);
-      if (attempt !== this.#attempt) throw new Error('Connection terminated');
+      if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
     } catch (error) {
       if (this.#session === session) {
         this.#session = null;
@@ -235,16 +236,16 @@ class ClientWtTransport extends ClientTransport {
     });
     this.#secure = secure;
     return secure.ready.then((info) => {
-      if (this.#session !== session) throw new Error('Connection terminated');
+      if (this.#session !== session) throw new ClosedError('Connection terminated');
       this.encryption = info;
       established();
     });
   }
 
   /** A stream packet is seen before serialization: the mux may take it. */
-  send(obj) {
-    if (this.#channel !== null && this.#channel.control(obj)) return;
-    super.send(obj);
+  send(packet) {
+    if (this.#channel !== null && this.#channel.control(packet)) return;
+    super.send(packet);
   }
 
   /** The codec ids in effect — `{ encode, decode }` — or null while the two lists share none. */
@@ -269,7 +270,7 @@ class ClientWtTransport extends ClientTransport {
    * the high-water mark, after which 'drain' follows.
    */
   write(data, options = null) {
-    if (!this.active) throw new Error('Not connected');
+    if (!this.active) throw new ClosedError('Not connected');
     const channel = this.#channel;
     if (this.#secure === null) return channel.send(data, options);
     if (channel.exceedsBackpressure()) return false;
@@ -330,4 +331,4 @@ class ClientWtTransport extends ClientTransport {
 
 WrpcClient.transport.wt = ClientWtTransport;
 
-module.exports = { ClientWtTransport, UNAVAILABLE };
+module.exports = { UNAVAILABLE, ClientWtTransport };

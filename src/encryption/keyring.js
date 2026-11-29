@@ -14,6 +14,7 @@
 
 const { isKeyProvider } = require('./contracts.js');
 const { fromBase64, fromHex, randomSource } = require('./bytes.js');
+const { ConfigError } = require('../errors.js');
 
 const KEY_LENGTH = 32;
 const KID = /^[A-Za-z0-9._-]{1,32}$/;
@@ -34,13 +35,13 @@ const parseKey = (value, name) => {
   if (value instanceof Uint8Array) bytes = Uint8Array.from(value);
   else if (typeof value === 'string') bytes = value.length === KEY_LENGTH * 2 ? fromHex(value) : fromBase64(value);
   if (bytes === null || bytes.length !== KEY_LENGTH) {
-    throw new TypeError(`${name} must be ${KEY_LENGTH} bytes — a Uint8Array, 64 hex characters or base64`);
+    throw new ConfigError(`${name} must be ${KEY_LENGTH} bytes — a Uint8Array, 64 hex characters or base64`);
   }
   return bytes;
 };
 
 const checkedKid = (value, name) => {
-  if (!isKid(value)) throw new TypeError(`${name} must be a key id: 1-32 of A-Z a-z 0-9 . _ -`);
+  if (!isKid(value)) throw new ConfigError(`${name} must be a key id: 1-32 of A-Z a-z 0-9 . _ -`);
   return value;
 };
 
@@ -51,7 +52,11 @@ const fromProvider = (provider, name) =>
     },
     get kids() {
       const kids = typeof provider.kids === 'function' ? provider.kids() : null;
-      return Array.isArray(kids) ? kids.filter(isKid) : [this.current];
+      if (!Array.isArray(kids)) return [this.current];
+      const valid = [];
+      // A hole of a sparse list is skipped, as `filter` skipped it.
+      for (let i = 0; i < kids.length; i++) if (i in kids && isKid(kids[i])) valid.push(kids[i]);
+      return valid;
     },
     get(kid) {
       if (!isKid(kid)) return null;
@@ -72,15 +77,17 @@ const normalizeKeys = (value, name = 'keys') => {
   const ring = new Map();
   let current = DEFAULT_KID;
   if (isObject(value) && !(value instanceof Uint8Array)) {
-    if (!isObject(value.ring)) throw new TypeError(`${name}.ring must be an object of kid → key`);
-    for (const kid of Object.keys(value.ring)) {
+    if (!isObject(value.ring)) throw new ConfigError(`${name}.ring must be an object of kid → key`);
+    const names = Object.keys(value.ring);
+    for (let i = 0; i < names.length; i++) {
+      const kid = names[i];
       ring.set(
         checkedKid(kid, `${name}.ring: ${JSON.stringify(kid)}`),
         parseKey(value.ring[kid], `${name}.ring.${kid}`),
       );
     }
     current = checkedKid(value.current, `${name}.current`);
-    if (!ring.has(current)) throw new TypeError(`${name}.current names a key the ring does not hold`);
+    if (!ring.has(current)) throw new ConfigError(`${name}.current names a key the ring does not hold`);
   } else {
     ring.set(current, parseKey(value, name));
   }
@@ -91,4 +98,4 @@ const normalizeKeys = (value, name = 'keys') => {
 /** A fresh 32-byte key from the platform's CSPRNG. */
 const generateKey = ({ crypto = globalThis.crypto } = {}) => randomSource(crypto)(KEY_LENGTH);
 
-module.exports = { normalizeKeys, parseKey, generateKey, isKid, KEY_LENGTH, DEFAULT_KID };
+module.exports = { KEY_LENGTH, DEFAULT_KID, isKid, parseKey, normalizeKeys, generateKey };

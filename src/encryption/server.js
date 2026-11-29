@@ -25,7 +25,7 @@ const { normalizeKeys, parseKey, isKid } = require('./keyring.js');
 const { createNoise, PATTERN_NAMES } = require('./noise.js');
 const { deriveStatics, formatBundle } = require('./statics.js');
 const { createHpke, dhKem, AEAD_IDS } = require('./hpke.js');
-const { createHttpSealing, DEFAULT_MAX_SKEW } = require('./httpServer.js');
+const { createHttpSealing, DEFAULT_MAX_SKEW } = require('./http-server.js');
 const { randomSource } = require('./bytes.js');
 const { Sequencer } = require('../sequencer.js');
 const { ENCRYPTION_PARAM } = require('../wire.js');
@@ -42,6 +42,8 @@ const {
   MAX_HELD,
   MAX_HELD_BYTES,
 } = require('./session.js');
+const { ConfigError } = require('../errors.js');
+const { EncryptionError } = require('./contracts.js');
 
 const DEFAULT_PATTERNS = Object.freeze(['NK', 'XX']);
 // What may pile up behind an unfinished handshake: an onConnect hook or a
@@ -53,12 +55,20 @@ const NO_COMPRESS = Object.freeze({ compress: false });
 const CLOSE_POLICY = 1008;
 const CLOSE_PROTOCOL = 1002;
 
+const isListOf = (value, allowed) => {
+  // A hole of a sparse list is skipped, as `every` skipped it.
+  for (let i = 0; i < value.length; i++) if (i in value && !allowed.includes(value[i])) return false;
+  return true;
+};
+
 const listOf = (value, allowed, fallback, name) => {
   if (value === undefined || value === null) return fallback;
-  if (!Array.isArray(value) || value.length === 0 || !value.every((entry) => allowed.includes(entry))) {
-    throw new TypeError(`${name} must be a non-empty list of ${allowed.join(', ')}`);
+  if (!Array.isArray(value) || value.length === 0 || !isListOf(value, allowed)) {
+    throw new ConfigError(`${name} must be a non-empty list of ${allowed.join(', ')}`);
   }
-  return Object.freeze([...new Set(value)]);
+  const unique = new Set();
+  for (let i = 0; i < value.length; i++) if (i in value) unique.add(value[i]);
+  return Object.freeze([...unique]);
 };
 
 /**
@@ -72,7 +82,7 @@ const listOf = (value, allowed, fallback, name) => {
 const normalizeServerEncryption = (value, name) => {
   if (value === undefined || value === null || value === false) return null;
   if (typeof value !== 'object' || Array.isArray(value) || value.keys === undefined) {
-    throw new TypeError(`${name}: encryption must be { keys, required?, patterns?, ciphers?, psk?, authorize?, … }`);
+    throw new ConfigError(`${name}: encryption must be { keys, required?, patterns?, ciphers?, psk?, authorize?, … }`);
   }
   const {
     required = false,
@@ -85,40 +95,40 @@ const normalizeServerEncryption = (value, name) => {
     discovery = true,
   } = value;
   if (!(Number.isInteger(maxSkew) && maxSkew > 0)) {
-    throw new TypeError(`${name}: encryption.maxSkew must be a positive integer (ms)`);
+    throw new ConfigError(`${name}: encryption.maxSkew must be a positive integer (ms)`);
   }
   // A shared memory (`seen`), or the built-in cache's own knobs.
   if (replay !== null && (typeof replay !== 'object' || Array.isArray(replay))) {
-    throw new TypeError(`${name}: encryption.replay must be { seen(id, ttl) } or { max, overflow }`);
+    throw new ConfigError(`${name}: encryption.replay must be { seen(id, ttl) } or { max, overflow }`);
   }
   if (replay !== null && replay.seen !== undefined && typeof replay.seen !== 'function') {
-    throw new TypeError(`${name}: encryption.replay must be { seen(id, ttl) } or { max, overflow }`);
+    throw new ConfigError(`${name}: encryption.replay must be { seen(id, ttl) } or { max, overflow }`);
   }
   if (replay !== null && typeof replay.seen !== 'function') {
     const { max, overflow } = replay;
     if (max !== undefined && !(Number.isInteger(max) && max > 0)) {
-      throw new TypeError(`${name}: encryption.replay.max must be a positive integer`);
+      throw new ConfigError(`${name}: encryption.replay.max must be a positive integer`);
     }
     if (overflow !== undefined && overflow !== 'refuse' && overflow !== 'evict') {
-      throw new TypeError(`${name}: encryption.replay.overflow must be 'refuse' or 'evict'`);
+      throw new ConfigError(`${name}: encryption.replay.overflow must be 'refuse' or 'evict'`);
     }
   }
-  if (typeof discovery !== 'boolean') throw new TypeError(`${name}: encryption.discovery must be a boolean`);
-  if (typeof required !== 'boolean') throw new TypeError(`${name}: encryption.required must be a boolean`);
+  if (typeof discovery !== 'boolean') throw new ConfigError(`${name}: encryption.discovery must be a boolean`);
+  if (typeof required !== 'boolean') throw new ConfigError(`${name}: encryption.required must be a boolean`);
   if (authorize !== null && typeof authorize !== 'function') {
-    throw new TypeError(`${name}: encryption.authorize must be a function`);
+    throw new ConfigError(`${name}: encryption.authorize must be a function`);
   }
   if (!(Number.isInteger(handshakeTimeout) && handshakeTimeout > 0)) {
-    throw new TypeError(`${name}: encryption.handshakeTimeout must be a positive integer`);
+    throw new ConfigError(`${name}: encryption.handshakeTimeout must be a positive integer`);
   }
   if (!(Number.isInteger(rekeyAfter) && rekeyAfter >= 0)) {
-    throw new TypeError(`${name}: encryption.rekeyAfter must be a non-negative integer`);
+    throw new ConfigError(`${name}: encryption.rekeyAfter must be a non-negative integer`);
   }
   const patterns = listOf(value.patterns, PATTERN_NAMES, DEFAULT_PATTERNS, `${name}: encryption.patterns`);
   const ciphers = listOf(value.ciphers, ALGORITHMS, ALGORITHMS, `${name}: encryption.ciphers`);
   const sharedKey = psk === null ? null : parseKey(psk, `${name}: encryption.psk`);
   if (patterns.includes('NNpsk0') && sharedKey === null) {
-    throw new TypeError(`${name}: encryption.patterns lists NNpsk0, which needs encryption.psk`);
+    throw new ConfigError(`${name}: encryption.patterns lists NNpsk0, which needs encryption.psk`);
   }
   const keys = normalizeKeys(value.keys, `${name}: encryption.keys`);
   const dh = x25519();
@@ -126,18 +136,18 @@ const normalizeServerEncryption = (value, name) => {
   // One Noise object per protocol name a client may send, by that name: a
   // name arrives from the peer and is looked up, never parsed.
   const protocols = new Map();
-  for (const pattern of patterns) {
-    for (const id of ciphers) {
-      const noise = createNoise({ pattern, dh, cipher: aead({ algorithm: id }), kdf });
+  for (let i = 0; i < patterns.length; i++) {
+    for (let j = 0; j < ciphers.length; j++) {
+      const noise = createNoise({ pattern: patterns[i], dh, cipher: aead({ algorithm: ciphers[j] }), kdf });
       protocols.set(noise.name, noise);
     }
   }
   // The per-request binding's suites, by the AEAD id a request names.
   const kem = dhKem(dh, kdf);
   const suites = new Map();
-  for (const id of ciphers) {
-    const cipher = aead({ algorithm: id });
-    suites.set(AEAD_IDS[id], { cipher, hpke: createHpke({ kem, kdf, cipher }) });
+  for (let i = 0; i < ciphers.length; i++) {
+    const cipher = aead({ algorithm: ciphers[i] });
+    suites.set(AEAD_IDS[ciphers[i]], { cipher, hpke: createHpke({ kem, kdf, cipher }) });
   }
   // kid → promise of the derived static key pairs, derived once — but the
   // RING is asked first, every time: a kid a live provider no longer answers
@@ -326,7 +336,7 @@ class SealedSocket extends EventEmitter {
   }
 
   #open(bytes) {
-    let message;
+    let message = null;
     try {
       message = this.#channel.open(bytes);
     } catch {
@@ -345,14 +355,16 @@ class SealedSocket extends EventEmitter {
     if (this.#dead) return;
     if (this.#channel !== null) return void this.#open(bytes);
     if (this.#handshake === null) return this.#hello(bytes);
-    if (!isFrame(bytes, FRAME_HANDSHAKE)) throw new Error('not a handshake frame');
+    if (!isFrame(bytes, FRAME_HANDSHAKE)) {
+      throw new EncryptionError('not a handshake frame', { code: 'ALX_ERR_ENCRYPTION_HANDSHAKE' });
+    }
     await this.#handshake.read(bytes.subarray(2));
     await this.#establish();
   }
 
   async #hello(bytes) {
     const hello = parseHello(bytes);
-    if (hello === null) throw new Error('malformed hello');
+    if (hello === null) throw new EncryptionError('malformed hello', { code: 'ALX_ERR_ENCRYPTION_HANDSHAKE' });
     const encryption = this.#encryption;
     const noise = encryption.protocols.get(hello.name);
     // Refused, never negotiated: answering with what WOULD be accepted is
@@ -407,7 +419,7 @@ class SealedSocket extends EventEmitter {
     });
     const { authorize } = this.#encryption;
     if (authorize !== null) {
-      let allowed;
+      let allowed = false;
       try {
         allowed = await authorize(info);
       } catch (error) {
@@ -493,8 +505,8 @@ class SealedSocket extends EventEmitter {
     let sent = true;
     this.#outbound.push(
       sealed,
-      (frame) => {
-        if (!this.#dead) sent = this.#socket.send(asBuffer(frame), NO_COMPRESS);
+      (sealedFrame) => {
+        if (!this.#dead) sent = this.#socket.send(asBuffer(sealedFrame), NO_COMPRESS);
       },
       () => this.#end(CLOSE_PROTOCOL, 'crypto'),
     );
@@ -519,4 +531,4 @@ class SealedSocket extends EventEmitter {
   }
 }
 
-module.exports = { normalizeServerEncryption, wantsEncryption, SealedSocket, DEFAULT_PATTERNS, MAX_QUEUED };
+module.exports = { DEFAULT_PATTERNS, MAX_QUEUED, normalizeServerEncryption, wantsEncryption, SealedSocket };

@@ -5,7 +5,15 @@ const { createLoggerWriter } = require('../logging.js');
 const { EventEmitter } = require('node:events');
 
 const { Connection, turnBudgetOf } = require('./connection.js');
-const permessageDeflate = require('./permessageDeflate.js');
+const permessageDeflate = require('./permessage-deflate.js');
+
+// The protocol revision marker (see docs/reference/protocol.md#versioning).
+// A wrpc client OFFERS it; with no app-configured protocols the server
+// echoes it back, which is what stamps the wire with a version both sides
+// can rely on. A peer that offers nothing gets no subprotocol and speaks
+// 1.0 — additive, nothing breaks. Re-exported below, as it always was.
+const { getPathname, gateVerdict, negotiateProtocol } = require('./upgrade.js');
+const { ConfigError } = require('../errors.js');
 
 const MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const PING_INTERVAL = 10000;
@@ -20,13 +28,6 @@ const UPGRADE = [
 
 const hasToken = (value, token) => !!value && value.toLowerCase().includes(token);
 
-// The protocol revision marker (see docs/reference/protocol.md#versioning).
-// A wrpc client OFFERS it; with no app-configured protocols the server
-// echoes it back, which is what stamps the wire with a version both sides
-// can rely on. A peer that offers nothing gets no subprotocol and speaks
-// 1.0 — additive, nothing breaks. Re-exported below, as it always was.
-const { getPathname, negotiateProtocol } = require('./upgrade.js');
-
 const writeResponse = (socket, headerLines) => {
   socket.cork();
   socket.write(headerLines.join(EOL));
@@ -38,7 +39,7 @@ const sendUpgrade = (socket, accept, extraHeaders = []) => {
   socket.cork();
   socket.write(UPGRADE);
   socket.write(accept);
-  for (const line of extraHeaders) socket.write(EOL + line);
+  for (let i = 0; i < extraHeaders.length; i++) socket.write(EOL + extraHeaders[i]);
   socket.write(EOL2);
   socket.uncork();
 };
@@ -59,6 +60,7 @@ class WebsocketServer extends EventEmitter {
   #heartbeats = new Map(); // { awaiting: boolean }
   #pingTimer;
   #closed = false;
+  #saidAsyncGate = false;
 
   // `server` is optional: without it nothing is bound and upgrades are
   // driven manually through handleUpgrade(req, socket, head) — that is how
@@ -66,7 +68,7 @@ class WebsocketServer extends EventEmitter {
   constructor({ server, logger = globalThis.console, ...opts } = {}) {
     super();
     if (server !== undefined && (!server || typeof server.on !== 'function')) {
-      throw new TypeError('WebsocketServer: options.server must be an http.Server');
+      throw new ConfigError('WebsocketServer: options.server must be an http.Server');
     }
     permessageDeflate.assertDeflateOptions(opts.perMessageDeflate);
     // Normalized once here, childed per connection below. The `Server` shell
@@ -132,6 +134,14 @@ class WebsocketServer extends EventEmitter {
     if (status === 403) this.#log.warn(entry);
     else this.#log.debug(entry);
     abort(socket, status, reason, options);
+  }
+
+  // Once per server: every upgrade is refused while the gate stays async, and
+  // a line per refusal is already `ws.refused`.
+  #sayAsyncGate() {
+    if (this.#saidAsyncGate) return;
+    this.#saidAsyncGate = true;
+    this.#log.warn({ event: 'ws.gate.async' }, 'verifyClient returned a promise: it must answer true synchronously');
   }
 
   #startHeartbeat() {
@@ -213,8 +223,9 @@ class WebsocketServer extends EventEmitter {
       return void this.#refuse(req, socket, 404, 'Not Found');
     }
     if (verifyClient) {
-      const accepted = verifyClient({ req, socket, head });
-      if (!accepted) return void this.#refuse(req, socket, 403, 'Forbidden');
+      const verdict = gateVerdict(verifyClient, { req, socket, head });
+      if (verdict === 'async') this.#sayAsyncGate();
+      if (verdict !== 'admit') return void this.#refuse(req, socket, 403, 'Forbidden');
     }
     // Enforce HTTP/1.1 per RFC 6455
     if (req.httpVersion !== '1.1') {
@@ -260,6 +271,7 @@ class WebsocketServer extends EventEmitter {
       // gets compression at all — a browser on a slow link yes, a service
       // in the same datacenter no — by declining the offer, so the peer
       // learns it from the handshake rather than from a missing RSV1.
+      // oxlint-disable-next-line no-restricted-properties -- the perMessageDeflate option, not Array#filter
       if (deflate && typeof deflateOptions.filter === 'function' && !deflateOptions.filter(req)) deflate = null;
     }
 
@@ -300,4 +312,4 @@ class WebsocketServer extends EventEmitter {
   }
 }
 
-module.exports = { WebsocketServer, MAGIC };
+module.exports = { MAGIC, WebsocketServer };

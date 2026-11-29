@@ -27,7 +27,7 @@
 
 const { createLoggerWriter } = require('../../logging.js');
 const { TopicTails } = require('../tail.js');
-const { codedError, toText, toBytes, toHeaders, reasonText, tokenEncoder } = require('../ids.js');
+const { toText, toBytes, toHeaders, reasonText, tokenEncoder } = require('../ids.js');
 const { positiveInteger } = require('../retry.js');
 const { withHealth } = require('../port.js');
 const {
@@ -37,6 +37,7 @@ const {
   attemptOf,
   producerHeaders,
   reporter,
+  stopOnAbort,
   TEXT_HEADER,
   DEFAULT_PREFETCH,
   idFactory,
@@ -46,6 +47,7 @@ const {
   checkListen,
   runDelivery,
 } = require('../adapter.js');
+const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../../errors.js');
 
 const DEFAULT_PREFIX = 'wrpc';
 const DEFAULT_ACK_WAIT = 30_000;
@@ -59,10 +61,13 @@ const CORRELATION_HEADER = 'wrpc-correlation';
 
 const MILLIS = 1_000_000; // JetStream durations are nanoseconds
 
-const isFunction = (value) => typeof value === 'function';
-
 // One subject token, always: see the header comment.
 const token = tokenEncoder({ safe: /[A-Za-z0-9_-]/, escape: '~', maxLength: 120 });
+
+const isFunction = (value) => typeof value === 'function';
+
+// A sequence is a number inside and a string outside.
+const sequenceText = (seq) => `${seq}`;
 // A stream NAME may not contain `.`, spaces or wildcards either.
 const streamName = (prefix, kind, name) => `${prefix}_${kind}_${token(name)}`.replace(/~/g, '_');
 
@@ -83,22 +88,22 @@ const createNatsBroker = (options = {}) => {
   // Ids: an injected generator is used verbatim — see idFactory.
   const { nextId } = idFactory(generateId, 'createNatsBroker');
   if (!nc || !isFunction(nc.publish) || !isFunction(nc.subscribe)) {
-    throw new TypeError('createNatsBroker: options.nc must be a NATS connection (publish/subscribe/...)');
+    throw new ConfigError('createNatsBroker: options.nc must be a NATS connection (publish/subscribe/...)');
   }
   if (!isFunction(headersFactory)) {
-    throw new TypeError('createNatsBroker: options.headers must be the nats headers() factory (a package export)');
+    throw new ConfigError('createNatsBroker: options.headers must be the nats headers() factory (a package export)');
   }
   if ((jetstream === null) !== (jetstreamManager === null)) {
-    throw new TypeError('createNatsBroker: options.jetstream and options.jetstreamManager come together');
+    throw new ConfigError('createNatsBroker: options.jetstream and options.jetstreamManager come together');
   }
   if (jetstream !== null && (!isFunction(jetstream) || !isFunction(jetstreamManager))) {
-    throw new TypeError('createNatsBroker: options.jetstream/jetstreamManager must be the nats JetStream factories');
+    throw new ConfigError('createNatsBroker: options.jetstream/jetstreamManager must be the nats JetStream factories');
   }
   // Strict, at construction: `ackWait` becomes nanoseconds in a consumer
   // config, and a string from the environment multiplied is NaN — a
   // consumer the server refuses at the first consume(), not here.
   if (!positiveInteger(ackWait)) {
-    throw new TypeError('createNatsBroker: options.ackWait must be a positive integer of milliseconds');
+    throw new ConfigError('createNatsBroker: options.ackWait must be a positive integer of milliseconds');
   }
   // The GROUP's cap on unacked messages, set on the durable consumer every
   // member of the group shares; null leaves JetStream's own default. It
@@ -106,7 +111,7 @@ const createNatsBroker = (options = {}) => {
   // it for the whole group, and a fleet of four with prefetch 16 held 16
   // between them, not 64.
   if (maxAckPending !== null && !positiveInteger(maxAckPending)) {
-    throw new TypeError('createNatsBroker: options.maxAckPending must be a positive integer or null');
+    throw new ConfigError('createNatsBroker: options.maxAckPending must be a positive integer or null');
   }
   const log = createLoggerWriter(logger).child({ component: 'broker', broker: 'nats' });
   const report = reporter(log);
@@ -117,11 +122,11 @@ const createNatsBroker = (options = {}) => {
   const consumers = new Set();
 
   const encodeHeaders = (bag, extra = null) => {
-    const merged = { ...toHeaders(bag), ...(extra ?? {}) };
+    const merged = { ...toHeaders(bag), ...extra };
     const names = Object.keys(merged);
     if (names.length === 0) return undefined;
     const carrier = headersFactory();
-    for (const name of names) carrier.set(name, merged[name]);
+    for (let i = 0; i < names.length; i++) carrier.set(names[i], merged[names[i]]);
     return carrier;
   };
 
@@ -132,7 +137,6 @@ const createNatsBroker = (options = {}) => {
     return bag;
   };
 
-  // ---------------------------------------------------------------------
   // backplane
 
   const channelSubject = (channel) => `${prefix}.bp.${token(channel)}`;
@@ -148,7 +152,7 @@ const createNatsBroker = (options = {}) => {
       }
     },
     subscribe(channel, handler) {
-      if (!isFunction(handler)) throw new TypeError('nats backplane.subscribe: handler must be a function');
+      if (!isFunction(handler)) throw new ArgumentError('nats backplane.subscribe: handler must be a function');
       const subscription = nc.subscribe(channelSubject(channel), {
         callback: (error, message) => {
           if (error) return void report('broker.nats.subscription', error, { channel });
@@ -173,7 +177,6 @@ const createNatsBroker = (options = {}) => {
     },
   };
 
-  // ---------------------------------------------------------------------
   // JetStream plumbing (log + queue)
 
   let js = null;
@@ -197,7 +200,7 @@ const createNatsBroker = (options = {}) => {
           await manager.streams.add({ name, subjects: [subject], ...config });
         } catch (error) {
           // Another instance created it between the info and the add.
-          if (!/already in use|exists/i.test(String(error?.message))) throw error;
+          if (!/already in use|exists/i.test(`${error?.message}`)) throw error;
         }
       }
       return name;
@@ -221,7 +224,6 @@ const createNatsBroker = (options = {}) => {
     config: { retention: 'workqueue', ...streamConfig.queue },
   });
 
-  // ---------------------------------------------------------------------
   // log
 
   const streamState = async (topic) => {
@@ -234,7 +236,7 @@ const createNatsBroker = (options = {}) => {
 
   const entryOf = (message) => ({
     seq: Number(message.seq),
-    id: String(message.seq),
+    id: `${message.seq}`,
     value: toText(message.data),
     headers: decodeHeaders(message.headers),
   });
@@ -296,7 +298,7 @@ const createNatsBroker = (options = {}) => {
         // The pull ended without being asked to — the server's doing (the
         // consumer deleted, the stream gone, the connection dropped): the
         // readers move to a fresh tail instead of waiting on this one.
-        if (!signal.aborted && !closed) onEnd(failure ?? new Error('consume ended'));
+        if (!signal.aborted && !closed) onEnd(failure ?? new ClosedError('consume ended'));
       })();
       return state.last > 0 ? state.last : null;
     },
@@ -331,13 +333,11 @@ const createNatsBroker = (options = {}) => {
 
   const parseId = (text) => (typeof text === 'string' && SEQUENCE.test(text) ? text : null);
 
-  // A sequence is a number inside and a string outside.
-  const wrapRead = (inner, checked) => guardedRead(inner, { guard: checked, mapId: String });
+  const wrapRead = (inner, checked) => guardedRead(inner, { guard: checked, mapId: sequenceText });
 
-  const read = (topic, options = {}) => {
-    const { after = null, from = 'latest', signal = null } = options;
+  const read = (topic, { after = null, from = 'latest', signal = null } = {}) => {
     if (from !== 'latest' && from !== 'earliest') {
-      throw new TypeError("nats log.read: from must be 'latest' or 'earliest'");
+      throw new ArgumentError("nats log.read: from must be 'latest' or 'earliest'");
     }
     if (after === null || after === undefined) {
       if (from === 'latest') return wrapRead(tails.read(topic, { from, signal }), Promise.resolve());
@@ -353,13 +353,15 @@ const createNatsBroker = (options = {}) => {
         earliest.then(() => undefined),
       );
     }
-    if (parseId(after) === null) return failedRead(codedError('Malformed event id', 400));
+    if (parseId(after) === null) return failedRead(new WrpcError('Malformed event id', { code: 400, expose: true }));
     const position = Number(after);
     const checked = (async () => {
       const state = await streamState(topic);
-      if (position > state.last) throw codedError('Event id is beyond the end of the log', 400);
+      if (position > state.last) {
+        throw new WrpcError('Event id is beyond the end of the log', { code: 400, expose: true });
+      }
       if (state.first > 0 && position + 1 < state.first) {
-        throw codedError('Event history was trimmed past this id', 410);
+        throw new WrpcError('Event history was trimmed past this id', { code: 410, expose: true });
       }
     })();
     // Surfaced through the read it guards (wrapRead); never unhandled.
@@ -368,28 +370,27 @@ const createNatsBroker = (options = {}) => {
   };
 
   const append = async (topic, value, { headers = null } = {}) => {
-    if (closed) throw codedError('Broker is closed', 503);
+    if (closed) throw new WrpcError('Broker is closed', { code: 503, expose: true });
     const { js: stream } = await managers();
     const { name, subject, config } = logStream(topic);
     await ensureStream(name, subject, config);
     const ack = await stream.publish(subject, toText(value), { headers: encodeHeaders(headers) });
-    return String(ack.seq);
+    return `${ack.seq}`;
   };
 
-  // ---------------------------------------------------------------------
   // queue
 
   const produce = async (name, body, { headers = null } = {}) => {
-    if (closed) throw codedError('Broker is closed', 503);
+    if (closed) throw new WrpcError('Broker is closed', { code: 503, expose: true });
     const { js: stream } = await managers();
     const { name: streamId, subject, config } = queueStream(name);
     await ensureStream(streamId, subject, config);
     await stream.publish(subject, toText(body), { headers: encodeHeaders(producerHeaders(headers)) });
   };
 
-  const consume = async (name, onDelivery, options = {}) => {
-    if (closed) throw codedError('Broker is closed', 503);
-    const { group = name, prefetch = DEFAULT_PREFETCH, deadLetter = null, signal = null } = options;
+  const consume = async (name, onDelivery, consumeOptions = {}) => {
+    if (closed) throw new WrpcError('Broker is closed', { code: 503, expose: true });
+    const { group = name, prefetch = DEFAULT_PREFETCH, deadLetter = null, signal = null } = consumeOptions;
     checkConsume('nats queue.consume', onDelivery, prefetch, deadLetter);
     const { js: stream, jsm: manager } = await managers();
     const { name: streamId, subject, config } = queueStream(name);
@@ -400,7 +401,7 @@ const createNatsBroker = (options = {}) => {
     try {
       await manager.consumers.add(streamId, wanted);
     } catch (error) {
-      if (!/already exists|in use/i.test(String(error?.message))) throw error;
+      if (!/already exists|in use/i.test(`${error?.message}`)) throw error;
       // The durable was created earlier — by another instance, or by an
       // older build that set max_ack_pending to its prefetch — and keeps
       // that configuration until someone updates it: said once, since a
@@ -487,7 +488,7 @@ const createNatsBroker = (options = {}) => {
         await stream.publish(subject, message.data, { headers: encodeHeaders(carried) });
       };
       const delivery = Object.freeze({
-        id: String(message.seq),
+        id: `${message.seq}`,
         body: toText(message.data),
         headers,
         attempt,
@@ -502,7 +503,7 @@ const createNatsBroker = (options = {}) => {
         // and the original terminated.
         release: () =>
           finish(async () => {
-            await republish({ [ATTEMPT_HEADER]: String(attempt), [REDELIVERED_HEADER]: '1' });
+            await republish({ [ATTEMPT_HEADER]: `${attempt}`, [REDELIVERED_HEADER]: '1' });
             message.term();
           }),
         deadLetter: (reason = '') =>
@@ -514,7 +515,7 @@ const createNatsBroker = (options = {}) => {
                 headers: encodeHeaders({
                   ...headers,
                   [DEAD_REASON_HEADER]: reasonText(reason),
-                  [ATTEMPT_HEADER]: String(attempt),
+                  [ATTEMPT_HEADER]: `${attempt}`,
                 }),
               });
             }
@@ -529,7 +530,7 @@ const createNatsBroker = (options = {}) => {
     const pump = async () => {
       for (;;) {
         if (!state.running || state.paused || closed) return;
-        let messages;
+        let messages = null;
         try {
           messages = await consumer.consume({ max_messages: prefetch });
           state.messages = messages;
@@ -578,11 +579,12 @@ const createNatsBroker = (options = {}) => {
     const stop = async () => {
       if (!state.running) return;
       state.running = false;
+      unlisten?.[Symbol.dispose]();
       consumers.delete(stop);
       await halt({ leases: true });
     };
     consumers.add(stop);
-    if (signal) signal.addEventListener('abort', () => void stop(), { once: true });
+    const unlisten = stopOnAbort(signal, stop);
     return {
       stop,
       pause: async () => {
@@ -600,7 +602,6 @@ const createNatsBroker = (options = {}) => {
     };
   };
 
-  // ---------------------------------------------------------------------
   // direct
 
   const addressSubject = (address) => `${prefix}.direct.${token(address)}`;
@@ -611,7 +612,7 @@ const createNatsBroker = (options = {}) => {
   };
 
   const listen = async (address, onMessage, { group = null } = {}) => {
-    if (closed) throw codedError('Broker is closed', 503);
+    if (closed) throw new WrpcError('Broker is closed', { code: 503, expose: true });
     checkListen('nats direct.listen', address, onMessage);
     // What `stop.healthy` answers: a subscription that reported an error
     // (a permissions violation, a slow-consumer drop) delivers nothing more.
@@ -653,7 +654,7 @@ const createNatsBroker = (options = {}) => {
   };
 
   const send = async (address, body, { headers = null, correlationId = null, replyTo = null } = {}) => {
-    if (closed) throw codedError('Broker is closed', 503);
+    if (closed) throw new WrpcError('Broker is closed', { code: 503, expose: true });
     const text = typeof body === 'string';
     const extra = { [TEXT_HEADER]: text ? '1' : '0' };
     if (correlationId !== null && correlationId !== undefined) extra[CORRELATION_HEADER] = String(correlationId);
@@ -665,14 +666,14 @@ const createNatsBroker = (options = {}) => {
     });
   };
 
-  // ---------------------------------------------------------------------
-
   const close = async () => {
     if (closed) return;
     closed = true;
     tails.close();
     ensured.clear();
-    await Promise.all(Array.from(consumers, (stop) => stop()));
+    const stopping = [];
+    for (const stop of consumers) stopping.push(stop());
+    await Promise.all(stopping);
     // The connection is INJECTED: draining or closing it is the caller's.
   };
 

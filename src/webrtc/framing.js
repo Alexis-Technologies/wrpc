@@ -1,5 +1,7 @@
 'use strict';
 
+const { ConfigError, ArgumentError, FramingError } = require('../errors.js');
+
 // Framing for an RTCDataChannel: how wrpc packets and stream chunks ride a
 // channel whose messages have a size limit.
 //
@@ -54,15 +56,12 @@ const MIN_NEGOTIABLE_SIZE = 1024;
 // under 1024.
 const DEFAULT_MAX_REASSEMBLY = 16 * 1024 * 1024;
 const MIN_MAX_FRAGMENTS = 1024;
-const defaultMaxFragments = (maxReassembly) => Math.max(MIN_MAX_FRAGMENTS, Math.ceil(maxReassembly / 1024));
 
-class FramingError extends Error {
-  constructor(message, code) {
-    super(message);
-    this.name = 'FramingError';
-    this.code = code;
-  }
-}
+const TEXT_ENCODER = new TextEncoder();
+// fatal: an invalid byte sequence in a text frame is a protocol error, not
+// a U+FFFD the JSON parser then trips over one layer up.
+const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
+const defaultMaxFragments = (maxReassembly) => Math.max(MIN_MAX_FRAGMENTS, Math.ceil(maxReassembly / 1024));
 
 /**
  * The message size to fragment at. `sctp.maxMessageSize` already reflects
@@ -71,7 +70,7 @@ class FramingError extends Error {
  * nothing usable is reported (no sctp, 0, 1, Infinity). A reported size
  * UNDER the floor is honoured as-is: the floor is a fallback, never an
  * override — down to MIN_NEGOTIABLE_SIZE, under which the peer's demand is
- * refused with a FramingError ('message-size') for the link to fail on.
+ * refused with a FramingError (`ALX_ERR_FRAMING_MESSAGE_SIZE`) for the link to fail on.
  */
 const negotiateMessageSize = (sctp, ceiling = MAX_MESSAGE_SIZE) => {
   const advertised = sctp !== null && sctp !== undefined ? sctp.maxMessageSize : 0;
@@ -79,7 +78,9 @@ const negotiateMessageSize = (sctp, ceiling = MAX_MESSAGE_SIZE) => {
   if (!usable) return Math.min(MIN_MESSAGE_SIZE, ceiling);
   const size = Math.floor(advertised);
   if (size < MIN_NEGOTIABLE_SIZE) {
-    throw new FramingError(`peer max-message-size ${size} is under ${MIN_NEGOTIABLE_SIZE}`, 'message-size');
+    throw new FramingError(`peer max-message-size ${size} is under ${MIN_NEGOTIABLE_SIZE}`, {
+      code: 'ALX_ERR_FRAMING_MESSAGE_SIZE',
+    });
   }
   return Math.min(size, ceiling);
 };
@@ -92,22 +93,17 @@ const negotiateMessageSize = (sctp, ceiling = MAX_MESSAGE_SIZE) => {
 const checkMessageSize = (value, label) => {
   if (value === undefined) return;
   if (!Number.isInteger(value) || value < MIN_NEGOTIABLE_SIZE || value > MAX_MESSAGE_SIZE) {
-    throw new TypeError(
+    throw new ConfigError(
       `${label}: maxMessageSize must be an integer between ${MIN_NEGOTIABLE_SIZE} and ${MAX_MESSAGE_SIZE}`,
     );
   }
 };
 
-const TEXT_ENCODER = new TextEncoder();
-// fatal: an invalid byte sequence in a text frame is a protocol error, not
-// a U+FFFD the JSON parser then trips over one layer up.
-const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
-
 const toBytes = (input) => {
   if (input instanceof Uint8Array) return input;
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
   if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  throw new TypeError('framing: expected an ArrayBuffer or an ArrayBufferView');
+  throw new ArgumentError('framing: expected an ArrayBuffer or an ArrayBufferView');
 };
 
 /** A packet's bytes as text — the decoder's own decode, for a packet inflated after decoding. */
@@ -115,7 +111,7 @@ const decodeText = (bytes) => {
   try {
     return TEXT_DECODER.decode(bytes);
   } catch {
-    throw new FramingError('invalid UTF-8 in a text frame', 'utf8');
+    throw new FramingError('invalid UTF-8 in a text frame', { code: 'ALX_ERR_FRAMING_UTF8' });
   }
 };
 
@@ -134,7 +130,7 @@ class FrameEncoder {
 
   constructor(maxMessageSize) {
     if (!Number.isInteger(maxMessageSize) || maxMessageSize <= HEADER_BYTES) {
-      throw new TypeError(`framing: maxMessageSize must be an integer above ${HEADER_BYTES}`);
+      throw new ConfigError(`framing: maxMessageSize must be an integer above ${HEADER_BYTES}`);
     }
     this.maxMessageSize = maxMessageSize;
     this.#room = maxMessageSize - HEADER_BYTES;
@@ -229,10 +225,10 @@ class FrameDecoder {
 
   constructor({ maxReassembly = DEFAULT_MAX_REASSEMBLY, maxFragments = undefined } = {}) {
     if (!Number.isInteger(maxReassembly) || maxReassembly <= 0) {
-      throw new TypeError('framing: maxReassembly must be a positive integer');
+      throw new ConfigError('framing: maxReassembly must be a positive integer');
     }
     if (maxFragments !== undefined && (!Number.isInteger(maxFragments) || maxFragments <= 0)) {
-      throw new TypeError('framing: maxFragments must be a positive integer');
+      throw new ConfigError('framing: maxFragments must be a positive integer');
     }
     this.#maxReassembly = maxReassembly;
     this.#maxFragments = maxFragments ?? defaultMaxFragments(maxReassembly);
@@ -256,17 +252,17 @@ class FrameDecoder {
    */
   push(input) {
     const frame = toBytes(input);
-    if (frame.length < HEADER_BYTES) throw this.#fail('empty frame', 'empty');
+    if (frame.length < HEADER_BYTES) throw this.#fail('empty frame', { code: 'ALX_ERR_FRAMING_EMPTY' });
     const header = frame[0];
     if ((header & RESERVED_MASK) !== 0 || ((header & FLAG_COMPRESSED) !== 0 && !this.compressed)) {
-      throw this.#fail('reserved header bits set', 'reserved');
+      throw this.#fail('reserved header bits set', { code: 'ALX_ERR_FRAMING_RESERVED' });
     }
     const kind = header & MESSAGE_MASK;
     const fin = (header & FLAG_FIN) !== 0;
     const payload = frame.subarray(HEADER_BYTES);
     // A fragment that continues carries something: an empty one costs the
     // receiver a view and moves the byte cap not at all.
-    if (!fin && payload.length === 0) throw this.#fail('empty fragment', 'empty');
+    if (!fin && payload.length === 0) throw this.#fail('empty fragment', { code: 'ALX_ERR_FRAMING_EMPTY' });
     if (this.#parts === null) {
       if (fin) return this.#finish(kind, payload);
       this.#parts = [payload];
@@ -275,7 +271,9 @@ class FrameDecoder {
       this.#guard();
       return null;
     }
-    if (kind !== this.#kind) throw this.#fail('continuation kind does not match the message', 'kind');
+    if (kind !== this.#kind) {
+      throw this.#fail('continuation kind does not match the message', { code: 'ALX_ERR_FRAMING_KIND' });
+    }
     this.#parts.push(payload);
     this.#size += payload.length;
     this.#guard();
@@ -298,13 +296,17 @@ class FrameDecoder {
   }
 
   #guard() {
-    if (this.#size > this.#maxReassembly) throw this.#fail('message exceeds maxReassembly', 'too-large');
-    if (this.#parts.length > this.#maxFragments) throw this.#fail('message exceeds maxFragments', 'fragments');
+    if (this.#size > this.#maxReassembly) {
+      throw this.#fail('message exceeds maxReassembly', { code: 'ALX_ERR_FRAMING_TOO_LARGE' });
+    }
+    if (this.#parts.length > this.#maxFragments) {
+      throw this.#fail('message exceeds maxFragments', { code: 'ALX_ERR_FRAMING_FRAGMENTS' });
+    }
   }
 
-  #fail(message, code) {
+  #fail(message, options) {
     this.reset();
-    return new FramingError(message, code);
+    return new FramingError(message, options);
   }
 
   #finish(flags, bytes) {
@@ -314,12 +316,13 @@ class FrameDecoder {
     try {
       return { kind, data: TEXT_DECODER.decode(bytes), compressed: false };
     } catch {
-      throw this.#fail('invalid UTF-8 in a text frame', 'utf8');
+      throw this.#fail('invalid UTF-8 in a text frame', { code: 'ALX_ERR_FRAMING_UTF8' });
     }
   }
 }
 
 module.exports = {
+  FramingError,
   KIND_TEXT,
   KIND_BINARY,
   FLAG_FIN,
@@ -328,12 +331,11 @@ module.exports = {
   MIN_MESSAGE_SIZE,
   MAX_MESSAGE_SIZE,
   MIN_NEGOTIABLE_SIZE,
-  checkMessageSize,
   DEFAULT_MAX_REASSEMBLY,
-  FramingError,
   negotiateMessageSize,
+  checkMessageSize,
   decodeText,
   FrameEncoder,
-  FrameDecoder,
   SharedFrames,
+  FrameDecoder,
 };

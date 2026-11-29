@@ -1,5 +1,7 @@
 'use strict';
 
+const { ConfigError, ArgumentError, FramingError } = require('../errors.js');
+
 // Framing for a WebTransport stream: how wrpc packets and stream chunks ride
 // a QUIC stream, which is a byte stream with no message boundaries.
 //
@@ -53,19 +55,17 @@ const TEXT_ENCODER = new TextEncoder();
 // U+FFFD the JSON parser then trips over one layer up.
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
 
-class FramingError extends Error {
-  constructor(message, code) {
-    super(message);
-    this.name = 'FramingError';
-    this.code = code;
-  }
-}
+// A datagram is one whole message with no length to announce: its header
+// is the KIND byte alone. Only packets ride datagrams today (KIND_TEXT);
+// the receiver ignores any other kind, since a datagram may be dropped
+// anyway and a wrong one is not worth a hangup.
+const DATAGRAM_HEADER_BYTES = 1;
 
 const toBytes = (input) => {
   if (input instanceof Uint8Array) return input;
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
   if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  throw new TypeError('framing: expected an ArrayBuffer or an ArrayBufferView');
+  throw new ArgumentError('framing: expected an ArrayBuffer or an ArrayBufferView');
 };
 
 /** A packet's bytes as text — the parser's own decode, for a packet inflated after parsing. */
@@ -73,7 +73,7 @@ const decodeText = (bytes) => {
   try {
     return TEXT_DECODER.decode(bytes);
   } catch {
-    throw new FramingError('invalid UTF-8 in a packet', 'utf8');
+    throw new FramingError('invalid UTF-8 in a packet', { code: 'ALX_ERR_FRAMING_UTF8' });
   }
 };
 
@@ -116,12 +116,6 @@ const frameText = (text) => {
   }
   return frame(KIND_TEXT, TEXT_ENCODER.encode(text));
 };
-
-// A datagram is one whole message with no length to announce: its header
-// is the KIND byte alone. Only packets ride datagrams today (KIND_TEXT);
-// the receiver ignores any other kind, since a datagram may be dropped
-// anyway and a wrong one is not worth a hangup.
-const DATAGRAM_HEADER_BYTES = 1;
 
 /** A packet as one datagram: `[KIND_TEXT][UTF-8]`, a fresh buffer. */
 const datagramText = (text) => {
@@ -175,7 +169,7 @@ class StreamParser {
   // once both ends named the same codec, a protocol error before.
   compressed = false;
 
-  #max;
+  #max = 0;
   #onMessage;
   // Buffered reads, the index of the first live one and the read cursor
   // within it — a FIFO byte queue in the shape of src/websocket/segments.js,
@@ -193,9 +187,9 @@ class StreamParser {
 
   constructor({ maxMessage = DEFAULT_MAX_MESSAGE, onMessage } = {}) {
     if (!Number.isInteger(maxMessage) || maxMessage <= 0) {
-      throw new TypeError('framing: maxMessage must be a positive integer');
+      throw new ConfigError('framing: maxMessage must be a positive integer');
     }
-    if (typeof onMessage !== 'function') throw new TypeError('framing: onMessage must be a function');
+    if (typeof onMessage !== 'function') throw new ConfigError('framing: onMessage must be a function');
     this.#max = maxMessage;
     this.#onMessage = onMessage;
   }
@@ -216,9 +210,9 @@ class StreamParser {
         const length = ((header[0] << 24) >>> 0) + (header[1] << 16) + (header[2] << 8) + header[3];
         const kind = header[4];
         if (kind > KIND_CAPS && !(this.compressed && kind <= KIND_BINARY_COMPRESSED)) {
-          throw this.#fail('unknown message kind', 'kind');
+          throw this.#fail('unknown message kind', { code: 'ALX_ERR_FRAMING_KIND' });
         }
-        if (length > this.#max) throw this.#fail('message exceeds maxMessage', 'too-large');
+        if (length > this.#max) throw this.#fail('message exceeds maxMessage', { code: 'ALX_ERR_FRAMING_TOO_LARGE' });
         if (length === 0) {
           this.#deliver(kind, EMPTY);
           continue;
@@ -249,11 +243,11 @@ class StreamParser {
     // Bytes as they are for a chunk and for either compressed kind — a
     // compressed packet is text only once the transport has inflated it.
     if (kind === KIND_BINARY || kind >= KIND_TEXT_COMPRESSED) return void this.#onMessage(kind, payload);
-    let text;
+    let text = '';
     try {
       text = TEXT_DECODER.decode(payload);
     } catch {
-      throw this.#fail('invalid UTF-8 in a packet', 'utf8');
+      throw this.#fail('invalid UTF-8 in a packet', { code: 'ALX_ERR_FRAMING_UTF8' });
     }
     this.#onMessage(kind, text);
   }
@@ -265,7 +259,7 @@ class StreamParser {
     let head = this.#head;
     const first = reads[head];
     const available = first.length - this.#offset;
-    let out;
+    let out = null;
     if (available > size) {
       out = first.subarray(this.#offset, this.#offset + size);
       this.#offset += size;
@@ -301,13 +295,14 @@ class StreamParser {
     return out;
   }
 
-  #fail(message, code) {
+  #fail(message, options) {
     this.reset();
-    return new FramingError(message, code);
+    return new FramingError(message, options);
   }
 }
 
 module.exports = {
+  FramingError,
   HEADER_BYTES,
   KIND_TEXT,
   KIND_BINARY,
@@ -316,16 +311,15 @@ module.exports = {
   KIND_BINARY_COMPRESSED,
   DEFAULT_MAX_MESSAGE,
   INLINE_TEXT,
-  FramingError,
+  DATAGRAM_HEADER_BYTES,
   toBytes,
   decodeText,
   parseCaps,
   frame,
-  frameText,
   frameCaps,
-  DATAGRAM_HEADER_BYTES,
+  frameText,
   datagramText,
-  parseDatagram,
   datagramWriter,
+  parseDatagram,
   StreamParser,
 };

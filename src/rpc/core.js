@@ -2,13 +2,13 @@
 
 const { Emitter, jsonParse, isCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { ServerTransport, buildHeaders, isOriginAllowed, readsFrames } = require('../transport.js');
-const { hasTransportShape, isInboundTransport } = require('./serverTransport.js');
+const { hasTransportShape, isInboundTransport } = require('./server-transport.js');
 const { SessionManager } = require('./sessions.js');
 const { defineRouter, procedure, runHooksSafe } = require('./router.js');
 const { RoomRegistry, Broadcast, RoomsBackplane, BROADCAST_CHANNEL } = require('./rooms.js');
 const { Cluster, instanceOfClientId } = require('./cluster.js');
 const { SseChannels } = require('../sse/server.js');
-const { normalizeCompression, addVary } = require('../contentEncoding.js');
+const { normalizeCompression, addVary } = require('../content-encoding.js');
 const {
   maxMessageOf,
   normalizeSyncCompression,
@@ -44,7 +44,7 @@ const {
   levelFor,
 } = require('./dispatcher.js');
 const { checkHeader } = require('./rest.js');
-const { createLoggerWriter } = require('../logging.js');
+const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
 const { TRACEPARENT, TRACESTATE } = require('../telemetry/shared.js');
 const {
@@ -60,6 +60,7 @@ const {
 const { DEFAULT_META_MAX, declaredData } = require('./meta.js');
 const { readDeclared, normalizeDeclaredHeaders } = require('./handshake.js');
 const { AMBIENT_HEADERS } = require('./reserved.js');
+const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 
 // After this long an unsettled onConnect chain logs a warning: a hook that
 // never resolves holds the client's dispatch (see #addClient), and the warn
@@ -69,31 +70,6 @@ const ONCONNECT_STALL_MS = 5_000;
 const ServerHttpTransport = ServerTransport.transport.http;
 const ServerWsTransport = ServerTransport.transport.ws;
 const ServerEventTransport = ServerTransport.transport.event;
-
-// The transport a socket attached with `meta.kind` gets: a registered
-// ServerWsTransport subclass under that name ('wt' from @alexify/wrpc/wt,
-// whose require registers it), the WebSocket one otherwise. hasOwn, and
-// only a ws-shaped class: the table also holds http and event.
-const socketTransportFor = (kind) => {
-  if (typeof kind === 'string' && kind && Object.hasOwn(ServerTransport.transport, kind)) {
-    const Transport = ServerTransport.transport[kind];
-    if (Transport === ServerWsTransport || Transport.prototype instanceof ServerWsTransport) return Transport;
-  }
-  return ServerWsTransport;
-};
-
-// The REST leg's trace context arrives as REAL HTTP headers (the client's
-// #restCall injects traceparent/tracestate — there is no packet on the wire
-// to carry tp/ts). Mapped onto the synthetic packet's tp/ts fields, the
-// ordinary extract path in the telemetry writer picks them up, so a REST
-// call joins the caller's trace exactly like a packet call does.
-const copyTraceHeaders = (headers, packet) => {
-  const parent = headers?.traceparent;
-  if (typeof parent !== 'string' || parent.length === 0) return;
-  packet[TRACEPARENT] = parent;
-  const state = headers.tracestate;
-  if (typeof state === 'string' && state.length > 0) packet[TRACESTATE] = state;
-};
 
 // A capability refusal ("this transport cannot carry that") is part of the
 // protocol conversation, not a server internal: 400-coded and exposed so
@@ -110,28 +86,9 @@ const DEFAULT_BASE_PATH = '/api';
 // cookies on it — and a key this list does not hold is read by nothing:
 // `cors: { origin: 'https://app.example' }`, the spelling of the `cors`
 // package and of @fastify/cors, left the allowlist empty without a word.
-const CORS_OPTION_KEYS = ['origins', 'credentials', 'headers', 'metaHeaders', 'methods'];
-const checkCors = (cors, log) => {
-  if (cors === null || cors === undefined) return null;
-  if (typeof cors !== 'object') throw new TypeError('RpcServer: options.cors must be an object');
-  if (Object.hasOwn(cors, 'origin')) {
-    throw new TypeError('RpcServer: options.cors.origin is not an option — the allowlist is `origins`');
-  }
-  const { origins } = cors;
-  const valid =
-    origins === undefined ||
-    origins === null ||
-    typeof origins === 'function' ||
-    typeof origins === 'string' ||
-    (Array.isArray(origins) && origins.every((origin) => typeof origin === 'string'));
-  if (!valid) throw new TypeError('RpcServer: options.cors.origins must be an origin, an array of them or a function');
-  for (const key of Object.keys(cors)) {
-    if (!CORS_OPTION_KEYS.includes(key)) log.warn({ event: 'cors.option', key });
-  }
-  return cors;
-};
+const CORS_OPTION_KEYS = new Set(['origins', 'credentials', 'headers', 'metaHeaders', 'methods']);
 
-const ROOMS_OPTION_KEYS = ['epoch', 'linger', 'maxTracked', 'compression', 'encryption', 'maxMessage'];
+const ROOMS_OPTION_KEYS = new Set(['epoch', 'linger', 'maxTracked', 'compression', 'encryption', 'maxMessage']);
 const RPC_OPTION_KEYS = [
   'router',
   'sessions',
@@ -163,9 +120,64 @@ const RPC_OPTION_KEYS = [
   'encryption',
 ];
 
+// The transport a socket attached with `meta.kind` gets: a registered
+// ServerWsTransport subclass under that name ('wt' from @alexify/wrpc/wt,
+// whose require registers it), the WebSocket one otherwise. hasOwn, and
+// only a ws-shaped class: the table also holds http and event.
+const socketTransportFor = (kind) => {
+  if (typeof kind === 'string' && kind && Object.hasOwn(ServerTransport.transport, kind)) {
+    const Transport = ServerTransport.transport[kind];
+    if (Transport === ServerWsTransport || Transport.prototype instanceof ServerWsTransport) return Transport;
+  }
+  return ServerWsTransport;
+};
+
+// The REST leg's trace context arrives as REAL HTTP headers (the client's
+// #restCall injects traceparent/tracestate — there is no packet on the wire
+// to carry tp/ts). Mapped onto the synthetic packet's tp/ts fields, the
+// ordinary extract path in the telemetry writer picks them up, so a REST
+// call joins the caller's trace exactly like a packet call does.
+const copyTraceHeaders = (headers, packet) => {
+  const parent = headers?.traceparent;
+  if (typeof parent !== 'string' || parent.length === 0) return;
+  packet[TRACEPARENT] = parent;
+  const state = headers.tracestate;
+  if (typeof state === 'string' && state.length > 0) packet[TRACESTATE] = state;
+};
+
+const isStringList = (list) => {
+  // A hole of a sparse list is skipped, as `every` skipped it.
+  for (let i = 0; i < list.length; i++) if (i in list && typeof list[i] !== 'string') return false;
+  return true;
+};
+
+const checkCors = (cors, log) => {
+  if (cors === null || cors === undefined) return null;
+  if (typeof cors !== 'object') throw new ConfigError('RpcServer: options.cors must be an object');
+  if (Object.hasOwn(cors, 'origin')) {
+    throw new ConfigError('RpcServer: options.cors.origin is not an option — the allowlist is `origins`');
+  }
+  const { origins } = cors;
+  const valid =
+    origins === undefined ||
+    origins === null ||
+    typeof origins === 'function' ||
+    typeof origins === 'string' ||
+    (Array.isArray(origins) && isStringList(origins));
+  if (!valid) {
+    throw new ConfigError('RpcServer: options.cors.origins must be an origin, an array of them or a function');
+  }
+  const keys = Object.keys(cors);
+  for (let i = 0; i < keys.length; i++) {
+    if (!CORS_OPTION_KEYS.has(keys[i])) log.warn({ event: 'cors.option', key: keys[i] });
+  }
+  return cors;
+};
+
 const rpcOptions = (options = {}) => {
   const picked = {};
-  for (const key of RPC_OPTION_KEYS) {
+  for (let i = 0; i < RPC_OPTION_KEYS.length; i++) {
+    const key = RPC_OPTION_KEYS[i];
     if (options[key] !== undefined) picked[key] = options[key];
   }
   return picked;
@@ -177,6 +189,16 @@ const normalizeBasePath = (basePath) => {
   if (path.endsWith('/')) path = path.slice(0, -1);
   return path;
 };
+
+// `context.http` on a REST call: what the handler may read about the
+// request and set on the response before it is written.
+const httpReply = (call, method, transport) => ({
+  method,
+  url: call.url ?? '/',
+  headers: call.headers ?? {},
+  setHeader: (name, value) => transport.setHeader(name, value),
+  status: (code) => transport.setStatus(code),
+});
 
 // Engine-agnostic RPC core: no node:http imports on the request path.
 // Sockets come in through attachSocket (any WrpcSocket-shaped engine
@@ -229,7 +251,7 @@ class RpcServer extends Emitter {
   #byId = new Map();
 
   constructor(options = {}) {
-    super();
+    super({ warn: emitterWarning(options.logger) });
     const {
       router,
       sessions,
@@ -269,20 +291,22 @@ class RpcServer extends Emitter {
     this.#declared = normalizeDeclaredHeaders(declaredHeaders, 'RpcServer: options');
     this.#encryption = normalizeServerEncryption(encryption, 'RpcServer: options');
     if (!router || typeof router.getProcedure !== 'function') {
-      throw new TypeError('RpcServer: options.router (a Router from defineRouter) is required');
+      throw new ConfigError('RpcServer: options.router (a Router from defineRouter) is required');
     }
     if (backplane && !isBackplane(backplane)) {
-      throw new TypeError('RpcServer: options.backplane does not implement the backplane contract');
+      throw new ConfigError('RpcServer: options.backplane does not implement the backplane contract');
     }
     // Pluggable query-string codec (qs and friends). Structural: anything
     // with parse(str) -> object. The default is the prototype-safe
     // URLSearchParams path in parseParams; an injected parser takes over
     // prototype-pollution responsibility (documented).
     if (querystring !== null && typeof querystring.parse !== 'function') {
-      throw new TypeError('RpcServer: options.querystring must provide a parse(text) function');
+      throw new ConfigError('RpcServer: options.querystring must provide a parse(text) function');
     }
     if (codec !== null && !isCodec(codec)) {
-      throw new TypeError('RpcServer: options.codec must provide encode(packet)/decode(text), a rest section, or both');
+      throw new ConfigError(
+        'RpcServer: options.codec must provide encode(packet)/decode(text), a rest section, or both',
+      );
     }
     this.#log = createLoggerWriter(logger);
     this.#otel = createServerTelemetry(telemetry);
@@ -338,12 +362,12 @@ class RpcServer extends Emitter {
     // Checked after the mint, so a generator that answers a dotted id is
     // refused by the same rule as a hand-passed one — and named as the
     // option that actually produced it.
-    if (String(this.#instance).includes('.')) {
+    if (`${this.#instance}`.includes('.')) {
       const source = instanceId === null ? 'generateId must not return' : 'options.instanceId must not contain';
-      throw new TypeError(`RpcServer: ${source} "."`);
+      throw new ConfigError(`RpcServer: ${source} "."`);
     }
     this.#querystring = querystring;
-    if (typeof http !== 'object' || http === null) throw new TypeError('RpcServer: options.http must be an object');
+    if (typeof http !== 'object' || http === null) throw new ConfigError('RpcServer: options.http must be an object');
     // gzip on packet-mode and REST answers for peers that ask for it — off
     // unless the app turns it on; the SSE half has its own under `sse`.
     this.#compression = normalizeCompression(http.compression, 'RpcServer: options.http');
@@ -382,7 +406,7 @@ class RpcServer extends Emitter {
     // (codec.rest is compatible: the fast path serializes envelopes, and
     // REST bodies never carry envelopes.)
     if (this.#codec && this.#router.hasSerializers) {
-      throw new TypeError('RpcServer: options.codec and compiled response serializers are mutually exclusive');
+      throw new ConfigError('RpcServer: options.codec and compiled response serializers are mutually exclusive');
     }
     this.#initRooms(backplane, cluster, rooms);
     // A channel's client is built from the GET that opened the stream, so it
@@ -459,12 +483,13 @@ class RpcServer extends Emitter {
     // if it worked (the backplane is a top-level option) and did nothing.
     if (roomsOptions !== null && typeof roomsOptions === 'object') {
       if (roomsOptions.backplane !== undefined) {
-        throw new TypeError(
+        throw new ConfigError(
           'RpcServer: options.rooms.backplane is not an option — pass the backplane as options.backplane',
         );
       }
-      for (const key in roomsOptions) {
-        if (!ROOMS_OPTION_KEYS.includes(key)) this.#roomsLog.warn({ event: 'rooms.option', key });
+      const keys = Object.keys(roomsOptions);
+      for (let i = 0; i < keys.length; i++) {
+        if (!ROOMS_OPTION_KEYS.has(keys[i])) this.#roomsLog.warn({ event: 'rooms.option', key: keys[i] });
       }
     }
     // Built before the no-backplane return, so `rooms.compression` and
@@ -541,16 +566,16 @@ class RpcServer extends Emitter {
   // The seam the cluster reaches this node's clients through: selectors and
   // descriptors here, correlation and channels there.
   #clusterOps() {
-    const select = (sel = {}) => {
-      if (typeof sel.id === 'string') {
-        const client = this.#byId.get(sel.id);
+    const select = (selector = {}) => {
+      if (typeof selector.id === 'string') {
+        const client = this.#byId.get(selector.id);
         if (!client) return [];
         // id AND room: the room is a condition on that one client, not a
         // second population — an addressed relay bounded by a membership.
-        if (typeof sel.room === 'string' && !client.in(sel.room)) return [];
+        if (typeof selector.room === 'string' && !client.in(selector.room)) return [];
         return [client];
       }
-      if (typeof sel.room === 'string') return Array.from(this.#rooms.members(sel.room));
+      if (typeof selector.room === 'string') return Array.from(this.#rooms.members(selector.room));
       // Persistent connections only: a per-request HTTP client is not a
       // peer anyone means to enumerate, join or disconnect. Filtered while
       // collecting — Array.from().filter() built the whole client list first
@@ -566,15 +591,16 @@ class RpcServer extends Emitter {
         // object `rooms['__proto__'] = 1` sets nothing — the room was missing
         // from every other node's count.
         const rooms = { __proto__: null };
-        for (const room of this.#rooms.list()) rooms[room] = this.#rooms.count(room);
+        const names = this.#rooms.list();
+        for (let i = 0; i < names.length; i++) rooms[names[i]] = this.#rooms.count(names[i]);
         let clients = 0;
         for (const client of this.#clients) if (client.persistent) clients++;
         return { rooms, clients };
       },
       // One pass: the filter+map chain allocated an intermediate array on top
       // of the one select() already built.
-      descriptors: (sel) => {
-        const selected = select(sel);
+      descriptors: (selector) => {
+        const selected = select(selector);
         const out = [];
         for (let i = 0; i < selected.length; i++) {
           const client = selected[i];
@@ -592,25 +618,29 @@ class RpcServer extends Emitter {
         }
         return out;
       },
-      join: (sel, rooms) => {
+      join: (selector, rooms) => {
         if (!Array.isArray(rooms)) return;
-        for (const client of select(sel)) {
-          for (const room of rooms) client.join(room);
+        const selected = select(selector);
+        for (let i = 0; i < selected.length; i++) {
+          for (let j = 0; j < rooms.length; j++) selected[i].join(rooms[j]);
         }
       },
-      leave: (sel, rooms) => {
+      leave: (selector, rooms) => {
         if (!Array.isArray(rooms)) return;
-        for (const client of select(sel)) {
-          for (const room of rooms) client.leave(room);
+        const selected = select(selector);
+        for (let i = 0; i < selected.length; i++) {
+          for (let j = 0; j < rooms.length; j++) selected[i].leave(rooms[j]);
         }
       },
-      disconnect: (sel) => {
-        for (const client of select(sel)) client.close();
+      disconnect: (selector) => {
+        const selected = select(selector);
+        for (let i = 0; i < selected.length; i++) selected[i].close();
       },
       // The local leg of Cluster.send / RpcServer.sendTo: a per-request HTTP
       // client cannot receive one, and is skipped the way Broadcast skips it.
-      event: (sel, name, data) => {
-        for (const client of select(sel)) if (client.persistent) client.sendEvent(name, data);
+      event: (selector, name, data) => {
+        const selected = select(selector);
+        for (let i = 0; i < selected.length; i++) if (selected[i].persistent) selected[i].sendEvent(name, data);
       },
       // The remote leg of a broadcast ask: LOCAL delivery only — the
       // question already reached every other node as its own request. An
@@ -647,10 +677,10 @@ class RpcServer extends Emitter {
    */
   sendTo(clientId, name, data, options = {}) {
     if (typeof clientId !== 'string' || clientId.length === 0) {
-      throw new TypeError('sendTo: clientId must be a non-empty string');
+      throw new ArgumentError('sendTo: clientId must be a non-empty string');
     }
     if (typeof name !== 'string' || name.length === 0) {
-      throw new TypeError('Event name must be a non-empty string');
+      throw new ArgumentError('Event name must be a non-empty string');
     }
     const room = typeof options.room === 'string' ? options.room : undefined;
     const client = this.#byId.get(clientId);
@@ -762,14 +792,15 @@ class RpcServer extends Emitter {
     // added, the same 426 the core answers on its own surface.
     if (this.#encryption?.required) {
       this.#refusePlaintext('http');
-      const error = new Error('Upgrade Required: this server answers sealed requests only');
-      error.code = 426;
-      error.statusCode = 426;
-      error.expose = true;
-      throw error;
+      // statusCode too: the host's error handler reads it (fastify's does).
+      throw new WrpcError('Upgrade Required: this server answers sealed requests only', {
+        code: 426,
+        expose: true,
+        statusCode: 426,
+      });
     }
     const transport = new ServerHttpTransport({ headers, remoteAddress, respond: () => {} }, { headers: {} });
-    const verb = String(method).toUpperCase();
+    const verb = `${method}`.toUpperCase();
     const safeMethod = verb === 'GET' || verb === 'HEAD';
     const { restore, meta } = this.#identify({ headers, url, remoteAddress }, safeMethod);
     const client = this.#addClient(transport, restore, meta);
@@ -916,7 +947,10 @@ class RpcServer extends Emitter {
         this.#log.warn({ event: 'onConnect.stalled', peer: client.source, ms: ONCONNECT_STALL_MS });
       }, ONCONNECT_STALL_MS);
       if (typeof stall.unref === 'function') stall.unref();
-      void client.ready.then(() => clearTimeout(stall));
+      // Both ways: a session restore that failed rejects `ready` too — no
+      // stall to report then, and no unhandled rejection of this branch.
+      const unstall = () => clearTimeout(stall);
+      void client.ready.then(unstall, unstall);
     }
     // `on` and a flag, not `once`: a transport may say 'close' twice (an
     // HTTP answer, then its response's own close), and a once-listener
@@ -995,8 +1029,7 @@ class RpcServer extends Emitter {
   }
 
   #isKeyPath(url) {
-    const [pathname] = split(url ?? '/', '?');
-    return pathname === `${this.#basePath}/encryption-key`;
+    return split(url ?? '/', '?')[0] === `${this.#basePath}/encryption-key`;
   }
 
   // The socket a connection is attached through: a SealedSocket when the
@@ -1125,9 +1158,9 @@ class RpcServer extends Emitter {
       inflight--;
       if (inflight === 0 && typeof socket.resume === 'function') socket.resume();
     };
-    socket.on('message', (data, isBinary) => {
-      if (!isBinary) return void handleMessage(client, data, this.#router, this.#limits);
-      let bytes = new Uint8Array(data);
+    socket.on('message', (message, isBinary) => {
+      if (!isBinary) return void handleMessage(client, message, this.#router, this.#limits);
+      let bytes = new Uint8Array(message);
       // A framed message (wire.js): a compressed packet is dispatched from
       // here, a compressed chunk falls through to the chunk path inflated;
       // an attachments frame is the chunk path's to dispatch (handleBinary).
@@ -1137,6 +1170,8 @@ class RpcServer extends Emitter {
       }
       inflight++;
       if (inflight === 1 && typeof socket.pause === 'function') socket.pause();
+      // `done` on both paths on purpose: the count goes down however the chunk settled.
+      // oxlint-disable-next-line promise/no-callback-in-promise
       handleBinary(client, bytes, this.#router, this.#limits).then(done, done);
     });
     // Debug, not warn: the built-in Connection already wrote its own line
@@ -1159,7 +1194,7 @@ class RpcServer extends Emitter {
     const active = client.compression;
     if (active === null || (kind !== FRAME_PACKET_COMPRESSED && kind !== FRAME_CHUNK_COMPRESSED)) {
       client.log[levelFor(client, 'frame.refused')]({ event: 'frame.refused', kind, negotiated: active !== null });
-      client.error(400, { error: new Error('Unexpected framed message'), level: 'debug' });
+      client.error(400, { error: new WrpcError('Unexpected framed message', { code: 400 }), level: 'debug' });
       return null;
     }
     // Why it did not inflate goes on the line: ERR_BUFFER_TOO_LARGE is the
@@ -1171,7 +1206,7 @@ class RpcServer extends Emitter {
       this.#otel.recordCompressionFailure(client.transportKind, 'decode');
       const level = levelFor(client, 'frame.refused');
       client.log[level]({ event: 'frame.refused', kind, reason: 'inflate', codec: active.id, code: cause?.code });
-      client.error(400, { error: new Error('Framed message does not inflate'), level: 'debug' });
+      client.error(400, { error: new WrpcError('Framed message does not inflate', { code: 400 }), level: 'debug' });
       return null;
     }
     if (kind === FRAME_CHUNK_COMPRESSED) return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
@@ -1208,26 +1243,26 @@ class RpcServer extends Emitter {
     // be vouched for: a WebRTC data channel is (DTLS, end to end), a broker
     // binding is when it seals its own frames.
     if (this.#encryption?.required && encrypted !== true) {
-      throw new Error('RpcServer.attach: encryption is required, and this transport was not declared encrypted');
+      throw new ConfigError('RpcServer.attach: encryption is required, and this transport was not declared encrypted');
     }
     if (persistent === false) {
       if (!hasTransportShape(transport)) {
-        throw new TypeError('RpcServer.attach: a transport with write/send/error/close/on/once/off is required');
+        throw new ConfigError('RpcServer.attach: a transport with write/send/error/close/on/once/off is required');
       }
       transport.connection = null;
     } else if (!isInboundTransport(transport)) {
-      throw new TypeError(
+      throw new ConfigError(
         'RpcServer.attach: a persistent transport (connection set) with write/send/error/close/on/once/off is required',
       );
     }
     if (session !== null && (typeof session !== 'object' || Array.isArray(session))) {
-      throw new TypeError('RpcServer.attach: options.session must be an object');
+      throw new ConfigError('RpcServer.attach: options.session must be an object');
     }
     if (session !== null && request !== null) {
-      throw new TypeError('RpcServer.attach: options.session and options.request are mutually exclusive');
+      throw new ConfigError('RpcServer.attach: options.session and options.request are mutually exclusive');
     }
     if (given !== null && (typeof given !== 'object' || Array.isArray(given))) {
-      throw new TypeError('RpcServer.attach: options.meta must be an object');
+      throw new ConfigError('RpcServer.attach: options.meta must be an object');
     }
     // What the application observed is normalized like every other entry
     // point's meta — frozen, its headers a null-prototype bag — whether it
@@ -1240,7 +1275,7 @@ class RpcServer extends Emitter {
         return Promise.resolve(true);
       };
     } else if (request !== null) {
-      if (typeof request !== 'object') throw new TypeError('RpcServer.attach: options.request must be an object');
+      if (typeof request !== 'object') throw new ConfigError('RpcServer.attach: options.request must be an object');
       const identity = this.#identify({
         headers: request.headers ?? {},
         url: request.url ?? '',
@@ -1323,7 +1358,7 @@ class RpcServer extends Emitter {
     // the same string (bench/http-call.js).
     if (!this.#codec) return jsonParse(bytes ? body.toString() : body);
     try {
-      return this.#codec.decode(typeof body === 'string' ? body : String(body));
+      return this.#codec.decode(typeof body === 'string' ? body : `${body}`);
     } catch {
       return null;
     }
@@ -1335,10 +1370,10 @@ class RpcServer extends Emitter {
   #batchIds(packet) {
     if (!Array.isArray(packet)) return null;
     if (packet.length === 0 || packet.length > this.#limits.maxBatch) return null;
-    const ids = new Array(packet.length);
+    const ids = [];
     for (let i = 0; i < packet.length; i++) {
       const item = packet[i];
-      ids[i] = item && typeof item === 'object' ? item.id : undefined;
+      ids.push(item && typeof item === 'object' ? item.id : undefined);
     }
     return ids;
   }
@@ -1501,7 +1536,9 @@ class RpcServer extends Emitter {
     // No Content-Type override here: which codec's type applies depends on
     // the MODE (packet vs REST), decided below — a blanket header would
     // advertise the packet framing on REST bodies it never framed.
-    const [pathname, params] = split(call.url ?? '/', '?');
+    const target = split(call.url ?? '/', '?');
+    const pathname = target[0];
+    const params = target[1];
     const match = this.matchPath(pathname);
     if (this.#sse) {
       if (pathname === this.eventsPath && (call.method ?? 'GET').toUpperCase() === 'GET') {
@@ -1656,7 +1693,7 @@ class RpcServer extends Emitter {
       // REST semantics: the request arrives structured, and the SAME shape
       // is what a ws caller passes by hand — the mapping only defines how
       // an HTTP request is unpacked into args.
-      let body;
+      let body = null;
       try {
         body = decodeBody(undefined);
       } catch {
@@ -1669,8 +1706,10 @@ class RpcServer extends Emitter {
       return void handleRpc(client, packet, this.#router);
     }
     const parameters = this.#parseQuery(params);
-    const [unit, name] = split(rest, '/');
-    let body;
+    const parts = split(rest, '/');
+    const unit = parts[0];
+    const name = parts[1];
+    let body = null;
     try {
       body = decodeBody(null) ?? {};
     } catch {
@@ -1693,6 +1732,8 @@ class RpcServer extends Emitter {
     // unchanged, and never throws — ~380 -> ~35 ns on a three-segment path
     // (bench/http-call.js).
     if (!rest.includes('%')) return this.#router.matchRest(method, raw);
+    // The decode loop bench/http-call.js measures (decodeEach).
+    // oxlint-disable-next-line unicorn/no-new-array
     const segments = new Array(raw.length);
     for (let i = 0; i < raw.length; i++) {
       try {
@@ -1741,7 +1782,7 @@ class RpcServer extends Emitter {
     // answer them 503.
     if (!this.#draining) {
       this.#draining = true;
-      this.emit('draining');
+      this.emit('draining').catch((error) => this.#log.error({ err: error, event: 'listener.draining' }));
     }
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
@@ -1755,8 +1796,8 @@ class RpcServer extends Emitter {
   async close() {
     // Announced first, while everything still works: a binding that pulls
     // work on its own (a broker consumer) stops fetching before its client
-    // is torn down under it.
-    this.emit('close');
+    // is torn down under it. Awaited last, below.
+    const closing = this.emit('close');
     if (this.#sse) this.#sse.close();
     for (const client of this.#clients) client.close();
     this.#clients.clear();
@@ -1770,25 +1811,20 @@ class RpcServer extends Emitter {
     // never closed here: its lifetime belongs to whoever created it.
     if (this.#backplane) this.#backplane.close();
     this.#rooms.clear();
+    // The listeners had the whole teardown to run; a shutdown that awaits
+    // close() ends once they are done — a broker binding's consumers
+    // stopped, not merely asked to. A listener that throws is a line, never
+    // a close that fails.
+    await closing.catch((error) => this.#log.error({ err: error, event: 'listener.close' }));
   }
 }
 
-// `context.http` on a REST call: what the handler may read about the
-// request and set on the response before it is written.
-const httpReply = (call, method, transport) => ({
-  method,
-  url: call.url ?? '/',
-  headers: call.headers ?? {},
-  setHeader: (name, value) => transport.setHeader(name, value),
-  status: (code) => transport.setStatus(code),
-});
-
 module.exports = {
-  RpcServer,
   Client,
   Context,
-  rpcOptions,
-  copyTraceHeaders,
   DEFAULT_MAX_SUBSCRIPTIONS,
   DEFAULT_MAX_CALLS,
+  copyTraceHeaders,
+  rpcOptions,
+  RpcServer,
 };

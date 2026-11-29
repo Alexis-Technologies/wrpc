@@ -136,7 +136,14 @@ const ENTRIES = [
   // internal error's text, one 'close' listener per transport for every
   // upload, and the cap on stream announcements nobody claimed in the
   // WebTransport mux. Measured 30,984 B against 30,720 (it stood at 30,474).
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 31 },
+  // 31 -> 32 for what the review against alexiskills 1.2 found the client
+  // owed: an emit that settles once all its listeners have, an observer of a
+  // stream that cannot leave an unhandled rejection (`announce`), a retry
+  // backoff and a drain that wake on their signal, packet POSTs aborted on
+  // close, a ws error that is an Error, and refusals that are a ConfigError
+  // or an ArgumentError with a code. Measured 31,765 B against 31,744 (it
+  // stood at 31,555); the operational codes that come next need the rest.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 32 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -190,13 +197,24 @@ const ENTRIES = [
   // line as pieces — one line of 2 MiB fed in 1 KiB chunks took 6.4 s, each
   // doubling four times the time — and caps the event it is putting together
   // (`maxMessage`). Measured 32,288 B against 31,744.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 32 },
+  // 32 -> 33 for the error classes of alexiskills 1.2 (2026-11-27): every
+  // class takes (message, options), one WrpcError for a wire status on both
+  // ends (named, with `expose`, built from the wire by `toWrpcError`), a
+  // TransportError for a carrier's own faults and the ALX_ERR_ names of the
+  // 2.x codes — the classes live in src/errors.js, which every entry loads.
+  // Measured 32,802 B against 32,768; the main entry grew by the same 119 B
+  // and stays under its 31 KB.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 33 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
   // deliberately OUTSIDE the main entry so only apps that opt into the
-  // strategies pay for them.
-  { label: 'auth strategies (@alexify/wrpc/auth)', entry: 'src/auth/index.js', platform: 'browser', budget: 2 },
+  // strategies pay for them. 2 -> 3 for the error classes the review
+  // against alexiskills 1.2 gave the operational errors (ClosedError,
+  // ProtocolError, the wider TransportError): they live in src/errors.js,
+  // which this entry loads for its one ConfigError. Measured 2,083 B against
+  // 2,048 — 35 B over a budget that had 11 B left.
+  { label: 'auth strategies (@alexify/wrpc/auth)', entry: 'src/auth/index.js', platform: 'browser', budget: 3 },
   // The pure-JS DEFLATE codec: inflate (stored, fixed, dynamic) and a
   // fixed-Huffman encoder against a preset dictionary — browser-reachable
   // by design, and deliberately OUTSIDE every other entry so only a page
@@ -215,11 +233,15 @@ const ENTRIES = [
   // HPKE (RFC 9180 base + psk, DHKEM, the exporter) and the sealed `fetch` of
   // the http transport — measured 9.9. 11 -> 12 for the sealed event stream
   // (sse), HPKE's auth modes and the end-to-end helpers — measured 10.8.
+  // 12 -> 13 for the codes of the review against alexiskills 1.2: an
+  // EncryptionError (handshake, key, frame, state) where ~20 bare Errors were,
+  // a handshake timeout and a closed connection that say so, and the classes
+  // src/errors.js gained. Measured 12,479 B against 12,288.
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',
     entry: 'src/encryption/browser.js',
     platform: 'browser',
-    budget: 12,
+    budget: 13,
   },
   { label: 'encryption — node (@alexify/wrpc/encryption)', entry: 'src/encryption/index.js', platform: 'node' },
   // A peer is a client AND a server: the webrtc browser entry bundles the
@@ -261,7 +283,7 @@ const ENTRIES = [
   // skeleton strings are most of it).
   // 51 -> 53 for binary attachments on both halves this entry bundles: the
   // client transport's frames and, through PeerHost, the server-side
-  // encoder in serverTransport.js and the dispatcher's frame routing
+  // encoder in server-transport.js and the dispatcher's frame routing
   // (+1.5 KB, measured 51.8 against 50.3). 53 -> 54 for the 2.0 security
   // review's fixes on the peer half: roster data written under
   // peer/room/claims, the fragment count cap and the 1 KiB message-size
@@ -312,7 +334,21 @@ const ENTRIES = [
   // `timeout` bounded, peer text escaped before it reaches a log line, the
   // lines a peer can cause said once and then at debug, and the signaling
   // lookups counted per connection. Measured 63,308 B against 62,464.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 62 },
+  // 62 -> 63 for the error classes of alexiskills 1.1 (2026-11-25): the
+  // ConfigError and ArgumentError every refusal of an option or an argument
+  // now throws, with its ALX_ERR_ code, instead of a bare TypeError — a
+  // longer identifier at every such site this entry bundles, and the
+  // require of src/errors.js in each file. Measured 63,706 B against 63,308,
+  // and 64,472 B once src/ walks with loops and reads arrays by index (the
+  // rest of alexiskills 1.1: no array iteration method, no array
+  // destructuring), 40 B under the new budget.
+  // 63 -> 64 for the error classes of alexiskills 1.2 (2026-11-27), as the
+  // sse entry's 32 -> 33: (message, options) everywhere, the WrpcError the
+  // router, the dispatcher, a peer host's Client and the streams throw for a
+  // wire status in place of a hand-coded Error, TransportError, and the
+  // ALX_ERR_ codes of the framing and the trust assertions — the longer
+  // strings are most of it. Measured 64,813 B against 64,512.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 64 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never
@@ -337,7 +373,7 @@ const selfContained = {
   },
 };
 
-async function bundle(entry, platform, minify) {
+const bundle = async (entry, platform, minify) => {
   const result = await esbuild.build({
     entryPoints: [path.join(ROOT, entry)],
     bundle: true,
@@ -349,13 +385,13 @@ async function bundle(entry, platform, minify) {
     logLevel: 'silent',
   });
   return Buffer.from(result.outputFiles[0].contents);
-}
+};
 
-function kb(bytes) {
+const kb = (bytes) => {
   return `${(bytes / 1024).toFixed(1)} KB`;
-}
+};
 
-async function main() {
+const main = async () => {
   const rows = [];
   const over = [];
   for (const { label, entry, platform, budget } of ENTRIES) {
@@ -392,7 +428,7 @@ async function main() {
   // Reported after the table: seeing every number is what makes a budget
   // failure actionable.
   if (over.length > 0) throw new Error(`bundle size budget exceeded\n  ${over.join('\n  ')}`);
-}
+};
 
 main().catch((error) => {
   // esbuild rejects with an object whose useful part is `errors[].text`; the

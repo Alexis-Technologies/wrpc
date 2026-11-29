@@ -14,6 +14,26 @@ const { MemoryBackplane, DEFAULT_PREFIX } = require('../scaling/memory.js');
 const { createLoggerWriter } = require('../logging.js');
 const { generateUUID } = require('../runtime/node.js');
 const { resolveGenerateId } = require('../utils.js');
+const { toText, toHeaders, reasonText } = require('./ids.js');
+const { crashDelay } = require('./retry.js');
+const {
+  ATTEMPT_HEADER,
+  DEAD_REASON_HEADER,
+  DEFAULT_PREFETCH,
+  checkConsume,
+  producerHeaders,
+  stopOnAbort,
+} = require('./adapter.js');
+// The ready messages of a queue: appended by a produce or a retry, taken from
+// the head by `#pump`, and put back AT the head by a release or by a consumer
+// that stopped — which is why the head index that is enough for a topic's
+// entries (`#compact`) is not enough here.
+const { Deque } = require('../deque.js');
+const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
+
+const DEFAULT_LOG_ENTRIES = 10_000;
+const MAX_ID_LENGTH = 128;
+const LOG_ID = /^[A-Za-z0-9_-]{1,64}\.\d{1,16}$/;
 
 // The default for names that go on the wire to a broker: short, because a
 // consumer name or an inbox is repeated in every log line and metric label
@@ -25,33 +45,29 @@ const { resolveGenerateId } = require('../utils.js');
 // The cost is that a generator answering characters a broker refuses in a
 // consumer name, subject or queue name fails at the driver, not here.
 const shortId = () => generateUUID().replace(/-/g, '').slice(0, 12);
-const { codedError, toText, toHeaders, reasonText } = require('./ids.js');
-const { crashDelay } = require('./retry.js');
-const { ATTEMPT_HEADER, DEAD_REASON_HEADER, DEFAULT_PREFETCH, checkConsume, producerHeaders } = require('./adapter.js');
-// The ready messages of a queue: appended by a produce or a retry, taken from
-// the head by `#pump`, and put back AT the head by a release or by a consumer
-// that stopped — which is why the head index that is enough for a topic's
-// entries (`#compact`) is not enough here.
-const { Deque } = require('../deque.js');
-
-const DEFAULT_LOG_ENTRIES = 10_000;
-const MAX_ID_LENGTH = 128;
-const LOG_ID = /^[A-Za-z0-9_-]{1,64}\.\d{1,16}$/;
 
 const requireName = (value, what, label) => {
   if (typeof value !== 'string' || value.length === 0) {
-    throw new TypeError(`${label}: ${what} must be a non-empty string`);
+    throw new ArgumentError(`${label}: ${what} must be a non-empty string`);
   }
 };
 
-const copyBody = (body) => (body instanceof Uint8Array ? body.slice() : typeof body === 'string' ? body : toText(body));
+const copyBody = (body) => {
+  if (body instanceof Uint8Array) return body.slice();
+  return typeof body === 'string' ? body : toText(body);
+};
+
+const firstEpoch = (generateId) =>
+  generateId === null ? shortId() : resolveGenerateId(generateId, 'MemoryBroker').first;
+
+const createMemoryBroker = (options) => new MemoryBroker(options);
 
 class MemoryBroker {
   #closed = false;
-  #epoch;
-  #maxEntries;
-  #log;
-  #backplane;
+  #epoch = '';
+  #maxEntries = 0;
+  #log = null;
+  #backplane = null;
   #topics = new Map(); // topic -> { entries, head, first, next, waiters }
   #queues = new Map(); // queue -> { ready, consumers, cursor, timers }
   #addresses = new Map(); // address -> { plain: Set, groups: Map(group -> { members, cursor }) }
@@ -66,18 +82,13 @@ class MemoryBroker {
   } = {}) {
     // The epoch is the only id this broker mints at random (message ids and
     // inboxes are counters off it), so `generateId` feeds exactly that.
-    this.#epoch =
-      epoch === null
-        ? generateId === null
-          ? shortId()
-          : resolveGenerateId(generateId, 'MemoryBroker').first
-        : String(epoch);
+    this.#epoch = epoch === null ? firstEpoch(generateId) : String(epoch);
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(this.#epoch)) {
-      throw new TypeError('MemoryBroker: epoch must be 1-64 characters of [A-Za-z0-9_-]');
+      throw new ConfigError('MemoryBroker: epoch must be 1-64 characters of [A-Za-z0-9_-]');
     }
     const maxEntries = retention.maxEntries ?? DEFAULT_LOG_ENTRIES;
     if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
-      throw new TypeError('MemoryBroker: retention.maxEntries must be a positive integer');
+      throw new ConfigError('MemoryBroker: retention.maxEntries must be a positive integer');
     }
     this.#maxEntries = maxEntries;
     this.#log = createLoggerWriter(logger).child({ component: 'broker', broker: 'memory' });
@@ -116,7 +127,6 @@ class MemoryBroker {
     return this.#epoch;
   }
 
-  // -------------------------------------------------------------------------
   // log
 
   #topic(topic) {
@@ -130,7 +140,7 @@ class MemoryBroker {
 
   #append(topic, value, { headers = null } = {}) {
     requireName(topic, 'topic', 'MemoryBroker.log.append');
-    if (this.#closed) return Promise.reject(codedError('Broker is closed', 503));
+    if (this.#closed) return Promise.reject(new WrpcError('Broker is closed', { code: 503, expose: true }));
     const state = this.#topic(topic);
     const n = state.next++;
     const id = `${this.#epoch}.${n}`;
@@ -146,7 +156,7 @@ class MemoryBroker {
       const waiters = Array.from(state.waiters);
       state.waiters.clear();
       queueMicrotask(() => {
-        for (const wake of waiters) wake();
+        for (let i = 0; i < waiters.length; i++) waiters[i]();
       });
     }
     return Promise.resolve(id);
@@ -182,21 +192,24 @@ class MemoryBroker {
   #read(topic, { after = null, from = 'latest', signal = null } = {}) {
     requireName(topic, 'topic', 'MemoryBroker.log.read');
     if (from !== 'latest' && from !== 'earliest') {
-      throw new TypeError("MemoryBroker.log.read: from must be 'latest' or 'earliest'");
+      throw new ArgumentError("MemoryBroker.log.read: from must be 'latest' or 'earliest'");
     }
     const state = this.#topic(topic);
     let position = 0;
     let failure = null;
     if (after !== null && after !== undefined) {
       const id = this.#parseId(after);
-      if (id === null) failure = codedError('Malformed event id', 400);
+      if (id === null) failure = new WrpcError('Malformed event id', { code: 400, expose: true });
       else {
         const dot = id.lastIndexOf('.');
         const n = Number(id.slice(dot + 1));
-        if (id.slice(0, dot) !== this.#epoch) failure = codedError('Event id belongs to another log', 410);
-        else if (n >= state.next) failure = codedError('Event id is beyond the end of the log', 400);
-        else if (n + 1 < state.first) failure = codedError('Event history was trimmed past this id', 410);
-        else position = n + 1;
+        if (id.slice(0, dot) !== this.#epoch) {
+          failure = new WrpcError('Event id belongs to another log', { code: 410, expose: true });
+        } else if (n >= state.next) {
+          failure = new WrpcError('Event id is beyond the end of the log', { code: 400, expose: true });
+        } else if (n + 1 < state.first) {
+          failure = new WrpcError('Event history was trimmed past this id', { code: 410, expose: true });
+        } else position = n + 1;
       }
     } else {
       position = from === 'earliest' ? state.first : state.next;
@@ -206,7 +219,9 @@ class MemoryBroker {
       if (failure) throw failure;
       for (;;) {
         if (signal?.aborted || broker.#closed) return;
-        if (position < state.first) throw codedError('Event history was trimmed past this reader', 410);
+        if (position < state.first) {
+          throw new WrpcError('Event history was trimmed past this reader', { code: 410, expose: true });
+        }
         if (position < state.next) {
           const entry = state.entries[state.head + (position - state.first)];
           position++;
@@ -231,7 +246,6 @@ class MemoryBroker {
     });
   }
 
-  // -------------------------------------------------------------------------
   // queue
 
   #queueState(queue) {
@@ -257,7 +271,7 @@ class MemoryBroker {
 
   #produce(queue, body, { headers = null } = {}) {
     requireName(queue, 'queue', 'MemoryBroker.queue.produce');
-    if (this.#closed) return Promise.reject(codedError('Broker is closed', 503));
+    if (this.#closed) return Promise.reject(new WrpcError('Broker is closed', { code: 503, expose: true }));
     this.#enqueue(queue, body, producerHeaders(headers));
     return Promise.resolve();
   }
@@ -265,13 +279,14 @@ class MemoryBroker {
   #consume(queue, onDelivery, { prefetch = DEFAULT_PREFETCH, deadLetter = null, signal = null } = {}) {
     requireName(queue, 'queue', 'MemoryBroker.queue.consume');
     checkConsume('MemoryBroker.queue.consume', onDelivery, prefetch, deadLetter);
-    if (this.#closed) return Promise.reject(codedError('Broker is closed', 503));
+    if (this.#closed) return Promise.reject(new WrpcError('Broker is closed', { code: 503, expose: true }));
     const state = this.#queueState(queue);
     const consumer = { onDelivery, prefetch, deadLetter, inflight: new Set(), active: true, paused: false };
     state.consumers.push(consumer);
     const stop = () => {
       if (!consumer.active) return Promise.resolve();
       consumer.active = false;
+      unlisten?.[Symbol.dispose]();
       const index = state.consumers.indexOf(consumer);
       if (index >= 0) state.consumers.splice(index, 1);
       // Unsettled work goes back to the FRONT, in its original order, and
@@ -288,7 +303,7 @@ class MemoryBroker {
       this.#pump(state);
       return Promise.resolve();
     };
-    signal?.addEventListener('abort', () => void stop(), { once: true });
+    const unlisten = stopOnAbort(signal, stop);
     queueMicrotask(() => this.#pump(state));
     const broker = this;
     return Promise.resolve({
@@ -373,14 +388,14 @@ class MemoryBroker {
           broker.#enqueue(consumer.deadLetter, message.body, {
             ...message.headers,
             [DEAD_REASON_HEADER]: reasonText(reason),
-            [ATTEMPT_HEADER]: String(message.attempt),
+            [ATTEMPT_HEADER]: `${message.attempt}`,
           });
         }),
     });
     consumer.inflight.add(record);
     queueMicrotask(() => {
       if (record.settled) return;
-      let result;
+      let result = undefined;
       try {
         result = consumer.onDelivery(delivery);
       } catch (error) {
@@ -398,15 +413,14 @@ class MemoryBroker {
     });
   }
 
-  // -------------------------------------------------------------------------
   // direct
 
   #listen(address, onMessage, { group = null } = {}) {
     requireName(address, 'address', 'MemoryBroker.direct.listen');
     if (typeof onMessage !== 'function') {
-      throw new TypeError('MemoryBroker.direct.listen: onMessage must be a function');
+      throw new ArgumentError('MemoryBroker.direct.listen: onMessage must be a function');
     }
-    if (this.#closed) return Promise.reject(codedError('Broker is closed', 503));
+    if (this.#closed) return Promise.reject(new WrpcError('Broker is closed', { code: 503, expose: true }));
     let entry = this.#addresses.get(address);
     if (!entry) {
       entry = { plain: new Set(), groups: new Map() };
@@ -426,10 +440,11 @@ class MemoryBroker {
       const current = this.#addresses.get(address);
       if (!current) return Promise.resolve();
       current.plain.delete(listener);
-      for (const [name, members] of current.groups) {
-        const index = members.list.indexOf(listener);
-        if (index >= 0) members.list.splice(index, 1);
-        if (members.list.length === 0) current.groups.delete(name);
+      for (const groupEntry of current.groups) {
+        const list = groupEntry[1].list;
+        const index = list.indexOf(listener);
+        if (index >= 0) list.splice(index, 1);
+        if (list.length === 0) current.groups.delete(groupEntry[0]);
       }
       if (current.plain.size === 0 && current.groups.size === 0) this.#addresses.delete(address);
       return Promise.resolve();
@@ -439,9 +454,9 @@ class MemoryBroker {
 
   #send(address, body, { headers = null, correlationId = null, replyTo = null } = {}) {
     requireName(address, 'address', 'MemoryBroker.direct.send');
-    if (this.#closed) return Promise.reject(codedError('Broker is closed', 503));
+    if (this.#closed) return Promise.reject(new WrpcError('Broker is closed', { code: 503, expose: true }));
     const entry = this.#addresses.get(address);
-    if (!entry) return Promise.reject(codedError(`No listener at ${address}`, 503));
+    if (!entry) return Promise.reject(new WrpcError(`No listener at ${address}`, { code: 503, expose: true }));
     const targets = Array.from(entry.plain);
     for (const members of entry.groups.values()) {
       targets.push(members.list[members.cursor % members.list.length]);
@@ -449,7 +464,8 @@ class MemoryBroker {
     }
     const payload = copyBody(body);
     const normalized = toHeaders(headers);
-    for (const listener of targets) {
+    for (let i = 0; i < targets.length; i++) {
+      const listener = targets[i];
       const message = {
         body: payload,
         headers: { ...normalized },
@@ -471,8 +487,6 @@ class MemoryBroker {
     return Promise.resolve();
   }
 
-  // -------------------------------------------------------------------------
-
   close() {
     if (this.#closed) return;
     this.#closed = true;
@@ -480,18 +494,16 @@ class MemoryBroker {
     for (const state of this.#topics.values()) {
       const waiters = Array.from(state.waiters);
       state.waiters.clear();
-      for (const wake of waiters) wake();
+      for (let i = 0; i < waiters.length; i++) waiters[i]();
     }
     for (const state of this.#queues.values()) {
       for (const timer of state.timers) clearTimeout(timer);
       state.timers.clear();
-      for (const consumer of state.consumers) consumer.active = false;
+      for (let i = 0; i < state.consumers.length; i++) state.consumers[i].active = false;
       state.consumers.length = 0;
     }
     this.#addresses.clear();
   }
 }
 
-const createMemoryBroker = (options) => new MemoryBroker(options);
-
-module.exports = { MemoryBroker, createMemoryBroker };
+module.exports = { createMemoryBroker, MemoryBroker };

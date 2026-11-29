@@ -7,12 +7,13 @@ const crypto = require('node:crypto');
 
 const { OPCODES, CLOSE_CODES, RSV1 } = require('./constants.js');
 const { Frame, EMPTY_PING, EMPTY_PONG, encodeFrame, encodeFrameFrom } = require('./frame.js');
-const { FrameParser, isValidUTF8 } = require('./frameParser.js');
+const { FrameParser, isValidUTF8, PARSE_ERR_CODES, ParseError } = require('./frame-parser.js');
 const { SegmentQueue } = require('./segments.js');
 const { PreparedFrames } = require('./prepared.js');
-const { DeflateContext } = require('./deflateContext.js');
-const permessageDeflate = require('./permessageDeflate.js');
+const { DeflateContext } = require('./deflate-context.js');
+const permessageDeflate = require('./permessage-deflate.js');
 const { Deque } = require('../deque.js');
+const { ConfigError, ArgumentError, TransportError } = require('../errors.js');
 
 // The write-queue pressure signal when a socket does not say (a test
 // double): net.Socket's own default.
@@ -60,15 +61,34 @@ const INBOX_LOW = 8;
 // why bytes count beside messages.
 const TURN_BUDGET = Object.freeze({ messages: 512, bytes: 256 * 1024 });
 
+// The close frame a ParseError's code ends the connection with: 1009 and
+// 1007 for theirs, 1002 with the reason that names the violation for the
+// rest.
+const parseErrorClose = (code, isClient) => {
+  switch (code) {
+    case PARSE_ERR_CODES.MESSAGE_TOO_BIG:
+      return Frame.errorClose('MESSAGE_TOO_BIG', isClient);
+    case PARSE_ERR_CODES.INVALID_PAYLOAD:
+      return Frame.errorClose('INVALID_PAYLOAD', isClient);
+    case PARSE_ERR_CODES.PROTOCOL_ERROR_RSV:
+      return Frame.protocolErrorClose('RSV', isClient);
+    case PARSE_ERR_CODES.PROTOCOL_ERROR_CTRL_TOO_LONG:
+      return Frame.protocolErrorClose('CTRL_TOO_LONG', isClient);
+    default:
+      return Frame.protocolErrorClose('COMMON', isClient);
+  }
+};
+
+const isMark = (mark) => mark === undefined || (Number.isInteger(mark) && mark > 0);
+
 // `turnBudget`: false (or absent) for none, true for TURN_BUDGET, or
 // `{ messages, bytes }` — each a positive integer, either left out to keep
 // its default.
 const turnBudgetOf = (value) => {
   if (value === undefined || value === null || value === false) return null;
   if (value === true) return TURN_BUDGET;
-  const valid = (mark) => mark === undefined || (Number.isInteger(mark) && mark > 0);
-  if (typeof value !== 'object' || !valid(value.messages) || !valid(value.bytes)) {
-    throw new TypeError('Connection: turnBudget must be a boolean or { messages, bytes } of positive integers');
+  if (typeof value !== 'object' || !isMark(value.messages) || !isMark(value.bytes)) {
+    throw new ConfigError('Connection: turnBudget must be a boolean or { messages, bytes } of positive integers');
   }
   return { messages: value.messages ?? TURN_BUDGET.messages, bytes: value.bytes ?? TURN_BUDGET.bytes };
 };
@@ -112,16 +132,7 @@ class Connection extends EventEmitter {
   #turnCount = 0;
   #turnBytes = 0;
   #turnHeld = false;
-  #nextTurn = () => {
-    this.#turnHeld = false;
-    this.#turnCount = 0;
-    this.#turnBytes = 0;
-    if (this.#socket.destroyed) return;
-    if (!this.#paused && !this.#inboxHeld) this.#socket.resume();
-    // Unconditionally: no 'data' event comes for what is already read, and
-    // a close meanwhile left the peer's own Close among it.
-    this.#processFrames();
-  };
+  #nextTurn = null;
   #closeCode = CLOSE_CODES.CONNECTION_CLOSED_ABNORMALLY;
   #closeReason = '';
   // Set when WE failed the connection (a protocol error, an oversized or
@@ -160,13 +171,12 @@ class Connection extends EventEmitter {
   // writev instead of N syscalls. The idiom node:http uses. The `send()`
   // boolean stays honest: a corked write still reports writableLength
   // against the high-water mark, and 'drain' is unchanged.
-  #uncork = () => {
-    this.#corked = false;
-    if (!this.#socket.destroyed) this.#socket.uncork();
-  };
+  #uncork = null;
 
   constructor(socket, head, options = {}) {
     super();
+    this.#nextTurn = () => this.#startTurn();
+    this.#uncork = () => this.#uncorkSocket();
     this.#socket = socket;
 
     const {
@@ -326,13 +336,24 @@ class Connection extends EventEmitter {
     this.emit('message', data, isBinary);
   }
 
+  #startTurn() {
+    this.#turnHeld = false;
+    this.#turnCount = 0;
+    this.#turnBytes = 0;
+    if (this.#socket.destroyed) return;
+    if (!this.#paused && !this.#inboxHeld) this.#socket.resume();
+    // Unconditionally: no 'data' event comes for what is already read, and
+    // a close meanwhile left the peer's own Close among it.
+    this.#processFrames();
+  }
+
   #receive(data) {
     if (this.#closeReceived && this.#closing) return;
 
     this.#queue.push(data);
 
     if (this.#queue.length > this.#maxBuffer) {
-      const error = new Error('Buffer overflow, closing connection');
+      const error = new ParseError('Buffer overflow, closing connection', { code: PARSE_ERR_CODES.MESSAGE_TOO_BIG });
       this.#fault('ws.overflow', error, { queued: this.#queue.length, max: this.#maxBuffer });
       if (this.#isClient) {
         this.#failed = true;
@@ -425,20 +446,14 @@ class Connection extends EventEmitter {
   }
 
   #processFrameParserError(error) {
-    const { code } = error;
-    const [type, subtype] = code.split('-');
-    this.#fault('ws.frame', error, { close: code });
-    const frame =
-      type === 'PROTOCOL_ERROR'
-        ? Frame.protocolErrorClose(subtype, this.#isClient)
-        : Frame.errorClose(type, this.#isClient);
-    this.#fail(frame);
+    this.#fault('ws.frame', error, { close: error.code });
+    this.#fail(parseErrorClose(error.code, this.#isClient));
   }
 
   #trackMessageSize(size) {
     const tooBig = size > this.#maxBuffer;
     if (tooBig) {
-      const error = new Error('Message too big');
+      const error = new ParseError('Message too big', { code: PARSE_ERR_CODES.MESSAGE_TOO_BIG });
       this.#fault('ws.too-big', error, { size, max: this.#maxBuffer });
       if (this.#isClient) {
         this.#failed = true;
@@ -457,10 +472,12 @@ class Connection extends EventEmitter {
     if (!this.#fragments) {
       // Continuation frame without a started fragmented message
       if (opcode === OPCODES.CONTINUATION) {
-        const error = new Error('Protocol error: Unexpected CONTINUATION without start');
+        const error = new ParseError('Protocol error: Unexpected CONTINUATION without start', {
+          code: PARSE_ERR_CODES.PROTOCOL_ERROR_COMMON,
+        });
         this.#fault('ws.protocol', error);
-        const frame = Frame.protocolErrorClose('COMMON', this.#isClient);
-        return void this.#fail(frame);
+        const closeFrame = Frame.protocolErrorClose('COMMON', this.#isClient);
+        return void this.#fail(closeFrame);
       }
       if (frame.fin) {
         // single frame
@@ -490,17 +507,19 @@ class Connection extends EventEmitter {
       const isBinary = firstOpcode === OPCODES.BINARY;
       const isText = firstOpcode === OPCODES.TEXT;
       if (isText && !isValidUTF8(fullPayload)) {
-        const error = new Error('Invalid UTF-8 in text frame');
+        const error = new ParseError('Invalid UTF-8 in text frame', { code: PARSE_ERR_CODES.INVALID_PAYLOAD });
         this.#fault('ws.invalid-utf8', error);
-        const frame = Frame.errorClose('INVALID_PAYLOAD', this.#isClient);
-        return void this.#fail(frame);
+        const closeFrame = Frame.errorClose('INVALID_PAYLOAD', this.#isClient);
+        return void this.#fail(closeFrame);
       }
       this.#emitMessage(fullPayload, isBinary);
     } else {
-      const error = new Error('Protocol error: Unexpected data frame during fragments');
+      const error = new ParseError('Protocol error: Unexpected data frame during fragments', {
+        code: PARSE_ERR_CODES.PROTOCOL_ERROR_COMMON,
+      });
       this.#fault('ws.protocol', error);
-      const frame = Frame.protocolErrorClose('COMMON', this.#isClient);
-      return void this.#fail(frame);
+      const closeFrame = Frame.protocolErrorClose('COMMON', this.#isClient);
+      return void this.#fail(closeFrame);
     }
   }
 
@@ -567,7 +586,7 @@ class Connection extends EventEmitter {
       return void this.#failInflate(error);
     }
     if (isText && !isValidUTF8(inflated)) {
-      const error = new Error('Invalid UTF-8 in text frame');
+      const error = new ParseError('Invalid UTF-8 in text frame', { code: PARSE_ERR_CODES.INVALID_PAYLOAD });
       this.#fault('ws.invalid-utf8', error);
       return void this.#fail(Frame.errorClose('INVALID_PAYLOAD', this.#isClient));
     }
@@ -605,7 +624,7 @@ class Connection extends EventEmitter {
       if (this.#closing) continue;
       if (item.error !== null) return void this.#failInflate(item.error);
       if (item.isText && !isValidUTF8(item.data)) {
-        const error = new Error('Invalid UTF-8 in text frame');
+        const error = new ParseError('Invalid UTF-8 in text frame', { code: PARSE_ERR_CODES.INVALID_PAYLOAD });
         this.#fault('ws.invalid-utf8', error);
         return void this.#fail(Frame.errorClose('INVALID_PAYLOAD', this.#isClient));
       }
@@ -621,7 +640,7 @@ class Connection extends EventEmitter {
   send(data, options = null) {
     if (typeof data === 'string') return this.sendText(data, options);
     if (Buffer.isBuffer(data)) return this.sendBinary(data, options);
-    throw new TypeError('send() accepts only string or Buffer');
+    throw new ArgumentError('send() accepts only string or Buffer');
   }
 
   // A message prepared for fan-out: `{ text, frames, compress }` where
@@ -673,6 +692,11 @@ class Connection extends EventEmitter {
     return ok;
   }
 
+  #uncorkSocket() {
+    this.#corked = false;
+    if (!this.#socket.destroyed) this.#socket.uncork();
+  }
+
   #writeFrame(frame) {
     if (this.#isClient) frame.maskPayload();
     this.#socket.cork();
@@ -685,7 +709,9 @@ class Connection extends EventEmitter {
   #exceedsBackpressure() {
     if (!this.#maxBackpressure) return false;
     if (this.bufferedAmount <= this.#maxBackpressure) return false;
-    const error = new Error('Backpressure limit exceeded, terminating connection');
+    const error = new TransportError('Backpressure limit exceeded, terminating connection', {
+      code: 'ALX_ERR_BACKPRESSURE',
+    });
     this.#fault('ws.backpressure', error, { buffered: this.bufferedAmount, max: this.#maxBackpressure });
     this.terminate();
     return true;
@@ -935,9 +961,9 @@ class Connection extends EventEmitter {
     }
     this.#closeTimer = setTimeout(() => {
       this.#socket.end();
-      setTimeout(() => {
-        this.#socket.destroy();
-      }, 200);
+      // The same field owns the grace after end(): terminate() and the
+      // socket's 'close' clear it, where an anonymous timer outlived both.
+      this.#closeTimer = setTimeout(() => this.#socket.destroy(), 200);
     }, this.#closeTimeout);
   }
 
@@ -1008,9 +1034,9 @@ class Connection extends EventEmitter {
         this.#flushClose();
       }
       this.#socket.end();
-      setTimeout(() => {
-        this.#socket.destroy();
-      }, 200);
+      // The same field owns the grace after end(): terminate() and the
+      // socket's 'close' clear it, where an anonymous timer outlived both.
+      this.#closeTimer = setTimeout(() => this.#socket.destroy(), 200);
     }, this.#closeTimeout);
   }
 
@@ -1029,4 +1055,4 @@ class Connection extends EventEmitter {
   }
 }
 
-module.exports = { Connection, CLOSE_TIMEOUT, MAX_PAYLOAD, TURN_BUDGET, turnBudgetOf };
+module.exports = { MAX_PAYLOAD, CLOSE_TIMEOUT, TURN_BUDGET, turnBudgetOf, Connection };

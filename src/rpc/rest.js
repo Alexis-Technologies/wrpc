@@ -1,5 +1,7 @@
 'use strict';
 
+const { ConfigError } = require('../errors.js');
+
 // The declarative REST bridge, split out of router.js: the http-mapping
 // normalizer, the rest.version strategy, and the per-verb segment trie the
 // dispatcher matches requests against. Everything here is COLD by the
@@ -7,13 +9,6 @@
 // and matchRestTrees runs once per HTTP request, not per packet.
 
 const DEFAULT_VERSION = '*';
-
-// User-defined names ('__proto__' params included) must land as own
-// properties — the same guard router.js applies (see assignKey there); a
-// local copy keeps this module dependency-free of the router.
-const assignKey = (target, key, value) => {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
-};
 
 const HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'];
 // Response headers the transport owns — a route may not redeclare them.
@@ -30,27 +25,40 @@ const RESERVED_HEADERS = new Set(['content-length', 'set-cookie', 'wrpc-version'
 // request left hanging by a response that was never written.
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+const PARAM_SEGMENT = /^:[A-Za-z_$][\w$]*$/;
+const STATIC_SEGMENT = /^[^/:*]+$/;
 
-const checkHeader = (name, value, label) => {
+// User-defined names ('__proto__' params included) must land as own
+// properties — the same guard router.js applies (see assignKey there); a
+// local copy keeps this module dependency-free of the router.
+const assignKey = (target, key, value) => {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+};
+
+// A header set at definition is a ConfigError, one set by a handler while
+// it runs (`setHeader`) an ArgumentError: the caller names the class.
+const checkHeader = (name, value, label, Failure = ConfigError) => {
   if (typeof name !== 'string' || !HEADER_NAME.test(name)) {
-    throw new TypeError(`${label}: '${String(name)}' is not a header name`);
+    throw new Failure(`${label}: '${String(name)}' is not a header name`);
   }
   if (typeof value !== 'string' || !HEADER_VALUE.test(value)) {
-    throw new TypeError(`${label}: the value of '${name}' holds a character a header cannot carry`);
+    throw new Failure(`${label}: the value of '${name}' holds a character a header cannot carry`);
   }
 };
 
 const normalizeHeaders = (headers) => {
   if (headers === undefined || headers === null) return null;
   if (typeof headers !== 'object' || Array.isArray(headers)) {
-    throw new TypeError('procedure() http.headers must be an object of header name -> value');
+    throw new ConfigError('procedure() http.headers must be an object of header name -> value');
   }
   const result = {};
-  for (const name of Object.keys(headers)) {
+  const names = Object.keys(headers);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
     const value = headers[name];
-    if (typeof value !== 'string') throw new TypeError(`procedure() http.headers['${name}'] must be a string`);
+    if (typeof value !== 'string') throw new ConfigError(`procedure() http.headers['${name}'] must be a string`);
     if (RESERVED_HEADERS.has(name.toLowerCase())) {
-      throw new TypeError(`procedure() http.headers may not set '${name}': the transport owns it`);
+      throw new ConfigError(`procedure() http.headers may not set '${name}': the transport owns it`);
     }
     checkHeader(name, value, 'procedure() http.headers');
     result[name] = value;
@@ -63,17 +71,17 @@ const normalizeHeaders = (headers) => {
 const normalizeCache = (cache, method) => {
   if (cache === undefined || cache === null) return null;
   if (typeof cache !== 'object' || Array.isArray(cache)) {
-    throw new TypeError('procedure() http.cache must be an object');
+    throw new ConfigError('procedure() http.cache must be an object');
   }
   if (method !== 'GET' && method !== 'HEAD') {
-    throw new TypeError('procedure() http.cache is only valid on GET and HEAD');
+    throw new ConfigError('procedure() http.cache is only valid on GET and HEAD');
   }
   const { maxAge, public: isPublic = false, staleWhileRevalidate = null, etag = true } = cache;
   if (!(Number.isInteger(maxAge) && maxAge >= 0)) {
-    throw new TypeError('procedure() http.cache.maxAge must be an integer >= 0 (seconds)');
+    throw new ConfigError('procedure() http.cache.maxAge must be an integer >= 0 (seconds)');
   }
   if (staleWhileRevalidate !== null && !(Number.isInteger(staleWhileRevalidate) && staleWhileRevalidate >= 0)) {
-    throw new TypeError('procedure() http.cache.staleWhileRevalidate must be an integer >= 0 (seconds)');
+    throw new ConfigError('procedure() http.cache.staleWhileRevalidate must be an integer >= 0 (seconds)');
   }
   return { maxAge, public: isPublic === true, staleWhileRevalidate, etag: etag !== false };
 };
@@ -92,27 +100,25 @@ const cacheHeadersFor = (cache, { access, session, cookies }) => {
   if (cache.staleWhileRevalidate !== null) control += `, stale-while-revalidate=${cache.staleWhileRevalidate}`;
   return { control, etag: cache.etag };
 };
-const PARAM_SEGMENT = /^:[A-Za-z_$][\w$]*$/;
-const STATIC_SEGMENT = /^[^/:*]+$/;
 
 const normalizeHttp = (http) => {
   if (http === null || http === undefined) return null;
-  if (typeof http !== 'object') throw new TypeError('procedure() http must be an object');
+  if (typeof http !== 'object') throw new ConfigError('procedure() http must be an object');
   const { method, path, status = null, headers, cache } = http;
   if (!HTTP_METHODS.includes(method)) {
-    throw new TypeError(`procedure() http.method must be one of ${HTTP_METHODS.join(', ')}`);
+    throw new ConfigError(`procedure() http.method must be one of ${HTTP_METHODS.join(', ')}`);
   }
   if (typeof path !== 'string' || !path.startsWith('/')) {
-    throw new TypeError("procedure() http.path must be a string starting with '/'");
+    throw new ConfigError("procedure() http.path must be a string starting with '/'");
   }
   const segments = path === '/' ? [] : path.slice(1).split('/');
-  for (const segment of segments) {
-    if (!PARAM_SEGMENT.test(segment) && !STATIC_SEGMENT.test(segment)) {
-      throw new TypeError(`procedure() http.path has an invalid segment '${segment}' in '${path}'`);
+  for (let i = 0; i < segments.length; i++) {
+    if (!PARAM_SEGMENT.test(segments[i]) && !STATIC_SEGMENT.test(segments[i])) {
+      throw new ConfigError(`procedure() http.path has an invalid segment '${segments[i]}' in '${path}'`);
     }
   }
   if (status !== null && !(Number.isInteger(status) && status >= 200 && status <= 599)) {
-    throw new TypeError('procedure() http.status must be an integer HTTP status (200-599)');
+    throw new ConfigError('procedure() http.status must be an integer HTTP status (200-599)');
   }
   return { method, path, status, headers: normalizeHeaders(headers), cache: normalizeCache(cache, method) };
 };
@@ -122,12 +128,12 @@ const normalizeHttp = (http) => {
 const normalizeRestOptions = (rest) => {
   if (rest === undefined || rest === null) return null;
   if (typeof rest !== 'object' || Array.isArray(rest)) {
-    throw new TypeError('defineRouter: rest must be an options object');
+    throw new ConfigError('defineRouter: rest must be an options object');
   }
   const { version } = rest;
   if (version === undefined) return null;
   if (version !== 'path' && typeof version !== 'function') {
-    throw new TypeError("defineRouter: rest.version must be 'path' or a function (version, path) => path");
+    throw new ConfigError("defineRouter: rest.version must be 'path' or a function (version, path) => path");
   }
   return { version };
 };
@@ -156,65 +162,89 @@ const effectiveHttp = (http, version, restOptions) => {
   const path =
     typeof spec === 'function' ? spec(version, http.path) : `/${version}${http.path === '/' ? '' : http.path}`;
   if (typeof path !== 'string' || !path.startsWith('/')) {
-    throw new TypeError(`rest.version must produce a path starting with '/', got ${JSON.stringify(path)}`);
+    throw new ConfigError(`rest.version must produce a path starting with '/', got ${JSON.stringify(path)}`);
   }
   return { ...http, path };
+};
+
+// Every version of every unit in a router's table (unit -> Map(version ->
+// entry)), with the key it is addressed by: 'unit' for the default version,
+// 'unit.vN' otherwise.
+const unitVersions = function* (units) {
+  for (const byUnit of units) {
+    const unit = byUnit[0];
+    for (const byVersion of byUnit[1]) {
+      const version = byVersion[0];
+      const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
+      yield { unit, version, unitKey, entry: byVersion[1] };
+    }
+  }
+};
+
+const makeNode = () => ({ static: new Map(), param: null, terminal: null });
+
+// Walks one verb's trie along a declared path, growing it where the path is
+// new, and answers the node the route ends at; `label` names the route in a
+// conflict.
+const placeRoute = (root, segments, paramNames, method, label) => {
+  let node = root;
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    if (segment.startsWith(':')) {
+      const name = segment.slice(1);
+      if (node.param && node.param.name !== name) {
+        throw new ConfigError(
+          `REST route conflict: ${method} ':${node.param.name}' and ':${name}' at the same position ` +
+            `(${label} vs an earlier route)`,
+        );
+      }
+      node.param ??= { name, node: makeNode() };
+      paramNames.push(name);
+      node = node.param.node;
+      continue;
+    }
+    let next = node.static.get(segment);
+    if (!next) {
+      next = makeNode();
+      node.static.set(segment, next);
+    }
+    node = next;
+  }
+  return node;
 };
 
 // The per-verb segment trie over every procedure's effective http mapping,
 // or null when no procedure declares one. Throws on conflicting routes —
 // a definition error, loud at build time.
 const buildRestTrees = (units, restOptions) => {
-  const makeNode = () => ({ static: new Map(), param: null, terminal: null });
   let trees = null;
-  for (const [unit, versions] of units) {
-    for (const [version, entry] of versions) {
-      const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
-      for (const [methodName, proc] of entry.methods) {
-        if (!proc.http) continue;
-        trees ??= new Map();
-        // Effective, not declared: with rest.version, two versions of one
-        // declared path diverge by their '/vN' prefix BEFORE the conflict
-        // check below ever sees them.
-        const http = effectiveHttp(proc.http, version, restOptions);
-        const { method, path } = http;
-        let node = trees.get(method);
-        if (!node) {
-          node = makeNode();
-          trees.set(method, node);
-        }
-        const segments = path === '/' ? [] : path.slice(1).split('/');
-        const paramNames = [];
-        for (const segment of segments) {
-          if (segment.startsWith(':')) {
-            const name = segment.slice(1);
-            if (node.param && node.param.name !== name) {
-              throw new TypeError(
-                `REST route conflict: ${method} ':${node.param.name}' and ':${name}' at the same position ` +
-                  `(${unitKey}/${methodName} vs an earlier route)`,
-              );
-            }
-            node.param ??= { name, node: makeNode() };
-            paramNames.push(name);
-            node = node.param.node;
-            continue;
-          }
-          let next = node.static.get(segment);
-          if (!next) {
-            next = makeNode();
-            node.static.set(segment, next);
-          }
-          node = next;
-        }
-        if (node.terminal) {
-          const existing = node.terminal;
-          throw new TypeError(
-            `REST route conflict: ${method} ${path} is declared by both ` +
-              `${existing.unitKey}/${existing.methodName} and ${unitKey}/${methodName}`,
-          );
-        }
-        node.terminal = { proc, unitKey, methodName, paramNames, http };
+  for (const { version, unitKey, entry } of unitVersions(units)) {
+    for (const methodEntry of entry.methods) {
+      const methodName = methodEntry[0];
+      const proc = methodEntry[1];
+      if (!proc.http) continue;
+      trees ??= new Map();
+      // Effective, not declared: with rest.version, two versions of one
+      // declared path diverge by their '/vN' prefix BEFORE the conflict
+      // check below ever sees them.
+      const http = effectiveHttp(proc.http, version, restOptions);
+      const { method, path } = http;
+      let root = trees.get(method);
+      if (!root) {
+        root = makeNode();
+        trees.set(method, root);
       }
+      const segments = path === '/' ? [] : path.slice(1).split('/');
+      const paramNames = [];
+      const node = placeRoute(root, segments, paramNames, method, `${unitKey}/${methodName}`);
+      if (node.terminal) {
+        const existing = node.terminal;
+        throw new ConfigError(
+          `REST route conflict: ${method} ${path} is declared by both ` +
+            `${existing.unitKey}/${existing.methodName} and ${unitKey}/${methodName}`,
+        );
+      }
+      node.terminal = { proc, unitKey, methodName, paramNames, http };
     }
   }
   return trees;
@@ -275,8 +305,8 @@ const matchRestTrees = (trees, method, segments) => {
   // distinguishes "unknown path" (fall through, maybe the conventional mode
   // knows it) from "known path, wrong verb" (405).
   const allowed = [];
-  for (const [verb, tree] of trees) {
-    if (verb !== method && walk(tree, segments)) allowed.push(verb);
+  for (const entry of trees) {
+    if (entry[0] !== method && walk(entry[1], segments)) allowed.push(entry[0]);
   }
   return allowed.length > 0 ? { allowed } : null;
 };
@@ -284,26 +314,25 @@ const matchRestTrees = (trees, method, segments) => {
 /** Every declared REST route — what a host adapter registers natively. */
 const collectRestRoutes = (units, restOptions) => {
   const routes = [];
-  for (const [unit, versions] of units) {
-    for (const [version, entry] of versions) {
-      const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
-      for (const [methodName, proc] of entry.methods) {
-        if (!proc.http) continue;
-        routes.push({ unitKey, methodName, proc, http: effectiveHttp(proc.http, version, restOptions) });
-      }
+  for (const { version, unitKey, entry } of unitVersions(units)) {
+    for (const methodEntry of entry.methods) {
+      const proc = methodEntry[1];
+      if (!proc.http) continue;
+      routes.push({ unitKey, methodName: methodEntry[0], proc, http: effectiveHttp(proc.http, version, restOptions) });
     }
   }
   return routes;
 };
 
 module.exports = {
-  normalizeHttp,
-  publicHttp,
-  cacheHeadersFor,
   RESERVED_HEADERS,
   checkHeader,
+  cacheHeadersFor,
+  normalizeHttp,
   normalizeRestOptions,
+  publicHttp,
   effectiveHttp,
+  unitVersions,
   buildRestTrees,
   matchRestTrees,
   collectRestRoutes,

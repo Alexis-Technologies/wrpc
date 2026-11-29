@@ -4,7 +4,7 @@
 // gzip of a packet/REST answer at the sizes RPC answers actually come in,
 // the SSE path — one gzip member per response, sync-flushed after every
 // event — against the same events sent plain, and the Accept-Encoding scan
-// that picks the coding (src/contentEncoding.js pickEncoding) against the
+// that picks the coding (src/content-encoding.js pickEncoding) against the
 // split-and-map it is written to avoid. Both options are off by default;
 // this is what turning them on costs and buys. Which coding, at which
 // level, is bench/algorithms.js.
@@ -12,7 +12,7 @@
 const zlib = require('node:zlib');
 const { performance } = require('node:perf_hooks');
 
-const { encodedWriter, normalizeCompression, pickEncoding } = require('../src/contentEncoding.js');
+const { encodedWriter, normalizeCompression, pickEncoding } = require('../src/content-encoding.js');
 
 const report = (name, count, elapsedMs, extra = '') =>
   console.log(
@@ -114,11 +114,11 @@ const negotiation = () => {
     ['8000 one-letter tokens', 'a,'.repeat(8_000)],
     ['256 B of one-letter tokens (the cap)', `${'a,'.repeat(126)}br`],
   ]) {
-    const iterations = 2_000;
+    const rounds = 2_000;
     const started = performance.now();
-    for (let i = 0; i < iterations; i++) pickEncoding(header, encoders);
+    for (let i = 0; i < rounds; i++) pickEncoding(header, encoders);
     const elapsed = performance.now() - started;
-    report(`adversarial: ${name}`, iterations, elapsed, `   ${((elapsed / iterations) * 1000).toFixed(1)} µs/request`);
+    report(`adversarial: ${name}`, rounds, elapsed, `   ${((elapsed / rounds) * 1000).toFixed(1)} µs/request`);
   }
 };
 

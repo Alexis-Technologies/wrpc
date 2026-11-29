@@ -78,14 +78,14 @@ the run — it is a ratchet, and it runs in CI's lint job.
 
 | Entry | min | min+gzip | budget |
 | --- | ---: | ---: | ---: |
-| `@alexify/wrpc` — browser | 90.0 KB | **30.3 KB** | 31.0 KB |
-| `@alexify/wrpc/sse` — browser | 93.7 KB | **31.5 KB** | 32.0 KB |
-| `@alexify/wrpc/query` | 2.7 KB | **1.1 KB** | 2.0 KB |
-| `@alexify/wrpc/auth` | 3.9 KB | **1.8 KB** | 2.0 KB |
-| `@alexify/wrpc/deflate` | 10.7 KB | **4.4 KB** | 5.0 KB |
-| `@alexify/wrpc/encryption` — browser | 31.8 KB | **11.6 KB** | 12.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 189.3 KB | **61.8 KB** | 62.0 KB |
-| `@alexify/wrpc` — node | 316.8 KB | 106.7 KB | — |
+| `@alexify/wrpc` — browser | 92.7 KB | **31.3 KB** | 32.0 KB |
+| `@alexify/wrpc/sse` — browser | 96.5 KB | **32.6 KB** | 33.0 KB |
+| `@alexify/wrpc/query` | 3.6 KB | **1.4 KB** | 2.0 KB |
+| `@alexify/wrpc/auth` | 4.8 KB | **2.0 KB** | 3.0 KB |
+| `@alexify/wrpc/deflate` | 12.1 KB | **4.8 KB** | 5.0 KB |
+| `@alexify/wrpc/encryption` — browser | 33.9 KB | **12.2 KB** | 13.0 KB |
+| `@alexify/wrpc/webrtc` — browser | 195.0 KB | **64.0 KB** | 64.0 KB |
+| `@alexify/wrpc` — node | 325.6 KB | 110.0 KB | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping
 cost; they are measured so a regression is *visible*, not gated.
@@ -95,8 +95,8 @@ extra kilobyte only if you import it. [`@alexify/wrpc/deflate`](./compression#de
 and [`@alexify/wrpc/encryption`](./encryption) sit outside every other entry:
 only a page that imports them pays for them. The [WebRTC](./webrtc) entry is a client
 **and** a server (a peer serves a router), which is what its budget buys.
-[`@alexify/wrpc/query`](./query) requires nothing at all (that is what keeps it
-at 1 KB); it takes the client and your `QueryClient` by injection.
+[`@alexify/wrpc/query`](./query) requires nothing but the error classes (that is
+what keeps it under 2 KB); it takes the client and your `QueryClient` by injection.
 
 ::: tip Raising a budget
 A budget is a ratchet with a documented escape hatch: if bytes are genuinely

@@ -867,7 +867,7 @@ export interface InboundTransport extends Emitter {
   connection?: unknown;
   write(data: string | Uint8Array): boolean;
   /** A packet to the peer (`ServerTransport.send`): the backpressure boolean. */
-  send(obj: object, code?: number): boolean;
+  send(packet: object, code?: number): boolean;
   /** An error packet to the peer (`ServerTransport.error`). */
   error(code?: number, options?: ErrorOptions): boolean;
   close(): void;
@@ -893,13 +893,15 @@ export class ServerTransport extends Emitter {
    */
   revision: 1 | 2;
   /** False while a packet holding bytes leaves as JSON — revision 1, or the server's `attachments: false`. */
-  attachments?: boolean;
+  attachments: boolean;
+  /** The packet codec the server attached the transport with, or null for JSON. */
+  codec: WrpcCodec | null;
   constructor(source: string);
   /** Sets the revision and `attachments` with it; emits 'revision' with the one that was left. */
   setRevision(revision: 1 | 2): void;
   error(code?: number, options?: ErrorOptions): boolean;
   /** Returns the transport's backpressure signal (false = above the mark). */
-  send(obj: object, code?: number): boolean;
+  send(packet: object, code?: number): boolean;
   /** The raw write every send() ends in; returns the same backpressure signal. */
   write(data: string | Uint8Array): boolean;
   /** @experimental A packet as one datagram where the connection has them (WebTransport); false otherwise. */

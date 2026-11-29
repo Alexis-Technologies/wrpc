@@ -9,7 +9,7 @@
 const { EventEmitter } = require('node:events');
 
 const { Connection } = require('../src/websocket/ws.js');
-const { compress, decompress } = require('../src/websocket/permessageDeflate.js');
+const { compress, decompress } = require('../src/websocket/permessage-deflate.js');
 const { RpcServer } = require('../src/rpc/core.js');
 const { defineRouter, procedure } = require('../src/rpc/router.js');
 
@@ -49,6 +49,9 @@ const benchSendText = (label, payload, options = {}) => {
   const socket = new SinkSocket();
   const conn = new Connection(socket, Buffer.alloc(0), { maxBackpressure: 0, ...options });
   const iterations = 200_000;
+  // Warmed first, an eighth of the run: the first calls are the
+  // interpreter's and the JIT's, not the steady state the row reports.
+  for (let i = 0; i < iterations / 8; i++) conn.sendText(payload);
   const started = performance.now();
   for (let i = 0; i < iterations; i++) conn.sendText(payload);
   const elapsed = performance.now() - started;

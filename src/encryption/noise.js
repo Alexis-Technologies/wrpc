@@ -27,6 +27,8 @@
 
 const { concat, utf8, isZero } = require('./bytes.js');
 const { isPromise } = require('../compression/ids.js');
+const { ConfigError } = require('../errors.js');
+const { EncryptionError } = require('./contracts.js');
 
 const EMPTY = new Uint8Array(0);
 const KEY_LENGTH = 32;
@@ -34,6 +36,8 @@ const ZERO_KEY = new Uint8Array(KEY_LENGTH);
 // Noise caps a HANDSHAKE message at 65535 bytes; wrpc's transport messages
 // are bounded by `maxMessage` instead, and the cipher does not care.
 const MAX_HANDSHAKE_MESSAGE = 65535;
+// What a handshake message that breaks the pattern, or comes out of turn, is.
+const HANDSHAKE = 'ALX_ERR_ENCRYPTION_HANDSHAKE';
 
 // Pre-messages and message patterns. `i`/`r` is who writes.
 const PATTERNS = Object.freeze({
@@ -64,9 +68,11 @@ const PATTERNS = Object.freeze({
 // nonce length it declared.
 const CIPHER_NAMES = Object.freeze({ __proto__: null, 'aes-256-gcm': 'AESGCM', 'chacha20-poly1305': 'ChaChaPoly' });
 
-const cipherName = (cipher) => CIPHER_NAMES[cipher.id] ?? cipher.id;
-
 const MAX_NONCE = Number.MAX_SAFE_INTEGER;
+
+const PATTERN_NAMES = Object.freeze(Object.keys(PATTERNS));
+
+const cipherName = (cipher) => CIPHER_NAMES[cipher.id] ?? cipher.id;
 
 const nonceOf = (cipher, counter) => {
   const nonce = new Uint8Array(cipher.nonceLength);
@@ -103,6 +109,44 @@ const rekeyNonce = (cipher) => {
   return nonce;
 };
 
+const checkKey = (value, name) => {
+  if (!(value instanceof Uint8Array) || value.length !== KEY_LENGTH) {
+    throw new ConfigError(`noise: ${name} must be 32 bytes`);
+  }
+};
+
+/**
+ * `{ name, pattern, initiator(options), responder(options) }` for one Noise
+ * protocol. Options: `prologue` (bytes both sides must agree on — anything
+ * negotiated before the handshake goes here, so tampering with it fails the
+ * handshake), `staticKey` (a Dh key pair: the responder's in NK, both in
+ * XX), `remoteStatic` (the initiator's pinned server key in NK), `psk`
+ * (NNpsk0), `rekeyAfter`. `ephemeral` fixes the ephemeral key — for test
+ * vectors, and nothing else.
+ */
+const createNoise = ({ pattern, dh, cipher, kdf }) => {
+  if (!(pattern in PATTERNS)) {
+    throw new ConfigError(`noise: unknown pattern ${JSON.stringify(pattern)} — ${Object.keys(PATTERNS).join(', ')}`);
+  }
+  const name = `Noise_${pattern}_${dh.id}_${cipherName(cipher)}_${kdf.id}`;
+  const noise = { pattern, dh, cipher, kdf };
+  const start = (initiator, options = {}) => {
+    const needsStatic = pattern === 'XX' || (pattern === 'NK' && !initiator);
+    if (needsStatic && !options.staticKey) throw new ConfigError(`noise: ${pattern} needs a staticKey on this side`);
+    if (pattern === 'NK' && initiator) checkKey(options.remoteStatic, 'remoteStatic');
+    if (PATTERNS[pattern].psk) checkKey(options.psk, 'psk');
+    return new HandshakeState(noise, initiator, options).initialize(name, options.prologue ?? EMPTY);
+  };
+  return Object.freeze({
+    name,
+    pattern,
+    /** The cipher as the protocol name spells it: 'AESGCM', 'ChaChaPoly', or an injected cipher's id. */
+    cipher: cipherName(cipher),
+    initiator: (options) => start(true, options),
+    responder: (options) => start(false, options),
+  });
+};
+
 /**
  * One direction of an established session: a key, a message counter as the
  * nonce, and a deterministic rekey every `rekeyAfter` messages — both ends
@@ -134,7 +178,9 @@ class CipherState {
   }
 
   #next() {
-    if (this.#counter >= MAX_NONCE) throw new Error('encryption: the message counter is spent');
+    if (this.#counter >= MAX_NONCE) {
+      throw new EncryptionError('encryption: the message counter is spent', { code: 'ALX_ERR_ENCRYPTION_STATE' });
+    }
     if (this.#rekeyAfter > 0 && this.#sinceRekey === this.#rekeyAfter) this.rekey();
     this.#sinceRekey++;
     return nonceOf(this.#cipher, this.#counter++);
@@ -313,9 +359,11 @@ class HandshakeState {
   }
 
   async write(payload = EMPTY) {
-    if (!this.writing) throw new Error("encryption: not this side's turn to write");
+    if (!this.writing) throw new EncryptionError("encryption: not this side's turn to write", { code: HANDSHAKE });
     const parts = [];
-    for (const token of this.#pattern.messages[this.#index]) {
+    const tokens = this.#pattern.messages[this.#index];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
       if (token === 'e') {
         this.#e = this.#fixedEphemeral
           ? await this.#dh.keyPair(this.#fixedEphemeral)
@@ -339,22 +387,28 @@ class HandshakeState {
   }
 
   async read(message) {
-    if (this.done || this.writing) throw new Error("encryption: not this side's turn to read");
+    if (this.done || this.writing) {
+      throw new EncryptionError("encryption: not this side's turn to read", { code: HANDSHAKE });
+    }
     if (!(message instanceof Uint8Array) || message.length > MAX_HANDSHAKE_MESSAGE) {
-      throw new Error('encryption: malformed handshake message');
+      throw new EncryptionError('encryption: malformed handshake message', { code: HANDSHAKE });
     }
     const length = this.#dh.publicLength;
     let offset = 0;
     const take = (size) => {
-      if (offset + size > message.length) throw new Error('encryption: malformed handshake message');
+      if (offset + size > message.length) {
+        throw new EncryptionError('encryption: malformed handshake message', { code: HANDSHAKE });
+      }
       const part = message.subarray(offset, offset + size);
       offset += size;
       return part;
     };
-    for (const token of this.#pattern.messages[this.#index]) {
+    const tokens = this.#pattern.messages[this.#index];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
       if (token === 'e') {
         this.#re = Uint8Array.from(take(length));
-        if (isZero(this.#re)) throw new Error('encryption: malformed handshake message');
+        if (isZero(this.#re)) throw new EncryptionError('encryption: malformed handshake message', { code: HANDSHAKE });
         await this.#symmetric.mixHash(this.#re);
         if (this.#pattern.psk) await this.#symmetric.mixKey(this.#re);
       } else if (token === 's') {
@@ -377,8 +431,12 @@ class HandshakeState {
    * what an application binds a credential to (channel binding).
    */
   async finish() {
-    if (!this.done) throw new Error('encryption: the handshake is not finished');
-    const [first, second] = await this.#symmetric.split(this.#rekeyAfter);
+    if (!this.done) {
+      throw new EncryptionError('encryption: the handshake is not finished', { code: 'ALX_ERR_ENCRYPTION_STATE' });
+    }
+    const states = await this.#symmetric.split(this.#rekeyAfter);
+    const first = states[0];
+    const second = states[1];
     return {
       send: this.#initiator ? first : second,
       receive: this.#initiator ? second : first,
@@ -388,44 +446,4 @@ class HandshakeState {
   }
 }
 
-const checkKey = (value, name) => {
-  if (!(value instanceof Uint8Array) || value.length !== KEY_LENGTH) {
-    throw new TypeError(`noise: ${name} must be 32 bytes`);
-  }
-};
-
-/**
- * `{ name, pattern, initiator(options), responder(options) }` for one Noise
- * protocol. Options: `prologue` (bytes both sides must agree on — anything
- * negotiated before the handshake goes here, so tampering with it fails the
- * handshake), `staticKey` (a Dh key pair: the responder's in NK, both in
- * XX), `remoteStatic` (the initiator's pinned server key in NK), `psk`
- * (NNpsk0), `rekeyAfter`. `ephemeral` fixes the ephemeral key — for test
- * vectors, and nothing else.
- */
-const createNoise = ({ pattern, dh, cipher, kdf }) => {
-  if (!(pattern in PATTERNS)) {
-    throw new TypeError(`noise: unknown pattern ${JSON.stringify(pattern)} — ${Object.keys(PATTERNS).join(', ')}`);
-  }
-  const name = `Noise_${pattern}_${dh.id}_${cipherName(cipher)}_${kdf.id}`;
-  const noise = { pattern, dh, cipher, kdf };
-  const start = (initiator, options = {}) => {
-    const needsStatic = pattern === 'XX' || (pattern === 'NK' && !initiator);
-    if (needsStatic && !options.staticKey) throw new TypeError(`noise: ${pattern} needs a staticKey on this side`);
-    if (pattern === 'NK' && initiator) checkKey(options.remoteStatic, 'remoteStatic');
-    if (PATTERNS[pattern].psk) checkKey(options.psk, 'psk');
-    return new HandshakeState(noise, initiator, options).initialize(name, options.prologue ?? EMPTY);
-  };
-  return Object.freeze({
-    name,
-    pattern,
-    /** The cipher as the protocol name spells it: 'AESGCM', 'ChaChaPoly', or an injected cipher's id. */
-    cipher: cipherName(cipher),
-    initiator: (options) => start(true, options),
-    responder: (options) => start(false, options),
-  });
-};
-
-const PATTERN_NAMES = Object.freeze(Object.keys(PATTERNS));
-
-module.exports = { createNoise, CipherState, PATTERN_NAMES, cipherName, MAX_HANDSHAKE_MESSAGE };
+module.exports = { MAX_HANDSHAKE_MESSAGE, PATTERN_NAMES, cipherName, createNoise, CipherState };

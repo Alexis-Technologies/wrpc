@@ -17,7 +17,7 @@
 // or silence past `idleTimeout` (a client whose process vanished never says
 // goodbye; its heartbeat is what keeps a live one inside the window).
 
-const { ServerTransport } = require('../../rpc/serverTransport.js');
+const { ServerTransport } = require('../../rpc/server-transport.js');
 const { createLoggerWriter } = require('../../logging.js');
 const { capabilityOf, brokerName } = require('../port.js');
 const { toBytes, fingerprint } = require('../ids.js');
@@ -43,13 +43,14 @@ const {
 } = require('./frames.js');
 const { createBrokerSealing, HEADER_SEALED } = require('../sealing.js');
 const { HEADER_LENGTH } = require('../../encryption/envelope.js');
-const { DEFAULT_MAX_SKEW } = require('../../encryption/httpServer.js');
+const { DEFAULT_MAX_SKEW } = require('../../encryption/http-server.js');
 const {
   normalizeSyncCompression,
   headerNegotiator,
   maxMessageOf,
   encodeIfSmaller,
 } = require('../../compression/sync.js');
+const { ConfigError } = require('../../errors.js');
 
 const DEFAULT_IDLE_TIMEOUT = 90_000; // 3x the client's 30 s heartbeat
 const DEFAULT_HIGH_WATER_MARK = 1024;
@@ -59,125 +60,6 @@ const DEFAULT_HIGH_WATER_MARK = 1024;
 // without bound. Past it a hello is answered `bye` — the sender may try
 // another instance, the group spreads them. 0 lifts the cap.
 const DEFAULT_MAX_SESSIONS = 10_000;
-
-// The server half of one session: what the core's Client writes to. The
-// base supplies send()/error() over write().
-class BrokerSessionTransport extends ServerTransport {
-  kind = 'broker';
-  connection = true;
-  #direct;
-  #peer;
-  #session;
-  #seq = 0;
-  #unconfirmed = 0;
-  #highWaterMark;
-  #closed = false;
-  #onFailure;
-  // What both ends agreed to on hello/welcome — `{ encode, decode }` — or null.
-  #compression;
-  // The binding's sealing (../sealing.js) or null: compress, then seal.
-  #sealing;
-  // A codec that threw on the way out — the frame left plain; said by the
-  // server's reporter.
-  #failed;
-
-  constructor({ direct, peer, session, highWaterMark, onFailure, compression = null, sealing = null, failed = null }) {
-    super(`broker:${fingerprint(session)}`);
-    this.#direct = direct;
-    this.#peer = peer;
-    this.#session = session;
-    this.#highWaterMark = highWaterMark;
-    this.#onFailure = onFailure;
-    this.#compression = compression;
-    this.#sealing = sealing;
-    this.#failed = failed;
-  }
-
-  /** The codec ids in effect on this session — `{ encode, decode }` — or null. */
-  get compression() {
-    const active = this.#compression;
-    return active === null ? null : { encode: active.encode.id, decode: active.decode.id };
-  }
-
-  // Frames go out in call order (the direct contract keeps one sender's
-  // order); the broker's confirmation is what backpressure counts.
-  write(data) {
-    return this.#send(data, null);
-  }
-
-  // A write with per-message options (`compress: false`) — what
-  // Client.sendRaw and a Broadcast use, as on a WebSocket.
-  writeWith(text, options) {
-    return this.#send(text, options);
-  }
-
-  #send(data, options) {
-    if (this.#closed) return false;
-    // Numbered once it exists. Building the frame can throw — sealing asks a
-    // key provider, and a provider is a network call somewhere — and the
-    // number used to be taken first: the frame that failed was never sent,
-    // the next one left with a gap in front of it and the peer dropped the
-    // session for it; the count below was never given back either, so
-    // write() answered false for good.
-    const seq = this.#seq + 1;
-    const frame = sessionFrame(
-      this.#sealing,
-      this.#peer,
-      this.#session,
-      seq,
-      data,
-      this.#compression,
-      options,
-      this.#failed,
-    );
-    this.#seq = seq;
-    this.#unconfirmed++;
-    this.#direct.send(this.#peer, frame.body, { headers: frame.headers, correlationId: this.#session }).then(
-      () => this.#confirmed(),
-      (error) => {
-        this.#confirmed();
-        this.#onFailure(error);
-      },
-    );
-    return this.#unconfirmed < this.#highWaterMark;
-  }
-
-  // One frame left the broker's hands, delivered or refused: crossing back
-  // under the high-water mark is what a parked producer waits for.
-  #confirmed() {
-    this.#unconfirmed--;
-    if (this.#unconfirmed === this.#highWaterMark - 1) this.emit('drain');
-  }
-
-  bye(reason) {
-    if (this.#closed) return;
-    // Through the sealer like every other frame: a sealed client drops a
-    // plaintext goodbye as `unsealed` and would go on waiting for a session
-    // that is over.
-    const headers = { [HEADER_KIND]: KIND.BYE, [HEADER_REASON]: reason };
-    const frame = sealFrame(this.#sealing, this.#peer, this.#session, headers, '');
-    // Best effort, like every goodbye: a peer it does not reach times out.
-    this.#direct.send(this.#peer, frame.body, { headers: frame.headers, correlationId: this.#session }).catch(() => {});
-  }
-
-  get closed() {
-    return this.#closed;
-  }
-
-  close() {
-    if (this.#closed) return;
-    this.bye('closed');
-    this.#closed = true;
-    this.emit('close');
-  }
-
-  // Ended by the peer or the broker: no goodbye to send.
-  drop() {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.emit('close');
-  }
-}
 
 const attachBrokerRpc = async (server, broker, options = {}) => {
   const rpc = rpcOf(server, 'attachBrokerRpc');
@@ -221,23 +103,23 @@ const attachBrokerRpc = async (server, broker, options = {}) => {
   // sender sealed; 'carrier' answers where the carrier says.
   const replyMode = encryption?.reply ?? 'sealed';
   if (replyMode !== 'sealed' && replyMode !== 'carrier') {
-    throw new TypeError("attachBrokerRpc: encryption.reply must be 'sealed' or 'carrier'");
+    throw new ConfigError("attachBrokerRpc: encryption.reply must be 'sealed' or 'carrier'");
   }
   const sealedReplies = replyMode === 'sealed';
   if (sealing !== null && !(Number.isFinite(maxSkew) && maxSkew > 0)) {
-    throw new TypeError('attachBrokerRpc: encryption.maxSkew must be a positive number of milliseconds');
+    throw new ConfigError('attachBrokerRpc: encryption.maxSkew must be a positive number of milliseconds');
   }
   if (replay !== null && typeof replay?.seen !== 'function') {
-    throw new TypeError('attachBrokerRpc: encryption.replay must be { seen(id, ttl) } or null');
+    throw new ConfigError('attachBrokerRpc: encryption.replay must be { seen(id, ttl) } or null');
   }
   if (!(Number.isFinite(idleTimeout) && idleTimeout > 0)) {
-    throw new TypeError('attachBrokerRpc: idleTimeout must be a positive number of milliseconds');
+    throw new ConfigError('attachBrokerRpc: idleTimeout must be a positive number of milliseconds');
   }
   if (!Number.isInteger(highWaterMark) || highWaterMark <= 0) {
-    throw new TypeError('attachBrokerRpc: highWaterMark must be a positive integer');
+    throw new ConfigError('attachBrokerRpc: highWaterMark must be a positive integer');
   }
   if (!Number.isInteger(maxSessions) || maxSessions < 0) {
-    throw new TypeError('attachBrokerRpc: maxSessions must be a non-negative integer (0 for no limit)');
+    throw new ConfigError('attachBrokerRpc: maxSessions must be a non-negative integer (0 for no limit)');
   }
   const system = brokerName(broker) === 'custom' ? brokerName(direct) : brokerName(broker);
   // The server's writer, not the console: a pino-configured server used to
@@ -498,7 +380,7 @@ const attachBrokerRpc = async (server, broker, options = {}) => {
   };
 
   let stopService = await direct.listen(address, onService, { group: address });
-  let stopInbox;
+  let stopInbox = null;
   try {
     stopInbox = await direct.listen(inbox, onFrame);
   } catch (error) {
@@ -509,7 +391,7 @@ const attachBrokerRpc = async (server, broker, options = {}) => {
   const sweep = setInterval(
     () => {
       const cutoff = Date.now() - idleTimeout;
-      for (const [id, session] of sessions) if (session.lastSeen < cutoff) endSession(id, 'idle', { level: 'info' });
+      for (const entry of sessions) if (entry[1].lastSeen < cutoff) endSession(entry[0], 'idle', { level: 'info' });
       if (refused > 0) {
         log.warn({ event: 'broker.rpc.capacity', refused, sessions: sessions.size, max: maxSessions });
         refused = 0;
@@ -521,10 +403,15 @@ const attachBrokerRpc = async (server, broker, options = {}) => {
 
   // Draining: take no new work from the shared address (the other instances
   // do), keep serving the sessions already here until close.
-  const onDraining = () => {
-    const stop = stopService;
+  const onDraining = async () => {
+    const stopListening = stopService;
     stopService = null;
-    if (stop) void stop();
+    if (!stopListening) return;
+    try {
+      await stopListening();
+    } catch (error) {
+      log.error({ err: error, event: 'broker.rpc.stop', phase: 'draining' });
+    }
   };
   let stopped = false;
   const stop = async () => {
@@ -535,10 +422,13 @@ const attachBrokerRpc = async (server, broker, options = {}) => {
     clearInterval(sweep);
     if (stopService) await stopService();
     stopService = null;
-    for (const id of Array.from(sessions.keys())) endSession(id, 'closing', { detail: 'server closing' });
+    const ids = Array.from(sessions.keys());
+    for (let i = 0; i < ids.length; i++) endSession(ids[i], 'closing', { detail: 'server closing' });
     await stopInbox();
   };
-  const onClose = () => void stop();
+  // Returned, not voided: RpcServer.close() awaits its 'close' listeners, so
+  // a shutdown ends once the address and the inbox are let go.
+  const onClose = () => stop().catch((error) => log.error({ err: error, event: 'broker.rpc.stop', phase: 'close' }));
   rpc.on('draining', onDraining);
   rpc.on('close', onClose);
 
@@ -558,5 +448,124 @@ const attachBrokerRpc = async (server, broker, options = {}) => {
     stop,
   };
 };
+
+// The server half of one session: what the core's Client writes to. The
+// base supplies send()/error() over write().
+class BrokerSessionTransport extends ServerTransport {
+  kind = 'broker';
+  connection = true;
+  #direct = null;
+  #peer = '';
+  #session = '';
+  #seq = 0;
+  #unconfirmed = 0;
+  #highWaterMark = 0;
+  #closed = false;
+  #onFailure = null;
+  // What both ends agreed to on hello/welcome — `{ encode, decode }` — or null.
+  #compression = null;
+  // The binding's sealing (../sealing.js) or null: compress, then seal.
+  #sealing = null;
+  // A codec that threw on the way out — the frame left plain; said by the
+  // server's reporter.
+  #failed = null;
+
+  constructor({ direct, peer, session, highWaterMark, onFailure, compression = null, sealing = null, failed = null }) {
+    super(`broker:${fingerprint(session)}`);
+    this.#direct = direct;
+    this.#peer = peer;
+    this.#session = session;
+    this.#highWaterMark = highWaterMark;
+    this.#onFailure = onFailure;
+    this.#compression = compression;
+    this.#sealing = sealing;
+    this.#failed = failed;
+  }
+
+  /** The codec ids in effect on this session — `{ encode, decode }` — or null. */
+  get compression() {
+    const active = this.#compression;
+    return active === null ? null : { encode: active.encode.id, decode: active.decode.id };
+  }
+
+  // Frames go out in call order (the direct contract keeps one sender's
+  // order); the broker's confirmation is what backpressure counts.
+  write(data) {
+    return this.#send(data, null);
+  }
+
+  // A write with per-message options (`compress: false`) — what
+  // Client.sendRaw and a Broadcast use, as on a WebSocket.
+  writeWith(text, options) {
+    return this.#send(text, options);
+  }
+
+  #send(data, options) {
+    if (this.#closed) return false;
+    // Numbered once it exists. Building the frame can throw — sealing asks a
+    // key provider, and a provider is a network call somewhere — and the
+    // number used to be taken first: the frame that failed was never sent,
+    // the next one left with a gap in front of it and the peer dropped the
+    // session for it; the count below was never given back either, so
+    // write() answered false for good.
+    const seq = this.#seq + 1;
+    const frame = sessionFrame(
+      this.#sealing,
+      this.#peer,
+      this.#session,
+      seq,
+      data,
+      this.#compression,
+      options,
+      this.#failed,
+    );
+    this.#seq = seq;
+    this.#unconfirmed++;
+    this.#direct.send(this.#peer, frame.body, { headers: frame.headers, correlationId: this.#session }).then(
+      () => this.#confirmed(),
+      (error) => {
+        this.#confirmed();
+        this.#onFailure(error);
+      },
+    );
+    return this.#unconfirmed < this.#highWaterMark;
+  }
+
+  // One frame left the broker's hands, delivered or refused: crossing back
+  // under the high-water mark is what a parked producer waits for.
+  #confirmed() {
+    this.#unconfirmed--;
+    if (this.#unconfirmed === this.#highWaterMark - 1) this.emit('drain');
+  }
+
+  bye(reason) {
+    if (this.#closed) return;
+    // Through the sealer like every other frame: a sealed client drops a
+    // plaintext goodbye as `unsealed` and would go on waiting for a session
+    // that is over.
+    const headers = { [HEADER_KIND]: KIND.BYE, [HEADER_REASON]: reason };
+    const frame = sealFrame(this.#sealing, this.#peer, this.#session, headers, '');
+    // Best effort, like every goodbye: a peer it does not reach times out.
+    this.#direct.send(this.#peer, frame.body, { headers: frame.headers, correlationId: this.#session }).catch(() => {});
+  }
+
+  get closed() {
+    return this.#closed;
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.bye('closed');
+    this.#closed = true;
+    this.emit('close');
+  }
+
+  // Ended by the peer or the broker: no goodbye to send.
+  drop() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.emit('close');
+  }
+}
 
 module.exports = { attachBrokerRpc, BrokerSessionTransport };

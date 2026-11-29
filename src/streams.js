@@ -2,6 +2,7 @@
 
 const { Emitter } = require('./utils.js');
 const { chunkEncode } = require('./chunks.js');
+const { ArgumentError, WrpcError } = require('./errors.js');
 
 const PUSH_EVENT = Symbol('push');
 const PULL_EVENT = Symbol('pull');
@@ -34,13 +35,132 @@ const STREAM_IDLE_TIMEOUT = 30_000;
 const MAX_STREAMS = 256;
 const MAX_STREAM_BUFFER = 64 * 1024 * 1024;
 
+// The writables waiting to hear that their transport closed, by transport,
+// behind ONE 'close' listener on it. Each writable used to add its own: the
+// eleventh upload in flight on a client printed a MaxListenersExceededWarning
+// (a client is an Emitter of ten), and every listener added was compared with
+// all the others first. The listener is there while a writable waits and no
+// longer: a transport outlives its streams — a client's for every reconnect —
+// and is left as it was found.
+const closing = new WeakMap();
+
 // A stream's name as a message may carry it. The name is the SENDER's: a
 // megabyte of it, with a line break in the middle, was a megabyte in the
 // receiver's error log with a line of the sender's own writing in it. A
 // message takes sixty-four characters of it, and nothing that starts a line.
 const shown = (name) => {
-  const text = String(name);
+  const text = `${name}`;
   return (text.length > 64 ? `${text.slice(0, 64)}…` : text).replace(/\p{Cc}|\u2028|\u2029/gu, ' ');
+};
+
+const noop = () => {};
+
+// What a stream announces to whoever watches it ('end', 'close', 'drain'): a
+// listener that throws is told to the stream's 'error' listeners when there
+// are any — a stream has no logger — and never fails the stream it watched,
+// nor becomes an unhandled rejection of it.
+const announce = (stream, name) => {
+  stream.emit(name).catch((error) => {
+    if (stream.listenerCount('error') > 0) stream.emit('error', error).catch(noop);
+  });
+};
+const awaitClose = (transport, shut) => {
+  let hub = closing.get(transport);
+  if (hub === undefined) {
+    const waiting = new Set();
+    const listener = () => {
+      closing.delete(transport);
+      transport.off?.('close', listener);
+      // A copy: each of them lets go of its own entry as it shuts.
+      const shuts = Array.from(waiting);
+      for (let i = 0; i < shuts.length; i++) shuts[i]();
+    };
+    hub = { waiting, listener };
+    closing.set(transport, hub);
+    transport.on('close', listener);
+  }
+  hub.waiting.add(shut);
+  return hub;
+};
+// A writable that finished is not waiting any more; the last one out takes
+// the listener with it.
+const forgetClose = (transport, hub, shut) => {
+  if (!hub.waiting.delete(shut) || hub.waiting.size > 0 || closing.get(transport) !== hub) return;
+  closing.delete(transport);
+  transport.off?.('close', hub.listener);
+};
+
+// What a set of readables holds for readers that have not taken it: the
+// bytes sent into them and not read yet, and what each queued chunk costs
+// to keep (CHUNK_COST).
+//
+// `paced` says that the carrier can hold its peer back — a socket that is
+// paused while a chunk waits for room. A stream that has a reader is then
+// bounded by its high-water mark and is not counted: it is paced, not held.
+// Where the carrier cannot (uWebSockets.js, a WebRTC channel, a broker
+// session, a browser's WebSocket) whatever the peer sends arrives, reader or
+// not, so what a stream's reader is behind by counts like an unread
+// stream's — it used to be bounded by nothing but a thousand chunks.
+//
+// Summed when asked, over a connection's open streams (`maxStreams` of them
+// at most) and only for a chunk of a stream whose reader is not keeping up —
+// a count kept in step would need every readable to report its reads and
+// its end back, for a sum that is one addition per open stream. One function
+// for whoever feeds readables and caps what they hold: the server's
+// dispatcher, a client.
+const heldBytes = (streams, paced) => {
+  let bytes = 0;
+  for (const stream of streams.values()) {
+    if (!stream.streaming || (paced && stream.consuming)) continue;
+    bytes += stream.bytesReceived - stream.bytesRead + stream.queued * CHUNK_COST;
+  }
+  return bytes;
+};
+
+// Why `stream` may not take one more chunk of `length` bytes under `cap` —
+// the message it fails with (413) — or null when it may. The one rule for
+// every feeder of readables: a server's dispatcher, a client.
+//
+// Asked for a chunk of a stream nobody reads (every one of them is kept),
+// and, where the carrier cannot pause, of one whose reader is behind by more
+// than a high-water mark of chunks. A reader that keeps up costs nothing
+// here: the sum is not taken — 15 million a second whether 1 or 256 streams
+// are open. The sum is an addition per open stream: 14 million a second for
+// a chunk of the one stream nobody reads, 1.1 million with 256 of them
+// (bench/stream-buffer.js) — the cost of a peer that opened every stream it
+// may and read none, and not worth a count kept in step on every chunk of
+// every stream.
+const overCap = (streams, stream, length, cap, paced) => {
+  const isUnread = !stream.consuming;
+  if (!stream.streaming || !(isUnread || (!paced && stream.queued > DEFAULT_HIGH_WATER_MARK))) return null;
+  if (heldBytes(streams, paced) + length + CHUNK_COST <= cap) return null;
+  if (isUnread) return 'Too many bytes in streams nobody reads yet';
+  return `Stream ${stream.label} is too far ahead of its reader`;
+};
+
+// Ends what nobody came to read: a stream that has had no reader and no
+// byte since the last sweep. An upload whose call was refused before its
+// handler read it, a download no page asked for, a stream its sender
+// announced and left — each held its bytes, and its slot, for as long as the
+// connection lived; enough of them and the connection's next upload was
+// refused for room they were never going to give back.
+//
+// The stream FAILS (408): what it held is let go of, and its sender is told
+// to stop — unless it arrived whole, when there is nothing left to stop.
+// Then the sweep reads it, as the reader that comes for a stream nobody came
+// for: a failed stream is kept until a reader has been told why, and it is
+// that wait — the one its sender's `end` is parked in — that forgets the
+// stream. One whose sender has not ended it yet stays, failed and empty,
+// until it does: what is still on its way is dropped, not answered.
+const sweepStreams = (streams) => {
+  for (const stream of streams.values()) {
+    if (!stream.idle()) continue;
+    if (stream.streaming) {
+      if (stream.bytesReceived === stream.size) stream.onCancel = null;
+      stream.fail(`Stream ${stream.label} was never read`, 408);
+    }
+    if (stream.error !== null) void stream.read();
+  }
 };
 
 class WrpcReadable extends Emitter {
@@ -158,13 +278,12 @@ class WrpcReadable extends Emitter {
       // A closed sink accepts nothing and will never emit 'drain'
       if (writable.closed) {
         await this.terminate();
-        writable.removeListener('error', onError);
-        return;
+        return void writable.removeListener('error', onError);
       }
       const needDrain = !writable.write(chunk);
       if (needDrain && !writable.closed) await writable.waitEvent('drain');
     }
-    this.emit('end');
+    announce(this, 'end');
     writable.end();
     await writable.waitEvent('close');
     await this.close();
@@ -182,7 +301,8 @@ class WrpcReadable extends Emitter {
         writable.destroy?.(error);
         if (this.listenerCount('error') === 0) return;
       }
-      return this.emit('error', error);
+      // An 'error' listener that throws has nowhere left to go.
+      return this.emit('error', error).catch(noop);
     });
     return writable;
   }
@@ -220,8 +340,10 @@ class WrpcReadable extends Emitter {
   // place of the plain "no longer read": a handler refusing an upload with
   // something its uploader can show. Only a string is a reason: terminate
   // is also handed over as a listener, and called with whatever that emits.
+  // The reason is for the sender, whatever its code: `expose` lets a 5xx's
+  // message reach it (tellSender in src/rpc/dispatcher.js).
   async terminate(message, code = 499) {
-    this.#finish('terminated', typeof message === 'string' ? Object.assign(new Error(message), { code }) : null);
+    this.#finish('terminated', typeof message === 'string' ? new WrpcError(message, { code, expose: true }) : null);
   }
 
   // Ends the stream for its reader with an error it can see: the iteration
@@ -229,8 +351,7 @@ class WrpcReadable extends Emitter {
   // For a sender that did not keep its announcement; terminate() is the
   // quiet end — the reader stops where it is. Answers the error.
   fail(message, code = 400) {
-    const error = new Error(message);
-    error.code = code;
+    const error = new WrpcError(message, { code });
     if (this.streaming) {
       this.error = error;
       this.#finish('terminated');
@@ -263,7 +384,7 @@ class WrpcReadable extends Emitter {
     this.emit(PUSH_EVENT, null);
     this.emit(PULL_EVENT);
     // For whoever counts streams: it is over, `status` and `error` say how.
-    this.emit('close');
+    announce(this, 'close');
   }
 
   async read() {
@@ -291,7 +412,7 @@ class WrpcReadable extends Emitter {
     /* c8 ignore next -- read()/waitEvent(PUSH_EVENT) callers already guard against an empty queue */
     if (this.#head === chunks.length) return undefined;
     const data = chunks[this.#head];
-    chunks[this.#head++] = undefined;
+    chunks[this.#head++] = null;
     if (this.#head === chunks.length) {
       chunks.length = 0;
       this.#head = 0;
@@ -336,40 +457,6 @@ class WrpcReadable extends Emitter {
   }
 }
 
-// The writables waiting to hear that their transport closed, by transport,
-// behind ONE 'close' listener on it. Each writable used to add its own: the
-// eleventh upload in flight on a client printed a MaxListenersExceededWarning
-// (a client is an Emitter of ten), and every listener added was compared with
-// all the others first. The listener is there while a writable waits and no
-// longer: a transport outlives its streams — a client's for every reconnect —
-// and is left as it was found.
-const closing = new WeakMap();
-const awaitClose = (transport, shut) => {
-  let hub = closing.get(transport);
-  if (hub === undefined) {
-    const waiting = new Set();
-    const listener = () => {
-      closing.delete(transport);
-      transport.off?.('close', listener);
-      // A copy: each of them lets go of its own entry as it shuts.
-      const shuts = Array.from(waiting);
-      for (let i = 0; i < shuts.length; i++) shuts[i]();
-    };
-    hub = { waiting, listener };
-    closing.set(transport, hub);
-    transport.on('close', listener);
-  }
-  hub.waiting.add(shut);
-  return hub;
-};
-// A writable that finished is not waiting any more; the last one out takes
-// the listener with it.
-const forgetClose = (transport, hub, shut) => {
-  if (!hub.waiting.delete(shut) || hub.waiting.size > 0 || closing.get(transport) !== hub) return;
-  closing.delete(transport);
-  transport.off?.('close', hub.listener);
-};
-
 class WrpcWritable extends Emitter {
   #waitingDrain = false;
   #closed = false;
@@ -395,9 +482,11 @@ class WrpcWritable extends Emitter {
   // it announced whatever it was given and was closed by the server's 400 a
   // round trip later. A mistake in a program is told where it is made.
   constructor(id, name, size, transport, otel = null, registry = null) {
-    if (typeof name !== 'string' || name === '') throw new TypeError('createStream: name must be a non-empty string');
+    if (typeof name !== 'string' || name === '') {
+      throw new ArgumentError('createStream: name must be a non-empty string');
+    }
     if (!Number.isSafeInteger(size) || size < 0) {
-      throw new TypeError('createStream: size must be a non-negative integer of bytes');
+      throw new ArgumentError('createStream: size must be a non-negative integer of bytes');
     }
     super();
     this.id = id;
@@ -440,14 +529,14 @@ class WrpcWritable extends Emitter {
     if (!this.#ended) this.otel?.recordStream('send', 'lost');
     this.#registry?.delete(this.id);
     this.#releaseDrain();
-    this.emit('close');
+    announce(this, 'close');
   }
 
   #releaseDrain() {
     if (!this.#waitingDrain) return;
     this.#waitingDrain = false;
     this.#detach();
-    this.emit('drain');
+    announce(this, 'drain');
   }
 
   // The transport outlives its streams — a client's for every reconnect —
@@ -504,9 +593,9 @@ class WrpcWritable extends Emitter {
   // so nothing was written and the answer was `true`; a `chunkSize` of zero
   // never advanced, and wrote empty chunks until the process died.
   async writeAll(data, chunkSize = CHUNK_SIZE) {
-    if (!(data instanceof Uint8Array)) throw new TypeError('writeAll: data must be a Uint8Array');
+    if (!(data instanceof Uint8Array)) throw new ArgumentError('writeAll: data must be a Uint8Array');
     if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
-      throw new TypeError('writeAll: chunkSize must be a positive integer of bytes');
+      throw new ArgumentError('writeAll: chunkSize must be a positive integer of bytes');
     }
     for (let at = 0; at < data.length; at += chunkSize) {
       if (this.write(data.subarray(at, at + chunkSize))) continue;
@@ -554,88 +643,15 @@ class WrpcWritable extends Emitter {
   }
 }
 
-// What a set of readables holds for readers that have not taken it: the
-// bytes sent into them and not read yet, and what each queued chunk costs
-// to keep (CHUNK_COST).
-//
-// `paced` says that the carrier can hold its peer back — a socket that is
-// paused while a chunk waits for room. A stream that has a reader is then
-// bounded by its high-water mark and is not counted: it is paced, not held.
-// Where the carrier cannot (uWebSockets.js, a WebRTC channel, a broker
-// session, a browser's WebSocket) whatever the peer sends arrives, reader or
-// not, so what a stream's reader is behind by counts like an unread
-// stream's — it used to be bounded by nothing but a thousand chunks.
-//
-// Summed when asked, over a connection's open streams (`maxStreams` of them
-// at most) and only for a chunk of a stream whose reader is not keeping up —
-// a count kept in step would need every readable to report its reads and
-// its end back, for a sum that is one addition per open stream. One function
-// for whoever feeds readables and caps what they hold: the server's
-// dispatcher, a client.
-const heldBytes = (streams, paced) => {
-  let bytes = 0;
-  for (const stream of streams.values()) {
-    if (!stream.streaming || (paced && stream.consuming)) continue;
-    bytes += stream.bytesReceived - stream.bytesRead + stream.queued * CHUNK_COST;
-  }
-  return bytes;
-};
-
-// Why `stream` may not take one more chunk of `length` bytes under `cap` —
-// the message it fails with (413) — or null when it may. The one rule for
-// every feeder of readables: a server's dispatcher, a client.
-//
-// Asked for a chunk of a stream nobody reads (every one of them is kept),
-// and, where the carrier cannot pause, of one whose reader is behind by more
-// than a high-water mark of chunks. A reader that keeps up costs nothing
-// here: the sum is not taken — 15 million a second whether 1 or 256 streams
-// are open. The sum is an addition per open stream: 14 million a second for
-// a chunk of the one stream nobody reads, 1.1 million with 256 of them
-// (bench/stream-buffer.js) — the cost of a peer that opened every stream it
-// may and read none, and not worth a count kept in step on every chunk of
-// every stream.
-const overCap = (streams, stream, length, cap, paced) => {
-  const isUnread = !stream.consuming;
-  if (!stream.streaming || !(isUnread || (!paced && stream.queued > DEFAULT_HIGH_WATER_MARK))) return null;
-  if (heldBytes(streams, paced) + length + CHUNK_COST <= cap) return null;
-  if (isUnread) return 'Too many bytes in streams nobody reads yet';
-  return `Stream ${stream.label} is too far ahead of its reader`;
-};
-
-// Ends what nobody came to read: a stream that has had no reader and no
-// byte since the last sweep. An upload whose call was refused before its
-// handler read it, a download no page asked for, a stream its sender
-// announced and left — each held its bytes, and its slot, for as long as the
-// connection lived; enough of them and the connection's next upload was
-// refused for room they were never going to give back.
-//
-// The stream FAILS (408): what it held is let go of, and its sender is told
-// to stop — unless it arrived whole, when there is nothing left to stop.
-// Then the sweep reads it, as the reader that comes for a stream nobody came
-// for: a failed stream is kept until a reader has been told why, and it is
-// that wait — the one its sender's `end` is parked in — that forgets the
-// stream. One whose sender has not ended it yet stays, failed and empty,
-// until it does: what is still on its way is dropped, not answered.
-const sweepStreams = (streams) => {
-  for (const stream of streams.values()) {
-    if (!stream.idle()) continue;
-    if (stream.streaming) {
-      if (stream.bytesReceived === stream.size) stream.onCancel = null;
-      stream.fail(`Stream ${stream.label} was never read`, 408);
-    }
-    if (stream.error !== null) void stream.read();
-  }
-};
-
 module.exports = {
-  WrpcReadable,
-  WrpcWritable,
-  shown,
-  heldBytes,
-  overCap,
-  sweepStreams,
   CHUNK_COST,
   STREAM_IDLE_TIMEOUT,
   MAX_STREAMS,
   MAX_STREAM_BUFFER,
+  shown,
+  heldBytes,
+  overCap,
+  sweepStreams,
+  WrpcReadable,
+  WrpcWritable,
 };

@@ -100,12 +100,7 @@ export declare function createW3cAdapter(source?: { RTCPeerConnection?: unknown 
 export declare const KIND_TEXT: 0;
 export declare const KIND_BINARY: 1;
 
-export declare class FramingError extends Error {
-  name: 'FramingError';
-  /** 'empty' | 'reserved' | 'kind' | 'too-large' | 'fragments' | 'utf8' | 'message-size' | 'inflate' */
-  code: string;
-  constructor(message: string, code: string);
-}
+export { FramingError, FramingErrorCode, TransportError, TransportErrorCode } from '../errors.js';
 
 /** Fragment sink: the frame is valid only for the duration of the call. */
 export type FrameSink = (frame: Uint8Array) => void;
@@ -356,7 +351,7 @@ export declare class RtcPeerTransport extends Emitter {
   connection: unknown;
   write(data: string | Uint8Array): boolean;
   /** A packet to the peer: the backpressure boolean (`ServerTransport.send`). */
-  send(obj: object, code?: number): boolean;
+  send(packet: object, code?: number): boolean;
   /** An error packet to the peer (`ServerTransport.error`). */
   error(code?: number, options?: { id?: string; error?: Error | null; expose?: boolean }): boolean;
   close(): void;
@@ -555,21 +550,28 @@ export interface AssertionClaims {
   [claim: string]: unknown;
 }
 
-export type AssertionRefusal =
-  | 'malformed'
-  | 'typ'
-  | 'alg'
-  | 'kid'
-  | 'signature'
-  | 'subject'
-  | 'fingerprint'
-  | 'expired'
-  | 'issuer'
-  | 'missing';
+/**
+ * The check an assertion failed. Its suffix, lowercased, is the
+ * `wrpc.rtc.outcome` the refusal counts as (`signature` for
+ * `ALX_ERR_ASSERTION_SIGNATURE`).
+ */
+export type AssertionErrorCode =
+  | 'ALX_ERR_ASSERTION_MALFORMED'
+  | 'ALX_ERR_ASSERTION_TYP'
+  | 'ALX_ERR_ASSERTION_ALG'
+  | 'ALX_ERR_ASSERTION_KID'
+  | 'ALX_ERR_ASSERTION_SIGNATURE'
+  | 'ALX_ERR_ASSERTION_SUBJECT'
+  | 'ALX_ERR_ASSERTION_FINGERPRINT'
+  | 'ALX_ERR_ASSERTION_EXPIRED'
+  | 'ALX_ERR_ASSERTION_ISSUER'
+  | 'ALX_ERR_ASSERTION_MISSING';
 
 /** Why an assertion was refused; `code` names the check that failed. */
 export declare class AssertionError extends Error {
-  readonly code: AssertionRefusal;
+  readonly name: 'AssertionError';
+  readonly code: AssertionErrorCode;
+  constructor(message: string, options: ErrorOptions & { code: AssertionErrorCode });
 }
 
 export interface AssertionVerifierOptions {

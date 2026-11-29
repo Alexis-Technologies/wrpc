@@ -6,6 +6,7 @@ const { dictionaryCompressor } = require('./compression/dictionary.js');
 const { deflateCompressor, brotliCompressor, zstdCompressor } = require('./compression/codecs.js');
 const { buildDictionary } = require('./rpc/dictionary.js');
 const { WrpcClient, WrpcClientProxy, WrpcError, connect } = require('./client.js');
+const { ConfigError, ArgumentError, ClosedError, ProtocolError, TransportError } = require('./errors.js');
 const { Server } = require('./server.js');
 const { RpcServer, Client, Context } = require('./rpc/core.js');
 const { readHandshake } = require('./rpc/handshake.js');
@@ -22,16 +23,29 @@ const { chunkEncode, chunkDecode } = require('./chunks.js');
 // the engine port contract in '@alexify/wrpc/engine'.
 module.exports = {
   Emitter,
+  createEventStream,
+  EventStream,
+  isCodec,
+  isCompressor,
+  dictionaryCompressor,
+  deflateCompressor,
+  brotliCompressor,
+  zstdCompressor,
+  buildDictionary,
   WrpcClient,
   WrpcClientProxy,
   WrpcError,
   connect,
+  ConfigError,
+  ArgumentError,
+  ClosedError,
+  ProtocolError,
+  TransportError,
   Server,
   RpcServer,
   Client,
   Context,
-  Session,
-  createProxy,
+  readHandshake,
   defineRouter,
   procedure,
   Router,
@@ -44,17 +58,9 @@ module.exports = {
   isTracked,
   createEventLog,
   EventLog,
-  createEventStream,
-  EventStream,
-  isCodec,
-  isCompressor,
-  buildDictionary,
-  dictionaryCompressor,
-  deflateCompressor,
-  brotliCompressor,
-  zstdCompressor,
+  Session,
+  createProxy,
   isTokenTransport,
-  readHandshake,
   MemorySessionStore,
   ServerTransport,
   buildHeaders,

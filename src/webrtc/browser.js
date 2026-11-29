@@ -11,6 +11,7 @@ const { ClientRtcTransport, RtcPeerTransport } = require('./transport.js');
 const { PeerHost } = require('./host.js');
 const signaler = require('./signaler.js');
 const assertions = require('./assertions.js');
+const { TransportError } = require('../errors.js');
 // A browser peer defines its router with these; the main browser entry
 // leaves them out for its byte budget, and they are already in this bundle
 // (the host dispatches over a Router).
@@ -22,15 +23,16 @@ const { Mesh } = require('./mesh.js');
 const { buildDictionary } = require('../rpc/dictionary.js');
 
 module.exports = {
-  defineRouter,
-  buildDictionary,
-  procedure,
-  tracked,
-  createEventLog,
   isRtcAdapter,
   isRtcPeerConnection,
   isRtcDataChannel,
   createW3cAdapter,
+  FrameEncoder: framing.FrameEncoder,
+  FrameDecoder: framing.FrameDecoder,
+  FramingError: framing.FramingError,
+  negotiateMessageSize: framing.negotiateMessageSize,
+  KIND_TEXT: framing.KIND_TEXT,
+  KIND_BINARY: framing.KIND_BINARY,
   RtcLink,
   normalizeChannels,
   DEFAULT_CHANNELS,
@@ -38,9 +40,6 @@ module.exports = {
   ClientRtcTransport,
   RtcPeerTransport,
   PeerHost,
-  WrpcPeer,
-  PeerLink,
-  Mesh,
   WrpcSignaler: signaler.WrpcSignaler,
   wrpcSignaler: signaler.wrpcSignaler,
   isSignaler: signaler.isSignaler,
@@ -53,10 +52,13 @@ module.exports = {
   normalizeFingerprint: assertions.normalizeFingerprint,
   isAssertion: assertions.isAssertion,
   AssertionError: assertions.AssertionError,
-  FrameEncoder: framing.FrameEncoder,
-  FrameDecoder: framing.FrameDecoder,
-  FramingError: framing.FramingError,
-  negotiateMessageSize: framing.negotiateMessageSize,
-  KIND_TEXT: framing.KIND_TEXT,
-  KIND_BINARY: framing.KIND_BINARY,
+  TransportError,
+  defineRouter,
+  procedure,
+  tracked,
+  createEventLog,
+  WrpcPeer,
+  PeerLink,
+  Mesh,
+  buildDictionary,
 };

@@ -17,13 +17,14 @@ const {
 } = require('../streams.js');
 const { RoomRegistry } = require('./rooms.js');
 const { DEFAULT_META_MAX } = require('./meta.js');
-const { createLoggerWriter } = require('../logging.js');
+const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { clip } = require('./errors.js');
 // The disabled shape only: a Client without an injected writer (a peer
 // host, a standalone Client) must not pull the whole server facade into a
 // browser bundle for it.
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
 const { hasBytes, encodeAttachments } = require('../attachments.js');
+const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
 // One peer holding thousands of open generators is a denial of service the
 // application never opted into; the cap is generous but present.
@@ -44,9 +45,17 @@ const DEFAULT_ASK_TIMEOUT = 7_000;
 // declared metadata keys are peer-controlled, and a plain literal would
 // answer meta.headers['toString'] with a real function.
 const FROZEN_EMPTY = Object.freeze({ __proto__: null });
+// The names in `headers` a ws handshake DECLARED (a carrier token, the
+// query) rather than carried — what readDeclared answers; `[]` on every
+// other transport, so a handler reads `meta.declared.includes(name)` bare.
+const NO_NAMES = Object.freeze([]);
+
+// The keys of buildMeta's answer, in its order: `declared` was missing here,
+// and `meta.declared.includes(name)` threw on a client built without meta.
 const EMPTY_META = Object.freeze({
   data: FROZEN_EMPTY,
   headers: FROZEN_EMPTY,
+  declared: NO_NAMES,
   url: '',
   remoteAddress: '',
   protocol: '',
@@ -60,10 +69,6 @@ const EMPTY_META = Object.freeze({
 // request and alive until its answer, leaving that mode took handleHttpCall
 // from 256k to 305k requests/s (bench/http-call.js). Null-prototyped and
 // frozen either way.
-// The names in `headers` a ws handshake DECLARED (a carrier token, the
-// query) rather than carried — what readDeclared answers; `[]` on every
-// other transport, so a handler reads `meta.declared.includes(name)` bare.
-const NO_NAMES = Object.freeze([]);
 
 const buildMeta = ({ headers, url, remoteAddress, protocol, data, declared } = {}) =>
   Object.freeze({
@@ -75,11 +80,13 @@ const buildMeta = ({ headers, url, remoteAddress, protocol, data, declared } = {
     protocol: protocol ?? '',
   });
 
-const refusal = (message) => {
-  const error = new Error(message);
-  error.code = 400;
-  error.expose = true;
-  return error;
+// A packet as one frame: the codec's, an attachments frame when it holds
+// bytes the connection may carry as such, JSON otherwise.
+const encodePacket = (transport, packet) => {
+  const codec = transport.codec;
+  if (codec) return codec.encode(packet);
+  if (transport.attachments !== false && hasBytes(packet)) return encodeAttachments(packet);
+  return JSON.stringify(packet);
 };
 
 class Context {
@@ -175,9 +182,14 @@ class Client extends Emitter {
   // — `{ protocol, pattern, cipher, kid, remoteStatic, handshakeHash }` —
   // and null on a connection that is not one (src/encryption/server.js).
   encryption = null;
+  // What a host-built client (a broker binding) tells its spans: their kind
+  // and extra attributes, null for the server's own. Read on every traced
+  // call (src/telemetry/server.js).
+  spanKind = null;
+  spanAttributes = null;
 
   constructor(transport, options = {}) {
-    super();
+    super({ warn: emitterWarning(options.log) });
     const {
       sessions,
       rooms,
@@ -323,23 +335,23 @@ class Client extends Emitter {
    * `compress: false` sends this packet uncompressed on a transport that
    * negotiated permessage-deflate (ignored elsewhere).
    */
-  send(obj, options = {}) {
+  send(packet, options = {}) {
     const { code, method, text } = options;
     const transport = this.#transport;
-    let flushed;
+    let flushed = false;
     if (options.compress === false && typeof transport.writeWith === 'function') {
       const codec = transport.codec;
-      flushed = transport.writeWith(codec ? codec.encode(obj) : (text ?? JSON.stringify(obj)), options);
+      flushed = transport.writeWith(codec ? codec.encode(packet) : (text ?? JSON.stringify(packet)), options);
     } else {
-      flushed = transport.send(obj, code, text);
+      flushed = transport.send(packet, code, text);
     }
     // Debug on purpose: one line per successful call is a firehose. A
     // console logger drops debug outright; a structured logger's own level
     // decides. Failures still log at error, unconditionally. The writer's
     // `debugEnabled` flag is what keeps the entry object and the message
     // string from being built for a writer that would drop them.
-    if (this.#log.debugEnabled && obj.type === 'callback' && !obj.error) {
-      this.#log.debug({ event: 'call.ok', method, id: obj.id }, `${this.source}\tCALL\t${method}\tOK`);
+    if (this.#log.debugEnabled && packet.type === 'callback' && !packet.error) {
+      this.#log.debug({ event: 'call.ok', method, id: packet.id }, `${this.source}\tCALL\t${method}\tOK`);
     }
     return flushed;
   }
@@ -349,15 +361,22 @@ class Client extends Emitter {
    * producer waiting on a peer that never reads is released by the
    * disconnect rather than parked forever.
    */
-  drain() {
+  // Resolves on the transport's 'drain' or 'close', or when `signal` aborts:
+  // an unsubscribe frees its slot at once, and its generator — with the
+  // `finally` that lets go of what it opened — used to stay parked here
+  // until the peer drained or left.
+  drain(signal = null) {
     return new Promise((resolve) => {
+      if (signal?.aborted) return void resolve();
       const done = () => {
         this.#transport.off('drain', done);
         this.#transport.off('close', done);
+        signal?.removeEventListener('abort', done);
         resolve();
       };
       this.#transport.on('drain', done);
       this.#transport.on('close', done);
+      signal?.addEventListener('abort', done, { once: true });
     });
   }
 
@@ -386,7 +405,7 @@ class Client extends Emitter {
   decodePacket(text) {
     if (!this.#codec) return jsonParse(text);
     try {
-      return this.#codec.decode(typeof text === 'string' ? text : String(text));
+      return this.#codec.decode(typeof text === 'string' ? text : `${text}`);
     } catch {
       return null;
     }
@@ -437,17 +456,10 @@ class Client extends Emitter {
   sendEvent(name, data, options = null) {
     const packet = { type: 'event', name, data };
     if (!this.#transport.connection) {
-      throw refusal(`Can't send wrpc event to http transport`);
+      throw new WrpcError(`Can't send wrpc event to http transport`, { code: 400, expose: true });
     }
     if (options !== null && (options.unreliable === true || options.compress === false)) {
-      const transport = this.#transport;
-      const codec = transport.codec;
-      const wire = codec
-        ? codec.encode(packet)
-        : transport.attachments !== false && hasBytes(packet)
-          ? encodeAttachments(packet)
-          : JSON.stringify(packet);
-      return void this.sendRaw(wire, options);
+      return void this.sendRaw(encodePacket(this.#transport, packet), options);
     }
     this.send(packet);
   }
@@ -460,7 +472,7 @@ class Client extends Emitter {
   sendRaw(text, options = null) {
     const transport = this.#transport;
     if (!transport.connection) {
-      throw refusal(`Can't send wrpc event to http transport`);
+      throw new WrpcError(`Can't send wrpc event to http transport`, { code: 400, expose: true });
     }
     if (options !== null) {
       // A datagram where the transport can, the reliable write otherwise.
@@ -487,7 +499,7 @@ class Client extends Emitter {
   sendShared(message, options = null) {
     const transport = this.#transport;
     if (!transport.connection) {
-      throw refusal(`Can't send wrpc event to http transport`);
+      throw new WrpcError(`Can't send wrpc event to http transport`, { code: 400, expose: true });
     }
     if (options !== null && options.unreliable === true && typeof transport.writeUnreliable === 'function') {
       if (transport.writeUnreliable(message.text)) return true;
@@ -507,10 +519,10 @@ class Client extends Emitter {
    */
   ask(name, data, options = {}) {
     if (!this.#transport.connection) {
-      throw refusal(`Can't send wrpc event to http transport`);
+      throw new WrpcError(`Can't send wrpc event to http transport`, { code: 400, expose: true });
     }
     // An ask expects an answer, and a datagram may never arrive.
-    if (options.unreliable) throw new TypeError('ask() cannot be unreliable: an answer is expected');
+    if (options.unreliable) throw new ArgumentError('ask() cannot be unreliable: an answer is expected');
     const id = this.generateId();
     const packet = { type: 'event', name, data, id };
     this.send(packet);
@@ -527,9 +539,7 @@ class Client extends Emitter {
       const wait = timeout > 0 ? timeout : DEFAULT_ASK_TIMEOUT;
       const timer = setTimeout(() => {
         this.#asks.delete(id);
-        const error = new Error('Ask timeout');
-        error.code = 408;
-        reject(error);
+        reject(new WrpcError('Ask timeout', { code: 408 }));
       }, wait);
       if (typeof timer.unref === 'function') timer.unref();
       this.#asks.set(id, { resolve, reject, timer });
@@ -543,17 +553,14 @@ class Client extends Emitter {
     this.#asks.delete(packet.id);
     clearTimeout(pending.timer);
     if (packet.error) {
-      const error = new Error(packet.error.message ?? 'Ask failed');
-      error.code = packet.error.code ?? 500;
-      if (packet.error.details !== undefined) error.details = packet.error.details;
-      pending.reject(error);
+      const { error } = packet;
+      pending.reject(new WrpcError(error.message ?? 'Ask failed', { code: error.code ?? 500, details: error.details }));
     } else {
       pending.resolve(packet.result);
     }
     return true;
   }
 
-  // ---------------------------------------------------------------------
   // Rooms. The registry owns both directions, so this client keeps no room
   // state of its own that a missed leave could leave stale.
 
@@ -576,25 +583,29 @@ class Client extends Emitter {
 
   getStream(id) {
     if (!this.#transport.connection) {
-      throw refusal(`Can't receive stream from http transport`);
+      throw new WrpcError(`Can't receive stream from http transport`, { code: 400, expose: true });
     }
-    if (!this.binary) throw refusal(`Can't receive stream over a text-only transport`);
+    if (!this.binary) {
+      throw new WrpcError(`Can't receive stream over a text-only transport`, { code: 400, expose: true });
+    }
     const stream = this.streams.get(id);
     if (stream) return stream;
-    throw new Error(`Stream ${id} is not initialized`);
+    throw new ArgumentError(`Stream ${id} is not initialized`);
   }
 
   createStream(name, size) {
     if (!this.#transport.connection) {
-      throw refusal(`Can't send wrpc streams to http transport`);
+      throw new WrpcError(`Can't send wrpc streams to http transport`, { code: 400, expose: true });
     }
-    if (!this.binary) throw refusal(`Can't send wrpc streams over a text-only transport`);
+    if (!this.binary) {
+      throw new WrpcError(`Can't send wrpc streams over a text-only transport`, { code: 400, expose: true });
+    }
     // The name and the size are the writable's to check (WrpcWritable): one
     // check for this end and for a client's. Zero is a size — an empty file
     // is a file.
     const id = this.generateId();
     if (typeof id !== 'string' || id.length === 0 || id.length > 255) {
-      throw new TypeError('createStream: generateId must return a string of at most 255 characters');
+      throw new ConfigError('createStream: generateId must return a string of at most 255 characters');
     }
     // Not registered in `streams`: that map holds what the PEER announced —
     // what getStream() answers, chunks are routed to and `maxStreams` caps.
@@ -636,8 +647,9 @@ class Client extends Emitter {
     const stream = this.#writables.get(id);
     if (!stream) return false;
     const { message, code } = error;
-    const reason = new Error(typeof message === 'string' ? clip(message, 255) : 'Stream refused');
-    reason.code = Number.isInteger(code) ? code : 400;
+    const reason = new WrpcError(typeof message === 'string' ? clip(message, 255) : 'Stream refused', {
+      code: Number.isInteger(code) ? code : 400,
+    });
     this.#log.debug({ event: 'stream.cancelled', id: clip(id), code: reason.code });
     stream.cancel(reason);
     return true;
@@ -648,7 +660,7 @@ class Client extends Emitter {
   // TypeError from inside a handler.
   #requireSessions(method) {
     if (this.#sessions) return this.#sessions;
-    throw refusal(`${method}: sessions are not available on this host`);
+    throw new WrpcError(`${method}: sessions are not available on this host`, { code: 400, expose: true });
   }
 
   initializeSession(token, data = {}) {
@@ -720,7 +732,7 @@ class Client extends Emitter {
     // stack, and an HTTP client is destroyed once per request with nothing
     // left in flight (bench/http-call.js).
     if (this.calls.size > 0 || this.subscriptions.size > 0) {
-      const disconnected = new Error('Client disconnected');
+      const disconnected = new ClosedError('Client disconnected');
       for (const controller of this.calls.values()) controller.abort(disconnected);
       for (const controller of this.subscriptions.values()) controller.abort(disconnected);
       this.calls.clear();
@@ -729,8 +741,7 @@ class Client extends Emitter {
     // An answer can no longer arrive: whoever asked is settled NOW instead
     // of waiting out the ask timeout on a peer that is gone.
     if (this.#asks.size > 0) {
-      const gone = new Error('Client disconnected');
-      gone.code = 503;
+      const gone = new WrpcError('Client disconnected', { code: 503 });
       for (const pending of this.#asks.values()) {
         clearTimeout(pending.timer);
         pending.reject(gone);
@@ -761,14 +772,14 @@ class Client extends Emitter {
 }
 
 module.exports = {
-  Context,
-  Client,
-  DEFAULT_MAX_SUBSCRIPTIONS,
-  DEFAULT_MAX_CALLS,
   DEFAULT_MAX_STREAMS,
   DEFAULT_MAX_STREAM_BUFFER,
   DEFAULT_STREAM_IDLE_TIMEOUT,
+  DEFAULT_MAX_SUBSCRIPTIONS,
+  DEFAULT_MAX_CALLS,
   FROZEN_EMPTY,
   EMPTY_META,
   buildMeta,
+  Context,
+  Client,
 };

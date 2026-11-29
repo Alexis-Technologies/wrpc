@@ -1,5 +1,32 @@
 'use strict';
 
+const isObject = (value) => typeof value === 'object' && value !== null;
+
+const isLength = (value) => Number.isInteger(value) && value > 0;
+
+const isCipher = (value) =>
+  isObject(value) &&
+  typeof value.id === 'string' &&
+  value.id.length > 0 &&
+  isLength(value.keyLength) &&
+  isLength(value.nonceLength) &&
+  isLength(value.tagLength) &&
+  typeof value.key === 'function';
+
+const isCipherKey = (value) => isObject(value) && typeof value.seal === 'function' && typeof value.open === 'function';
+
+const isDh = (value) =>
+  isObject(value) &&
+  typeof value.id === 'string' &&
+  value.id.length > 0 &&
+  isLength(value.publicLength) &&
+  typeof value.generateKeyPair === 'function' &&
+  typeof value.keyPair === 'function' &&
+  typeof value.dh === 'function';
+
+const isKeyProvider = (value) =>
+  isObject(value) && typeof value.current === 'function' && typeof value.get === 'function';
+
 // The structural seams of @alexify/wrpc/encryption. Like a Compressor or a
 // Backplane, a primitive is whatever answers the right methods: the
 // platform ones of this directory, or an injected one — XChaCha20 from
@@ -37,39 +64,29 @@
 // The one failure `open` has: a wrong key, a wrong nonce, a flipped bit and
 // a truncated message are indistinguishable on purpose — whoever sent the
 // bytes learns nothing from which it was. Callers answer it uniformly too.
+// `options.reason` is for the log alone (an envelope's `replay`, `kid`, …).
 class OpenError extends Error {
-  constructor() {
-    super('encryption: the message does not open');
+  constructor(message = 'encryption: the message does not open', options = {}) {
+    super(message, options);
     this.name = 'OpenError';
-    this.code = 'open';
+    this.code = 'ALX_ERR_OPEN';
+    if (options.reason !== undefined) this.reason = options.reason;
   }
 }
 
-const isObject = (value) => typeof value === 'object' && value !== null;
+// Every other failure of the encryption layer, with what went wrong as its
+// code: a handshake that broke or ran out of order (`ALX_ERR_ENCRYPTION_
+// HANDSHAKE`), a key that is missing, not the pinned one or not accepted
+// (`ALX_ERR_ENCRYPTION_KEY`), a sealed frame that is none (`ALX_ERR_
+// ENCRYPTION_FRAME`), a session used out of its state — not established, a
+// spent message counter (`ALX_ERR_ENCRYPTION_STATE`). `options.code` says
+// which; a message that does not open stays an OpenError.
+class EncryptionError extends Error {
+  constructor(message, options = {}) {
+    super(message, options);
+    this.name = 'EncryptionError';
+    this.code = options.code;
+  }
+}
 
-const isLength = (value) => Number.isInteger(value) && value > 0;
-
-const isCipher = (value) =>
-  isObject(value) &&
-  typeof value.id === 'string' &&
-  value.id.length > 0 &&
-  isLength(value.keyLength) &&
-  isLength(value.nonceLength) &&
-  isLength(value.tagLength) &&
-  typeof value.key === 'function';
-
-const isCipherKey = (value) => isObject(value) && typeof value.seal === 'function' && typeof value.open === 'function';
-
-const isDh = (value) =>
-  isObject(value) &&
-  typeof value.id === 'string' &&
-  value.id.length > 0 &&
-  isLength(value.publicLength) &&
-  typeof value.generateKeyPair === 'function' &&
-  typeof value.keyPair === 'function' &&
-  typeof value.dh === 'function';
-
-const isKeyProvider = (value) =>
-  isObject(value) && typeof value.current === 'function' && typeof value.get === 'function';
-
-module.exports = { OpenError, isCipher, isCipherKey, isDh, isKeyProvider };
+module.exports = { isCipher, isCipherKey, isDh, isKeyProvider, OpenError, EncryptionError };

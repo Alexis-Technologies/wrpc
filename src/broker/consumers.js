@@ -33,90 +33,66 @@ const { rpcOf } = require('./host.js');
 const { toText, reasonText } = require('./ids.js');
 const { createBrokerSealing } = require('./sealing.js');
 const { DEFAULT_PREFETCH } = require('./adapter.js');
+const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 
 // The binding's own refusals: fixed text, safe on a dead letter's outer
 // header under sealing — unlike a handler's message (settle).
 const OWN_REFUSALS = new WeakSet();
-const refusal = (message) => {
-  const error = new Error(message);
-  OWN_REFUSALS.add(error);
-  return error;
-};
 
 const DEFAULT_TOKEN_CLIENTS = 128;
 const DEFAULT_TOKEN_TTL = 60_000;
 const DEFAULT_VERSION = '*';
 const TRUST = new Set(['none', 'service', 'token']);
 
-// The outbound half of a consumer client: it never writes to a wire, it
-// settles the delivery waiting on the call id.
-class ConsumerTransport extends Emitter {
-  kind = 'broker';
-  connection = true; // cleared by attach({ persistent: false })
-  #pending = new Map(); // call id -> resolve
-  #closed = false;
-
-  constructor(source) {
-    super({ maxListeners: Number.MAX_SAFE_INTEGER });
-    this.source = source;
-  }
-
-  expect(id) {
-    return new Promise((resolve) => {
-      if (this.#closed) return void resolve({ code: 503, error: null, closed: true });
-      this.#pending.set(id, resolve);
-    });
-  }
-
-  settle(id, outcome) {
-    const resolve = this.#pending.get(id);
-    if (!resolve) return;
-    this.#pending.delete(id);
-    resolve(outcome);
-  }
-
-  /** Deliveries whose call has not answered yet. */
-  get pending() {
-    return this.#pending.size;
-  }
-
-  send(packet) {
-    if (packet?.type === 'callback' && !packet.error) this.settle(packet.id, { code: null, error: null });
-    return true;
-  }
-
-  // The original error, before wireError masks it: what a dead-letter
-  // reason and the log want.
-  error(code, { id = '', error = null } = {}) {
-    this.settle(id, { code, error });
-    return true;
-  }
-
-  write() {
-    return true;
-  }
-
-  close() {
-    if (this.#closed) return;
-    this.#closed = true;
-    // A call the close aborted never answers: its delivery is released
-    // rather than left waiting forever.
-    for (const resolve of this.#pending.values()) resolve({ code: 503, error: null, closed: true });
-    this.#pending.clear();
-    this.emit('close');
-  }
-}
+// How long every slot of a binding may be taken before it is not healthy.
+const DEFAULT_STALL_AFTER = 60_000;
+const refusal = (message, code) => {
+  const error = new WrpcError(message, { code });
+  OWN_REFUSALS.add(error);
+  return error;
+};
 
 const labelOf = (unitKey, name) => `${unitKey}/${name}`;
 
 const parseJson = (body) => JSON.parse(body);
 
-// How long every slot of a binding may be taken before it is not healthy.
-const DEFAULT_STALL_AFTER = 60_000;
+// The header names a binding copies into `meta`, lower-cased; null for a
+// list that is not one of names.
+const headerNames = (list) => {
+  if (!Array.isArray(list)) return null;
+  const names = [];
+  for (let i = 0; i < list.length; i++) {
+    // A hole of a sparse list is skipped, as `every` and `map` skipped it.
+    if (!(i in list)) continue;
+    const name = list[i];
+    if (typeof name !== 'string') return null;
+    names.push(name.toLowerCase());
+  }
+  return names;
+};
+
+// Every handle's `method()`, at once.
+const eachHandle = (handles, method) => {
+  const pending = [];
+  for (let i = 0; i < handles.length; i++) pending.push(handles[i][method]());
+  return Promise.all(pending);
+};
+
+// A client dropped from the cache outlives its last delivery, not longer.
+// Closing it at once settled every call it still held as released — the
+// broker redelivered them, so a cache merely wrapping around under more
+// distinct tokens than `tokenClients` turned into duplicated work, and
+// under prefetch > tokenClients into a livelock where no delivery ever
+// finished. Retired instead: the delivery that finds it so closes it after
+// its own settlement (see onDelivery).
+const retire = (attached) => {
+  if (attached.transport.pending === 0) attached.transport.close();
+  else attached.retired = true;
+};
 
 const normalizePolicy = (policy, { label, queue: defaultQueue, maxCalls }) => {
   if (policy !== undefined && policy !== null && (typeof policy !== 'object' || Array.isArray(policy))) {
-    throw new TypeError(`${label}: the binding must be an object`);
+    throw new ConfigError(`${label}: the binding must be an object`);
   }
   const {
     queue = defaultQueue,
@@ -132,46 +108,45 @@ const normalizePolicy = (policy, { label, queue: defaultQueue, maxCalls }) => {
     args = parseJson,
   } = policy ?? {};
   if (typeof queue !== 'string' || queue.length === 0) {
-    throw new TypeError(`${label}: queue must be a non-empty string`);
+    throw new ConfigError(`${label}: queue must be a non-empty string`);
   }
   if (group !== null && (typeof group !== 'string' || group.length === 0)) {
-    throw new TypeError(`${label}: group must be a non-empty string`);
+    throw new ConfigError(`${label}: group must be a non-empty string`);
   }
   if (!Number.isInteger(prefetch) || prefetch <= 0) {
-    throw new TypeError(`${label}: prefetch must be a positive integer`);
+    throw new ConfigError(`${label}: prefetch must be a positive integer`);
   }
   // One client runs every delivery of the binding: past maxCalls the
   // dispatcher would answer 429 to messages the broker handed us.
   if (prefetch > maxCalls) {
-    throw new TypeError(`${label}: prefetch ${prefetch} exceeds the server's maxCalls ${maxCalls}`);
+    throw new ConfigError(`${label}: prefetch ${prefetch} exceeds the server's maxCalls ${maxCalls}`);
   }
   // How long one delivery may take (0: as long as its procedure allows — and
   // a procedure with no `timeout` of its own allows forever), and how long
   // every slot of the binding may stay taken before it stops calling itself
   // healthy.
   if (!(typeof timeout === 'number' && timeout >= 0 && timeout < 2 ** 31)) {
-    throw new TypeError(`${label}: timeout must be a number of milliseconds from 0 to 2^31 - 1`);
+    throw new ConfigError(`${label}: timeout must be a number of milliseconds from 0 to 2^31 - 1`);
   }
   if (!(typeof stallAfter === 'number' && stallAfter > 0)) {
-    throw new TypeError(`${label}: stallAfter must be a positive number of milliseconds`);
+    throw new ConfigError(`${label}: stallAfter must be a positive number of milliseconds`);
   }
   const dead = deadLetter === undefined ? `${queue}.dlq` : deadLetter;
   if (dead !== false && dead !== null && (typeof dead !== 'string' || dead.length === 0)) {
-    throw new TypeError(`${label}: deadLetter must be a queue name or false`);
+    throw new ConfigError(`${label}: deadLetter must be a queue name or false`);
   }
   // A binding on a dead-letter queue: the messages there were sealed for the
   // queue they came from (the seal binds body to queue), so that is the
   // context they open under.
   if (sealedFor !== null && (typeof sealedFor !== 'string' || sealedFor.length === 0)) {
-    throw new TypeError(`${label}: sealedFor must be the name of the queue the messages were sealed for`);
+    throw new ConfigError(`${label}: sealedFor must be the name of the queue the messages were sealed for`);
   }
   if (!identity || typeof identity !== 'object' || !TRUST.has(identity.trust)) {
-    throw new TypeError(`${label}: identity.trust must be 'none', 'service' or 'token'`);
+    throw new ConfigError(`${label}: identity.trust must be 'none', 'service' or 'token'`);
   }
-  if (!Array.isArray(meta) || !meta.every((name) => typeof name === 'string')) {
-    throw new TypeError(`${label}: meta must be an array of header names`);
-  }
-  if (typeof args !== 'function') throw new TypeError(`${label}: args must be a function`);
+  const metaNames = headerNames(meta);
+  if (metaNames === null) throw new ConfigError(`${label}: meta must be an array of header names`);
+  if (typeof args !== 'function') throw new ConfigError(`${label}: args must be a function`);
   return {
     queue,
     group: group ?? queue,
@@ -182,7 +157,7 @@ const normalizePolicy = (policy, { label, queue: defaultQueue, maxCalls }) => {
     deadLetter: dead || null,
     sealedFor,
     identity: { trust: identity.trust, session: identity.session ?? null, header: identity.header ?? 'authorization' },
-    meta: meta.map((name) => name.toLowerCase()),
+    meta: metaNames,
     args,
   };
 };
@@ -200,7 +175,7 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
   const queue = capabilityOf(broker, 'queue', 'attachConsumers');
   const system = brokerName(queue) === 'custom' ? brokerName(broker) : brokerName(queue);
   if (typeof table !== 'object' || table === null || Array.isArray(table)) {
-    throw new TypeError('attachConsumers: the binding table must be an object');
+    throw new ConfigError('attachConsumers: the binding table must be an object');
   }
   const {
     auto = true,
@@ -220,24 +195,24 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
     text: true,
   });
   if (onDeadLetter !== null && typeof onDeadLetter !== 'function') {
-    throw new TypeError('attachConsumers: onDeadLetter must be a function');
+    throw new ConfigError('attachConsumers: onDeadLetter must be a function');
   }
   // `tokenClients: 0` used to evict every client the moment a second token
   // arrived, and a string compared as a number never evicted at all.
   if (!Number.isInteger(tokenClients) || tokenClients <= 0) {
-    throw new TypeError('attachConsumers: tokenClients must be a positive integer');
+    throw new ConfigError('attachConsumers: tokenClients must be a positive integer');
   }
   // A cached token client is presented to the session store again once it
   // is this old, so a logout or a rotation takes effect within one ttl; 0
   // keeps a client for the life of the binding (`forget()` stays immediate).
   if (!Number.isInteger(tokenTtl) || tokenTtl < 0) {
-    throw new TypeError('attachConsumers: tokenTtl must be a non-negative integer of milliseconds (0 disables it)');
+    throw new ConfigError('attachConsumers: tokenTtl must be a non-negative integer of milliseconds (0 disables it)');
   }
   // A server that serves sealed transports only: a binding that does not
   // seal would attach clients it refuses every delivery on — and used to
   // attach them anyway, with every delivery settling nowhere.
   if (rpc.encryptionRequired === true && sealing === null) {
-    throw new TypeError(
+    throw new ConfigError(
       'attachConsumers: the server requires encryption — bind with { encryption: { keys } } (the sealed log)',
     );
   }
@@ -252,66 +227,77 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
   // fail the attach, not leave half the consumers running.
   const plans = [];
   const declared = new Map();
-  for (const entry of router.consumers()) declared.set(labelOf(entry.unitKey, entry.name), entry);
-  for (const key of Object.keys(table)) {
+  const consumers = router.consumers();
+  for (let i = 0; i < consumers.length; i++) {
+    const entry = consumers[i];
+    declared.set(labelOf(entry.unitKey, entry.name), entry);
+  }
+  const keys = Object.keys(table);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
     const override = table[key] ?? {};
     const label = `attachConsumers: '${key}'`;
     if (typeof override !== 'object' || Array.isArray(override)) {
-      throw new TypeError(`${label}: the binding must be an object`);
+      throw new ConfigError(`${label}: the binding must be an object`);
     }
     const entry = declared.get(key);
     if (entry) {
-      if (override.target !== undefined) throw new TypeError(`${label}: a declared consumer cannot be retargeted`);
+      if (override.target !== undefined) throw new ConfigError(`${label}: a declared consumer cannot be retargeted`);
       plans.push({ key, entry, policy: { ...entry.procedure.consume, ...override } });
       continue;
     }
     if (typeof override.target !== 'string') {
-      throw new TypeError(`${label}: neither a declared consumer (unit/source) nor a binding with a target`);
+      throw new ConfigError(`${label}: neither a declared consumer (unit/source) nor a binding with a target`);
     }
     const { unit, version, name } = parseTarget(override.target);
     const proc = router.getProcedure(unit, version, name);
-    if (!proc) throw new TypeError(`${label}: target '${override.target}' is not a procedure`);
-    if (proc.subscription) throw new TypeError(`${label}: target '${override.target}' is a subscription`);
+    if (!proc) throw new ConfigError(`${label}: target '${override.target}' is not a procedure`);
+    if (proc.subscription) throw new ConfigError(`${label}: target '${override.target}' is a subscription`);
     const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
     const { target, ...policy } = override;
     plans.push({ key, entry: { unitKey, name, procedure: proc }, policy, queue: key, method: target });
   }
   if (auto) {
-    for (const [key, entry] of declared) {
+    for (const pair of declared) {
+      const key = pair[0];
+      const entry = pair[1];
       if (!Object.hasOwn(table, key)) plans.push({ key, entry, policy: entry.procedure.consume ?? {} });
     }
   }
 
-  const bindings = [];
-  for (const plan of plans) {
+  // Bound, not started: bindConsumer only builds closures, so a binding the
+  // loop refuses further on has started nothing.
+  const handles = [];
+  for (let i = 0; i < plans.length; i++) {
+    const plan = plans[i];
     const { key, entry } = plan;
     const label = `attachConsumers: '${key}'`;
     const policy = normalizePolicy(plan.policy, { label, queue: plan.queue ?? entry.name, maxCalls });
     if (entry.procedure.access !== 'public' && policy.identity.trust === 'none') {
-      throw new TypeError(
+      throw new ConfigError(
         `${label}: the procedure requires a session, so the binding needs identity.trust 'service' or 'token'`,
       );
     }
-    bindings.push({
+    const binding = {
       key,
       method: plan.method ?? labelOf(entry.unitKey, `consumes.${entry.name}`),
       procedure: entry.procedure,
       policy,
-    });
+    };
+    handles.push(bindConsumer({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing }));
   }
 
-  const handles = bindings.map((binding) =>
-    bindConsumer({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing }),
-  );
   try {
-    await Promise.all(handles.map((handle) => handle.start()));
+    await eachHandle(handles, 'start');
   } catch (error) {
-    await Promise.all(handles.map((handle) => handle.stop()));
+    await eachHandle(handles, 'stop');
     throw error;
   }
 
   const onDraining = () => {
-    for (const handle of handles) void handle.pause();
+    for (let i = 0; i < handles.length; i++) {
+      handles[i].pause().catch((error) => log.error({ err: error, event: 'broker.stop', phase: 'draining' }));
+    }
   };
   let stopped = false;
   const stop = async () => {
@@ -319,26 +305,31 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
     stopped = true;
     rpc.off('draining', onDraining);
     rpc.off('close', onClose);
-    await Promise.all(handles.map((handle) => handle.stop()));
+    await eachHandle(handles, 'stop');
   };
-  const onClose = () => void stop();
+  // Returned, not voided: RpcServer.close() awaits its 'close' listeners, so
+  // a shutdown ends once the consumers have stopped.
+  const onClose = () => stop().catch((error) => log.error({ err: error, event: 'broker.stop', phase: 'close' }));
   rpc.on('draining', onDraining);
   rpc.on('close', onClose);
   return {
     get bindings() {
-      return handles.map((handle) => handle.describe());
+      const described = [];
+      for (let i = 0; i < handles.length; i++) described.push(handles[i].describe());
+      return described;
     },
     get healthy() {
-      return handles.every((handle) => handle.healthy);
+      for (let i = 0; i < handles.length; i++) if (!handles[i].healthy) return false;
+      return true;
     },
-    pause: () => Promise.all(handles.map((handle) => handle.pause())).then(() => undefined),
-    resume: () => Promise.all(handles.map((handle) => handle.resume())).then(() => undefined),
+    pause: () => eachHandle(handles, 'pause').then(() => undefined),
+    resume: () => eachHandle(handles, 'resume').then(() => undefined),
     // The logout hook: the next delivery under this header value attaches
     // afresh, whatever `tokenTtl` says. The value as messages carry it.
     forget: (token) => {
-      if (typeof token !== 'string') throw new TypeError('ConsumersHandle.forget: token must be a string');
+      if (typeof token !== 'string') throw new ArgumentError('ConsumersHandle.forget: token must be a string');
       let found = false;
-      for (const handle of handles) found = handle.forget(token) || found;
+      for (let i = 0; i < handles.length; i++) found = handles[i].forget(token) || found;
       return found;
     },
     stop,
@@ -377,17 +368,6 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
 
   let shared = null; // the 'none' / 'service' client
   const tokens = new Map(); // token -> { client, transport, retired }, LRU by insertion
-  // A client dropped from the cache outlives its last delivery, not longer.
-  // Closing it at once settled every call it still held as released — the
-  // broker redelivered them, so a cache merely wrapping around under more
-  // distinct tokens than `tokenClients` turned into duplicated work, and
-  // under prefetch > tokenClients into a livelock where no delivery ever
-  // finished. Retired instead: the delivery that finds it so closes it after
-  // its own settlement (see onDelivery).
-  const retire = (attached) => {
-    if (attached.transport.pending === 0) attached.transport.close();
-    else attached.retired = true;
-  };
   const forget = (token) => {
     const cached = tokens.get(token);
     if (!cached) return false;
@@ -438,13 +418,13 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
       });
     }
     if (tokens.size > tokenClients) {
-      const [oldest, evicted] = tokens.entries().next().value;
-      tokens.delete(oldest);
+      const oldest = tokens.entries().next().value;
+      tokens.delete(oldest[0]);
       // Not free even so — the next message with that token attaches and
       // restores its session again — and a cache thrashing at its ceiling
       // did it silently. The token is NOT logged: it is a credential.
       log.warn({ event: 'broker.evict', queue: policy.queue, cached: tokens.size, max: tokenClients });
-      retire(evicted);
+      retire(oldest[1]);
     }
     return attached;
   };
@@ -476,7 +456,7 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
     const reason =
       sealing === null || OWN_REFUSALS.has(error)
         ? reasonText(`${code}${error?.message ? ` ${error.message}` : ''}`)
-        : String(code);
+        : `${code}`;
     // `err` alongside the code: the code says a message was dead-lettered,
     // the error says why, and only the code was ever recorded.
     log.warn({
@@ -507,7 +487,10 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
   let fullSince = 0;
 
   const onDelivery = async (delivery) => {
-    if (stopped || rpc.draining) return void (await settle(delivery, { action: 'release', delay: 0 }));
+    if (stopped || rpc.draining) {
+      await settle(delivery, { action: 'release', delay: 0 });
+      return;
+    }
     let { body, headers } = delivery;
     let unsealed = null;
     if (sealing !== null) {
@@ -541,9 +524,11 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
             draining: rpc.draining,
           });
           const why = opened.refused === 'kid' ? 'unknown key id' : 'the key provider failed';
-          return void (await settle(delivery, decision, 503, refusal(`Sealed delivery refused: ${why}`)));
+          await settle(delivery, decision, 503, refusal(`Sealed delivery refused: ${why}`, 503));
+          return;
         }
-        return void (await settle(delivery, { action: 'dead', delay: 0 }, 400, refusal('Sealed delivery refused')));
+        await settle(delivery, { action: 'dead', delay: 0 }, 400, refusal('Sealed delivery refused', 400));
+        return;
       }
       if (opened.sealed) {
         body = toText(opened.body);
@@ -554,30 +539,34 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
         // stricter than the rollout's, and a plaintext delivery is not
         // served — parity with `unsealed`.
         log.warn({ event: 'broker.refused', queue: policy.queue, reason: 'plaintext' });
-        return void (await settle(delivery, { action: 'dead', delay: 0 }, 400, refusal('Plaintext delivery refused')));
+        await settle(delivery, { action: 'dead', delay: 0 }, 400, refusal('Plaintext delivery refused', 400));
+        return;
       }
     }
-    let args;
+    let args = undefined;
     try {
       args = policy.args(body, headers, delivery);
     } catch (error) {
-      return void (await settle(delivery, { action: 'dead', delay: 0 }, 400, error, unsealed));
+      await settle(delivery, { action: 'dead', delay: 0 }, 400, error, unsealed);
+      return;
     }
     // attach() may refuse (a transport the server will not serve, a bad
     // identity): a bounded retry, then dead — never a delivery that settles
     // nowhere.
-    let attached;
+    let attached = null;
     try {
       attached = clientFor(headers);
     } catch (error) {
       log.error({ err: error, event: 'broker.attach', queue: policy.queue });
       const decision = decide({ code: 500, attempt: delivery.attempt, retry: policy.retry, draining: rpc.draining });
-      return void (await settle(delivery, decision, 500, error, unsealed));
+      await settle(delivery, decision, 500, error, unsealed);
+      return;
     }
     const { client, transport } = attached;
     const id = client.generateId();
     const meta = { messageId: delivery.id, attempt: delivery.attempt, queue: policy.queue };
-    for (const name of policy.meta) {
+    for (let i = 0; i < policy.meta.length; i++) {
+      const name = policy.meta[i];
       const value = headers[name];
       if (value !== undefined) meta[name] = value;
     }
@@ -676,5 +665,64 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
     }),
   };
 };
+
+// The outbound half of a consumer client: it never writes to a wire, it
+// settles the delivery waiting on the call id.
+class ConsumerTransport extends Emitter {
+  kind = 'broker';
+  connection = true; // cleared by attach({ persistent: false })
+  #pending = new Map(); // call id -> resolve
+  #closed = false;
+
+  constructor(source) {
+    super({ maxListeners: Number.MAX_SAFE_INTEGER });
+    this.source = source;
+  }
+
+  expect(id) {
+    return new Promise((resolve) => {
+      if (this.#closed) return void resolve({ code: 503, error: null, closed: true });
+      this.#pending.set(id, resolve);
+    });
+  }
+
+  settle(id, outcome) {
+    const resolve = this.#pending.get(id);
+    if (!resolve) return;
+    this.#pending.delete(id);
+    resolve(outcome);
+  }
+
+  /** Deliveries whose call has not answered yet. */
+  get pending() {
+    return this.#pending.size;
+  }
+
+  send(packet) {
+    if (packet?.type === 'callback' && !packet.error) this.settle(packet.id, { code: null, error: null });
+    return true;
+  }
+
+  // The original error, before wireError masks it: what a dead-letter
+  // reason and the log want.
+  error(code, { id = '', error = null } = {}) {
+    this.settle(id, { code, error });
+    return true;
+  }
+
+  write() {
+    return true;
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    // A call the close aborted never answers: its delivery is released
+    // rather than left waiting forever.
+    for (const resolve of this.#pending.values()) resolve({ code: 503, error: null, closed: true });
+    this.#pending.clear();
+    this.emit('close');
+  }
+}
 
 module.exports = { attachConsumers, ConsumerTransport };

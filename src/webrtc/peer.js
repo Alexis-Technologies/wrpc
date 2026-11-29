@@ -2,7 +2,7 @@
 
 // WrpcPeer: one wrpc peer — a router others can call, a signaler to find
 // them through, an RTC adapter to reach them with. It keeps the links (one
-// PeerLink per remote peer — peerLink.js), reads the signals, holds a peer
+// PeerLink per remote peer — peer-link.js), reads the signals, holds a peer
 // whose accept() has not answered, tracks incarnations, and owns the
 // assertion layer (stamping outbound descriptions, verifying inbound ones).
 //
@@ -21,12 +21,18 @@
 // and callable all the same.
 
 const { Emitter } = require('../utils.js');
-const { createLoggerWriter } = require('../logging.js');
+const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
 const { isRtcAdapter, createW3cAdapter } = require('./port.js');
 const { RtcLink, DEFAULT_CHANNELS, normalizeChannels } = require('./link.js');
 const { normalizeWaterMarks, normalizeBackpressure } = require('./transport.js');
-const { PeerLink, normalizeRedial, REDIAL } = require('./peerLink.js');
+const { PeerLink, normalizeRedial, REDIAL } = require('./peer-link.js');
+const { PeerHost } = require('./host.js');
+const { isSignaler, isSignalMessage } = require('./signaler.js');
+const { isPeerId } = require('./ids.js');
+const { createAssertionVerifier, sdpFingerprint, isAssertion, AssertionError, outcomeOf } = require('./assertions.js');
+const { normalizeCompression } = require('../compression/index.js');
+const { ConfigError, ArgumentError, ClosedError } = require('../errors.js');
 
 // Signals held for a peer whose accept() has not answered yet; past it
 // they are dropped, said once.
@@ -37,11 +43,6 @@ const MAX_PENDING_SIGNALS = 64;
 // redial that starts meanwhile would re-open what the application ended.
 // A goodbye is one signaling hop; this is many.
 const GOODBYE_HOLD = 5000;
-const { PeerHost } = require('./host.js');
-const { isSignaler, isSignalMessage } = require('./signaler.js');
-const { isPeerId } = require('./ids.js');
-const { createAssertionVerifier, sdpFingerprint, isAssertion, AssertionError } = require('./assertions.js');
-const { normalizeCompression } = require('../compression/index.js');
 
 class WrpcPeer extends Emitter {
   #signaler;
@@ -72,17 +73,17 @@ class WrpcPeer extends Emitter {
   #meshes = new Map();
   #started = null;
   #closed = false;
-  // What a PeerLink is given instead of this peer (peerLink.js), and a Mesh.
+  // What a PeerLink is given instead of this peer (peer-link.js), and a Mesh.
   #linkPort;
   #meshPort;
-  // Contained: a signal whose handling rejects (a link refusing a
-  // description) used to be an unhandled rejection.
-  #onSignal = (event) => void this.#receive(event).catch((error) => this.escalate(error));
-  #onReset = (event) => void this.#reset(event);
-  #onReplaced = (event) => void this.#replaced(event);
+  // The signaler's listeners, one reference each so close() removes them.
+  #onSignal = null;
+  #onReset = null;
+  #onReplaced = null;
 
   constructor(options = {}) {
-    super();
+    // `logger` is false unless given, so a peer's listener warning is too.
+    super({ warn: emitterWarning(options.logger ?? false) });
     const {
       router = null,
       signaler,
@@ -102,26 +103,28 @@ class WrpcPeer extends Emitter {
       logger = false,
       telemetry = null,
     } = options;
-    if (!isSignaler(signaler)) throw new TypeError('WrpcPeer: options.signaler must satisfy the Signaler contract');
+    if (!isSignaler(signaler)) throw new ConfigError('WrpcPeer: options.signaler must satisfy the Signaler contract');
     if (assertions !== null && (typeof assertions !== 'object' || Array.isArray(assertions))) {
-      throw new TypeError('WrpcPeer: options.assertions must be an object');
+      throw new ConfigError('WrpcPeer: options.assertions must be an object');
     }
     const adapter = rtc ?? createW3cAdapter();
-    if (!isRtcAdapter(adapter)) throw new TypeError('WrpcPeer: options.rtc must satisfy the RtcAdapter contract');
+    if (!isRtcAdapter(adapter)) throw new ConfigError('WrpcPeer: options.rtc must satisfy the RtcAdapter contract');
     if (accept !== null && typeof accept !== 'function') {
-      throw new TypeError('WrpcPeer: options.accept must be a function');
+      throw new ConfigError('WrpcPeer: options.accept must be a function');
     }
     if (typeof client !== 'object' || client === null) {
-      throw new TypeError('WrpcPeer: options.client must be an object');
+      throw new ConfigError('WrpcPeer: options.client must be an object');
     }
-    if (typeof host !== 'object' || host === null) throw new TypeError('WrpcPeer: options.host must be an object');
+    if (typeof host !== 'object' || host === null) throw new ConfigError('WrpcPeer: options.host must be an object');
     if (assertions !== null) {
       if (typeof signaler.assert !== 'function') {
-        throw new TypeError('WrpcPeer: options.assertions needs a signaler with assert() — the server must issue them');
+        throw new ConfigError(
+          'WrpcPeer: options.assertions needs a signaler with assert() — the server must issue them',
+        );
       }
       const keys = assertions.keys ?? (typeof signaler.keys === 'function' ? () => signaler.keys() : null);
       if (keys === null) {
-        throw new TypeError('WrpcPeer: options.assertions.keys is required when the signaler has no keys()');
+        throw new ConfigError('WrpcPeer: options.assertions.keys is required when the signaler has no keys()');
       }
       this.#verifier = createAssertionVerifier({
         keys,
@@ -131,7 +134,7 @@ class WrpcPeer extends Emitter {
       });
     }
     if (host.trust === 'assertion' && this.#verifier === null) {
-      throw new TypeError("WrpcPeer: host.trust 'assertion' needs options.assertions");
+      throw new ConfigError("WrpcPeer: host.trust 'assertion' needs options.assertions");
     }
     this.#signaler = signaler;
     this.#adapter = adapter;
@@ -180,13 +183,18 @@ class WrpcPeer extends Emitter {
       signaler,
       log: this.#log,
       host: this.#host,
-      connect: (id, options) => this.connect(id, options),
+      connect: (id, linkOptions) => this.connect(id, linkOptions),
       link: (id) => this.#links.get(id),
       held: (id, except) => this.#held(id, except),
       escalate,
       on: (name, listener) => this.on(name, listener),
       off: (name, listener) => this.off(name, listener),
     };
+    // Contained: a signal whose handling rejects (a link refusing a
+    // description) used to be an unhandled rejection.
+    this.#onSignal = (event) => void this.#receive(event).catch((error) => this.escalate(error));
+    this.#onReset = (event) => void this.#reset(event);
+    this.#onReplaced = (event) => void this.#replaced(event);
     // Listening from the start: a peer that never called start() itself
     // still answers a knock — start() runs on the first signal.
     signaler.on('signal', this.#onSignal);
@@ -239,7 +247,7 @@ class WrpcPeer extends Emitter {
 
   /** Identifies through the signaler and starts listening for peers. */
   start() {
-    if (this.#closed) return Promise.reject(new Error('WrpcPeer is closed'));
+    if (this.#closed) return Promise.reject(new ClosedError('WrpcPeer is closed'));
     return (this.#started ??= this.#signaler.ready().catch((error) => {
       this.#started = null;
       throw error;
@@ -263,10 +271,10 @@ class WrpcPeer extends Emitter {
    */
   async connect(remoteId, options = {}) {
     if (!isPeerId(remoteId)) {
-      throw new TypeError('WrpcPeer.connect: remoteId must be a non-empty string of at most 256 characters');
+      throw new ArgumentError('WrpcPeer.connect: remoteId must be a non-empty string of at most 256 characters');
     }
     await this.start();
-    if (remoteId === this.id) throw new Error('WrpcPeer.connect: cannot connect to self');
+    if (remoteId === this.id) throw new ArgumentError('WrpcPeer.connect: cannot connect to self');
     const instance = isPeerId(options.instance) ? options.instance : null;
     // Dialling it is this side changing its mind about a goodbye.
     this.#goodbyes.delete(remoteId);
@@ -289,7 +297,8 @@ class WrpcPeer extends Emitter {
       const pending = this.#pending.get(remoteId);
       if (pending) {
         this.#pending.delete(remoteId);
-        for (const queued of pending) {
+        for (let i = 0; i < pending.length; i++) {
+          const queued = pending[i];
           if (queued.type === 'connect') link.knocked();
           else if (queued.type === 'candidate' || queued.description?.type === 'offer') {
             link.receive(queued).catch((error) => this.escalate(error, link));
@@ -304,7 +313,7 @@ class WrpcPeer extends Emitter {
   join(room, options = {}) {
     const { Mesh } = require('./mesh.js');
     if (typeof room !== 'string' || room.length === 0) {
-      throw new TypeError('WrpcPeer.join: room must be a non-empty string');
+      throw new ArgumentError('WrpcPeer.join: room must be a non-empty string');
     }
     const existing = this.#meshes.get(room);
     if (existing) return existing;
@@ -326,14 +335,15 @@ class WrpcPeer extends Emitter {
     this.#signaler.off('signal', this.#onSignal);
     this.#signaler.off('reset', this.#onReset);
     this.#signaler.off('replaced', this.#onReplaced);
-    for (const mesh of [...this.#meshes.values()]) mesh.detach();
+    // Copies: a detach or a close deletes from the map it is walked over.
+    for (const mesh of new Map(this.#meshes).values()) mesh.detach();
     this.#meshes.clear();
-    for (const link of [...this.#links.values()]) link.close();
+    for (const link of this.links.values()) link.close();
     this.#pending.clear();
     void this.emit('close').catch((error) => this.escalate(error));
   }
 
-  // ---- what the ports are made of
+  // what the ports are made of
 
   // A signal to a peer; a signaler that throws or rejects is this peer's
   // error, never the caller's.
@@ -352,7 +362,9 @@ class WrpcPeer extends Emitter {
     if (message.type !== 'description') return message;
     const fingerprint = sdpFingerprint(message.description?.sdp);
     if (fingerprint === null) {
-      throw new Error('WrpcPeer: the local description declares no single certificate fingerprint');
+      throw new AssertionError('WrpcPeer: the local description declares no single certificate fingerprint', {
+        code: 'ALX_ERR_ASSERTION_FINGERPRINT',
+      });
     }
     const result = await this.#signaler.assert({ fingerprint });
     if (!isAssertion(result?.assertion)) throw new TypeError('signaler.assert() answered without an assertion');
@@ -375,17 +387,17 @@ class WrpcPeer extends Emitter {
     // it had no metric at all, so a campaign of them was invisible.
     if (!isAssertion(message.assertion)) {
       this.#otel.recordRtcAssertion('missing');
-      throw new AssertionError('assertion: missing', 'missing');
+      throw new AssertionError('assertion: missing', { code: 'ALX_ERR_ASSERTION_MISSING' });
     }
-    let verified;
+    let verified = null;
     try {
       verified = await this.#verifier.verify(message.assertion, { from, sdp, now: Date.now() + this.#clock });
     } catch (error) {
-      // The verifier's refusal code is the outcome — signature, fingerprint,
-      // subject (a substitution), expired, kid, issuer, malformed (an
-      // operational fault). It used to read a `reason` no AssertionError
-      // ever had, so every refusal counted as 'invalid'.
-      this.#otel.recordRtcAssertion(error instanceof AssertionError ? error.code : 'invalid');
+      // The verifier's refusal code names the outcome (`outcomeOf`) —
+      // signature, fingerprint, subject (a substitution), expired, kid,
+      // issuer, malformed (an operational fault). It used to read a `reason`
+      // no AssertionError ever had, so every refusal counted as 'invalid'.
+      this.#otel.recordRtcAssertion(outcomeOf(error));
       throw error;
     }
     this.#otel.recordRtcAssertion('ok');
@@ -400,7 +412,7 @@ class WrpcPeer extends Emitter {
     const closure = link.link.closure;
     if (closure?.reason !== 'goodbye' || closure.remote) return;
     const now = Date.now();
-    for (const [id, said] of this.#goodbyes) if (said.until <= now) this.#goodbyes.delete(id);
+    for (const entry of this.#goodbyes) if (entry[1].until <= now) this.#goodbyes.delete(entry[0]);
     this.#goodbyes.set(link.id, { instance: link.instance, until: now + GOODBYE_HOLD });
   }
 
@@ -559,8 +571,7 @@ class WrpcPeer extends Emitter {
         this.#pending.delete(from);
         if (this.#closed) return;
         this.#log.warn({ event: 'rtc.peer.refused', peer: from, room, reason: error.code ?? 'assertion', err: error });
-        this.#signal(from, { type: 'close', reason: 'refused' }, room ?? null);
-        return;
+        return void this.#signal(from, { type: 'close', reason: 'refused' }, room ?? null);
       }
     }
     let accepted = true;
@@ -588,7 +599,8 @@ class WrpcPeer extends Emitter {
       link.abandon();
       return void this.escalate(error, link);
     }
-    for (const queued of queue) {
+    for (let i = 0; i < queue.length; i++) {
+      const queued = queue[i];
       if (queued.type === 'connect') link.knocked();
       // A stale-incarnation answer or candidate belongs to the link that
       // went; the fresh dial above is what reaches the newcomer.
@@ -606,7 +618,8 @@ class WrpcPeer extends Emitter {
   #reset(event) {
     const changed = event?.id !== event?.previous;
     this.#log.warn({ event: 'rtc.peer.reset', id: event?.id, previous: event?.previous, changed });
-    if (changed) for (const link of [...this.#links.values()]) link.abandon();
+    // A copy: an abandoned link leaves the map at once.
+    if (changed) for (const link of this.links.values()) link.abandon();
     void this.emit('reset', event).catch((error) => this.escalate(error));
   }
 
@@ -617,10 +630,10 @@ class WrpcPeer extends Emitter {
   #replaced(event) {
     if (this.#closed) return;
     this.#log.warn({ event: 'rtc.peer.replaced', id: event?.id });
-    for (const link of [...this.#links.values()]) link.abandon();
+    for (const link of this.links.values()) link.abandon();
     void this.emit('replaced', event).catch((error) => this.escalate(error));
     this.close();
   }
 }
 
-module.exports = { WrpcPeer, PeerLink, normalizeRedial, REDIAL };
+module.exports = { PeerLink, normalizeRedial, REDIAL, WrpcPeer };

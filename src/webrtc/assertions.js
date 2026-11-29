@@ -1,5 +1,7 @@
 'use strict';
 
+const { ConfigError } = require('../errors.js');
+
 // Trust assertions: the token a signaling server issues to a peer and the
 // other peers verify — browser-safe, require-free, over WebCrypto only.
 //
@@ -32,17 +34,33 @@ const SKEW_MS = 60_000;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
-class AssertionError extends Error {
-  constructor(message, code) {
-    super(message);
-    this.name = 'AssertionError';
-    this.code = code;
-  }
-}
+const BASE64URL = /^[A-Za-z0-9_-]*$/;
 
-const refuse = (message, code) => {
-  throw new AssertionError(message, code);
+const FINGERPRINT = /^([A-Za-z0-9-]+) ((?:[0-9A-Fa-f]{2}:)+[0-9A-Fa-f]{2})$/;
+
+const FINGERPRINT_LINE = /^a=fingerprint:([A-Za-z0-9-]+)[ \t]+((?:[0-9A-Fa-f]{2}:)+[0-9A-Fa-f]{2})[ \t]*$/gm;
+
+// How often a keys() function is asked again for a kid the set does not
+// know: once per interval, however many tokens name unknown kids — a flood
+// of them used to be a flood on the keys endpoint. 0 asks every time.
+const DEFAULT_REFRESH_INTERVAL = 30_000;
+// How long a set a keys() function answered is trusted before it is asked
+// again, whatever the kids: a key the endpoint stopped publishing — revoked
+// — used to be accepted for the life of the verifier.
+const DEFAULT_MAX_AGE = 600_000;
+// How long a keys() that failed is left alone: every verify meanwhile meets
+// the same failure, where a burst of them used to be a burst of asks.
+// Capped by refreshInterval, so 0 still asks every time.
+const FAILED_BACKOFF = 1000;
+
+const refuse = (message, options) => {
+  throw new AssertionError(message, options);
 };
+
+// The metric label of a refusal: `signature` for ALX_ERR_ASSERTION_SIGNATURE.
+// The labels predate the codes and dashboards read them.
+const outcomeOf = (error) =>
+  error instanceof AssertionError ? error.code.slice(error.code.lastIndexOf('_') + 1).toLowerCase() : 'invalid';
 
 // base64url without Buffer: btoa/atob exist in every browser and in Node
 // since 16. Tokens are a few hundred bytes, so a string built byte by byte
@@ -53,16 +71,16 @@ const base64urlEncode = (bytes) => {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 };
 
-const BASE64URL = /^[A-Za-z0-9_-]*$/;
-
 const base64urlDecode = (text) => {
-  if (typeof text !== 'string' || !BASE64URL.test(text)) refuse('assertion: not base64url', 'malformed');
+  if (typeof text !== 'string' || !BASE64URL.test(text)) {
+    refuse('assertion: not base64url', { code: 'ALX_ERR_ASSERTION_MALFORMED' });
+  }
   const padded = text + '='.repeat((4 - (text.length % 4)) % 4);
-  let binary;
+  let binary = '';
   try {
     binary = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
   } catch {
-    refuse('assertion: not base64url', 'malformed');
+    refuse('assertion: not base64url', { code: 'ALX_ERR_ASSERTION_MALFORMED' });
   }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -72,13 +90,13 @@ const base64urlDecode = (text) => {
 const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const parseJson = (bytes, what) => {
-  let value;
+  let value = null;
   try {
     value = JSON.parse(decoder.decode(bytes));
   } catch {
-    refuse(`assertion: ${what} is not JSON`, 'malformed');
+    refuse(`assertion: ${what} is not JSON`, { code: 'ALX_ERR_ASSERTION_MALFORMED' });
   }
-  if (!isObject(value)) refuse(`assertion: ${what} is not an object`, 'malformed');
+  if (!isObject(value)) refuse(`assertion: ${what} is not an object`, { code: 'ALX_ERR_ASSERTION_MALFORMED' });
   return value;
 };
 
@@ -88,7 +106,7 @@ const isAssertion = (value) =>
 
 /** Splits a compact JWS into its parts; the header and payload parsed, the signed bytes kept. */
 const parseJws = (token) => {
-  if (!isAssertion(token)) refuse('assertion: not a compact JWS', 'malformed');
+  if (!isAssertion(token)) refuse('assertion: not a compact JWS', { code: 'ALX_ERR_ASSERTION_MALFORMED' });
   const dot = token.indexOf('.');
   const second = token.indexOf('.', dot + 1);
   const header = parseJson(base64urlDecode(token.slice(0, dot)), 'header');
@@ -97,8 +115,6 @@ const parseJws = (token) => {
   return { header, payload, signed: encoder.encode(token.slice(0, second)), signature };
 };
 
-const FINGERPRINT = /^([A-Za-z0-9-]+) ((?:[0-9A-Fa-f]{2}:)+[0-9A-Fa-f]{2})$/;
-
 /** `'sha-256 ab:cd'` -> `'sha-256 AB:CD'`, or null when it is not a fingerprint. */
 const normalizeFingerprint = (value) => {
   if (typeof value !== 'string' || value.length > 512) return null;
@@ -106,8 +122,6 @@ const normalizeFingerprint = (value) => {
   if (!match) return null;
   return `${match[1].toLowerCase()} ${match[2].toUpperCase()}`;
 };
-
-const FINGERPRINT_LINE = /^a=fingerprint:([A-Za-z0-9-]+)[ \t]+((?:[0-9A-Fa-f]{2}:)+[0-9A-Fa-f]{2})[ \t]*$/gm;
 
 /**
  * The ONE certificate fingerprint an SDP declares, normalized like
@@ -122,7 +136,7 @@ const sdpFingerprint = (sdp) => {
   if (typeof sdp !== 'string') return null;
   FINGERPRINT_LINE.lastIndex = 0;
   let found = null;
-  let match;
+  let match = null;
   while ((match = FINGERPRINT_LINE.exec(sdp)) !== null) {
     const fingerprint = `${match[1].toLowerCase()} ${match[2].toUpperCase()}`;
     if (found === null) found = fingerprint;
@@ -133,23 +147,16 @@ const sdpFingerprint = (sdp) => {
 
 const isJwk = (value) => isObject(value) && value.kty === 'EC' && value.crv === 'P-256';
 
+// A hole of a sparse list is skipped, as `every` skipped it, and holds no key.
+const allJwks = (list) => {
+  for (let i = 0; i < list.length; i++) if (i in list && !isJwk(list[i])) return false;
+  return true;
+};
+
 const publicJwk = (jwk) => {
   const { d: _d, key_ops: _ops, ...rest } = jwk;
   return rest;
 };
-
-// How often a keys() function is asked again for a kid the set does not
-// know: once per interval, however many tokens name unknown kids — a flood
-// of them used to be a flood on the keys endpoint. 0 asks every time.
-const DEFAULT_REFRESH_INTERVAL = 30_000;
-// How long a set a keys() function answered is trusted before it is asked
-// again, whatever the kids: a key the endpoint stopped publishing — revoked
-// — used to be accepted for the life of the verifier.
-const DEFAULT_MAX_AGE = 600_000;
-// How long a keys() that failed is left alone: every verify meanwhile meets
-// the same failure, where a burst of them used to be a burst of asks.
-// Capped by refreshInterval, so 0 still asks every time.
-const FAILED_BACKOFF = 1000;
 const noop = () => {};
 
 /**
@@ -167,7 +174,8 @@ const noop = () => {};
  * without one answers any), verifies the signature, then binds: `sub` must be `from`,
  * `fp` must be the fingerprint in `sdp`, `exp` must be after `now` (with a
  * minute of skew), `iss` must match when one is expected. Throws an
- * AssertionError with a `code` — the reason a link was refused.
+ * AssertionError with a `code` (`ALX_ERR_ASSERTION_*`) — the reason a link
+ * was refused.
  */
 const createAssertionVerifier = ({
   keys,
@@ -178,20 +186,20 @@ const createAssertionVerifier = ({
   clock = Date.now,
 } = {}) => {
   if (!subtle || typeof subtle.verify !== 'function') {
-    throw new TypeError('createAssertionVerifier: WebCrypto (crypto.subtle) is required');
+    throw new ConfigError('createAssertionVerifier: WebCrypto (crypto.subtle) is required');
   }
   if (!Number.isInteger(refreshInterval) || refreshInterval < 0) {
-    throw new TypeError('createAssertionVerifier: refreshInterval must be a non-negative integer (ms)');
+    throw new ConfigError('createAssertionVerifier: refreshInterval must be a non-negative integer (ms)');
   }
   if (!Number.isInteger(maxAge) || maxAge < 0) {
-    throw new TypeError('createAssertionVerifier: maxAge must be a non-negative integer (ms, 0 = never)');
+    throw new ConfigError('createAssertionVerifier: maxAge must be a non-negative integer (ms, 0 = never)');
   }
-  if (typeof clock !== 'function') throw new TypeError('createAssertionVerifier: clock must be a function');
-  if (typeof keys !== 'function' && !isJwk(keys) && !(Array.isArray(keys) && keys.every(isJwk))) {
-    throw new TypeError('createAssertionVerifier: keys must be an EC P-256 JWK, an array of them, or a function');
+  if (typeof clock !== 'function') throw new ConfigError('createAssertionVerifier: clock must be a function');
+  if (typeof keys !== 'function' && !isJwk(keys) && !(Array.isArray(keys) && allJwks(keys))) {
+    throw new ConfigError('createAssertionVerifier: keys must be an EC P-256 JWK, an array of them, or a function');
   }
   if (issuer !== null && (typeof issuer !== 'string' || issuer.length === 0)) {
-    throw new TypeError('createAssertionVerifier: issuer must be a non-empty string');
+    throw new ConfigError('createAssertionVerifier: issuer must be a non-empty string');
   }
   let imported = new Map(); // kid -> Promise<CryptoKey>
   // A lone key with no kid of its own is a wildcard: it answers any kid a
@@ -214,12 +222,19 @@ const createAssertionVerifier = ({
 
   const load = () =>
     (inflight ??= (async () => {
-      const list = typeof keys === 'function' ? await keys() : Array.isArray(keys) ? keys : [keys];
-      if (!Array.isArray(list) || list.length === 0 || !list.every(isJwk)) {
-        throw new TypeError('assertion keys: expected a non-empty array of EC P-256 JWKs');
+      let list = keys;
+      if (typeof keys === 'function') list = await keys();
+      else if (!Array.isArray(keys)) list = [keys];
+      if (!Array.isArray(list) || list.length === 0 || !allJwks(list)) {
+        throw new ConfigError('assertion keys: expected a non-empty array of EC P-256 JWKs');
       }
       const fresh = new Map();
-      for (const jwk of list) {
+      let present = 0;
+      let first = null;
+      for (let i = 0; i < list.length; i++) {
+        if (!(i in list)) continue;
+        const jwk = list[i];
+        if (present++ === 0) first = jwk;
         const kid = typeof jwk.kid === 'string' ? jwk.kid : '';
         const key = subtle.importKey('jwk', publicJwk(jwk), ES256, false, ['verify']);
         // A JWK the platform refuses rejects here, and nobody awaits it
@@ -227,9 +242,10 @@ const createAssertionVerifier = ({
         key.catch(noop);
         fresh.set(kid, key);
       }
+      if (present === 0) throw new ConfigError('assertion keys: expected a non-empty array of EC P-256 JWKs');
       // Swapped whole, once it loaded: a refresh that fails keeps the set that was.
       imported = fresh;
-      wildcard = list.length === 1 && typeof list[0].kid !== 'string' ? fresh.get('') : null;
+      wildcard = present === 1 && typeof first.kid !== 'string' ? fresh.get('') : null;
       ready = true;
       loadedAt = clock();
       failure = null;
@@ -263,21 +279,21 @@ const createAssertionVerifier = ({
         if (refreshed) return refreshed;
       }
     }
-    return refuse(`assertion: unknown key '${kid}'`, 'kid');
+    return refuse(`assertion: unknown key '${kid}'`, { code: 'ALX_ERR_ASSERTION_KID' });
   };
 
   const verify = async (token, { from, sdp, now = Date.now() } = {}) => {
     const { header, payload, signed, signature } = parseJws(token);
-    if (header.typ !== TYP) refuse(`assertion: typ must be ${TYP}`, 'typ');
-    if (header.alg !== ALG) refuse(`assertion: alg must be ${ALG}`, 'alg');
+    if (header.typ !== TYP) refuse(`assertion: typ must be ${TYP}`, { code: 'ALX_ERR_ASSERTION_TYP' });
+    if (header.alg !== ALG) refuse(`assertion: alg must be ${ALG}`, { code: 'ALX_ERR_ASSERTION_ALG' });
     const kid = header.kid === undefined ? '' : header.kid;
-    if (typeof kid !== 'string') refuse('assertion: kid must be a string', 'kid');
-    let key;
+    if (typeof kid !== 'string') refuse('assertion: kid must be a string', { code: 'ALX_ERR_ASSERTION_KID' });
+    let key = null;
     try {
       key = await keyFor(kid);
     } catch (error) {
       if (error instanceof AssertionError) throw error;
-      refuse(`assertion: keys unavailable (${error.message})`, 'kid');
+      refuse(`assertion: keys unavailable (${error.message})`, { code: 'ALX_ERR_ASSERTION_KID' });
     }
     let valid = false;
     try {
@@ -285,31 +301,50 @@ const createAssertionVerifier = ({
     } catch {
       valid = false;
     }
-    if (valid !== true) refuse('assertion: bad signature', 'signature');
-    if (typeof payload.sub !== 'string' || payload.sub !== from) refuse('assertion: not about this peer', 'subject');
-    const fingerprint = normalizeFingerprint(payload.fp);
-    if (fingerprint === null) refuse('assertion: no fingerprint', 'fingerprint');
-    const declared = sdpFingerprint(sdp);
-    if (declared === null) refuse('assertion: the description declares no single fingerprint', 'fingerprint');
-    if (declared !== fingerprint) refuse('assertion: fingerprint does not match the description', 'fingerprint');
-    if (typeof payload.exp !== 'number' || !(payload.exp * 1000 + SKEW_MS > now)) {
-      refuse('assertion: expired', 'expired');
+    if (valid !== true) refuse('assertion: bad signature', { code: 'ALX_ERR_ASSERTION_SIGNATURE' });
+    if (typeof payload.sub !== 'string' || payload.sub !== from) {
+      refuse('assertion: not about this peer', { code: 'ALX_ERR_ASSERTION_SUBJECT' });
     }
-    if (issuer !== null && payload.iss !== issuer) refuse('assertion: unexpected issuer', 'issuer');
+    const fingerprint = normalizeFingerprint(payload.fp);
+    if (fingerprint === null) refuse('assertion: no fingerprint', { code: 'ALX_ERR_ASSERTION_FINGERPRINT' });
+    const declared = sdpFingerprint(sdp);
+    if (declared === null) {
+      refuse('assertion: the description declares no single fingerprint', { code: 'ALX_ERR_ASSERTION_FINGERPRINT' });
+    }
+    if (declared !== fingerprint) {
+      refuse('assertion: fingerprint does not match the description', { code: 'ALX_ERR_ASSERTION_FINGERPRINT' });
+    }
+    if (typeof payload.exp !== 'number' || !(payload.exp * 1000 + SKEW_MS > now)) {
+      refuse('assertion: expired', { code: 'ALX_ERR_ASSERTION_EXPIRED' });
+    }
+    if (issuer !== null && payload.iss !== issuer) {
+      refuse('assertion: unexpected issuer', { code: 'ALX_ERR_ASSERTION_ISSUER' });
+    }
     return Object.freeze({ ...payload });
   };
 
   return { verify };
 };
 
+// Why a token was refused: `options.code` is `ALX_ERR_ASSERTION_*`, and its
+// last word, lowercased, is the `wrpc.rtc.outcome` it counts as (`outcomeOf`).
+class AssertionError extends Error {
+  constructor(message, options = {}) {
+    super(message, options);
+    this.name = 'AssertionError';
+    this.code = options.code;
+  }
+}
+
 module.exports = {
-  AssertionError,
   ASSERTION_TYP: TYP,
   ASSERTION_ALG: ALG,
   ES256,
   ES256_SIGN,
   MAX_TOKEN_LENGTH,
   SKEW_MS,
+  DEFAULT_REFRESH_INTERVAL,
+  outcomeOf,
   base64urlEncode,
   base64urlDecode,
   isAssertion,
@@ -319,5 +354,5 @@ module.exports = {
   isJwk,
   publicJwk,
   createAssertionVerifier,
-  DEFAULT_REFRESH_INTERVAL,
+  AssertionError,
 };

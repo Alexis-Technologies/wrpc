@@ -117,12 +117,12 @@ that terminates it. What wRPC adds sits on either side of it:
 
 The wire protocol is a [versioned reference](../reference/protocol), not an
 implementation detail. Revision 2 — bytes that travel as bytes — is
-negotiated per connection, so a 2.x client or server speaks revision 1 to a
+negotiated per connection, so a 2.0+ client or server speaks revision 1 to a
 1.0 peer with nothing to configure, and clients and servers upgrade in any
 order. CI runs the published 1.0 against this tree, both ways, on every
 change. Every section 2.0 added is badged `since 2.0` with a row saying what
 an older peer does with it, and [Stability](../reference/stability) spells
-out what 2.x promises — and which subpaths are still experimental.
+out what 3.x promises — and which subpaths are still experimental.
 
 ## Against the alternatives
 
@@ -149,7 +149,7 @@ are compared below.
 | | **wRPC** (`@alexify/wrpc`) | **tRPC** v11 | **Socket.IO** v4 |
 | --- | --- | --- | --- |
 | Transports | WebSocket, HTTP + REST, SSE (full duplex, resume), WebTransport, WebRTC, worker port, message broker | HTTP (batching, JSONL streaming), SSE (subscriptions), WebSocket | WebSocket, HTTP long-polling; WebTransport since 4.7, opt-in |
-| In the browser | official client, under 31 KB min+gzip (a CI budget) | official client | official client, 14.7 KB min+gzip (published) |
+| In the browser | official client, under 32 KB min+gzip (a CI budget) | official client | official client, 14.7 KB min+gzip (published) |
 | Peer to peer | WebRTC data channels: symmetric peers, mesh, signaling | — | — (`socket.io-p2p`, last released 2016) |
 | Types | contract-first + codegen, no build step; typed server→client events | inferred from the server's router | hand-written event-map generics |
 | Realtime | subscriptions with resume, events both ways, rooms, acks | subscriptions with resume (`tracked()`); no rooms, no acks | events, rooms, broadcast, acks; no subscription primitive |
@@ -163,7 +163,7 @@ are compared below.
 | Cross-cutting | named lifecycle hooks | `(opts) => opts.next()` middleware | `io.use` / `socket.use` middleware |
 | Runtime deps | **0** | **0** (TypeScript as a peer) | 6 (server), 4 (client) |
 | Needs TypeScript | ❌ | effectively yes (TypeScript ≥ 5.7) | ❌ |
-| Protocol evolution | a versioned reference; the revision negotiated per connection, 1.0 ↔ 2.x tested both ways | no wire-compatibility promise documented | protocol revision 5; v3 and v4 interoperate, v2 with `allowEIO3` |
+| Protocol evolution | a versioned reference; the revision negotiated per connection, 1.0 ↔ 2.0+ tested both ways | no wire-compatibility promise documented | protocol revision 5; v3 and v4 interoperate, v2 with `allowEIO3` |
 
 </div>
 
@@ -177,12 +177,12 @@ are compared below.
 | Codegen | TypeScript `.d.ts` and OpenAPI from a running server (`wrpc types`) | gRPC: 13 languages; Connect: Go, TS/JS, Swift, Kotlin, Python, Dart | `wit-bindgen-wrpc` for Rust and Go | Go, TS, JS (client and server); Kotlin, Dart, Swift (clients); OpenAPI |
 | Wire encoding | JSON packets + binary frames; a pluggable codec | binary protobuf (JSON on Connect) | component-model value encoding | JSON |
 | Transports | WebSocket, HTTP + REST, SSE, WebTransport, WebRTC, worker port, message broker | gRPC: HTTP/2 (gRPC-Web through a proxy); Connect: HTTP/1.1, HTTP/2, HTTP/3 | TCP, Unix sockets, QUIC, WebTransport (release 0.17); WebSocket and HTTP on `main` | HTTP POST |
-| In the browser | official client, under 31 KB min+gzip | gRPC-Web, Connect-Web: unary and server-streaming | `@bytecodealliance/wrpc` 0.0.0 on npm, types written by hand | generated TS/JS client over `fetch` |
+| In the browser | official client, under 32 KB min+gzip | gRPC-Web, Connect-Web: unary and server-streaming | `@bytecodealliance/wrpc` 0.0.0 on npm, types written by hand | generated TS/JS client over `fetch` |
 | Streaming | subscriptions, events both ways, binary streams both ways | all four kinds; server-streaming only from a browser | `stream<T>` / `future<T>`, both directions | server-streaming (NDJSON), since v0.17 |
 | Server push beyond streams | events, rooms, acks, resume after reconnect | — | — | — |
 | Peer to peer | WebRTC data channels | — | — | — |
 | Message brokers | feeds, consumers, RPC over Redis, NATS, RabbitMQ, Kafka (experimental) | — | a NATS transport in 0.17, removed on `main` | — |
-| Protocol evolution | the revision negotiated per connection; the published 1.0 tested against 2.x | field numbers never reused; unknown fields tolerated | WIT package versions and `@since` gates; no wire policy stated | a schema `version` and a `Webrpc` header a server may check |
+| Protocol evolution | the revision negotiated per connection; the published 1.0 tested against 2.0+ | field numbers never reused; unknown fields tolerated | WIT package versions and `@since` gates; no wire policy stated | a schema `version` and a `Webrpc` header a server may check |
 | JS runtime deps | **0** | `@connectrpc/connect`: 0, with `@bufbuild/protobuf` as a peer; `@grpc/grpc-js`: 2 | 0 | 0 (generated code over `fetch`) |
 | Polyglot | JavaScript only | the point of it | Rust, Go and a JS package | Go, TS, JS, Kotlin, Dart, Swift |
 | Maturity | 2.0; WebTransport, brokers and encryption experimental | gRPC: CNCF incubating; Connect: CNCF sandbox, stable | spec v0.0.1-draft.1, crate 0.17 | pre-1.0 (v0.47) |
@@ -248,7 +248,7 @@ An honest list is more useful than a feature grid.
   Deno, workers included; the **server** targets Node — `src/websocket/` is
   written against `node:net` — and `@alexify/wrpc/engine` is the documented
   seam for a `Bun.serve`/`Deno.serve` engine, with
-  `tests/engine/engineContract.js` as the conformance suite a contributor
+  `tests/engine/engine-contract.js` as the conformance suite a contributor
   would run. WebTransport and WebRTC have no Node implementation in the
   standard library: in Node, inject one — an HTTP/3 host such as
   `@fails-components/webtransport`, a WebRTC stack such as `node-datachannel`.

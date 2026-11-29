@@ -40,8 +40,10 @@ const hasMethod = (value, name) => typeof value?.[name] === 'function';
 // treated as a Console: the entry is dropped rather than shown raw.
 const isStructured = (logger) => hasMethod(logger, 'child') || 'level' in logger;
 
-const isLoggerLike = (logger) =>
-  LEVELS.some((level) => hasMethod(logger, level)) || hasMethod(logger, 'table') || hasMethod(logger, 'group');
+const isLoggerLike = (logger) => {
+  for (const level of LEVELS) if (hasMethod(logger, level)) return true;
+  return hasMethod(logger, 'table') || hasMethod(logger, 'group');
+};
 
 // Resolves a level to the first method the sink actually has, bound once at
 // construction rather than looked up per call.
@@ -53,22 +55,6 @@ const bindLevel = (sink, level) => {
 };
 
 const noop = () => {};
-
-const DISABLED = Object.freeze({
-  [LOG_WRITER]: true,
-  enabled: false,
-  debugEnabled: false,
-  // Returning `this` is what makes the per-connection and per-call children
-  // free when logging is off: no allocation, no closure, no branch.
-  child() {
-    return this;
-  },
-  log: noop,
-  info: noop,
-  debug: noop,
-  warn: noop,
-  error: noop,
-});
 
 // Console takes a message, not an entry. An Error with no message of its own
 // is passed through as the argument so the host prints its stack, which is
@@ -156,4 +142,29 @@ const createLoggerWriter = (logger) => {
   return isStructured(logger) ? createStructuredWriter(logger) : createConsoleWriter(logger);
 };
 
-module.exports = { createLoggerWriter, LOG_WRITER };
+// Where an Emitter owned by a class that takes a `logger` sends its listener
+// warning: the console when the option was not given (the Emitter's own
+// default), nowhere for `logger: false`, else through the logger.
+const emitterWarning = (logger) => {
+  if (logger === undefined) return undefined;
+  const writer = createLoggerWriter(logger);
+  return writer.enabled ? (message) => writer.warn({ event: 'emitter.listeners' }, message) : null;
+};
+
+const DISABLED = Object.freeze({
+  [LOG_WRITER]: true,
+  enabled: false,
+  debugEnabled: false,
+  // Returning `this` is what makes the per-connection and per-call children
+  // free when logging is off: no allocation, no closure, no branch.
+  child() {
+    return this;
+  },
+  log: noop,
+  info: noop,
+  debug: noop,
+  warn: noop,
+  error: noop,
+});
+
+module.exports = { LOG_WRITER, createLoggerWriter, emitterWarning };

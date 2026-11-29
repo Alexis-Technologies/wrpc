@@ -6,12 +6,13 @@ const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
 const { hasBytes, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 const { FRAME_MARK } = require('../wire.js');
-
-const EMPTY_OPTIONS = Object.freeze({});
 const { runSubscription } = require('./subscriptions.js');
 const { runHooks, runHooksSafe } = require('./router.js');
 const { publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels } = require('./errors.js');
 const { SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
+const { WrpcError, ClosedError } = require('../errors.js');
+
+const EMPTY_OPTIONS = Object.freeze({});
 
 const DEFAULT_VERSION = '*';
 
@@ -35,12 +36,39 @@ const MAX_TIMEOUT = 2 ** 31;
 // docs/guide/metadata.md).
 const PROTO_KEY = '__proto__';
 
+// The level of a line about something a PEER did, and can do in a loop: a
+// method that does not exist, a call without the session it needs, a frame
+// that is no packet, a deadline of its own choosing that passed. The first
+// of a kind on a server is a warning — a stale client, a typo and a scanner
+// all start like that, and somebody reading the log should see it — and
+// for ten seconds after it the same kind is said at debug (lineLevels): each used to
+// be a warn (or an error with a stack) for every packet, so a peer wrote
+// the log at the speed it could send. Per host and per kind, not per
+// connection: on HTTP every request is a connection of its own. The kinds
+// are this file's own names — a closed set — so the table cannot grow.
+const spoken = new WeakMap();
+
+// What unresolved method/event names become in metric series and span
+// names. The raw string is peer-controlled: a scanner spraying random
+// method names used to mint a new time series per guess.
+const UNKNOWN_TARGET = '<unknown>';
+
+// A packet id is the caller's correlation token, echoed back as it came: a
+// string of at most 255 characters — what every generateId of this package
+// answers, and all a chunk header has room for — or a number, which a 1.0
+// client whose own generateId counted sent and was answered on. Anything
+// else used to be echoed too: an array nested 10 000 deep threw out of the
+// answer's JSON.stringify, synchronously, where nothing caught it.
+const MAX_PACKET_ID = 255;
+
 // A conservative UPPER bound on the serialized size of a flat bag: every
 // string character worst-cased at 6 encoded bytes (\uXXXX), numbers at
 // their longest spelling. -1 means "cannot bound cheaply" (a nested value,
 // an exotic type) and the caller falls back to the exact measure.
 const metaUpperBound = (value) => {
   let bound = 2; // the braces
+  // for...in over a small bag JSON.parse made, per packet that carries one:
+  // the enum cache walks it faster than Object.keys (bench/object-walk.js).
   for (const key in value) {
     bound += key.length * 6 + 6; // quotes, colon, comma, escape worst case
     const entry = value[key];
@@ -83,18 +111,6 @@ const sanitizeMeta = (value, limit) => {
   if (Object.hasOwn(value, PROTO_KEY)) delete value[PROTO_KEY];
   return Object.freeze(value);
 };
-
-// The level of a line about something a PEER did, and can do in a loop: a
-// method that does not exist, a call without the session it needs, a frame
-// that is no packet, a deadline of its own choosing that passed. The first
-// of a kind on a server is a warning — a stale client, a typo and a scanner
-// all start like that, and somebody reading the log should see it — and
-// for ten seconds after it the same kind is said at debug (lineLevels): each used to
-// be a warn (or an error with a stack) for every packet, so a peer wrote
-// the log at the speed it could send. Per host and per kind, not per
-// connection: on HTTP every request is a connection of its own. The kinds
-// are this file's own names — a closed set — so the table cannot grow.
-const spoken = new WeakMap();
 const levelFor = (client, kind) => {
   const host = client.server ?? client;
   let levels = spoken.get(host);
@@ -102,20 +118,15 @@ const levelFor = (client, kind) => {
   return levels(kind);
 };
 
-// What unresolved method/event names become in metric series and span
-// names. The raw string is peer-controlled: a scanner spraying random
-// method names used to mint a new time series per guess.
-const UNKNOWN_TARGET = '<unknown>';
-
-const isError = (err) => err?.constructor?.name?.includes('Error') || false;
+const isError = (value) => value?.constructor?.name?.includes('Error') || false;
 
 // Monotonic where available; Date.now is the fallback for a host without it.
 const now = () => (typeof performance === 'object' ? performance.now() : Date.now());
 
-const split = (s, separator) => {
-  const i = s.indexOf(separator);
-  if (i < 0) return [s, ''];
-  return [s.slice(0, i), s.slice(i + separator.length)];
+const split = (text, separator) => {
+  const at = text.indexOf(separator);
+  if (at < 0) return [text, ''];
+  return [text.slice(0, at), text.slice(at + separator.length)];
 };
 
 // No query string is the common REST call, and URLSearchParams + fromEntries
@@ -127,7 +138,9 @@ const parseParams = (params) => (params ? Object.fromEntries(new URLSearchParams
 // Split on the FIRST dot only: 'unit.v1.2/m' must look up version 'v1.2'
 // (a guaranteed miss -> 404), not silently truncate to version 'v1'
 const parseTarget = (target) => {
-  const [unitName, name] = split(target, '/');
+  const parts = split(target, '/');
+  const unitName = parts[0];
+  const name = parts[1];
   const dot = unitName.indexOf('.');
   const unit = dot < 0 ? unitName : unitName.slice(0, dot);
   const version = dot < 0 ? DEFAULT_VERSION : unitName.slice(dot + 1);
@@ -165,9 +178,11 @@ const hasSession = (client) => {
 const refusedFor = (client) => (client.sessionUnavailable === true ? 503 : 403);
 
 const refuseCall = (client, id, code, method, event) => {
-  const level = code === 429 ? 'debug' : code === 503 ? 'info' : 'warn';
-  const shown = clip(method);
-  client.log[level]({ event, code, id: clip(id), method: shown }, `${client.source}\tCALL\t${shown}\t${code}`);
+  let level = 'warn';
+  if (code === 429) level = 'debug';
+  else if (code === 503) level = 'info';
+  const clipped = clip(method);
+  client.log[level]({ event, code, id: clip(id), method: clipped }, `${client.source}\tCALL\t${clipped}\t${code}`);
   client.otel.recordCall(method, 'error', code);
   client.error(code, { id, level: 'debug' });
 };
@@ -193,10 +208,10 @@ const handleRpc = async (client, packet, router) => {
     // The target is UNKNOWN on the metric (an unbounded method string would
     // be a cardinality bomb) but present in the log, where it is the whole
     // point: this is what a stale client or a typo looks like.
-    const shown = clip(method);
+    const clipped = clip(method);
     client.log[levelFor(client, 'call.unknown')](
-      { event: 'call.unknown', code: 404, id: clip(id), method: shown },
-      `${client.source}\tCALL\t${shown}\t404`,
+      { event: 'call.unknown', code: 404, id: clip(id), method: clipped },
+      `${client.source}\tCALL\t${clipped}\t404`,
     );
     client.otel.recordCall(UNKNOWN_TARGET, 'error', 404);
     return void client.error(404, { id, level: 'debug' });
@@ -204,7 +219,7 @@ const handleRpc = async (client, packet, router) => {
   if (client.calls.has(id)) {
     // Two calls with one id: a generateId that repeats, or a client that
     // retried without minting a fresh one. Either is a bug worth seeing.
-    const error = new Error(`Call ${clip(id)} is already in flight`);
+    const error = new WrpcError(`Call ${clip(id)} is already in flight`, { code: 400 });
     client.log.warn({ event: 'call.duplicate', code: 400, id: clip(id), method: clip(method), err: error });
     client.otel.recordCall(method, 'error', 400);
     return void client.error(400, { id, error, level: 'debug' });
@@ -255,7 +270,7 @@ const handleRpc = async (client, packet, router) => {
     // error span and a duration sample exactly as much as a slow handler does.
     const run = async (handle) => {
       let status = 'ok';
-      let code;
+      let code = undefined;
       let budget = 0;
       try {
         if (hooks.onRequest.length > 0) await runHooks(hooks.onRequest, context, packet);
@@ -318,6 +333,10 @@ const handleRpc = async (client, packet, router) => {
         code = error.code === 'ETIMEOUT' ? 408 : 500;
         if (typeof error.code === 'number') code = error.code;
         status = code === 408 ? 'timeout' : 'error';
+        // A deadline that passed answers the caller, but the handler is still
+        // running: its ctx.signal is what tells it to stop. Released below,
+        // the call is out of client.calls, so no later disconnect could.
+        if (code === 408) controller.abort(error);
         client.otel.recordError(handle, error, code);
         if (code === 408 && hooks.onTimeout.length > 0) {
           await runHooksSafe(hooks.onTimeout, context, error, client.log, 'onTimeout');
@@ -362,8 +381,8 @@ const handleCancel = (client, packet) => {
   const controller = client.calls.get(id);
   if (!controller) return; // unknown or already settled: nothing to cancel
   client.calls.delete(id);
-  controller.abort(new Error('Cancelled by the caller'));
-  client.error(CANCELLED, { id, error: new Error('Cancelled by the caller') });
+  controller.abort(new ClosedError('Cancelled by the caller', { code: 'ALX_ERR_ABORTED' }));
+  client.error(CANCELLED, { id, error: new WrpcError('Cancelled by the caller', { code: CANCELLED }) });
 };
 
 // A subscription's terminal packet is `end`, refusals included: answering
@@ -374,8 +393,8 @@ const refuse = (client, id, code, message, target, details) => {
   client.send({ type: 'end', id, error });
   // The id is the peer's: bounded to 255 by the packet rule, bounded again
   // for a log line, as every peer-supplied text in one is.
-  const said = clip(id);
-  client.warn(`SUBSCRIBE\t${said}\t${code}\t${message}`, { event: 'subscribe.refused', id: said, code });
+  const clipped = clip(id);
+  client.warn(`SUBSCRIBE\t${clipped}\t${code}\t${message}`, { event: 'subscribe.refused', id: clipped, code });
   client.otel.recordCall(target, 'error', code);
 };
 
@@ -395,7 +414,7 @@ const handleSubscribe = async (client, packet, router) => {
   const previous = client.subscriptions.get(id);
   if (previous) {
     client.subscriptions.delete(id);
-    previous.abort(new Error('Replaced by a re-subscribe'));
+    previous.abort(new ClosedError('Replaced by a re-subscribe', { code: 'ALX_ERR_ABORTED' }));
   }
   if (client.subscriptions.size >= client.maxSubscriptions) {
     return void refuse(client, id, 429, 'Too many subscriptions', method);
@@ -414,10 +433,7 @@ const handleSubscribe = async (client, packet, router) => {
   let context = null;
   try {
     if (!client.isReady) await client.ready;
-    if (controller.signal.aborted) {
-      client.subscriptions.delete(id);
-      return;
-    }
+    if (controller.signal.aborted) return void client.subscriptions.delete(id);
     if (!hasSession(client) && proc.access !== 'public') {
       client.subscriptions.delete(id);
       const code = refusedFor(client);
@@ -457,9 +473,9 @@ const handleSubscribe = async (client, packet, router) => {
     }
     // The peer is told, but nobody was: a subscription that dies server-side
     // used to leave no trace at all on this side of the wire.
-    const said = clip(id);
-    const entry = { event: 'subscribe.end', id: said, method: clip(method), code: terminal.error?.code };
-    if (terminal.error) client.log.warn(entry, `${client.source}\tSUBSCRIBE\t${said}\t${terminal.error.code}`);
+    const clipped = clip(id);
+    const entry = { event: 'subscribe.end', id: clipped, method: clip(method), code: terminal.error?.code };
+    if (terminal.error) client.log.warn(entry, `${client.source}\tSUBSCRIBE\t${clipped}\t${terminal.error.code}`);
     else client.log.debug(entry);
     let outcome = 'complete';
     if (terminal.error) outcome = 'error';
@@ -488,7 +504,7 @@ const handleUnsubscribe = (client, packet) => {
   if (!controller) return; // already finished, or never existed
   client.subscriptions.delete(id);
   // The pump notices the abort, stops pulling, and answers with `end`.
-  controller.abort(new Error('Unsubscribed by the client'));
+  controller.abort(new ClosedError('Unsubscribed by the client', { code: 'ALX_ERR_ABORTED' }));
 };
 
 // What the sender of a stream is told, once, when the stream is over on
@@ -510,13 +526,12 @@ const tellSender = (client, stream, asked) => (reason) => {
   let error = reason;
   if (stream.error === null) {
     if (!asked || stream.bytesReceived === stream.size) return;
+    // Written for the sender, whatever its code — `expose` is set where the
+    // error is made (terminate() builds the reader's reason with it): a 5xx
+    // message is otherwise a server internal and stays here.
     if (error === null) {
-      error = new Error(`Stream ${stream.label} is no longer read`);
-      error.code = CANCELLED;
+      error = new WrpcError(`Stream ${stream.label} is no longer read`, { code: CANCELLED, expose: true });
     }
-    // Written for the sender, whatever its code: a 5xx message is
-    // otherwise a server internal and stays here.
-    error.expose = true;
   }
   const { code } = error;
   // A stream that broke its announcement is a peer breaking the protocol;
@@ -549,8 +564,8 @@ const handleStream = async (client, packet) => {
   try {
     // Request/response transports cannot carry streams; without this the
     // call would register a stream and never answer, hanging the request
-    if (!client.persistent) throw new Error('Streams require a persistent connection');
-    if (!client.binary) throw new Error('Streams require a binary transport');
+    if (!client.persistent) throw new WrpcError('Streams require a persistent connection', { code: 400 });
+    if (!client.binary) throw new WrpcError('Streams require a binary transport', { code: 400 });
     const stream = client.streams.get(id);
     if (status) {
       // A terminate promises nothing, so one for a stream this end does not
@@ -559,11 +574,13 @@ const handleStream = async (client, packet) => {
       // is not wanted sends back (WrpcWritable.cancel) — answered, the
       // refusal of one stream came back as two errors.
       if (!stream && status === 'terminate') return;
-      if (!stream) throw new Error(`Stream ${tagOf(id, name)} is not initialized`);
+      if (!stream) throw new WrpcError(`Stream ${tagOf(id, name)} is not initialized`, { code: 400 });
       // A status the protocol does not have used to fall through to the
       // delete below: the stream forgotten, its reader left waiting where
       // not even the connection's close could reach it.
-      if (status !== 'end' && status !== 'terminate') throw new Error('Stream packet structure error');
+      if (status !== 'end' && status !== 'terminate') {
+        throw new WrpcError('Stream packet structure error', { code: 400 });
+      }
       if (status === 'terminate') {
         // The sender's own end: nobody to tell. Forgotten before anything
         // else — an announcement right behind this packet is dispatched in
@@ -576,8 +593,7 @@ const handleStream = async (client, packet) => {
         // part that had arrived as if it were the whole.
         stream.onCancel = null;
         client.streams.delete(id);
-        stream.fail(`Stream ${stream.label} was terminated by its sender`, CANCELLED);
-        return;
+        return void stream.fail(`Stream ${stream.label} was terminated by its sender`, CANCELLED);
       }
       try {
         await stream.end();
@@ -593,27 +609,31 @@ const handleStream = async (client, packet) => {
     }
     // A size is a count of bytes: zero is a stream, minus one is not.
     const valid = typeof name === 'string' && Number.isSafeInteger(size) && size >= 0;
-    if (!valid) throw new Error('Stream packet structure error');
-    if (stream) throw new Error(`Stream ${tagOf(id, name)} is already initialized`);
+    if (!valid) throw new WrpcError('Stream packet structure error', { code: 400 });
+    if (stream) throw new WrpcError(`Stream ${tagOf(id, name)} is already initialized`, { code: 400 });
     // Capped like calls and subscriptions: an announced stream holds its
     // readable until a handler reads it, and the peer decides how many.
     if (client.streams.size >= client.maxStreams) {
       client.otel.recordStream('receive', 'refused', 429);
       client.log.debug({ event: 'stream.capacity', code: 429, max: client.maxStreams });
-      return void client.error(429, { id, error: new Error('Too many open streams'), level: 'debug' });
+      return void client.error(429, {
+        id,
+        error: new WrpcError('Too many open streams', { code: 429 }),
+        level: 'debug',
+      });
     }
     {
-      const stream = new WrpcReadable(id, name, size);
-      stream.onCancel = tellSender(client, stream, packet.cancel === true);
+      const readable = new WrpcReadable(id, name, size);
+      readable.onCancel = tellSender(client, readable, packet.cancel === true);
       // Counted when it is over, however that comes about: read to its end
       // (closed), cut short or refused by a cap (failed, with its code), or
       // let go of by its reader (terminated).
-      stream.once('close', () => {
-        const { error } = stream;
-        const outcome = error !== null ? 'failed' : stream.status;
+      readable.once('close', () => {
+        const { error } = readable;
+        const outcome = error !== null ? 'failed' : readable.status;
         client.otel.recordStream('receive', outcome, error === null ? undefined : error.code);
       });
-      client.streams.set(id, stream);
+      client.streams.set(id, readable);
       // What nobody comes to read is not kept for the connection's life.
       client.watchStreams();
     }
@@ -628,11 +648,13 @@ const handleBinary = async (client, data, router = null, options = EMPTY_OPTIONS
   if (data.length > 1 && data[0] === FRAME_MARK) {
     if (router !== null && isAttachmentsFrame(data)) return void handleMessage(client, data, router, options);
     client.log[levelFor(client, 'frame.refused')]({ event: 'frame.refused', kind: data[1] });
-    return void client.error(400, { error: new Error('Unexpected framed message'), level: 'debug' });
+    return void client.error(400, { error: new WrpcError('Unexpected framed message', { code: 400 }), level: 'debug' });
   }
   const { id, payload } = chunkDecode(data);
   const upstream = client.streams.get(id);
-  if (!upstream) return void violation(client, id, new Error(`Stream ${clip(id)} is not initialized`));
+  if (!upstream) {
+    return void violation(client, id, new WrpcError(`Stream ${clip(id)} is not initialized`, { code: 400 }));
+  }
   // What arrived for a stream this end holds, counted as it arrives — kept,
   // refused by a cap, or dropped into a stream that is over: it used to be
   // counted after the push, so the chunk a cap refused was the one chunk
@@ -684,7 +706,7 @@ const handleEvent = async (client, packet, router) => {
   // socket and its server-side Client open for as long as the peer keeps
   // the connection. `handleStream` guards the same hazard.
   if (!client.persistent) {
-    return void client.error(400, { error: new Error('Events require a persistent connection') });
+    return void client.error(400, { error: new WrpcError('Events require a persistent connection', { code: 400 }) });
   }
   const { unit, version, name } = parseTarget(target);
   const handler = router.getEventHandler(unit, version, name);
@@ -743,7 +765,7 @@ const contain = (client, label) => (error) => {
 // these have to be refused, or the request is never answered.
 const needsConnection = (client, id, what) => {
   if (client.persistent) return false;
-  client.error(400, { id, error: new Error(`${what} requires a persistent connection`) });
+  client.error(400, { id, error: new WrpcError(`${what} requires a persistent connection`, { code: 400 }) });
   return true;
 };
 
@@ -761,14 +783,6 @@ const negotiatePing = (client, enc, options) => {
   client.compression = active;
   client.send(active === null ? { type: 'pong' } : { type: 'pong', enc: active.id });
 };
-
-// A packet id is the caller's correlation token, echoed back as it came: a
-// string of at most 255 characters — what every generateId of this package
-// answers, and all a chunk header has room for — or a number, which a 1.0
-// client whose own generateId counted sent and was answered on. Anything
-// else used to be echoed too: an array nested 10 000 deep threw out of the
-// answer's JSON.stringify, synchronously, where nothing caught it.
-const MAX_PACKET_ID = 255;
 const isPacketId = (id) =>
   typeof id === 'string' ? id.length !== 0 && id.length <= MAX_PACKET_ID : typeof id === 'number' && id !== 0;
 
@@ -815,8 +829,7 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
     if (error !== null && typeof error === 'object' && (client.cancelStream(packet) || error.code === CANCELLED)) {
       return;
     }
-    client.warn(`ANSWER\t${JSON.stringify(clip(id))}\tno pending ask`);
-    return;
+    return void client.warn(`ANSWER\t${JSON.stringify(clip(id))}\tno pending ask`);
   } else if (type === 'ping') {
     // App-level heartbeat: a browser WebSocket cannot see protocol pings,
     // so liveness is measured with packets the client can observe.
@@ -838,7 +851,7 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
   // version skew, a proxy rewriting bodies, or somebody else's client
   // pointed at this port. `handleMessage` already logs frames that do not
   // parse; this is the other half of the same funnel, and was silent.
-  const error = new Error('Packet structure error');
+  const error = new WrpcError('Packet structure error', { code: 500 });
   const level = levelFor(client, 'packet.unknown');
   client.log[level]({ event: 'packet.unknown', code: 500, type: typeof type === 'string' ? clip(type) : null });
   client.error(500, { id: hasId && typeof id === 'string' ? id : '', error, level: 'debug' });
@@ -861,12 +874,10 @@ const parseFrame = (data, options) => {
 const handleMessage = (client, data, router, options = {}) => {
   // A frame is checked before the codec seam: `decodePacket` is the JSON
   // (or codec) parse, and a frame is neither.
-  const parsed =
-    typeof data !== 'string' && isAttachmentsFrame(data)
-      ? parseFrame(data, options)
-      : client.decodePacket
-        ? client.decodePacket(data)
-        : jsonParse(data);
+  let parsed = null;
+  if (typeof data !== 'string' && isAttachmentsFrame(data)) parsed = parseFrame(data, options);
+  else if (client.decodePacket) parsed = client.decodePacket(data);
+  else parsed = jsonParse(data);
   handleParsed(client, parsed, data, router, options);
 };
 
@@ -884,20 +895,21 @@ const handleParsed = (client, parsed, data, router, options = {}) => {
   // error-level answer. The answer is the same id-less 500.
   if (parsed === null) {
     client.log[levelFor(client, 'packet.malformed')]({ event: 'packet.malformed', bytes: data?.length ?? 0 });
-    return void client.error(500, { error: new Error('Packet structure error'), level: 'debug' });
+    return void client.error(500, { error: new WrpcError('Packet structure error', { code: 500 }), level: 'debug' });
   }
   const packet = parsed || {};
   if (!Array.isArray(packet)) return void handlePacket(client, packet, router, options);
   const { maxBatch = DEFAULT_MAX_BATCH } = options;
   if (packet.length === 0 || packet.length > maxBatch) {
-    const error = new Error(`Batch size must be between 1 and ${maxBatch}`);
+    const error = new WrpcError(`Batch size must be between 1 and ${maxBatch}`, { code: 400 });
     // Debug for the same reason as the 429 above: any peer can send an
     // oversize batch in a loop, and a warn per attempt would make the log
     // the thing that falls over.
     client.log.debug({ event: 'batch.refused', code: 400, size: packet.length, max: maxBatch });
     return void client.error(400, { error, level: 'debug' });
   }
-  for (const item of packet) {
+  for (let i = 0; i < packet.length; i++) {
+    const item = packet[i];
     handlePacket(client, item && typeof item === 'object' ? item : {}, router, options);
   }
 };
@@ -919,25 +931,25 @@ const dispatchBinary = (client, bytes, router, options) =>
   void handleBinary(client, bytes, router, options).catch(contain(client, 'CHUNK'));
 
 module.exports = {
-  levelFor,
-  sanitizeMeta,
+  CANCELLED,
+  DEFAULT_MAX_BATCH,
   UNKNOWN_TARGET,
+  sanitizeMeta,
+  levelFor,
+  isError,
+  split,
+  parseParams,
+  parseTarget,
   handleRpc,
-  handleStream,
-  handleBinary,
-  dispatchMessage,
-  dispatchBinary,
-  handleEvent,
+  handleCancel,
   handleSubscribe,
   handleUnsubscribe,
-  handleCancel,
+  handleStream,
+  handleBinary,
+  handleEvent,
   handlePacket,
   handleMessage,
   handleParsed,
-  isError,
-  split,
-  parseTarget,
-  parseParams,
-  DEFAULT_MAX_BATCH,
-  CANCELLED,
+  dispatchMessage,
+  dispatchBinary,
 };

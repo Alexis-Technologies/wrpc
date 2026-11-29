@@ -44,31 +44,46 @@
 const { procedure } = require('../rpc/router.js');
 const { isSignalMessage, SIGNAL_MESSAGE_TYPES } = require('./signaler.js');
 const { normalizeFingerprint } = require('./assertions.js');
-const { createAssertionIssuer } = require('./assertionIssuer.js');
+const { createAssertionIssuer } = require('./assertion-issuer.js');
 const { MAX_ID_LENGTH, isPeerId } = require('./ids.js');
+const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 
 const DEFAULT_NAME = 'signaling';
 const DEFAULT_PREFIX = 'rtc:';
 const MAX_ROOM_LENGTH = 256;
 const DUPLICATE = ['replace', 'refuse'];
 
-const refusal = (message, code) => Object.assign(new Error(message), { code });
+// Ids and instances become Map keys, session tokens, log fields and URLs
+// on every peer: bounded the same way (ids.js — one number for both halves).
+const isId = isPeerId;
+
+// What a peer says about itself at join lands beside `peer`, `room` and
+// `claims` in every other peer's session data (PeerHost.attach writes those
+// over it): the three names are not a peer's to say.
+const RESERVED_JOIN_DATA = ['peer', 'room', 'claims'];
+
+// Ceilings on what one connection can make the relay hold or do, on by
+// default (the unit is new): rooms joined at once, the bytes of a join's
+// `data` (replicated to every instance), the bytes of a relayed signal,
+// and the room lookups in flight for signals to peers this instance does
+// not hold. `false` switches one off.
+const DEFAULT_LIMITS = { maxRooms: 32, maxDataBytes: 4096, maxSignalBytes: 65536, maxResolves: 4 };
+// The room lookups one unit may have in flight, whoever started them.
+const MAX_LOOKUPS = 256;
 
 // Rooms are peer-named. Bounded, non-empty, and never a string that could
 // address a prototype when used as an object key downstream.
 const checkRoom = (room) => {
   if (typeof room !== 'string' || room.length === 0 || room.length > MAX_ROOM_LENGTH) {
-    throw new TypeError(`room must be a non-empty string of at most ${MAX_ROOM_LENGTH} characters`);
+    throw new ArgumentError(`room must be a non-empty string of at most ${MAX_ROOM_LENGTH} characters`);
   }
   return room;
 };
 
-// Ids and instances become Map keys, session tokens, log fields and URLs
-// on every peer: bounded the same way (ids.js — one number for both halves).
-const isId = isPeerId;
-
 const checkId = (value, what) => {
-  if (!isId(value)) throw new TypeError(`${what} must be a non-empty string of at most ${MAX_ID_LENGTH} characters`);
+  if (!isId(value)) {
+    throw new ArgumentError(`${what} must be a non-empty string of at most ${MAX_ID_LENGTH} characters`);
+  }
   return value;
 };
 
@@ -78,7 +93,7 @@ const optionalId = (value, what) => (value === undefined || value === null ? nul
 // null-prototype record — so it travels inside the cluster's client
 // descriptors (client.data is what fetchClients replicates) and the roster
 // can be assembled from descriptors alone, local or remote.
-//   { id, instance, since, revoked?, rooms: { [room]: joinData } }
+//   { id, instance, since, revoked, rooms: { [room]: joinData } }
 const rtcOf = (client) => {
   const rtc = client.data?.rtc;
   return typeof rtc === 'object' && rtc !== null && typeof rtc.id === 'string' ? rtc : null;
@@ -91,58 +106,48 @@ const dataFor = (rtc, room) => {
 };
 
 const inputRoom = (args) => {
-  if (typeof args !== 'object' || args === null) throw new TypeError('expected { room }');
+  if (typeof args !== 'object' || args === null) throw new ArgumentError('expected { room }');
   return { room: checkRoom(args.room) };
 };
-
-// What a peer says about itself at join lands beside `peer`, `room` and
-// `claims` in every other peer's session data (PeerHost.attach writes those
-// over it): the three names are not a peer's to say.
-const RESERVED_JOIN_DATA = ['peer', 'room', 'claims'];
 
 const inputJoin = (args) => {
   const { room } = inputRoom(args);
   const data = args.data === undefined ? null : args.data;
   if (data !== null && typeof data === 'object') {
-    const taken = RESERVED_JOIN_DATA.find((key) => Object.hasOwn(data, key));
-    if (taken !== undefined) throw new TypeError(`data.${taken} is reserved`);
+    for (let i = 0; i < RESERVED_JOIN_DATA.length; i++) {
+      const key = RESERVED_JOIN_DATA[i];
+      if (Object.hasOwn(data, key)) throw new ArgumentError(`data.${key} is reserved`);
+    }
   }
   return { room, data };
 };
 
 const inputWhoami = (args) => {
   if (args === undefined || args === null) return { proposed: null, instance: null };
-  if (typeof args !== 'object') throw new TypeError('expected { id?, instance? }');
+  if (typeof args !== 'object') throw new ArgumentError('expected { id?, instance? }');
   return { proposed: optionalId(args.id, 'id'), instance: optionalId(args.instance, 'instance') };
 };
 
 const inputAssert = (args) => {
-  if (typeof args !== 'object' || args === null) throw new TypeError('expected { fingerprint }');
+  if (typeof args !== 'object' || args === null) throw new ArgumentError('expected { fingerprint }');
   const fingerprint = normalizeFingerprint(args.fingerprint);
-  if (fingerprint === null) throw new TypeError("fingerprint must look like 'sha-256 AB:CD:...'");
+  if (fingerprint === null) throw new ArgumentError("fingerprint must look like 'sha-256 AB:CD:...'");
   return { fingerprint };
 };
-
-// Ceilings on what one connection can make the relay hold or do, on by
-// default (the unit is new): rooms joined at once, the bytes of a join's
-// `data` (replicated to every instance), the bytes of a relayed signal,
-// and the room lookups in flight for signals to peers this instance does
-// not hold. `false` switches one off.
-const DEFAULT_LIMITS = { maxRooms: 32, maxDataBytes: 4096, maxSignalBytes: 65536, maxResolves: 4 };
-// The room lookups one unit may have in flight, whoever started them.
-const MAX_LOOKUPS = 256;
 
 const normalizeLimits = (limits) => {
   if (limits === null || limits === undefined) return { ...DEFAULT_LIMITS };
   if (typeof limits !== 'object' || Array.isArray(limits)) {
-    throw new TypeError('createSignalingUnit: limits must be an object');
+    throw new ConfigError('createSignalingUnit: limits must be an object');
   }
   const out = { ...DEFAULT_LIMITS };
-  for (const key of Object.keys(DEFAULT_LIMITS)) {
+  const keys = Object.keys(DEFAULT_LIMITS);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
     const value = limits[key];
     if (value === undefined) continue;
     if (value !== false && !(Number.isInteger(value) && value > 0)) {
-      throw new TypeError(`createSignalingUnit: limits.${key} must be a positive integer or false`);
+      throw new ConfigError(`createSignalingUnit: limits.${key} must be a positive integer or false`);
     }
     out[key] = value;
   }
@@ -161,20 +166,24 @@ const scalarBound = (entry) => {
   if (entry === null) return 4;
   return -1;
 };
+const objectBound = (entry) => {
+  let size = 2;
+  const keys = Object.keys(entry);
+  for (let i = 0; i < keys.length; i++) {
+    const innerSize = scalarBound(entry[keys[i]]);
+    if (innerSize < 0) return -1;
+    size += keys[i].length * 6 + 6 + innerSize;
+  }
+  return size;
+};
 const signalUpperBound = (message) => {
   let bound = 2;
-  for (const key in message) {
-    bound += key.length * 6 + 6;
-    const entry = message[key];
+  const keys = Object.keys(message);
+  for (let i = 0; i < keys.length; i++) {
+    bound += keys[i].length * 6 + 6;
+    const entry = message[keys[i]];
     let size = scalarBound(entry);
-    if (size < 0 && typeof entry === 'object' && !Array.isArray(entry)) {
-      size = 2;
-      for (const inner in entry) {
-        const innerSize = scalarBound(entry[inner]);
-        if (innerSize < 0) return -1;
-        size += inner.length * 6 + 6 + innerSize;
-      }
-    }
+    if (size < 0 && typeof entry === 'object' && !Array.isArray(entry)) size = objectBound(entry);
     if (size < 0) return -1;
     bound += size;
   }
@@ -187,10 +196,12 @@ const tooLarge = (value, limit) => {
 };
 
 const inputSignal = (args) => {
-  if (typeof args !== 'object' || args === null) throw new TypeError('expected { to, room, message }');
+  if (typeof args !== 'object' || args === null) throw new ArgumentError('expected { to, room, message }');
   const { to, message } = args;
   checkId(to, 'to');
-  if (!isSignalMessage(message)) throw new TypeError(`message.type must be one of ${SIGNAL_MESSAGE_TYPES.join(', ')}`);
+  if (!isSignalMessage(message)) {
+    throw new ArgumentError(`message.type must be one of ${SIGNAL_MESSAGE_TYPES.join(', ')}`);
+  }
   const room = args.room === undefined || args.room === null ? null : checkRoom(args.room);
   return { to, address: optionalId(args.address, 'address'), room, message };
 };
@@ -232,27 +243,27 @@ const createSignalingUnit = (options = {}) => {
   } = options;
   const limits = normalizeLimits(options.limits);
   if (typeof name !== 'string' || name.length === 0 || name.includes('/') || name.includes('.')) {
-    throw new TypeError('createSignalingUnit: name must be a unit name without "/" or "."');
+    throw new ConfigError('createSignalingUnit: name must be a unit name without "/" or "."');
   }
   if (access !== 'session' && access !== 'public') {
-    throw new TypeError("createSignalingUnit: access must be 'session' or 'public'");
+    throw new ConfigError("createSignalingUnit: access must be 'session' or 'public'");
   }
   if (identity !== null && typeof identity !== 'function') {
-    throw new TypeError('createSignalingUnit: identity must be a function');
+    throw new ConfigError('createSignalingUnit: identity must be a function');
   }
   if (!DUPLICATE.includes(duplicate)) {
-    throw new TypeError(`createSignalingUnit: duplicate must be one of ${DUPLICATE.join(', ')}`);
+    throw new ConfigError(`createSignalingUnit: duplicate must be one of ${DUPLICATE.join(', ')}`);
   }
   if (authorize !== null && typeof authorize !== 'function') {
-    throw new TypeError('createSignalingUnit: authorize must be a function');
+    throw new ConfigError('createSignalingUnit: authorize must be a function');
   }
-  if (relay !== 'room' && relay !== 'any') throw new TypeError("createSignalingUnit: relay must be 'room' or 'any'");
-  if (typeof prefix !== 'string') throw new TypeError('createSignalingUnit: prefix must be a string');
+  if (relay !== 'room' && relay !== 'any') throw new ConfigError("createSignalingUnit: relay must be 'room' or 'any'");
+  if (typeof prefix !== 'string') throw new ConfigError('createSignalingUnit: prefix must be a string');
   if (assertions !== null && (typeof assertions !== 'object' || Array.isArray(assertions))) {
-    throw new TypeError('createSignalingUnit: assertions must be an object');
+    throw new ConfigError('createSignalingUnit: assertions must be an object');
   }
   if (assertions !== null && assertions.claims !== undefined && typeof assertions.claims !== 'function') {
-    throw new TypeError('createSignalingUnit: assertions.claims must be a function');
+    throw new ConfigError('createSignalingUnit: assertions.claims must be a function');
   }
   const issuer =
     assertions === null
@@ -275,13 +286,15 @@ const createSignalingUnit = (options = {}) => {
   const allow = async (context, info) => {
     if (authorize === null) return;
     const verdict = await authorize(context, info);
-    if (verdict === false) throw refusal(`${name}: ${info.action} refused`, 403);
+    if (verdict === false) throw new WrpcError(`${name}: ${info.action} refused`, { code: 403 });
   };
 
   // Re-checked after every await: a call from a connection that lost its
   // id while the call was in flight must not act under it.
   const owns = (client, rtc) => {
-    if (rtc.revoked === true || registry.get(rtc.id) !== client) throw refusal(`${name}: replaced`, 409);
+    if (rtc.revoked === true || registry.get(rtc.id) !== client) {
+      throw new WrpcError(`${name}: replaced`, { code: 409 });
+    }
   };
 
   const member = (rtc, address, room) => ({ id: rtc.id, instance: rtc.instance, address, data: dataFor(rtc, room) });
@@ -317,25 +330,27 @@ const createSignalingUnit = (options = {}) => {
     const { client, server } = context;
     const current = rtcOf(client);
     if (current) {
-      if (current.revoked === true) throw refusal(`${name}: replaced`, 409);
-      if (proposed !== null && proposed !== current.id) throw refusal(`${name}: already identified`, 409);
+      if (current.revoked === true) throw new WrpcError(`${name}: replaced`, { code: 409 });
+      if (proposed !== null && proposed !== current.id) {
+        throw new WrpcError(`${name}: already identified`, { code: 409 });
+      }
       return current;
     }
     const id = identity === null ? client.id : await identity(context, { proposed });
-    if (!isId(id)) throw refusal(`${name}: identity must return a non-empty string`, 500);
+    if (!isId(id)) throw new WrpcError(`${name}: identity must return a non-empty string`, { code: 500 });
     // Two whoami calls in flight on one connection: the second to land
     // adopts the first's answer.
     const raced = rtcOf(client);
     if (raced) {
-      if (raced.id !== id) throw refusal(`${name}: already identified`, 409);
+      if (raced.id !== id) throw new WrpcError(`${name}: already identified`, { code: 409 });
       return raced;
     }
     const holder = registry.get(id);
     if (holder && holder !== client) {
-      if (duplicate === 'refuse') throw refusal(`${name}: '${id}' is already connected`, 409);
+      if (duplicate === 'refuse') throw new WrpcError(`${name}: '${id}' is already connected`, { code: 409 });
       replace(holder, server, instance);
     }
-    const rtc = { __proto__: null, id, instance, since: Date.now(), rooms: Object.create(null) };
+    const rtc = { __proto__: null, id, instance, since: Date.now(), revoked: false, rooms: Object.create(null) };
     client.data.rtc = rtc;
     registry.set(id, client);
     client.once('close', () => {
@@ -394,7 +409,7 @@ const createSignalingUnit = (options = {}) => {
     if (shared) return shared;
     const mine = resolving.get(client) ?? 0;
     if ((limits.maxResolves !== false && mine >= limits.maxResolves) || lookups.size >= MAX_LOOKUPS) {
-      throw refusal(`${name}: too many lookups in flight`, 503);
+      throw new WrpcError(`${name}: too many lookups in flight`, { code: 503 });
     }
     resolving.set(client, mine + 1);
     const pending = server.cluster.fetchClients({ room: key }).finally(() => {
@@ -443,7 +458,7 @@ const createSignalingUnit = (options = {}) => {
       handler: async (context, { room, data }) => {
         const { client, server } = context;
         if (limits.maxDataBytes !== false && data !== null && JSON.stringify(data).length > limits.maxDataBytes) {
-          throw refusal(`${name}: join data too large`, 413);
+          throw new WrpcError(`${name}: join data too large`, { code: 413 });
         }
         const rtc = await identify(context);
         // A room already joined — or being joined — is not another room. The
@@ -455,7 +470,7 @@ const createSignalingUnit = (options = {}) => {
         if (limits.maxRooms !== false && rtc.rooms[room] === undefined && !joining.has(room)) {
           let count = joining.size;
           for (const key in rtc.rooms) if (key) count++;
-          if (count >= limits.maxRooms) throw refusal(`${name}: too many rooms`, 429);
+          if (count >= limits.maxRooms) throw new WrpcError(`${name}: too many rooms`, { code: 429 });
         }
         joining.add(room);
         try {
@@ -509,7 +524,7 @@ const createSignalingUnit = (options = {}) => {
         // A roster is for the room's members — the bound every relayed
         // signal already has, and what keeps a room from being enumerated
         // (one cluster-wide fetch a call) by anyone who knows its name.
-        if (!client.in(roomOf(room))) throw refusal(`members: not a member of '${room}'`, 403);
+        if (!client.in(roomOf(room))) throw new WrpcError(`members: not a member of '${room}'`, { code: 403 });
         const rtc = rtcOf(client);
         return roster(context.server, room, { id: client.id, peer: rtc ? rtc.id : client.id });
       },
@@ -522,11 +537,11 @@ const createSignalingUnit = (options = {}) => {
         signature: { args: { to: 'string', address: 'string', room: 'string', message: 'object' } },
         handler: async (context, { to, address, room, message }) => {
           const { client, server } = context;
-          if (tooLarge(message, limits.maxSignalBytes)) throw refusal(`${name}: signal too large`, 413);
+          if (tooLarge(message, limits.maxSignalBytes)) throw new WrpcError(`${name}: signal too large`, { code: 413 });
           const rtc = await identify(context);
           if (relay === 'room') {
-            if (room === null) throw refusal('signal: room is required', 400);
-            if (!client.in(roomOf(room))) throw refusal(`signal: not a member of '${room}'`, 403);
+            if (room === null) throw new WrpcError('signal: room is required', { code: 400 });
+            if (!client.in(roomOf(room))) throw new WrpcError(`signal: not a member of '${room}'`, { code: 403 });
           }
           await allow(context, { action: 'signal', room, to, message });
           owns(client, rtc);
@@ -572,7 +587,7 @@ const createSignalingUnit = (options = {}) => {
               const custom = extraClaims === null ? null : await extraClaims(context);
               owns(client, rtc);
               if (custom !== null && (typeof custom !== 'object' || Array.isArray(custom))) {
-                throw refusal(`${name}: assertions.claims must return an object`, 500);
+                throw new WrpcError(`${name}: assertions.claims must return an object`, { code: 500 });
               }
               return issuer.sign({ ...custom, sub: rtc.id, fp: fingerprint });
             },
@@ -617,8 +632,10 @@ const createSignalingUnit = (options = {}) => {
  */
 const createSignalingHooks = (options = {}) => {
   const { name = DEFAULT_NAME, prefix = DEFAULT_PREFIX } = options;
-  if (typeof name !== 'string' || name.length === 0) throw new TypeError('createSignalingHooks: name must be a string');
-  if (typeof prefix !== 'string') throw new TypeError('createSignalingHooks: prefix must be a string');
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new ConfigError('createSignalingHooks: name must be a string');
+  }
+  if (typeof prefix !== 'string') throw new ConfigError('createSignalingHooks: prefix must be a string');
   const leave = `${name}/leave`;
   return {
     onDisconnect: (client, payload) => {
@@ -643,9 +660,9 @@ const createSignalingHooks = (options = {}) => {
 };
 
 module.exports = {
-  createSignalingUnit,
-  createSignalingHooks,
+  MAX_ID_LENGTH,
   DEFAULT_SIGNALING_NAME: DEFAULT_NAME,
   DEFAULT_SIGNALING_PREFIX: DEFAULT_PREFIX,
-  MAX_ID_LENGTH,
+  createSignalingUnit,
+  createSignalingHooks,
 };

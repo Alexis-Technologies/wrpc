@@ -16,10 +16,13 @@
 // Node-only, like everything under src/broker/. Not in src/wire.js: that one
 // is bundled for the browser, on a byte budget.
 
+const { addAbortListener } = require('node:events');
+
 const { generateUUID } = require('../runtime/node.js');
 const { resolveGenerateId } = require('../utils.js');
 const { crashDelay, positiveInteger } = require('./retry.js');
 const { lineLevels } = require('../rpc/errors.js');
+const { ArgumentError } = require('../errors.js');
 
 // Carried by a delivery an adapter re-published: the attempt it is on (the
 // counter is the ADAPTER's — RabbitMQ 4 does not count a requeue, Kafka has
@@ -28,6 +31,19 @@ const { lineLevels } = require('../rpc/errors.js');
 const ATTEMPT_HEADER = 'x-wrpc-attempt';
 const REDELIVERED_HEADER = 'x-wrpc-redelivered';
 const DEAD_REASON_HEADER = 'x-wrpc-dead-reason';
+
+// A direct message's body was a string ('1') or bytes ('0'), where the
+// broker itself carries bytes only.
+const TEXT_HEADER = 'wrpc-text';
+
+const DEFAULT_PREFETCH = 16;
+
+// A settlement that has to PUBLISH — a retry's copy, a dead letter — and was
+// refused is tried again on this schedule by the adapters that settle that
+// way (AMQP, Kafka), before the message is handed back to the broker as it
+// was: at least once, attempt untouched.
+const SETTLE_ATTEMPTS = 3;
+const SETTLE_BACKOFF = Object.freeze({ minDelay: 100, maxDelay: 1000, factor: 2, jitter: false });
 
 // The attempt a delivery is on, read back from the header an adapter wrote
 // when it re-published the message: a positive integer, or `fallback` for
@@ -51,7 +67,9 @@ const producerHeaders = (headers) => {
     return headers;
   }
   const own = {};
-  for (const name of Object.keys(headers)) {
+  const names = Object.keys(headers);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
     if (name === ATTEMPT_HEADER || name === REDELIVERED_HEADER || name === DEAD_REASON_HEADER) continue;
     own[name] = headers[name];
   }
@@ -65,25 +83,18 @@ const producerHeaders = (headers) => {
 // closed set), so the table holds a handful of entries.
 const refusalLevels = () => lineLevels();
 
-// A direct message's body was a string ('1') or bytes ('0'), where the
-// broker itself carries bytes only.
-const TEXT_HEADER = 'wrpc-text';
-
-const DEFAULT_PREFETCH = 16;
-
-// A settlement that has to PUBLISH — a retry's copy, a dead letter — and was
-// refused is tried again on this schedule by the adapters that settle that
-// way (AMQP, Kafka), before the message is handed back to the broker as it
-// was: at least once, attempt untouched.
-const SETTLE_ATTEMPTS = 3;
-const SETTLE_BACKOFF = Object.freeze({ minDelay: 100, maxDelay: 1000, factor: 2, jitter: false });
-
 // A pause that does not keep the process alive.
 const sleep = (ms) =>
   new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
     if (typeof timer.unref === 'function') timer.unref();
   });
+
+// A consumer the caller's signal stops: the listener is the consumer's to
+// take off, which its `stop()` does with the returned disposer — a signal
+// that outlives the consumer (one per process) used to keep a closure over
+// every consumer stopped some other way. `null` without a signal.
+const stopOnAbort = (signal, stop) => (signal ? addAbortListener(signal, () => void stop()) : null);
 
 // An adapter's error line: the event it is, the error, what locates it.
 const reporter =
@@ -171,18 +182,18 @@ const guardedRead = (inner, { guard = null, mapId = null } = {}) => {
 
 /** What every `queue.consume` checks first; `label` is `'<broker> queue.consume'`. */
 const checkConsume = (label, onDelivery, prefetch, deadLetter) => {
-  if (typeof onDelivery !== 'function') throw new TypeError(`${label}: onDelivery must be a function`);
-  if (!positiveInteger(prefetch)) throw new TypeError(`${label}: prefetch must be a positive integer`);
+  if (typeof onDelivery !== 'function') throw new ArgumentError(`${label}: onDelivery must be a function`);
+  if (!positiveInteger(prefetch)) throw new ArgumentError(`${label}: prefetch must be a positive integer`);
   if (deadLetter !== null && (typeof deadLetter !== 'string' || deadLetter.length === 0)) {
-    throw new TypeError(`${label}: deadLetter must be a queue name or null`);
+    throw new ArgumentError(`${label}: deadLetter must be a queue name or null`);
   }
 };
 
 /** What every `direct.listen` checks first; `label` is `'<broker> direct.listen'`. */
 const checkListen = (label, address, onMessage) => {
-  if (typeof onMessage !== 'function') throw new TypeError(`${label}: onMessage must be a function`);
+  if (typeof onMessage !== 'function') throw new ArgumentError(`${label}: onMessage must be a function`);
   if (typeof address !== 'string' || address.length === 0) {
-    throw new TypeError(`${label}: address must be a non-empty string`);
+    throw new ArgumentError(`${label}: address must be a non-empty string`);
   }
 };
 
@@ -205,15 +216,16 @@ module.exports = {
   ATTEMPT_HEADER,
   REDELIVERED_HEADER,
   DEAD_REASON_HEADER,
+  TEXT_HEADER,
+  DEFAULT_PREFETCH,
+  SETTLE_ATTEMPTS,
+  SETTLE_BACKOFF,
   attemptOf,
   producerHeaders,
   refusalLevels,
-  SETTLE_ATTEMPTS,
-  SETTLE_BACKOFF,
   sleep,
+  stopOnAbort,
   reporter,
-  TEXT_HEADER,
-  DEFAULT_PREFETCH,
   idFactory,
   failedRead,
   guardedRead,

@@ -13,6 +13,372 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [3.0.0] - 2026-11-29
+
+### Changed (breaking)
+
+- **An error's `name` is its class's.** A refused option or argument read
+  `TypeError: …`; it reads `ConfigError: …` or `ArgumentError: …` now. The
+  class still extends `TypeError`, so `instanceof TypeError` holds, but code
+  that matched `error.name === 'TypeError'` no longer matches.
+  The refusals that were a bare `Error` are one of the two as well, with
+  their message unchanged: a client's `transport` option (an empty list,
+  `'event'` in one, an unknown name), `WrpcClientProxy` outside a worker,
+  the `event` transport without a worker, a WebRTC transport with neither
+  link nor channel, a mesh without a router, a uWebSockets.js engine
+  attached twice, the `wt` transport where no WebTransport is, an `attach`
+  under `encryption.required` of a transport not declared encrypted
+  (`ConfigError`); a second responder of one name, an
+  unknown stream id (client and server `getStream`), an uploader run twice, a peer dialling itself, a
+  binary stream on SSE, a stream id past 255 bytes, a `wrpc/query` path
+  that names no loaded procedure of the right kind, and an `Emitter`'s
+  duplicate listener or missing event name (`ArgumentError`) — each read
+  `Error: …` and had no code.
+- **Every error class takes `(message, options)`, as `Error` does**, the
+  form alexiskills 1.2 asks of every Alexis library: `options` holds
+  `cause` — set only when given — and the class's own fields. The
+  constructors that took something else take it from `options` now:
+  `new WrpcError({ message, code, details })` is
+  `new WrpcError(message, { code, details })`;
+  `new FramingError(message, code)`, `new DeflateError(message, code)` and
+  `new AssertionError(message, code)` are `(message, { code })`, and so is
+  `new ParseError(code, message)` with its arguments the other way round;
+  `new OpenError()` is `(message?, { reason })`;
+  `new EncryptionRefusedError(status)` is `(message, { statusCode })`.
+  `ConfigError`, `ArgumentError` and `CliError` already took that form.
+- **`EncryptionRefusedError` reads `statusCode`**, the name every wRPC
+  error gives an HTTP status; its 2.x `status` is gone.
+- **The `AssertionRefusal` type is `AssertionErrorCode`**, the union a
+  WebRTC assertion refusal's `code` is typed with (`./webrtc`); the 2.x
+  name is gone.
+- **Every string code is an `ALX_ERR_` one.** The codes 2.x gave the
+  errors of a peer's bytes are renamed: `FramingError`'s `empty`,
+  `reserved`, `kind`, `too-large`, `fragments`, `utf8`, `message-size`
+  and `inflate` are `ALX_ERR_FRAMING_EMPTY` … `ALX_ERR_FRAMING_INFLATE`;
+  `DeflateError`'s `truncated`, `huffman`, `stored`, `distance`, `block`
+  and `too-large` are `ALX_ERR_DEFLATE_*` the same way; `AssertionError`'s
+  ten are `ALX_ERR_ASSERTION_*` (`signature` is
+  `ALX_ERR_ASSERTION_SIGNATURE`); `PARSE_ERR_CODES` keeps its keys and
+  answers `ALX_ERR_PARSE_MESSAGE_TOO_BIG`, `ALX_ERR_PARSE_PROTOCOL`
+  (`PROTOCOL_ERROR-COMMON`), `ALX_ERR_PARSE_RSV`,
+  `ALX_ERR_PARSE_CONTROL_TOO_LONG` and `ALX_ERR_PARSE_INVALID_PAYLOAD`;
+  `OpenError`'s `open` is `ALX_ERR_OPEN`, `EncryptionRefusedError`'s
+  `ENCRYPTION_REFUSED` is `ALX_ERR_ENCRYPTION_REFUSED`, and a WebTransport
+  session or a WebRTC channel past `maxBackpressure` ends with
+  `ALX_ERR_BACKPRESSURE` where it said `backpressure`. No code crosses the
+  wire, and the `wrpc.rtc.outcome` labels of `wrpc.rtc.assertions` are the
+  ones they were.
+- **A `WrpcError` is named `WrpcError`**, and it is what wRPC throws for a
+  wire status on the server too — the router's refusals (400, 408, 500,
+  503), a broker's (`Broker is closed`, a trimmed history), an ask that
+  timed out or failed, a stream that failed or was terminated, the fastify
+  adapter's 403, the mirror's 400s, the signaling unit's refusals. Each read
+  `Error: …` with `name === 'Error'`; they read `WrpcError: …` now, and
+  are `instanceof WrpcError`. A carrier's own faults — a WebTransport
+  session or a WebRTC channel past `maxBackpressure`, a data channel's
+  `send()` that threw — are a `TransportError` in place of an `Error`,
+  with `ALX_ERR_CHANNEL_SEND` and `ALX_ERR_CHANNEL_DESYNC` where they said
+  `send` and `desync`.
+- **What is gone, what a peer broke and what a carrier gave up on have a
+  class and a code.** They threw a bare `Error`, told apart by the message
+  alone; they read `ClosedError: …`, `ProtocolError: …`,
+  `TransportError: …`, `EncryptionError: …`, `ParseError: …` or
+  `WrpcError: …` now, with their message unchanged: `ALX_ERR_CLOSED` for a
+  transport not connected, a connection closed or terminated under a call,
+  a link, peer, signaler, channel or broker consumer closed;
+  `ALX_ERR_ABORTED` for a cancel, an unsubscribe, a re-subscribe, a
+  replaced signaler, a re-dialled link (the reason a handler's `ctx.signal`
+  carries); `ALX_ERR_PROTOCOL` for a server packet the client cannot place,
+  a page's message to the worker proxy, an unknown cluster op, a broker
+  session frame out of order; `ALX_ERR_TIMEOUT`, `ALX_ERR_QUEUE_FULL`,
+  `ALX_ERR_CHANNEL_ERROR` and `ALX_ERR_MESSAGE_TOO_BIG` on a
+  `TransportError`; `ALX_ERR_ENCRYPTION_HANDSHAKE`, `_KEY`, `_FRAME` and
+  `_STATE` on an `EncryptionError`; the ws engine's UTF-8, continuation and
+  size refusals are a `ParseError` with its `ALX_ERR_PARSE_*` code; the SSE
+  client's refused stream and POST are a `WrpcError` with the HTTP status.
+  Five keep the code of the Node.js error they stand in for, two of them
+  new: `ERR_HTTP_HEADERS_SENT` for a header or status set after the
+  response, `ERR_UNHANDLED_ERROR` for an `'error'` nobody listens to.
+- **A `verifyClient` gate admits with `true` and nothing else**, on the node
+  engine and on uWebSockets.js. A promise is truthy, so an `async` gate
+  admitted every peer whatever it resolved to; it is refused (`403`) and
+  said once as `ws.gate.async`. A gate that answered a truthy non-boolean
+  — a token string, `1` — is refused as well, as its `=> boolean` type
+  always said.
+
+### Upgrading from 2.2
+
+- Code that matched `error.name === 'TypeError'` on a refusal of wRPC checks
+  `error instanceof TypeError`, or the code — `error.code === 'ALX_ERR_CONFIG'`
+  for an option or a definition, `'ALX_ERR_ARGUMENT'` for an argument of a
+  call.
+- Code that constructs a wRPC error passes the message first and the rest
+  in `options`: `new WrpcError('Not found', { code: 404 })`,
+  `new FramingError(message, { code: 'ALX_ERR_FRAMING_UTF8' })`.
+- Code that matched a 2.x string code matches its `ALX_ERR_` name — the
+  table of the errors reference lists every one: `error.code === 'utf8'`
+  is `error.code === 'ALX_ERR_FRAMING_UTF8'`, `'ENCRYPTION_REFUSED'` is
+  `'ALX_ERR_ENCRYPTION_REFUSED'`, `'backpressure'` is
+  `'ALX_ERR_BACKPRESSURE'`.
+- Code that matched `error.name === 'Error'` on a call's rejection or a
+  server-side refusal checks `error instanceof WrpcError`, or the numeric
+  `code`, which is unchanged.
+- Code that read `EncryptionRefusedError#status` reads `statusCode`, the
+  same number; a type that named `AssertionRefusal` names
+  `AssertionErrorCode`.
+- Code that matched an operational error by its message matches its code:
+  `/Not connected/` is `error.code === 'ALX_ERR_CLOSED'`,
+  `/Cancelled by the caller/` on `ctx.signal.reason` is
+  `'ALX_ERR_ABORTED'`. Every one is still `instanceof Error`.
+- A `verifyClient` that awaits something (a session store, a lookup) moves
+  that work into `onConnect` or the HTTP layer in front, and answers
+  `true` synchronously; one that answered a truthy value answers
+  `Boolean(value)`.
+
+### Added
+
+- **`ConfigError` and `ArgumentError`, with `ALX_ERR_` codes.** The 501
+  refusals of an option, a definition or an argument that threw a bare
+  `TypeError` throw wRPC's own classes now, as every Alexis library does:
+  `ConfigError` (`code: 'ALX_ERR_CONFIG'`) for an option, a router, a
+  procedure, a binding table or an injected host, at construction or
+  definition; `ArgumentError` (`'ALX_ERR_ARGUMENT'`) for an argument of a
+  call made while running — `createStream`, `setHeader`, `sendTo`,
+  `respond`, the arguments a peer gives a signaling procedure. Both extend
+  `TypeError`, so `instanceof TypeError` holds, and both are exported from
+  `@alexify/wrpc` (and its browser entry). The `ErrorCode` union and the
+  table in the errors reference list every code; a test holds the source,
+  the types and the table equal.
+- **`FramingErrorCode`, `DeflateErrorCode` and `ParseErrorCode`** unions
+  type the `code` of the errors a peer's bytes raise, and
+  `AssertionErrorCode` an assertion refusal's.
+- **`WrpcError` for a handler to throw**: `throw new WrpcError('No such
+  document', { code: 404 })` answers the peer 404, with `details`, `expose`
+  and `cause` in `options` and 500 when no `code` is given — the class the
+  client rejects with, from `src/errors.js` on both ends. An error with a
+  numeric `code` set by hand is answered as before. `WrpcErrorOptions`
+  types the options.
+- **`TransportError`**, exported from `@alexify/wrpc/wt` and
+  `@alexify/wrpc/webrtc`: a carrier that gave up on its own side
+  (`ALX_ERR_BACKPRESSURE`, `ALX_ERR_CHANNEL_SEND`, `ALX_ERR_CHANNEL_DESYNC`).
+- **`EncryptionRefusedError.statusCode`**, the name alexiskills gives a
+  numeric status.
+- **`ClosedError`, `ProtocolError` and `TransportError` from
+  `@alexify/wrpc`** (and its browser entry), **`EncryptionError` from
+  `@alexify/wrpc/encryption`**, with their codes in `ErrorCode` and the
+  errors reference. A guard keeps a new bare `Error` out of `src/`.
+- **`Client.drain(signal)`** (server side) resolves when the signal aborts.
+- **`new WrpcError(message, { statusCode })`**: the status again, under the
+  name a host's error handler reads (fastify's), given to the constructor —
+  the fastify adapter's 403 and the core's 426 set it so, where they wrote
+  it on the error after making it.
+- **`new Emitter({ warn })`**: where the `MaxListenersExceededWarning`
+  goes — the console when it is not given, nowhere for `null`.
+
+### Changed
+
+- **One `FramingError`** for the WebTransport and the WebRTC framings
+  (`src/errors.js`): an error of one is `instanceof` the class the other
+  exports.
+- **A wrapped error keeps its `cause`**: the router's `Invalid arguments`,
+  `Invalid subscription value` and `Invalid procedure result` refusals
+  carry the validator's error, a broker's `Invalid … payload` its
+  validator's, a queue refusal the semaphore's, and the client's
+  `HTTP request failed` and dead-connection 503s the error underneath. A
+  cause stays in the log: the wire carries the message, the code and the
+  details, as it did.
+- **`CliError`** (the `wrpc` command's) carries `code: 'ALX_ERR_CLI'`.
+- **The router's "failed to compile" errors carry their `cause`**, the
+  error the injected compiler threw.
+- **The listener warning goes through the logger.** An `RpcServer`,
+  `Server`, `WrpcClient` or server-side `Client` given a `logger` writes
+  the `MaxListenersExceededWarning` there, as the `emitter.listeners`
+  event; without one it still goes to `console.warn`. A `PeerHost` and a
+  `WrpcPeer`, whose `logger` is `false` unless given, stay silent.
+- **Tables keyed by input have no prototype.** `STATUS_CODES` answers
+  "Unknown error" for a code named `toString`, and `brokerFeed` refuses
+  `decode: 'toString'` with a `ConfigError` instead of decoding with
+  `Object.prototype.toString`.
+- **`RpcServer.close()` resolves once its `close` listeners have settled**,
+  so a shutdown ends with the broker bindings' consumers stopped, not merely
+  asked to. A listener that throws is a `listener.close` line, never a
+  `close()` that fails.
+- **An `Emitter` emit with several listeners settles once all of them
+  have**, a failure included: it rejected at the first one while the rest
+  still ran. `listeners()` answers a copy.
+
+### Fixed
+
+- **`logger: false` silences the Emitter's listener warning**, which
+  `globalThis.console.warn` printed whatever the owner's `logger` said.
+- **A sparse array in an option works where a hole broke it.** A hole is
+  skipped, as `every` and `map` skipped it in 2.2 — `retryOn`, a binding's
+  `meta`, `cors.origins`, a mirror's `allowHeaders` and the encryption
+  `ciphers` take a sparse list as they did — and now also where the hole
+  failed further on: `declaredHeaders` and `compression.encodings` (a
+  `TypeError` reading `undefined`), the encryption `patterns` (a
+  `ConfigError` naming `undefined`), and assertion `keys` (accepted, then
+  every verify failed on the first key load). A list of holes only is still
+  refused.
+- **A `cors.origins` function that answers with a promise allows no
+  origin.** `Boolean(promise)` allowed every one, on the HTTP path and on
+  the upgrade gate.
+- **A procedure's timeout aborts its handler's `ctx.signal`.** The 408
+  answered the caller while the handler ran on, and once the call left the
+  connection's books no disconnect could stop it either.
+- **A queued call leaves the queue at its deadline** with a 408, instead of
+  waiting for a slot it could no longer use — and a call that got its slot
+  as its deadline passed gives the slot back: it kept it for good, and at
+  `concurrency` of them the procedure answered only 503s.
+- **An `'error'` is thrown again once its last listener is removed.** The
+  emptied event stayed registered, and every later `'error'` resolved
+  unseen.
+- **The ws client transport emits an `Error`** when it fails to open, with
+  the socket's event as its `cause`, where it emitted the bare `Event`.
+- **A broker consumer takes its abort listener off the caller's signal**
+  when stopped another way (`queue.consume(…, { signal })` on every
+  adapter): a signal that outlived its consumers kept every one of them.
+- **Observers no longer fail what they watch**: a throwing listener of a
+  client's `'error'`, of the server's `close`/`draining`, of a stream's
+  `end`/`close`/`drain`, of a signaler's `reset`, and a failing broker
+  pause/stop on draining, are a line (`listener.error`, `listener.draining`,
+  `broker.stop`, `broker.rpc.stop`) or the stream's `'error'`, never an
+  unhandled rejection.
+- **`close()` during an `EADDRINUSE` retry cancels it**: the next attempt
+  bound the server that had been shut down. `listen()` rejects instead.
+- **The Redis queue's sweeps and the direct listener's lease renewals run
+  one at a time**, where a 50 ms interval let a slow sweep overlap the
+  next.
+- **A closing ws connection's 200 ms destroy grace has an owner**:
+  `terminate()` and the socket's `close` clear it.
+- **`ctx.meta.declared` is `[]` on a client built without meta**, as the
+  client guide says; it was `undefined` there, and `declared.includes(name)`
+  threw.
+- **What a peer can make the server remember is bounded**: a room channel
+  keeps the sequence of 1,024 publishers at most (one per instance that
+  ever published, so a long-lived room grew with every deploy), and a
+  signaler 4,096 peer addresses (only a `leave` let one go); the oldest
+  goes first. A procedure's queue lets a waiter go in O(1) — a timeout that
+  fired for every queued waiter shifted the array once per waiter
+  (`bench/semaphore.js`).
+- **A Redis log read that resumes from an id fails when Redis does.** The
+  first retained id was read with `XINFO`, whose every error stood for "no
+  such key": a refused connection, a `NOAUTH` or a timeout read as an empty
+  stream, and a resume past a trimmed history passed the gap check. It is
+  read with `XRANGE … COUNT 1`, which answers an empty list for a missing
+  key.
+- **A closed HTTP or SSE client aborts its packet POSTs in flight**; a
+  retried call's backoff ends when its signal aborts, and its timer holds
+  the process while the call is awaited; a subscription parked on
+  backpressure is woken by its unsubscribe.
+
+### Documentation
+
+- **The errors reference** has one table of every string code wRPC throws,
+  with its class and when, says which three keep a Node.js code (`EADDRINUSE`,
+  `ERR_STREAM_PREMATURE_CLOSE`, `ERR_BUFFER_TOO_LARGE`), and shows a handler
+  throwing a `WrpcError`; the hooks, rate-limiting and security guides throw
+  one too. The numeric `code` stays wRPC's wire status.
+- **The logging guide** catalogues `emitter.listeners`.
+- **CONTRIBUTING** releases with `pnpm publish`, behind `prepublishOnly`,
+  and checks the packing list with `pnpm pack --dry-run`; the tarball
+  smoke keeps npm in its temporary consumer.
+- **The wire protocol's promise is revision 2's**, not the 2.x line's: 3.0
+  changed the JavaScript API and not the wire, so the protocol, stability
+  and guide pages say "a 2.0+ end" where they said "a 2.x end".
+
+### Tooling
+
+- **The skills are alexiskills 1.2.0** (`@alexify/metaskills`, a
+  devDependency), linked into `.claude/skills` by the `prepare` script, in
+  place of the six metarhia 1.0.5 copies the repository kept; what they
+  said of wRPC alone is in `CLAUDE.md` ("Conventions", "Release process").
+- **The lint is alexiskills' reference**: the `correctness` and
+  `suspicious` categories as errors (four of their rules off, each with
+  its reason in `CLAUDE.md`), `eqeqeq` with `null` included,
+  `func-style: expression`, `max-depth` 4, `no-nested-ternary`,
+  `no-console`, and in `src/` every array iteration method banned, the
+  unicorn rules and `max-lines-per-function` 80 as a warning; a stale
+  `oxlint-disable` is an error.
+- **`src/` follows it**, with no change of behaviour beyond the lines
+  above: loops in one pass instead of array iteration methods, no array
+  destructuring, every `let` with a value, template literals for
+  `String()`, `Object.keys` for `Object.entries`, instance methods for
+  arrow fields. `new Array(n)` stays where a benchmark in `bench/`
+  measured it; `for...of` and `for...in` stay where they were, as 1.1.2
+  allows, and a hot path keeps the loop its benchmark picks. The browser entries grow by 134 to 424 B
+  min+gzip; the webrtc entry's budget goes from 62 to 63 KB.
+- **The error classes of alexiskills 1.2 cost 84 to 302 B** min+gzip in
+  the browser entries, most of it the longer `ALX_ERR_` strings; the sse
+  entry's budget goes from 32 to 33 KB and the webrtc entry's from 63 to
+  64 KB.
+- **The review against alexiskills 1.2 costs 210 to 400 B** min+gzip in
+  the browser entries — the guarded observers, the abortable waits and the
+  codes of the operational errors, whose classes live in `src/errors.js`:
+  the main entry's budget goes from 31 to 32 KB, the auth entry's from 2 to
+  3 KB and the encryption entry's from 12 to 13 KB, each with its
+  measurement in `scripts/size.js`.
+- **The tests are `describe` and `it('should …')`**, asserted with
+  `node:assert/strict`. The contract suites register their cases in the
+  caller's `describe`, and an integration suite run without its server
+  lists every case as skipped instead of one parent test.
+- **The Autobahn echo target runs without a heartbeat.** The engine pings
+  every open connection from one sweep, and the fuzzing client answers
+  inside a frame it sends in chops, so 6.4.3 failed (1002 in place of
+  1007) whenever the sweep landed on it.
+- **CI** runs the test job on the exact `engines` floor, Node 22.0.0,
+  besides 22, 24 and 26, and a `ci-success` job fails when any other job
+  failed, was cancelled or was skipped.
+- **`test:ci` no longer forces the exit.** `--test-force-exit` exits a test
+  file while its report is still in the pipe to the runner
+  ([nodejs/node#64833](https://github.com/nodejs/node/issues/64833), open
+  on 22, 24 and 26), so a run counted fewer tests and passed: 3297 of 3370
+  on Node 22.0.0. A leak hangs to the job's timeout instead, and a guard
+  keeps the flag out of every script.
+- **The suites pass on every Node of the CI matrix.** The fastify suite
+  runs fastify-uws over this package's uWebSockets.js build, as the swap
+  suite does — fastify-uws' own copy has no binary for Node 26, which
+  failed the file under `WRPC_INTEGRATION_STRICT` — and the zstd codec's
+  options and decode run through the `zlib` seam, so Node 22.0.0, which has
+  no zstd, meets the per-file coverage floor of `src/compression/`. The
+  hosted engine harness listens on 127.0.0.1, where its peers dial: on
+  macOS a `::` listener could share its port with another test process's.
+- **`pnpm check:dts`** runs the repo's own TypeScript (7.x) over every
+  hand-written `.d.ts` (`tsconfig.dts.json`, strict, node types), in CI's
+  lint job and in `prepublishOnly`; `tsd` checks the tests with 5.9.
+- **`package.json` says `"type": "commonjs"`**, and the lint and format
+  targets include the root `index.js`.
+- **CI** cancels a run a newer push to the same ref made moot, and lets
+  every Node line of the test matrix finish when one fails.
+- **The suites close what they open the moment they open it** (`t.after`
+  right after a server listens: the ws frames, handshake and server suites,
+  `Server`'s, the uws engines, the rooms binders), wait on events rather
+  than sleeps before a positive assertion, share one `waitFor` and one
+  `keepAlive`, require every builtin as `node:` (a guard holds it), and
+  hand an adapter suite's `skip` to every case. Under
+  `WRPC_INTEGRATION_STRICT` a uws, fastify or express that does not load
+  fails the adapter suites instead of skipping them.
+- **The benchmarks** report the median of five windows with its spread,
+  keep each case's result, await only promises, warm every hand-written
+  timer, and run each case of the four that `src/` cites in a process of
+  its own (`bench/support/isolate.js`); `bench/semaphore.js` is new.
+- **File names are kebab-case**, as alexiskills' Library profile asks:
+  twelve under `src/` (`src/rpc/server-transport.js`,
+  `src/client/ws-handshake.js` and its browser half, `src/webrtc/peer-link.js`,
+  `src/websocket/frame-parser.js`, …) and 27 test helpers and suites. Every
+  entry point and the `browser` map resolve as before; a deep `require` of a
+  renamed file under `src/` — outside `exports` — moves with it.
+- **Every module is laid out requires, constants, functions, classes,
+  exports**, its `module.exports` in declaration order (a guard holds the
+  latter); only moves, with each statement's comments, and a constant that
+  reads a function or a class while the module loads stays after it.
+- **A flaky assertion is exact**: the scaling encryption suite looked for
+  `'4111'` in ciphertext and hex ids, where four digits turn up by chance;
+  it looks for the whole card number.
+- **`prepublishOnly`** chains every gate CI's always-on jobs run.
+- **The CHANGELOG** has a link block for every version, and the 2.0
+  "Migrating from 1.0" block is the section `Upgrading from 1.0`.
+
 ## [2.2.0] - 2026-11-18
 
 ### Added
@@ -2375,7 +2741,7 @@ narrower promise — see
   logger as `event: 'options.generateId'` and fell back to uuid v4, with
   the note that 2.0 would throw. That log event is gone with the fallback.
 
-#### Migrating from 1.0
+### Upgrading from 1.0
 
 Clients and servers upgrade **in any order, with no flag**: the protocol
 revision is negotiated, and a 2.x end speaks revision 1 to a 1.0 peer —
@@ -5168,3 +5534,11 @@ only by adapter tests; never a runtime dependency).
 - `CONTRIBUTING.md` added: development workflow, house rules not visible in
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
+
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...v3.0.0
+[2.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.1.0...v2.2.0
+[2.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.0.1...v2.1.0
+[2.0.1]: https://github.com/Alexis-Technologies/wrpc/compare/v2.0.0...v2.0.1
+[2.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v1.0.0...v2.0.0
+[1.0.0]: https://github.com/Alexis-Technologies/wrpc/releases/tag/v1.0.0

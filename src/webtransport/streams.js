@@ -32,6 +32,7 @@
 // the hot path.
 
 const { chunkEncode } = require('../chunks.js');
+const { ConfigError, ArgumentError } = require('../errors.js');
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -64,7 +65,7 @@ const MAX_ANNOUNCED = 4096;
 // without the payload.
 const idHeader = (id) => {
   const bytes = TEXT_ENCODER.encode(id);
-  if (bytes.length > 255) throw new Error(`ID length ${bytes.length} exceeds maximum of 255 characters`);
+  if (bytes.length > 255) throw new ArgumentError(`ID length ${bytes.length} exceeds maximum of 255 characters`);
   const out = new Uint8Array(1 + bytes.length);
   out[0] = bytes.length;
   out.set(bytes, 1);
@@ -75,6 +76,13 @@ const idHeader = (id) => {
 const readId = (frame) => {
   const idLength = frame[0];
   return { id: TEXT_DECODER.decode(frame.subarray(1, 1 + idLength)), offset: 1 + idLength };
+};
+
+const concat = (a, b) => {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
 };
 
 class StreamMux {
@@ -89,9 +97,9 @@ class StreamMux {
   #onFallback;
   #gate;
   #onActivity;
-  #maxHeld;
-  #holdTimeout;
-  #openTimeout;
+  #maxHeld = 0;
+  #holdTimeout = 0;
+  #openTimeout = 0;
   #enabled = false;
   // Whether the peer announced streams — what makes an inbound
   // unidirectional stream one of ours to read. Kept apart from #enabled,
@@ -146,13 +154,13 @@ class StreamMux {
     },
   ) {
     if (!Number.isInteger(maxHeldStreams) || maxHeldStreams <= 0) {
-      throw new TypeError('StreamMux: maxHeldStreams must be a positive integer');
+      throw new ConfigError('StreamMux: maxHeldStreams must be a positive integer');
     }
     if (!Number.isInteger(holdTimeout) || holdTimeout <= 0) {
-      throw new TypeError('StreamMux: holdTimeout must be a positive integer (ms)');
+      throw new ConfigError('StreamMux: holdTimeout must be a positive integer (ms)');
     }
     if (!Number.isInteger(openTimeout) || openTimeout <= 0) {
-      throw new TypeError('StreamMux: openTimeout must be a positive integer (ms)');
+      throw new ConfigError('StreamMux: openTimeout must be a positive integer (ms)');
     }
     this.#session = session;
     this.#emitPacket = emitPacket;
@@ -394,8 +402,7 @@ class StreamMux {
       } catch {
         // Not cancellable: nothing is read from it either way.
       }
-      this.#onRefused?.('unannounced', null);
-      return;
+      return void this.#onRefused?.('unannounced', null);
     }
     void this.#consume(readable);
   }
@@ -445,8 +452,7 @@ class StreamMux {
       if (refused !== null) {
         // The refusal is what is reported; a cancel that fails changes nothing.
         await reader.cancel().catch(() => {});
-        this.#onRefused?.(refused, id);
-        return;
+        return void this.#onRefused?.(refused, id);
       }
       if (id !== null && !entry.refused) this.#ended(id, 'end');
     } catch {
@@ -536,21 +542,14 @@ class StreamMux {
   }
 }
 
-const concat = (a, b) => {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
-};
-
 module.exports = {
-  StreamMux,
   STREAM_PREFIX,
   CAPS_STREAMS,
-  MAX_ANNOUNCED,
   DEFAULT_MAX_HELD_STREAMS,
   DEFAULT_HOLD_TIMEOUT,
   DEFAULT_OPEN_TIMEOUT,
+  MAX_ANNOUNCED,
   idHeader,
   readId,
+  StreamMux,
 };

@@ -884,17 +884,21 @@ export class Client extends Emitter {
    * authenticated key under XX.
    */
   readonly encryption: EncryptionInfo | null;
+  /** What a host-built client (a broker binding) tells its spans: their kind, or null for the server's own. */
+  spanKind: number | null;
+  /** …and extra span attributes (`messaging.*` for a consumed message), or null. */
+  spanAttributes: Record<string, string | number | boolean> | null;
   /** False on a text-only transport (SSE), where binary streams cannot go. */
   readonly binary: boolean;
-  /** Resolves when the transport drained, or when it closed. */
-  drain(): Promise<void>;
+  /** Resolves when the transport drained, when it closed, or when `signal` aborts. */
+  drain(signal?: AbortSignal | null): Promise<void>;
   error(code: number, options?: ErrorOptions): void;
   /**
    * Returns false when the transport is above its high-water mark.
    * `compress: false` sends this packet uncompressed on a transport that
    * negotiated permessage-deflate (ignored elsewhere).
    */
-  send(obj: object, options?: { code?: number; method?: string; compress?: boolean }): boolean;
+  send(packet: object, options?: { code?: number; method?: string; compress?: boolean }): boolean;
   /**
    * Writes an ALREADY-serialized packet. With `unreliable: true`, as a
    * datagram where the transport can; reliably otherwise. `compress: false`

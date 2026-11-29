@@ -1,10 +1,11 @@
 'use strict';
 
-// The client core: WrpcError, the ClientTransport base and WrpcClient
-// itself. The three built-in transports live in ./transports.js (registered
-// the same way src/sse/client.js registers the SSE one) and the Service
-// Worker proxy in ./proxy.js; ../client.js is the barrel that assembles
-// them, so require paths and the browser field are unchanged.
+// The client core: the ClientTransport base and WrpcClient itself
+// (WrpcError, re-exported here, is src/errors.js's). The three built-in
+// transports live in ./transports.js (registered the same way
+// src/sse/client.js registers the SSE one) and the Service Worker proxy in
+// ./proxy.js; ../client.js is the barrel that assembles them, so require
+// paths and the browser field are unchanged.
 
 const {
   Emitter,
@@ -16,23 +17,7 @@ const {
   resolveGenerateId,
   checkLimit,
 } = require('../utils.js');
-
-// A timeout as a timer takes it: a number of milliseconds, up to 2^31 - 1.
-// `callTimeout: '300'` — a value straight out of an environment variable —
-// used to be added to Date.now() as a string: a deadline a quadrillion
-// milliseconds away, so no call ever timed out, and a one-millisecond timer
-// re-armed eight hundred times a second with a TimeoutOverflowWarning each.
-const timeoutOf = (name, value) => {
-  if (typeof value === 'number' && value > 0 && value < 2 ** 31) return value;
-  throw new TypeError(`WrpcClient: ${name} must be a number of milliseconds from 1 to 2^31 - 1`);
-};
-
-// How many cancelled calls a client remembers the ids of (see #cancel).
-const MAX_CANCELLED = 1024;
-
-// The Emitter's own methods, for the one place that must not read them off a
-// unit (see #handleEvent).
-const UNIT = Emitter.prototype;
+const { ConfigError, ArgumentError, WrpcError, ClosedError, ProtocolError } = require('../errors.js');
 const { generateUUID } = require('../runtime/node.js');
 const { chunkDecode } = require('../chunks.js');
 const { hasBytes, encodeAttachments, decodeAttachments, isAttachmentsFrame } = require('../attachments.js');
@@ -46,9 +31,16 @@ const {
   MAX_STREAMS,
   MAX_STREAM_BUFFER,
 } = require('../streams.js');
-const { createLoggerWriter } = require('../logging.js');
+const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createClientTelemetry } = require('../telemetry/client.js');
 const { META_HEADER, META_PREFIX, HEADERS_PARAM, META_PARAM, WRPC_V1, WRPC_V2 } = require('../wire.js');
+
+// How many cancelled calls a client remembers the ids of (see #cancel).
+const MAX_CANCELLED = 1024;
+
+// The Emitter's own methods, for the one place that must not read them off a
+// unit (see #handleEvent).
+const UNIT = Emitter.prototype;
 
 const CALL_TIMEOUT = 7 * 1000;
 
@@ -63,9 +55,6 @@ const CONNECT_TIMEOUT_ERROR = { message: 'Connect timeout', code: 408 };
 // What a call that outlived callTimeout rejects with: 408, coded like every
 // other client-produced refusal, so `error.code` checks work here too.
 const REQUEST_TIMEOUT_ERROR = { message: 'Request timeout', code: 408 };
-
-// Monotonic where available; Date.now is the fallback for a host without it.
-const now = () => (typeof performance === 'object' ? performance.now() : Date.now());
 const RECONNECT_TIMEOUT = 2 * 1000;
 
 // 499, nginx's "client closed request": the caller took the call back, so
@@ -91,6 +80,63 @@ const RECONNECT = {
 // from JavaScript until the first call times out. Sending `{type:'ping'}`
 // and expecting `{type:'pong'}` is the only liveness signal available.
 const HEARTBEAT = { interval: 30 * 1000, timeout: 10 * 1000 };
+
+// Call batching. Several calls issued in the same tick travel as ONE frame
+// (a JSON array), which on HTTP is one request instead of N and on a
+// WebSocket is one frame instead of N. Only `call` packets batch: a ping, a
+// cancel or an unsubscribe is a control packet whose whole point is to
+// arrive now.
+const BATCH = { flush: 'microtask', maxSize: 16, maxBytes: 64 * 1024 };
+
+// Client-side pre-validation: the introspected input schema parts compiled
+// by an app-injected ajv (`validation: { ajv }`), so a doomed call rejects
+// locally with the SAME 400 + details it would earn from the server —
+// without the round trip. wrpc imports no schema library; without the
+// injection this costs nothing.
+const PREVALIDATE_PARTS = [
+  ['params', 'params'],
+  ['querystring', 'query'],
+  ['body', 'body'],
+];
+
+// A header value must stay latin-1 or fetch throws a TypeError deep inside
+// the transport, long after the mistake was made.
+const HEADER_SAFE = /^[ -~]*$/;
+
+// Mirrors the server's metaMaxBytes default: past it the server drops the
+// entire declared bag, so refusing here is the difference between a visible
+// warning and a label that silently stopped arriving.
+const META_MAX = 2048;
+
+// A timeout as a timer takes it: a number of milliseconds, up to 2^31 - 1.
+// `callTimeout: '300'` — a value straight out of an environment variable —
+// used to be added to Date.now() as a string: a deadline a quadrillion
+// milliseconds away, so no call ever timed out, and a one-millisecond timer
+// re-armed eight hundred times a second with a TimeoutOverflowWarning each.
+const timeoutOf = (name, value) => {
+  if (typeof value === 'number' && value > 0 && value < 2 ** 31) return value;
+  throw new ConfigError(`WrpcClient: ${name} must be a number of milliseconds from 1 to 2^31 - 1`);
+};
+
+// The wait between two attempts of a retried call: over at `ms`, or the
+// moment the caller's signal aborts — it used to sleep the whole backoff
+// first. Not unref'd: a call is awaited across it, and on a request
+// transport nothing else holds the loop, so a script exited mid-retry.
+const pause = (ms, signal) => {
+  let wake = null;
+  const woken = new Promise((resolve) => {
+    wake = resolve;
+  });
+  const timer = setTimeout(wake, ms);
+  signal?.addEventListener('abort', wake, { once: true });
+  return woken.then(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', wake);
+  });
+};
+
+// Monotonic where available; Date.now is the fallback for a host without it.
+const now = () => (typeof performance === 'object' ? performance.now() : Date.now());
 
 // Heartbeat timers are unref'd so the beat itself never keeps a process
 // alive — the live socket is already a ref'd handle, so an idle-but-connected
@@ -120,13 +166,6 @@ const normalizeReconnect = (options) => {
   return merged;
 };
 
-// Call batching. Several calls issued in the same tick travel as ONE frame
-// (a JSON array), which on HTTP is one request instead of N and on a
-// WebSocket is one frame instead of N. Only `call` packets batch: a ping, a
-// cancel or an unsubscribe is a control packet whose whole point is to
-// arrive now.
-const BATCH = { flush: 'microtask', maxSize: 16, maxBytes: 64 * 1024 };
-
 const normalizeBatch = (options) => {
   const { batch } = options;
   if (!batch) return null;
@@ -147,6 +186,24 @@ const normalizeHeartbeat = (options) => {
   return merged;
 };
 
+// A REST answer's body through codec.rest. Error statuses decode through
+// the same codec — the wire error object arrives codec-framed exactly like
+// a result.
+const decodeRest = (rest, body) => {
+  try {
+    return body.length === 0 ? undefined : rest.decode(body);
+  } catch {
+    return null;
+  }
+};
+
+// A message's bytes as a view, or null for what is not bytes (the proxy's
+// ports read them the same way).
+const viewOf = (data) => {
+  if (data instanceof Uint8Array) return data;
+  return data instanceof ArrayBuffer ? new Uint8Array(data) : null;
+};
+
 const toByteView = async (input) => {
   if (typeof input.arrayBuffer === 'function') {
     const buffer = await input.arrayBuffer();
@@ -155,48 +212,34 @@ const toByteView = async (input) => {
   return new Uint8Array(input);
 };
 
-class WrpcError extends Error {
-  constructor({ message, code, details }) {
-    super(message);
-    this.code = code;
-    // Structured issue lists the server attached (validation paths and the
-    // like) — an optional wire field, absent on most errors.
-    if (details !== undefined) this.details = details;
-  }
-}
-
-// Client-side pre-validation: the introspected input schema parts compiled
-// by an app-injected ajv (`validation: { ajv }`), so a doomed call rejects
-// locally with the SAME 400 + details it would earn from the server —
-// without the round trip. wrpc imports no schema library; without the
-// injection this costs nothing.
-const PREVALIDATE_PARTS = [
-  ['params', 'params'],
-  ['querystring', 'query'],
-  ['body', 'body'],
-];
+// A wire error ({ message, code, details }) as the WrpcError a call rejects
+// with: the server's answer, or one of the client's own refusals above.
+// `details` is the optional wire field, absent on most errors.
+const toWrpcError = (wire) => new WrpcError(wire.message, { code: wire.code, details: wire.details });
 
 const compilePrevalidate = (ajv, schema) => {
   const parts = [];
-  for (const [part, argsKey] of PREVALIDATE_PARTS) {
+  for (const entry of PREVALIDATE_PARTS) {
+    const part = entry[0];
     if (schema[part] === undefined) continue;
-    parts.push([part, argsKey, ajv.compile(schema[part])]);
+    parts.push([part, entry[1], ajv.compile(schema[part])]);
   }
   if (parts.length === 0) return null;
   return (args) => {
     const value = args && typeof args === 'object' ? args : {};
     let issues = null;
-    for (const [part, argsKey, validate] of parts) {
-      if (validate(value[argsKey] ?? {})) continue;
+    for (const entry of parts) {
+      const validate = entry[2];
+      if (validate(value[entry[1]] ?? {})) continue;
       issues ??= [];
       for (const item of validate.errors ?? []) {
-        issues.push({ message: item.message, path: `/${part}${item.instancePath ?? ''}` });
+        issues.push({ message: item.message, path: `/${entry[0]}${item.instancePath ?? ''}` });
       }
     }
     if (issues) {
       const messages = [];
       for (const issue of issues) messages.push(`${issue.path} ${issue.message}`);
-      throw new WrpcError({ message: messages.join('; '), code: 400, details: { issues } });
+      throw new WrpcError(messages.join('; '), { code: 400, details: { issues } });
     }
     return value;
   };
@@ -214,10 +257,6 @@ const toHeaderValue = (value) => {
   if (typeof value === 'object') return JSON.stringify(value);
   return String(value);
 };
-
-// A header value must stay latin-1 or fetch throws a TypeError deep inside
-// the transport, long after the mistake was made.
-const HEADER_SAFE = /^[ -~]*$/;
 
 // Normalizes one declared bag: keys to kebab, and — when the values will
 // become header values — through toHeaderValue. Refusal-style like the
@@ -263,16 +302,11 @@ const metaHeaders = (meta, prefixed) => {
   return out;
 };
 
-// Mirrors the server's metaMaxBytes default: past it the server drops the
-// entire declared bag, so refusing here is the difference between a visible
-// warning and a label that silently stopped arriving.
-const META_MAX = 2048;
-
 // The connect URL of a transport whose constructor cannot set real headers
 // — the WHATWG WebSocket by spec, a browser WebTransport too: connection-
 // phase headers and metadata ride as ONE query parameter each. WebTransport
 // has nothing else; ws uses it only by `carrier: 'query'` or under an empty
-// offer (wsHandshake.browser.js). The server reads observed request headers
+// offer (ws-handshake.browser.js). The server reads observed request headers
 // first and these parameters only for names they do not carry. Loud caveat: the connect URL lands in proxy access logs — a
 // device id belongs here, a secret does not.
 const connectUrl = (url, headers, meta, log) => {
@@ -315,6 +349,34 @@ const mapScheme = (url, name) => {
   return url.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:');
 };
 
+// The structural check every registered transport must pass — the ONE
+// injection seam third parties are told to add into, and (before this) the
+// only one with neither a validator nor a contract test. Prototype-level:
+// what connect() constructs is the class, so the class's prototype is what
+// can answer for every future instance.
+const isClientTransport = (Transport) => {
+  if (typeof Transport !== 'function') return false;
+  const proto = Transport.prototype;
+  return (
+    Boolean(proto) &&
+    typeof proto.open === 'function' &&
+    typeof proto.close === 'function' &&
+    typeof proto.write === 'function' &&
+    typeof proto.on === 'function'
+  );
+};
+
+// The status a transport hands the calls a refused SEALED request carried
+// (src/encryption/http.js throws EncryptionRefusedError): only the closed
+// set the sealing layer vouches for — a retired key, a clock, a required
+// mode — because the outer status of anything else is unauthenticated.
+// Here and not in encryption/http.js: the transports must not load HPKE.
+const refusedStatus = (error) =>
+  error?.code === 'ALX_ERR_ENCRYPTION_REFUSED' &&
+  (error.statusCode === 400 || error.statusCode === 409 || error.statusCode === 426)
+    ? error.statusCode
+    : 503;
+
 class ClientTransport extends Emitter {
   active = false;
   // Whether the connection stays open: only a persistent one can carry a
@@ -329,25 +391,27 @@ class ClientTransport extends Emitter {
   // starts at 1 and raises it once its peer said 2 — only then does a
   // packet with bytes leave as a frame.
   revision = 2;
+  // The packet codec and whether bytes leave as a frame, which WrpcClient
+  // hands over at bind time: declared so every transport has both from
+  // birth, read on every send and message.
+  codec = null;
+  attachments = true;
 
   constructor(url) {
     super();
     this.url = url;
   }
 
-  send(obj) {
+  send(packet) {
     // The codec is handed to the transport at bind time (client core).
-    // `obj.meta` rides along so a transport with a header block can mirror
+    // `packet.meta` rides along so a transport with a header block can mirror
     // it; a control packet has none, and ws/worker ignore the argument. A
     // packet holding bytes leaves as an attachments frame (attachments.js)
     // unless the client opted out or the peer speaks revision 1, where the
     // bytes are the JSON 1.0 made of them; a codec owns the wire and skips it.
-    const wire = this.codec
-      ? this.codec.encode(obj)
-      : this.attachments !== false && this.revision === 2 && hasBytes(obj)
-        ? encodeAttachments(obj)
-        : JSON.stringify(obj);
-    this.write(wire, obj?.meta);
+    if (this.codec) return void this.write(this.codec.encode(packet), packet?.meta);
+    const framed = this.attachments !== false && this.revision === 2 && hasBytes(packet);
+    this.write(framed ? encodeAttachments(packet) : JSON.stringify(packet), packet?.meta);
   }
 
   // Drop the connection without waiting for a close handshake. The default
@@ -357,10 +421,8 @@ class ClientTransport extends Emitter {
     this.close();
   }
 
-  // eslint-disable-next-line class-methods-use-this
   online() {}
 
-  // eslint-disable-next-line class-methods-use-this
   offline() {}
 
   // Synthesizes an error callback for every CALL packet a failed
@@ -398,23 +460,6 @@ class ClientTransport extends Emitter {
   }
 }
 
-// The structural check every registered transport must pass — the ONE
-// injection seam third parties are told to add into, and (before this) the
-// only one with neither a validator nor a contract test. Prototype-level:
-// what connect() constructs is the class, so the class's prototype is what
-// can answer for every future instance.
-const isClientTransport = (Transport) => {
-  if (typeof Transport !== 'function') return false;
-  const proto = Transport.prototype;
-  return (
-    Boolean(proto) &&
-    typeof proto.open === 'function' &&
-    typeof proto.close === 'function' &&
-    typeof proto.write === 'function' &&
-    typeof proto.on === 'function'
-  );
-};
-
 class WrpcClient extends Emitter {
   // The registry (CLAUDE.md's late-registration idiom): ./transports.js and
   // the sse subpath ASSIGN INTO it — never replace it — so require order
@@ -448,8 +493,7 @@ class WrpcClient extends Emitter {
   static initialize() {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', WrpcClient.online);
-      window.addEventListener('offline', WrpcClient.offline);
-      return;
+      return void window.addEventListener('offline', WrpcClient.offline);
     }
     if (typeof self !== 'undefined') {
       self.addEventListener('online', WrpcClient.online);
@@ -467,6 +511,9 @@ class WrpcClient extends Emitter {
   #batch = null;
   #pending = [];
   #pendingBytes = 0;
+  // A flush is scheduled: on a microtask, or with the timer below. One kind
+  // per field — the timer field held a string, a Timeout or null.
+  #flushQueued = false;
   #flushTimer = null;
   #streams = new Map();
   // The streams this client SENDS, by id, while they are open — #streams
@@ -572,7 +619,8 @@ class WrpcClient extends Emitter {
   }
 
   constructor(url, transport, options = {}) {
-    super();
+    super({ warn: emitterWarning(options.logger) });
+    this.#onDeadline = () => this.#expire();
     const { callTimeout, proxy, random, generateId, logger, telemetry, querystring, validation, codec } = options;
     const { authenticate } = options;
     // Presents this connection's credential: awaited inside open() on the
@@ -592,7 +640,7 @@ class WrpcClient extends Emitter {
         this.#refresh = refresh.handler;
         if (Array.isArray(refresh.on) && refresh.on.length > 0) this.#refreshCodes = [...refresh.on];
       } else {
-        throw new TypeError('WrpcClient: options.refresh must be a function or { on?, handler }');
+        throw new ConfigError('WrpcClient: options.refresh must be a function or { on?, handler }');
       }
     }
     const { retry } = options;
@@ -614,7 +662,7 @@ class WrpcClient extends Emitter {
         ...(retry === true ? {} : retry),
       };
       if (!(merged.attempts > 0) || !Array.isArray(merged.on) || merged.on.length === 0) {
-        throw new TypeError('WrpcClient: options.retry needs attempts > 0 and a non-empty `on` code list');
+        throw new ConfigError('WrpcClient: options.retry needs attempts > 0 and a non-empty `on` code list');
       }
       this.#retry = merged;
     }
@@ -626,7 +674,7 @@ class WrpcClient extends Emitter {
     // server's procedure declares `schema.headers`.
     if (headers !== undefined && headers !== null) {
       const valid = typeof headers === 'function' || (typeof headers === 'object' && !Array.isArray(headers));
-      if (!valid) throw new TypeError('WrpcClient: options.headers must be an object or a function returning one');
+      if (!valid) throw new ConfigError('WrpcClient: options.headers must be an object or a function returning one');
       this.#headers = headers;
     }
     const { meta } = options;
@@ -635,7 +683,7 @@ class WrpcClient extends Emitter {
     // has a per-call twin (the packet `meta` field / context.callMeta).
     if (meta !== undefined && meta !== null) {
       const valid = typeof meta === 'function' || (typeof meta === 'object' && !Array.isArray(meta));
-      if (!valid) throw new TypeError('WrpcClient: options.meta must be an object or a function returning one');
+      if (!valid) throw new ConfigError('WrpcClient: options.meta must be an object or a function returning one');
       this.#meta = meta;
     }
     const { metaFormat } = options;
@@ -648,7 +696,7 @@ class WrpcClient extends Emitter {
     // silently flip the connection and change what CORS has to allow.
     if (metaFormat !== undefined) {
       if (metaFormat !== 'json' && metaFormat !== 'prefixed') {
-        throw new TypeError("WrpcClient: options.metaFormat must be 'json' or 'prefixed'");
+        throw new ConfigError("WrpcClient: options.metaFormat must be 'json' or 'prefixed'");
       }
       this.#metaFormat = metaFormat;
     }
@@ -660,11 +708,11 @@ class WrpcClient extends Emitter {
     // mangles Sec-WebSocket-Protocol, at the price of labels in access logs.
     if (carrier !== undefined) {
       if (carrier !== 'auto' && carrier !== 'protocol' && carrier !== 'query') {
-        throw new TypeError("WrpcClient: options.carrier must be 'auto', 'protocol' or 'query'");
+        throw new ConfigError("WrpcClient: options.carrier must be 'auto', 'protocol' or 'query'");
       }
       // A token needs an offer the server can answer next to it.
       if (carrier === 'protocol' && options.protocols?.length === 0) {
-        throw new TypeError("WrpcClient: carrier 'protocol' cannot ride an empty `protocols` offer");
+        throw new ConfigError("WrpcClient: carrier 'protocol' cannot ride an empty `protocols` offer");
       }
     }
     // Off by default, unlike the server: a client that printed on every
@@ -698,7 +746,7 @@ class WrpcClient extends Emitter {
     // Structural check shared with the server (isCodec).
     if (codec !== undefined && codec !== null) {
       if (!isCodec(codec)) {
-        throw new TypeError(
+        throw new ConfigError(
           'WrpcClient: options.codec must provide encode(packet)/decode(text), a rest section, or both',
         );
       }
@@ -765,17 +813,19 @@ class WrpcClient extends Emitter {
     // keyring instead of a handshake, and says so: `encrypts = 'keys'`.
     if (Transport.encrypts === 'keys' && typeof encryption === 'object' && encryption.keys !== undefined) return;
     if (typeof encryption !== 'object' || typeof encryption.secure !== 'function') {
-      throw new TypeError("options.encryption must come from createEncryption() ('@alexify/wrpc/encryption')");
+      throw new ConfigError("options.encryption must come from createEncryption() ('@alexify/wrpc/encryption')");
     }
     // A transport that seals each request (http, sse) needs the server's
     // key before the first one, which only some patterns have: said here,
     // for every fallback candidate, not on the day ws is unreachable.
     if (Transport.encrypts === 'request') {
       if (typeof encryption.fetch === 'function') return;
-      throw new TypeError(`options.encryption has no serverKey to seal a request to — the ${name} transport needs one`);
+      throw new ConfigError(
+        `options.encryption has no serverKey to seal a request to — the ${name} transport needs one`,
+      );
     }
     if (Transport.encrypts !== true) {
-      throw new TypeError(`Transport '${name}' cannot carry options.encryption — and plaintext is not a fallback`);
+      throw new ConfigError(`Transport '${name}' cannot carry options.encryption — and plaintext is not a fallback`);
     }
   }
 
@@ -811,7 +861,7 @@ class WrpcClient extends Emitter {
       // The port to a worker is in-process; the hop that leaves the machine
       // is the one WrpcClientProxy opens, and that is where the option goes.
       if (options.encryption) {
-        throw new TypeError('options.encryption belongs to the WrpcClientProxy in the worker, not to its page');
+        throw new ConfigError('options.encryption belongs to the WrpcClientProxy in the worker, not to its page');
       }
       // One transport per client, never the class-level getInstance(): a
       // shared one made a second connect() to ANOTHER worker reuse the first
@@ -829,14 +879,14 @@ class WrpcClient extends Emitter {
     // UP FRONT: a fallback that fails at fall-back time is a fallback
     // nobody tested.
     if (Array.isArray(options.transport)) {
-      if (options.transport.length === 0) throw new Error('transport list must not be empty');
+      if (options.transport.length === 0) throw new ConfigError('transport list must not be empty');
       for (const candidate of options.transport) {
-        if (candidate === 'event') throw new Error("transport list cannot contain 'event' — pass options.worker");
+        if (candidate === 'event') throw new ConfigError("transport list cannot contain 'event' — pass options.worker");
         if (WrpcClient.transport[candidate] === undefined) {
-          throw new Error(`Unknown transport '${candidate}'`);
+          throw new ConfigError(`Unknown transport '${candidate}'`);
         }
         if (!isClientTransport(WrpcClient.transport[candidate])) {
-          throw new TypeError(`Transport '${candidate}' does not satisfy the ClientTransport contract`);
+          throw new ConfigError(`Transport '${candidate}' does not satisfy the ClientTransport contract`);
         }
         WrpcClient.#checkEncryption(options, candidate, WrpcClient.transport[candidate]);
       }
@@ -846,10 +896,10 @@ class WrpcClient extends Emitter {
       : (options.transport ?? (url.startsWith('http') ? 'http' : 'ws'));
     const Transport = WrpcClient.transport[name];
     if (Transport === undefined) {
-      throw new Error(`Unknown transport '${name}'`);
+      throw new ConfigError(`Unknown transport '${name}'`);
     }
     if (!isClientTransport(Transport)) {
-      throw new TypeError(`Transport '${name}' does not satisfy the ClientTransport contract`);
+      throw new ConfigError(`Transport '${name}' does not satisfy the ClientTransport contract`);
     }
     WrpcClient.#checkEncryption(options, name, Transport);
     const transport = new Transport(mapScheme(url, name));
@@ -865,7 +915,13 @@ class WrpcClient extends Emitter {
     // A logger observes; a listener handles. Both run — the log line is not
     // a fallback for a missing listener.
     this.#log.error({ err: error, event });
-    if (this.listenerCount('error') > 0) return void this.emit('error', error);
+    if (this.listenerCount('error') > 0) {
+      // The application's listener is an observer too: one that throws or
+      // rejects is a line, not an unhandled rejection of the client's.
+      return void this.emit('error', error).catch((thrown) =>
+        this.#log.error({ err: thrown, event: 'listener.error' }),
+      );
+    }
     globalThis.console?.error?.(error);
   }
 
@@ -886,7 +942,7 @@ class WrpcClient extends Emitter {
     this.#cancelled.clear();
     for (const entry of entries) {
       entry.release?.();
-      entry.reject(new WrpcError(CONNECTION_CLOSED_ERROR));
+      entry.reject(toWrpcError(CONNECTION_CLOSED_ERROR));
     }
   }
 
@@ -898,7 +954,7 @@ class WrpcClient extends Emitter {
     const entry = this.#calls.get(id);
     if (!entry) return;
     this.#forget(entry, id);
-    entry.reject(new WrpcError(CONNECTION_CLOSED_ERROR));
+    entry.reject(toWrpcError(CONNECTION_CLOSED_ERROR));
   }
 
   // Mirror of the server-side Client.destroy(): an inbound stream mid-
@@ -923,7 +979,7 @@ class WrpcClient extends Emitter {
   // old socket would otherwise double-schedule reconnects on the new one.
   #unbindTransport() {
     if (!this.#boundHandlers) return;
-    for (const [event, handler] of this.#boundHandlers) this.#transport.off(event, handler);
+    for (const pair of this.#boundHandlers) this.#transport.off(pair[0], pair[1]);
     this.#boundHandlers = null;
   }
 
@@ -1029,7 +1085,7 @@ class WrpcClient extends Emitter {
       // attachments frame carrying a packet. Classified synchronously, so
       // a packet and the chunk behind it stay in wire order; the ws
       // transport sets binaryType to 'arraybuffer' for exactly this.
-      const view = data instanceof Uint8Array ? data : data instanceof ArrayBuffer ? new Uint8Array(data) : null;
+      const view = viewOf(data);
       if (view !== null && this.#attachments && isAttachmentsFrame(view)) {
         return void this.#handleFrame(view).catch(escalate);
       }
@@ -1069,8 +1125,8 @@ class WrpcClient extends Emitter {
       await this.#within(this.#authenticate(this, { reconnected, attempts }));
     } catch (error) {
       this.#log.warn({ event: 'authenticate.failed', err: error, attempts, url: this.url });
-      void this.emit('authenticate-failed', { error, attempts, reconnected }).catch((e) =>
-        this.#escalate(e, 'listener.authenticate-failed'),
+      void this.emit('authenticate-failed', { error, attempts, reconnected }).catch((listenerError) =>
+        this.#escalate(listenerError, 'listener.authenticate-failed'),
       );
       // Same reasoning, same ordering, as the restore path below: put the
       // pre-open attempt count back BEFORE terminate() synchronously hands
@@ -1112,7 +1168,9 @@ class WrpcClient extends Emitter {
       if (units.length > 0) await this.load(...units);
     } catch (error) {
       this.#log.warn({ event: 'restore.failed', err: error, attempts, url: this.url });
-      void this.emit('restore-failed', { error, attempts }).catch((e) => this.#escalate(e, 'listener.restore-failed'));
+      void this.emit('restore-failed', { error, attempts }).catch((listenerError) =>
+        this.#escalate(listenerError, 'listener.restore-failed'),
+      );
       // The attempt counter was reset to 0 the moment the socket opened, so
       // a restore failing afterwards used to hand #scheduleReconnect a zero:
       // retry at minDelay forever, the window never growing, `retries` never
@@ -1140,7 +1198,7 @@ class WrpcClient extends Emitter {
     this.#subscriptions.clear();
     for (const record of records) {
       record.onRelease?.();
-      const error = new WrpcError({ message, code: 400 });
+      const error = new WrpcError(message, { code: 400 });
       record.stream?.fail(error);
       if (record.onError) record.onError(error);
       else if (!record.stream) this.#escalate(error, 'subscription.error');
@@ -1220,7 +1278,6 @@ class WrpcClient extends Emitter {
     }, delay);
   }
 
-  // ---------------------------------------------------------------------
   // Heartbeat: ping -> await pong -> ping. One timer is armed at a time, so
   // a stalled connection cannot pile pings up behind the missing pong.
 
@@ -1310,7 +1367,7 @@ class WrpcClient extends Emitter {
     if (!(ms > 0)) return pending;
     let timer = null;
     const expired = new Promise((resolve, reject) => {
-      timer = unref(setTimeout(() => reject(new WrpcError(CONNECT_TIMEOUT_ERROR)), ms));
+      timer = unref(setTimeout(() => reject(toWrpcError(CONNECT_TIMEOUT_ERROR)), ms));
     });
     return Promise.race([pending, expired]).finally(() => clearTimeout(timer));
   }
@@ -1366,7 +1423,7 @@ class WrpcClient extends Emitter {
             } catch {
               // Already dead — the rejection below carries the story.
             }
-            reject(new WrpcError(CONNECT_TIMEOUT_ERROR));
+            reject(toWrpcError(CONNECT_TIMEOUT_ERROR));
           }, this.#connectTimeout),
         );
       });
@@ -1483,20 +1540,18 @@ class WrpcClient extends Emitter {
   }
 
   #schedule() {
-    if (this.#flushTimer !== null) return;
+    if (this.#flushQueued) return;
+    this.#flushQueued = true;
     const { flush } = this.#batch;
-    if (flush === 'microtask') {
-      this.#flushTimer = 'microtask';
-      queueMicrotask(() => this.flush());
-      return;
-    }
+    if (flush === 'microtask') return void queueMicrotask(() => this.flush());
     this.#flushTimer = unref(setTimeout(() => this.flush(), flush));
   }
 
   /** Sends whatever calls are waiting to be batched. Safe to call anytime. */
   flush() {
-    if (this.#flushTimer !== null && this.#flushTimer !== 'microtask') clearTimeout(this.#flushTimer);
+    if (this.#flushTimer !== null) clearTimeout(this.#flushTimer);
     this.#flushTimer = null;
+    this.#flushQueued = false;
     if (this.#pending.length === 0) return;
     const pending = this.#pending;
     this.#pending = [];
@@ -1527,8 +1582,8 @@ class WrpcClient extends Emitter {
         // Only the codec knows its framing, so the batch array is encoded
         // whole — per-item texts served the size accounting (a documented
         // double encode on this deliberate slow path).
-        const packets = new Array(pending.length);
-        for (let i = 0; i < pending.length; i++) packets[i] = pending[i].packet;
+        const packets = [];
+        for (let i = 0; i < pending.length; i++) packets.push(pending[i].packet);
         frame = this.#codec.encode(packets);
       } else {
         // Concatenated in place: map() built a throwaway array of the very
@@ -1556,17 +1611,20 @@ class WrpcClient extends Emitter {
   // wire — dropping it here is both cheaper and safer than racing a `cancel`
   // packet ahead of the `call` it refers to.
   #unqueue(id) {
-    const index = this.#pending.findIndex((entry) => entry.packet.id === id);
-    if (index < 0) return false;
-    const [entry] = this.#pending.splice(index, 1);
-    this.#pendingBytes -= entry.size;
-    return true;
+    const pending = this.#pending;
+    for (let i = 0; i < pending.length; i++) {
+      if (pending[i].packet.id !== id) continue;
+      this.#pendingBytes -= pending[i].size;
+      pending.splice(i, 1);
+      return true;
+    }
+    return false;
   }
 
   getStream(id) {
     const stream = this.#streams.get(id);
     if (stream) return stream;
-    throw new Error(`Stream ${shown(id)} is not initialized`);
+    throw new ArgumentError(`Stream ${shown(id)} is not initialized`);
   }
 
   createStream(name, size) {
@@ -1575,7 +1633,7 @@ class WrpcClient extends Emitter {
     // generator emitting more than 255 UTF-8 bytes would only fail later,
     // deep inside chunkEncode — refuse it here, where the cause is visible.
     if (typeof id !== 'string' || id.length === 0 || id.length > 255) {
-      throw new TypeError('createStream: generateId must return a string of at most 255 characters');
+      throw new ConfigError('createStream: generateId must return a string of at most 255 characters');
     }
     return new WrpcWritable(id, name, size, this, null, this.#writables);
   }
@@ -1592,7 +1650,7 @@ class WrpcClient extends Emitter {
     // for a 'drain' that never comes.
     let started = false;
     const upload = async () => {
-      if (started) throw new Error('upload() runs once — its stream was already used; create another uploader');
+      if (started) throw new ArgumentError('upload() runs once — its stream was already used; create another uploader');
       started = true;
       try {
         for await (const chunk of blob.stream()) {
@@ -1601,14 +1659,14 @@ class WrpcClient extends Emitter {
           }
           // Closed by the server's word on the stream (its reason), or
           // with the connection.
-          if (consumer.closed) throw consumer.error ?? new WrpcError(CONNECTION_CLOSED_ERROR);
+          if (consumer.closed) throw consumer.error ?? toWrpcError(CONNECTION_CLOSED_ERROR);
         }
         // And once more, for what happened while the source was asked for
         // a chunk it did not have: its last chunk had gone, the stream was
         // refused — or the connection lost — in the wait for its end, and
         // `end()` on a closed stream is a no-op. The upload resolved, with
         // nobody told that the server had it refused.
-        if (consumer.closed) throw consumer.error ?? new WrpcError(CONNECTION_CLOSED_ERROR);
+        if (consumer.closed) throw consumer.error ?? toWrpcError(CONNECTION_CLOSED_ERROR);
       } catch (error) {
         consumer.terminate();
         throw error;
@@ -1632,7 +1690,7 @@ class WrpcClient extends Emitter {
     const packet = this.#decodePacket(data);
     if (!packet) {
       if (this.#proxyPacket) return void this.#proxyPacket(data, null);
-      throw new Error('Invalid JSON packet');
+      throw new ProtocolError('Invalid JSON packet');
     }
     return this.#handleParsed(data, packet);
   }
@@ -1640,7 +1698,7 @@ class WrpcClient extends Emitter {
   // An attachments frame: its packet, bytes restored, handled exactly as
   // the same packet parsed from text would be.
   async #handleFrame(view) {
-    let packet;
+    let packet = null;
     try {
       packet = decodeAttachments(view);
     } catch (error) {
@@ -1686,10 +1744,11 @@ class WrpcClient extends Emitter {
     if (type === 'event') {
       // An event carrying an id is an ask: the server wants an answer, and
       // that is a different contract from fan-out delivery to listeners.
-      if (typeof id === 'string' && id) return void (await this.#answerAsk(name, packet.data, id));
-      return void (await this.#handleEvent(name, packet.data));
+      if (typeof id === 'string' && id) await this.#answerAsk(name, packet.data, id);
+      else await this.#handleEvent(name, packet.data);
+      return;
     }
-    if (!id) throw new Error('Packet structure error');
+    if (!id) throw new ProtocolError('Packet structure error');
     if (type === 'callback') return void this.#settle(packet);
     if (type === 'data' || type === 'end') return void this.#handleSubscriptionPacket(packet);
     if (type === 'stream') await this.#handleStream(packet);
@@ -1700,7 +1759,7 @@ class WrpcClient extends Emitter {
     const call = this.#calls.get(id);
     if (!call) return void this.#unmatched(packet);
     this.#forget(call, id);
-    if (packet.error) return void call.reject(new WrpcError(packet.error));
+    if (packet.error) return void call.reject(toWrpcError(packet.error));
     call.resolve(packet.result);
   }
 
@@ -1709,7 +1768,7 @@ class WrpcClient extends Emitter {
     // The 499 acknowledging a cancel this client sent: the caller was
     // rejected the moment it aborted, so the ack is expected, not an error.
     if (this.#cancelled.delete(id)) return;
-    if (!error) throw new Error(`Callback ${shown(id)} not found`);
+    if (!error) throw new ProtocolError(`Callback ${shown(id)} not found`);
     // An error on an id that is no call's is the server's word on a STREAM
     // this client sends — the announcement refused (429), a chunk past the
     // announced size (400) or past what the server holds unread (413), a
@@ -1719,7 +1778,7 @@ class WrpcClient extends Emitter {
     // stops (WrpcWritable.cancel); one already ended — its last chunk and
     // its end left in one turn, the answer behind them — has nobody left
     // to tell but the error channel: the server's own error, with its code.
-    const refusal = new WrpcError(error);
+    const refusal = toWrpcError(error);
     const stream = this.#writables.get(id);
     if (stream) return void stream.cancel(refusal);
     // A 499 is a reader that let go, not a failure: one that crossed the
@@ -1755,7 +1814,7 @@ class WrpcClient extends Emitter {
     // construction.
     if (packet.error && this.#refresh && !record.refreshed && this.#refreshCodes.includes(packet.error.code)) {
       record.refreshed = true;
-      void this.#runRefresh(new WrpcError(packet.error))
+      void this.#runRefresh(toWrpcError(packet.error))
         .then(() => {
           if (this.active && this.#subscriptions.has(id)) this.#openSubscription(record);
         })
@@ -1778,7 +1837,7 @@ class WrpcClient extends Emitter {
   // shape, shared by the direct path and the failed-refresh fallback above.
   #failSubscription(record, wireError) {
     record.onRelease?.();
-    const error = new WrpcError(wireError);
+    const error = toWrpcError(wireError);
     record.stream?.fail(error);
     if (record.onError) return void record.onError(error);
     // Nobody asked to hear about it, but a subscription that died must not
@@ -1796,13 +1855,13 @@ class WrpcClient extends Emitter {
    */
   respond(name, handler) {
     if (typeof name !== 'string' || name.length === 0) {
-      throw new TypeError('respond: name must be a non-empty string');
+      throw new ArgumentError('respond: name must be a non-empty string');
     }
     if (typeof handler !== 'function') {
-      throw new TypeError('respond: handler must be a function');
+      throw new ArgumentError('respond: handler must be a function');
     }
     if (this.#responders.has(name)) {
-      throw new Error(`Duplicate responder for '${name}'`);
+      throw new ArgumentError(`Duplicate responder for '${name}'`);
     }
     this.#responders.set(name, handler);
   }
@@ -1818,7 +1877,8 @@ class WrpcClient extends Emitter {
     const responder = typeof name === 'string' ? this.#responders.get(name) : undefined;
     if (!responder) {
       this.send({ type: 'callback', id, error: { message: `No responder for '${name}'`, code: 501 } });
-      return void (await this.emit('unhandled-event', { name, data, id }));
+      await this.emit('unhandled-event', { name, data, id });
+      return;
     }
     try {
       const result = await responder(data);
@@ -1859,7 +1919,8 @@ class WrpcClient extends Emitter {
         // of that unit was unhandled — and the second CALLED the server's
         // `emit` procedure with each event that arrived.
         if (eventName && apiUnit instanceof Emitter && UNIT.listenerCount.call(apiUnit, eventName) > 0) {
-          return void (await UNIT.emit.call(apiUnit, eventName, data));
+          await UNIT.emit.call(apiUnit, eventName, data);
+          return;
         }
       }
     }
@@ -1871,7 +1932,7 @@ class WrpcClient extends Emitter {
     const stream = this.#streams.get(id);
     if (status === undefined) {
       if (stream) {
-        throw new Error(`Stream ${shown(name)} is already initialized`);
+        throw new ProtocolError(`Stream ${shown(name)} is already initialized`);
       }
       // Capped, as a server caps a client's: an announced stream holds its
       // readable — and what is sent into it — until somebody reads it, and
@@ -1906,14 +1967,13 @@ class WrpcClient extends Emitter {
         };
       }
       this.#streams.set(id, readableStream);
-      this.#watchStreams();
-      return;
+      return void this.#watchStreams();
     }
     // A terminate promises nothing, so one for a stream this end does not
     // hold is not an error: its announcement was refused here, or the stream
     // is long over. It is what a sender told to stop sends back.
     if (!stream && status === 'terminate') return;
-    if (!stream) throw new Error(`Stream ${shown(id)} is not initialized`);
+    if (!stream) throw new ProtocolError(`Stream ${shown(id)} is not initialized`);
     if (status !== 'end' && status !== 'terminate') return;
     // Its sender ended it: nothing is left to stop.
     stream.onCancel = null;
@@ -1922,8 +1982,7 @@ class WrpcClient extends Emitter {
       // may be right behind this packet. And a failure for its reader, not
       // an end — the sender took back the bytes it had promised.
       this.#streams.delete(id);
-      stream.fail(`Stream ${stream.label} was terminated by its sender`, 499);
-      return;
+      return void stream.fail(`Stream ${stream.label} was terminated by its sender`, 499);
     }
     // A chunk still being turned into bytes (#handleBinary) is counted
     // before its stream's end is.
@@ -1975,7 +2034,7 @@ class WrpcClient extends Emitter {
     const { id, payload } = chunkDecode(view);
     const stream = this.#streams.get(id);
     if (!stream) {
-      throw new Error(`Stream ${shown(id)} is not initialized`);
+      throw new ProtocolError(`Stream ${shown(id)} is not initialized`);
     }
     // Nothing here can hold the sender back — a browser's WebSocket has no
     // pause, and no transport waits for this push — so what the streams
@@ -1991,7 +2050,7 @@ class WrpcClient extends Emitter {
   }
 
   async load(...units) {
-    if (!this.active) throw new Error('Not connected');
+    if (!this.active) throw new ClosedError('Not connected');
     const introspection = await this.#call('system/introspect', units);
     for (const unit of units) {
       const instance = introspection[unit];
@@ -2013,12 +2072,12 @@ class WrpcClient extends Emitter {
    */
   use(introspection) {
     if (typeof introspection !== 'object' || introspection === null || Array.isArray(introspection)) {
-      throw new TypeError('use() takes an introspection object: { unit: { method: info } }');
+      throw new ArgumentError('use() takes an introspection object: { unit: { method: info } }');
     }
     for (const unit of Object.keys(introspection)) {
       const instance = introspection[unit];
       if (typeof instance !== 'object' || instance === null || Array.isArray(instance)) {
-        throw new TypeError(`use(): unit '${unit}' must be an object of method infos`);
+        throw new ArgumentError(`use(): unit '${unit}' must be an object of method infos`);
       }
       if (this.#loaded.has(unit)) continue;
       this.#static.add(unit);
@@ -2158,8 +2217,8 @@ class WrpcClient extends Emitter {
           // surface their original refusal, so nothing else says why.
           this.#otel.recordRefresh('failed');
           this.#log.warn({ event: 'refresh.failed', err: refreshError });
-          void this.emit('refresh-failed', { error: refreshError, cause: error }).catch((e) =>
-            this.#escalate(e, 'listener.refresh-failed'),
+          void this.emit('refresh-failed', { error: refreshError, cause: error }).catch((listenerError) =>
+            this.#escalate(listenerError, 'listener.refresh-failed'),
           );
           throw refreshError;
         },
@@ -2195,7 +2254,8 @@ class WrpcClient extends Emitter {
         if (!WrpcClient.connections.has(this)) throw error; // closed for good
         const delay = backoffDelay({ ...this.#retry, attempt, random: this.#random });
         attempt++;
-        await new Promise((resolve) => unref(setTimeout(resolve, delay)));
+        await pause(delay, signal);
+        if (signal?.aborted) throw error;
       }
     }
   }
@@ -2270,7 +2330,7 @@ class WrpcClient extends Emitter {
   // REST semantics, not a callback envelope.
   async #restCallOnce(http, args = {}, options = {}, trace = null) {
     const { signal, meta } = options;
-    if (signal?.aborted) throw new WrpcError(CANCELLED_ERROR);
+    if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
     const method = http.method;
     const safeMethod = method === 'GET' || method === 'HEAD';
     // codec.rest frames the REST leg's bodies (values, not packets; binary
@@ -2279,7 +2339,7 @@ class WrpcClient extends Emitter {
     const encodeBody = () => (rest ? rest.encode(args.body) : JSON.stringify(args.body));
     const body = safeMethod || args?.body === undefined ? undefined : encodeBody();
     const url = this.#restUrl(http, args);
-    let res;
+    let res = null;
     try {
       // On REST there is no packet, so per-call meta and connection meta are
       // the SAME channel — the server unpacks the request's whole declared
@@ -2288,26 +2348,14 @@ class WrpcClient extends Emitter {
       // problem by construction: this leg is one call per request.
       res = await this.#transport.request(method, url, body, signal, { rest, meta, trace });
     } catch (error) {
-      if (signal?.aborted) throw new WrpcError(CANCELLED_ERROR);
-      throw new WrpcError({ message: `HTTP request failed: ${error?.message ?? error}`, code: 503 });
+      if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
+      throw new WrpcError(`HTTP request failed: ${error?.message ?? error}`, { code: 503, cause: error });
     }
     if (res.status === 204) return undefined;
-    let parsed;
-    if (rest) {
-      // Error statuses decode through the same codec — the wire error
-      // object arrives codec-framed exactly like a result.
-      try {
-        parsed = res.body.length === 0 ? undefined : rest.decode(res.body);
-      } catch {
-        parsed = null;
-      }
-    } else {
-      parsed = jsonParse(res.text);
-    }
+    const parsed = rest ? decodeRest(rest, res.body) : jsonParse(res.text);
     if (res.status >= 200 && res.status < 300) return parsed;
     const wire = parsed && typeof parsed === 'object' && typeof parsed.message === 'string' ? parsed : null;
-    throw new WrpcError({
-      message: wire?.message ?? `HTTP request failed (${res.status})`,
+    throw new WrpcError(wire?.message ?? `HTTP request failed (${res.status})`, {
       code: wire?.code ?? res.status,
       details: wire?.details,
     });
@@ -2316,20 +2364,19 @@ class WrpcClient extends Emitter {
   #restUrl(http, args) {
     const params = args?.params ?? {};
     const segments = http.path === '/' ? [] : http.path.slice(1).split('/');
-    const parts = new Array(segments.length);
+    const parts = [];
     for (let i = 0; i < segments.length; i++) {
       const segment = segments[i];
       if (segment.startsWith(':')) {
         const value = params[segment.slice(1)];
         if (value === undefined) {
-          throw new WrpcError({
-            message: `Missing path param '${segment.slice(1)}' for ${http.method} ${http.path}`,
+          throw new WrpcError(`Missing path param '${segment.slice(1)}' for ${http.method} ${http.path}`, {
             code: 400,
           });
         }
-        parts[i] = encodeURIComponent(String(value));
+        parts.push(encodeURIComponent(String(value)));
       } else {
-        parts[i] = segment;
+        parts.push(segment);
       }
     }
     const baseUrl = this.#transport.url ?? this.url;
@@ -2337,7 +2384,7 @@ class WrpcClient extends Emitter {
     if (parts.length > 0) url += `/${parts.join('/')}`;
     const query = args?.query;
     if (query && Object.keys(query).length > 0) {
-      const text = this.#querystring ? this.#querystring.stringify(query) : String(new URLSearchParams(query));
+      const text = this.#querystring ? this.#querystring.stringify(query) : `${new URLSearchParams(query)}`;
       if (text) url += `?${text}`;
     }
     return url;
@@ -2345,7 +2392,7 @@ class WrpcClient extends Emitter {
 
   #dispatchCall(target, packet, id, signal, callTimeout) {
     return new Promise((resolve, reject) => {
-      if (signal?.aborted) return void reject(new WrpcError(CANCELLED_ERROR));
+      if (signal?.aborted) return void reject(toWrpcError(CANCELLED_ERROR));
       const bucket = this.#armCall(id, callTimeout > 0 ? callTimeout : this.#callTimeout);
       let release = null;
       if (signal) {
@@ -2357,7 +2404,7 @@ class WrpcClient extends Emitter {
           // call. And a request/response transport cannot carry a cancel at
           // all — sending one there only earns a 400 nobody can route.
           if (!this.#unqueue(id)) this.#cancel(id);
-          reject(new WrpcError(CANCELLED_ERROR));
+          reject(toWrpcError(CANCELLED_ERROR));
         };
         release = () => signal.removeEventListener('abort', onAbort);
         signal.addEventListener('abort', onAbort, { once: true });
@@ -2371,12 +2418,12 @@ class WrpcClient extends Emitter {
         // CODED like every other dead-connection path — and clean up now,
         // or the armed deadline would hold the entry for the full callTimeout.
         this.#forget(call, id);
-        reject(new WrpcError({ message: error?.message ?? 'Connection closed', code: 503 }));
+        reject(new WrpcError(error?.message ?? 'Connection closed', { code: 503, cause: error }));
       }
     });
   }
 
-  // --- Call deadlines --------------------------------------------------
+  // Call deadlines
   //
   // One timer for every call in flight instead of a setTimeout per call.
   // Calls are bucketed by deadline, one lane per distinct timeout value
@@ -2416,13 +2463,15 @@ class WrpcClient extends Emitter {
     this.#deadlineTimer = setTimeout(this.#onDeadline, Math.max(0, at - Date.now()));
   }
 
-  #onDeadline = () => {
+  #onDeadline = null;
+
+  #expire() {
     this.#deadlineTimer = null;
-    const now = Date.now();
+    const time = Date.now();
     let next = 0;
     for (const lane of this.#lanes.values()) {
       for (const bucket of lane.buckets.values()) {
-        if (bucket.end > now) {
+        if (bucket.end > time) {
           if (next === 0 || bucket.end < next) next = bucket.end;
           break;
         }
@@ -2432,7 +2481,7 @@ class WrpcClient extends Emitter {
       if (lane.buckets.size === 0) this.#lanes.delete(lane.ms);
     }
     if (next !== 0) this.#armDeadline(next);
-  };
+  }
 
   #timeoutCall(id) {
     const call = this.#calls.get(id);
@@ -2440,7 +2489,7 @@ class WrpcClient extends Emitter {
     this.#calls.delete(id);
     const queued = this.#unqueue(id);
     call.release?.();
-    call.reject(new WrpcError(REQUEST_TIMEOUT_ERROR));
+    call.reject(toWrpcError(REQUEST_TIMEOUT_ERROR));
     // The caller is gone, and the server is told so — as it is for an abort.
     // It used to go on with the call, and its answer, when it came, was a
     // callback nobody waited for: an 'error' for every call that had timed
@@ -2569,7 +2618,7 @@ class WrpcClient extends Emitter {
         // it, goes out as the SAME REST request an external consumer would
         // send — one endpoint, two audiences. Every other transport speaks
         // packets as always.
-        let fn;
+        let fn = null;
         if (info.http && this.#transport.rest === true) {
           fn = (args = {}, options = {}) => {
             const refused = guard(args);
@@ -2652,29 +2701,20 @@ class WrpcClient extends Emitter {
   }
 }
 
-// The status a transport hands the calls a refused SEALED request carried
-// (src/encryption/http.js throws EncryptionRefusedError): only the closed
-// set the sealing layer vouches for — a retired key, a clock, a required
-// mode — because the outer status of anything else is unauthenticated.
-// Here and not in encryption/http.js: the transports must not load HPKE.
-const refusedStatus = (error) =>
-  error?.code === 'ENCRYPTION_REFUSED' && (error.status === 400 || error.status === 409 || error.status === 426)
-    ? error.status
-    : 503;
-
 module.exports = {
-  refusedStatus,
-  WrpcClient,
   WrpcError,
-  ClientTransport,
-  isClientTransport,
   WRPC_V1,
   WRPC_V2,
   CALL_TIMEOUT,
-  normalizeReconnect,
-  metaHeaders,
-  connectUrl,
   META_MAX,
   unref,
+  normalizeReconnect,
+  viewOf,
   toByteView,
+  metaHeaders,
+  connectUrl,
+  isClientTransport,
+  refusedStatus,
+  ClientTransport,
+  WrpcClient,
 };

@@ -15,7 +15,8 @@ const {
   respondBodyError,
   MAX_BODY_SIZE,
 } = require('./adapters/common.js');
-const { createLoggerWriter } = require('./logging.js');
+const { createLoggerWriter, emitterWarning } = require('./logging.js');
+const { ConfigError, ClosedError } = require('./errors.js');
 
 const DEFAULT_LISTEN_RETRY = 3;
 const DEFAULT_BIND_TIMEOUT = 2000;
@@ -36,12 +37,16 @@ class Server extends Emitter {
   #options;
   #log;
   #address = null;
+  // The EADDRINUSE retry waiting for its turn: `{ timer, reject }` of the
+  // listen() it belongs to, so a close() in between cancels it instead of
+  // letting it bind a server that was shut down.
+  #retry = null;
 
   constructor(options = {}) {
-    super();
+    super({ warn: emitterWarning(options.logger) });
     const { cors = null, logger = globalThis.console, engine = createNodeEngine(), ws = {} } = options;
     if (!isEngine(engine)) {
-      throw new TypeError('Server: options.engine does not implement the Engine contract');
+      throw new ConfigError('Server: options.engine does not implement the Engine contract');
     }
     this.#options = options;
     this.#log = createLoggerWriter(logger);
@@ -202,6 +207,7 @@ class Server extends Emitter {
 
     return new Promise((resolve, reject) => {
       const attempt = () => {
+        this.#retry = null;
         this.#bindOnce(host, port).then(
           (address) => {
             this.#address = address;
@@ -213,7 +219,11 @@ class Server extends Emitter {
             count--;
             if (count === 0) return void reject(error);
             this.#log.warn({ event: 'listen.retry', host, port }, `Address in use: ${host}:${port}, retry...`);
-            setTimeout(attempt, timeouts.bind ?? DEFAULT_BIND_TIMEOUT);
+            const timer = setTimeout(attempt, timeouts.bind ?? DEFAULT_BIND_TIMEOUT);
+            this.#retry = {
+              timer,
+              reject: () => reject(new ClosedError('Server closed before it could listen', { cause: error })),
+            };
           },
         );
       };
@@ -230,6 +240,11 @@ class Server extends Emitter {
    */
   async close(options = {}) {
     const { drain = 0 } = options;
+    if (this.#retry !== null) {
+      clearTimeout(this.#retry.timer);
+      this.#retry.reject();
+      this.#retry = null;
+    }
     if (!this.httpServer) {
       // Intake first, same ordering as the node boot below: a standalone
       // engine that can close its listen socket separately refuses new
@@ -238,7 +253,8 @@ class Server extends Emitter {
       if (typeof this.#engine.stopListening === 'function') this.#engine.stopListening();
       // Standalone engines own the whole stack: their close() both stops
       // the listener and says goodbye to the peers.
-      return void (await shutdown(this.rpc, this.#engine, drain));
+      await shutdown(this.rpc, this.#engine, drain);
+      return;
     }
     // Stop intake first, so a load balancer's next health check fails while
     // the in-flight work is still being finished.

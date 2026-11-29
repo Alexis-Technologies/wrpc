@@ -15,7 +15,7 @@ const { EncryptionRefusedError } = require('./http.js');
 const { x25519 } = require('./dh.js');
 const { createKdf } = require('./hkdf.js');
 const { normalizeKeys, generateKey, isKid } = require('./keyring.js');
-const { OpenError, isCipher, isCipherKey, isDh, isKeyProvider } = require('./contracts.js');
+const { OpenError, EncryptionError, isCipher, isCipherKey, isDh, isKeyProvider } = require('./contracts.js');
 const { toBase64Url, fromBase64, equal } = require('./bytes.js');
 const { createEncryption, isEncryption, fetchServerKey } = require('./client.js');
 const { createHpke, dhKem, isKem } = require('./hpke.js');
@@ -24,27 +24,16 @@ const { createNoise, PATTERN_NAMES } = require('./noise.js');
 const { parseBundle } = require('./statics.js');
 
 module.exports = {
-  createIdentity,
-  createSealer,
-  createOpener,
-  createEncryption,
-  isEncryption,
-  fetchServerKey,
-  createHpke,
-  dhKem,
-  isKem,
-  createNoise,
-  PATTERN_NAMES,
-  parseBundle,
   aead,
   ALGORITHMS,
+  EncryptionRefusedError,
   x25519,
   createKdf,
   normalizeKeys,
   generateKey,
   isKid,
   OpenError,
-  EncryptionRefusedError,
+  EncryptionError,
   isCipher,
   isCipherKey,
   isDh,
@@ -52,4 +41,16 @@ module.exports = {
   toBase64Url,
   fromBase64,
   equal,
+  createEncryption,
+  isEncryption,
+  fetchServerKey,
+  createHpke,
+  dhKem,
+  isKem,
+  createIdentity,
+  createSealer,
+  createOpener,
+  createNoise,
+  PATTERN_NAMES,
+  parseBundle,
 };

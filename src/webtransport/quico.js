@@ -13,6 +13,10 @@
 const { Readable, Writable } = require('node:stream');
 
 const { isWtStream } = require('./port.js');
+const { ConfigError, ClosedError } = require('../errors.js');
+
+// The request events that end a session.
+const SESSION_ENDS = ['close', 'end', 'error', 'aborted'];
 
 // A readable whose controller stays reachable — what a node event source
 // is pushed into, and what a close ends.
@@ -54,10 +58,10 @@ const toWtStream = (duplex) => {
  */
 const fromQuico = (req, res, { accept = true, maxDatagramSize = 1200 } = {}) => {
   if (typeof req?.on !== 'function' || typeof res?.writeHead !== 'function') {
-    throw new TypeError('fromQuico: a quico request and response are required');
+    throw new ConfigError('fromQuico: a quico request and response are required');
   }
   if (req.headers?.[':protocol'] !== 'webtransport') {
-    throw new TypeError("fromQuico: not a WebTransport request (':protocol' is not 'webtransport')");
+    throw new ConfigError("fromQuico: not a WebTransport request (':protocol' is not 'webtransport')");
   }
   if (accept) res.writeHead(200);
   const bidi = source();
@@ -81,9 +85,8 @@ const fromQuico = (req, res, { accept = true, maxDatagramSize = 1200 } = {}) => 
   req.on('datagram', (data) => datagramsIn.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)));
   // quico 0.4 reports none of these for a session that vanished — pair the
   // adapter with attachSession's idleTimeout for liveness.
-  for (const event of ['close', 'end', 'error', 'aborted']) {
-    req.on(event, () => finish({ closeCode: 0, reason: '' }));
-  }
+  const ended = () => finish({ closeCode: 0, reason: '' });
+  for (let i = 0; i < SESSION_ENDS.length; i++) req.on(SESSION_ENDS[i], ended);
   const session = {
     ready: Promise.resolve(),
     closed,
@@ -101,12 +104,12 @@ const fromQuico = (req, res, { accept = true, maxDatagramSize = 1200 } = {}) => 
     },
     async createBidirectionalStream() {
       const duplex = res.createBidirectionalStream();
-      if (!duplex) throw new Error('quico: the session is not open');
+      if (!duplex) throw new ClosedError('quico: the session is not open');
       return toWtStream(duplex);
     },
     async createUnidirectionalStream() {
       const writable = res.createUnidirectionalStream();
-      if (!writable) throw new Error('quico: the session is not open');
+      if (!writable) throw new ClosedError('quico: the session is not open');
       return Writable.toWeb(writable);
     },
     // quico has no session close of its own: ending the CONNECT response
@@ -122,10 +125,12 @@ const fromQuico = (req, res, { accept = true, maxDatagramSize = 1200 } = {}) => 
     },
   };
   const headers = {};
-  for (const name in req.headers) {
+  const names = Object.keys(req.headers);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
     if (name.charCodeAt(0) === 58) continue;
     const value = req.headers[name];
-    if (value !== undefined && value !== null) headers[name.toLowerCase()] = String(value);
+    if (value !== undefined && value !== null) headers[name.toLowerCase()] = `${value}`;
   }
   const url = typeof req.url === 'string' ? req.url : (req.headers[':path'] ?? '/');
   const remoteAddress = req.socket?.remoteAddress ?? req.remoteAddress ?? '';

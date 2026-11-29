@@ -24,12 +24,15 @@
 
 const crypto = require('node:crypto');
 const { normalizeEnvelopeEncryption, createEnvelopeSealer } = require('./envelope.js');
-const { isKeyProvider, OpenError } = require('./contracts.js');
+const { isKeyProvider, OpenError, EncryptionError } = require('./contracts.js');
 const { createLoggerWriter } = require('../logging.js');
-
-const isFunction = (value) => typeof value === 'function';
+const { ConfigError } = require('../errors.js');
 const CREATE = Object.freeze({ create: true });
 const UPDATE = Object.freeze({ create: false });
+
+const isFunction = (value) => typeof value === 'function';
+
+const isPresent = (value) => value !== undefined && value !== null;
 
 const isRecord = (value) =>
   typeof value === 'object' &&
@@ -45,18 +48,20 @@ const isState = (value) => typeof value === 'object' && value !== null && !Array
 
 const sealedStore = (store, options = {}) => {
   if (!store || !isFunction(store.get) || !isFunction(store.set) || !isFunction(store.delete)) {
-    throw new TypeError('sealedStore: store must be a session store with get(token), set(token, data), delete(token)');
+    throw new ConfigError(
+      'sealedStore: store must be a session store with get(token), set(token, data), delete(token)',
+    );
   }
   const { acceptPlaintext = false, seal = true, logger = globalThis.console } = options;
   if (typeof acceptPlaintext !== 'boolean') {
-    throw new TypeError('sealedStore: options.acceptPlaintext must be a boolean');
+    throw new ConfigError('sealedStore: options.acceptPlaintext must be a boolean');
   }
-  if (typeof seal !== 'boolean') throw new TypeError('sealedStore: options.seal must be a boolean');
+  if (typeof seal !== 'boolean') throw new ConfigError('sealedStore: options.seal must be a boolean');
   // A rotation is walked through kids(): a provider without it would keep
   // every session under an older kid unreadable — a mass logout the
   // moment `current` moved. Refused here, not discovered at the rotation.
   if (isKeyProvider(options.keys) && typeof options.keys.kids !== 'function') {
-    throw new TypeError('sealedStore: a key provider must implement kids() — the kids a rotation is walked through');
+    throw new ConfigError('sealedStore: a key provider must implement kids() — the kids a rotation is walked through');
   }
   const encryption = normalizeEnvelopeEncryption(
     { keys: options.keys, cipher: options.cipher, replayWindow: false },
@@ -113,9 +118,13 @@ const sealedStore = (store, options = {}) => {
     }
     const kid = keys.current;
     const key = slot(kid, token);
-    if (key === null) throw new Error(`sealedStore: the keyring does not hold its current key ${JSON.stringify(kid)}`);
+    if (key === null) {
+      throw new EncryptionError(`sealedStore: the keyring does not hold its current key ${JSON.stringify(kid)}`, {
+        code: 'ALX_ERR_ENCRYPTION_KEY',
+      });
+    }
     const { sealed } = sealer.seal(Buffer.from(JSON.stringify(data)), key);
-    let options = create ? CREATE : UPDATE;
+    let mode = create ? CREATE : UPDATE;
     if (!create) {
       // An update that finds no row under the current kid: the row may
       // still live under an older kid (or, adopting, in plaintext) — then
@@ -123,12 +132,12 @@ const sealedStore = (store, options = {}) => {
       const slots = sealedKeys(token);
       let found = false;
       for (let i = 1; i < slots.length && !found; i++) {
-        found = slots[i][1] !== null && (await store.get(slots[i][1])) != null;
+        found = slots[i][1] !== null && isPresent(await store.get(slots[i][1]));
       }
-      if (!found && acceptPlaintext) found = (await store.get(token)) != null;
-      if (found) options = CREATE;
+      if (!found && acceptPlaintext) found = isPresent(await store.get(token));
+      if (found) mode = CREATE;
     }
-    if ((await store.set(key, { v: 1, kid, s: sealed.toString('base64') }, options)) === false) return false;
+    if ((await store.set(key, { v: 1, kid, s: sealed.toString('base64') }, mode)) === false) return false;
     if (!prune) return true;
     const kids = keys.kids;
     if (kids.length < 2) return;
@@ -198,7 +207,8 @@ const sealedStore = (store, options = {}) => {
     async get(token) {
       const slots = sealedKeys(token);
       for (let i = 0; i < slots.length; i++) {
-        const [kid, key] = slots[i];
+        const kid = slots[i][0];
+        const key = slots[i][1];
         if (key === null) continue;
         const row = await store.get(key);
         if (row === null || row === undefined) continue;
@@ -230,7 +240,7 @@ const sealedStore = (store, options = {}) => {
     // Async on purpose: a keyring without its current key throws in write()
     // before the store is reached, and a SessionStore's set() answers a
     // rejection, never a throw — the session manager's flush counts on it.
-    set: async (token, data, options) => write(token, data, true, options?.create !== false),
+    set: async (token, data, setOptions) => write(token, data, true, setOptions?.create !== false),
     async delete(token) {
       const slots = sealedKeys(token);
       for (let i = 0; i < slots.length; i++) if (slots[i][1] !== null) await store.delete(slots[i][1]);

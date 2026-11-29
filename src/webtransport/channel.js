@@ -56,6 +56,7 @@ const {
 } = require('./framing.js');
 const { StreamMux } = require('./streams.js');
 const { negotiate, Sequencer, INFLIGHT_LIMIT } = require('../compression/index.js');
+const { ConfigError, TransportError } = require('../errors.js');
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -81,7 +82,7 @@ const READ_AHEAD = 1 << 20;
 const normalizeBackpressure = (value, label) => {
   if (value === undefined) return DEFAULT_MAX_BACKPRESSURE;
   if (!Number.isInteger(value) || value < 0) {
-    throw new TypeError(`${label}: maxBackpressure must be a non-negative integer of bytes (0 = off)`);
+    throw new ConfigError(`${label}: maxBackpressure must be a non-negative integer of bytes (0 = off)`);
   }
   return value;
 };
@@ -104,17 +105,17 @@ class WtChannel {
   #datagrams = null;
   #datagramsInFlight = 0;
   #datagramsDropped = 0;
-  #maxDatagrams;
+  #maxDatagrams = 0;
   #mux = null;
   #parser;
   #queued = 0;
   #pressured = false;
   #closed = false;
-  #highWater;
-  #lowWater;
-  #maxBackpressure;
-  #maxMessage;
-  #closeTimeout;
+  #highWater = 0;
+  #lowWater = 0;
+  #maxBackpressure = 0;
+  #maxMessage = 0;
+  #closeTimeout = 0;
   // Per-message compression (src/compression): the normalized option, and
   // what is in effect once the peer named a codec of the list — null until
   // then, and forever when the option is off.
@@ -459,8 +460,12 @@ class WtChannel {
   exceedsBackpressure() {
     const max = this.#maxBackpressure;
     if (max === 0 || this.#queued <= max) return false;
-    const error = new Error(`Backpressure limit exceeded (${this.#queued} > ${max} bytes), terminating session`);
-    error.code = 'backpressure';
+    const error = new TransportError(
+      `Backpressure limit exceeded (${this.#queued} > ${max} bytes), terminating session`,
+      {
+        code: 'ALX_ERR_BACKPRESSURE',
+      },
+    );
     this.#onOverflow(error);
     return true;
   }
@@ -508,7 +513,7 @@ class WtChannel {
       if (this.#onCodecError !== null) this.#onCodecError(this.#active.encode.id, error);
       plain();
     };
-    let encoded;
+    let encoded = null;
     try {
       encoded = this.#active.encode.codec.encode(bytes);
     } catch (error) {
@@ -563,6 +568,7 @@ class WtChannel {
       const timer = setTimeout(resolve, this.#closeTimeout);
       void this.#inbound.idle.then(() => {
         clearTimeout(timer);
+        // oxlint-disable-next-line promise/no-multiple-resolved -- the first of the timer and the idle wins
         resolve();
       });
     });
@@ -613,11 +619,11 @@ class WtChannel {
 }
 
 module.exports = {
-  WtChannel,
-  closeQuietly,
-  normalizeBackpressure,
   DEFAULT_HIGH_WATER_MARK,
   DEFAULT_LOW_WATER_MARK,
   DEFAULT_MAX_BACKPRESSURE,
   DEFAULT_CLOSE_TIMEOUT,
+  normalizeBackpressure,
+  closeQuietly,
+  WtChannel,
 };

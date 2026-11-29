@@ -76,12 +76,13 @@ about where a limit lies is very much wanted.
 
 | Version | Supported |
 | --- | --- |
-| `2.x` (the latest published minor) | ✔ security fixes |
-| `1.x` | ✖ not supported — upgrade to `2.x` (the [migration notes](./CHANGELOG.md) list every breaking change) |
+| `3.x` (the latest published minor) | ✔ security fixes |
+| `2.x` | ✖ not supported — upgrade to `3.x` ("Upgrading from 2.2" in the [CHANGELOG](./CHANGELOG.md) lists every breaking change; the wire is unchanged, so the ends upgrade in any order) |
+| `1.x` | ✖ not supported — upgrade to `3.x` (the [migration notes](./CHANGELOG.md) list every breaking change) |
 | Older releases | ✖ upgrade to the latest |
 
-There is no maintenance branch for `1.x`: 1.0.0 shipped five weeks before
-2.0, and the 2.0 line is where every fix lands.
+There is no maintenance branch for `1.x` or `2.x`: 3.0 changed the
+JavaScript API and not the wire, and the 3.0 line is where every fix lands.
 
 The wire protocol carries its own compatibility promise
 ([protocol.md](./docs/reference/protocol.md#stability)) — a security fix

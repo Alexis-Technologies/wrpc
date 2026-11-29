@@ -7,10 +7,35 @@
 const { WrpcClient, ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus } = require('./core.js');
 const { jsonParse } = require('../utils.js');
 const { decodeAttachments } = require('../attachments.js');
-const { createWsCompression } = require('./wsCompression.js');
-const { openSocket } = require('./wsHandshake.js');
+const { createWsCompression } = require('./ws-compression.js');
+const { openSocket } = require('./ws-handshake.js');
+const { ConfigError, ClosedError } = require('../errors.js');
 
 const { WebSocket } = globalThis;
+
+// What a client that reads framed messages asks an HTTP server for: a 2.x
+// server answers a result holding bytes as a frame only to a request that
+// names it, and a 1.0 server ignores the header. CORS-safelisted, so it adds
+// no preflight.
+const ACCEPT_FRAMES = 'application/octet-stream, application/json';
+
+const isPongText = (data) => typeof data === 'string' && data.startsWith('{"type":"pong"');
+
+// What the other end wrote, through the codec — null for anything it does
+// not decode (an injected codec may throw on a message it did not make).
+const decodeQuietly = (codec, data) => {
+  try {
+    return codec.decode(data);
+  } catch {
+    return null;
+  }
+};
+
+// The answer to the first ping, or null for a message that is none.
+const readPong = (codec, data) => {
+  if (codec) return decodeQuietly(codec, data);
+  return isPongText(data) ? jsonParse(data) : null;
+};
 
 class ClientWsTransport extends ClientTransport {
   // Carries `options.encryption` (@alexify/wrpc/encryption): the handshake
@@ -21,10 +46,12 @@ class ClientWsTransport extends ClientTransport {
   heartbeat = true;
   // Until the server selected `wrpc.v2`: a 1.0 server selects `wrpc.v1`.
   revision = 1;
+  // The subprotocol the server selected, once open.
+  protocol = '';
 
   #socket = null;
   #opening = null;
-  // Per-message compression of what THIS side sends (wsCompression.js —
+  // Per-message compression of what THIS side sends (ws-compression.js —
   // a stub in a browser): the offer goes out in a ping on open, and frames
   // change only once the server's pong agreed. Re-negotiated per open.
   #compression = null;
@@ -66,7 +93,7 @@ class ClientWsTransport extends ClientTransport {
       // mangles the header. The selected protocol lands on `this.protocol`.
       // The declared headers/meta leave with the handshake: real request
       // headers from Node, subprotocol carrier tokens from a browser, the
-      // connect-URL query only by `carrier: 'query'` — see wsHandshake.js
+      // connect-URL query only by `carrier: 'query'` — see ws-handshake.js
       // and its browser half.
       const { encryption = null } = options;
       // Announced in the URL: the server may be the first to send, so it
@@ -83,13 +110,17 @@ class ClientWsTransport extends ClientTransport {
       // classified synchronously on the way in, in order with the packets.
       socket.binaryType = 'arraybuffer';
       this.#socket = socket;
-      const onClose = (error) => {
+      const onClose = (event) => {
         // Scoped to the socket it was registered for. Both 'close' and
         // 'error' route here, and terminate() abandons a socket while it is
         // still alive — its later close must not clear the #socket of the
         // replacement a reconnect has already installed.
         if (this.#socket !== socket) return;
         this.#socket = null;
+        // What arrives is the socket's Event or CloseEvent, never an Error:
+        // an 'error' listener and a rejected ready() get an Error that
+        // carries it as its cause.
+        const error = new ClosedError('WebSocket connection closed', { cause: event });
         // A handshake still running is over with the socket: its ready()
         // rejects now, not at the handshake timeout.
         this.#secure?.cancel(error);
@@ -98,11 +129,11 @@ class ClientWsTransport extends ClientTransport {
         if (this.#opening) {
           this.#opening = null;
           this.emit('error', error);
-          return void reject(new Error('Connection closed'));
+          return void reject(new ClosedError('Connection closed', { cause: event }));
         }
         if (!this.active) return;
         this.active = false;
-        this.emit('close', error);
+        this.emit('close', event);
       };
       const established = () => {
         // First on the wire, before the core's own open handler sends
@@ -219,7 +250,7 @@ class ClientWsTransport extends ClientTransport {
   }
 
   write(data) {
-    if (!this.active) throw new Error('Not connected');
+    if (!this.active) throw new ClosedError('Not connected');
     if (this.#compression !== null) {
       const frame = this.#compression.encode(data);
       if (frame !== null) return void this.#send(frame);
@@ -227,12 +258,6 @@ class ClientWsTransport extends ClientTransport {
     this.#send(data);
   }
 }
-
-// What a client that reads framed messages asks an HTTP server for: a 2.x
-// server answers a result holding bytes as a frame only to a request that
-// names it, and a 1.0 server ignores the header. CORS-safelisted, so it adds
-// no preflight.
-const ACCEPT_FRAMES = 'application/octet-stream, application/json';
 
 class ClientHttpTransport extends ClientTransport {
   // Carries `options.encryption`: no session here, so every request is
@@ -268,6 +293,9 @@ class ClientHttpTransport extends ClientTransport {
   // (keep-alive, proxy, an undici-cache-interceptor store) without wrpc
   // ever depending on undici.
   fetch = globalThis.fetch;
+  // What close() aborts: the packet POSTs still in flight, which used to
+  // outlive it — a closed client's request still running to its timeout.
+  #closing = null;
 
   async open(options = {}) {
     this.headers = options.headers ?? null;
@@ -279,7 +307,9 @@ class ClientHttpTransport extends ClientTransport {
     const { encryption = null } = options;
     if (encryption !== null) {
       if (typeof encryption.fetch !== 'function') {
-        throw new TypeError('options.encryption has no serverKey to seal a request to — the http transport needs one');
+        throw new ConfigError(
+          'options.encryption has no serverKey to seal a request to — the http transport needs one',
+        );
       }
       this.fetch = encryption.fetch(this.fetch, this.url);
     }
@@ -296,12 +326,15 @@ class ClientHttpTransport extends ClientTransport {
     this.meta = this.metaBag ? metaHeaders(this.metaBag, this.prefixed) : null;
     if (this.active) return;
     this.active = true;
+    this.#closing = new AbortController();
     this.emit('open');
   }
 
   close() {
     if (!this.active) return;
     this.active = false;
+    this.#closing?.abort();
+    this.#closing = null;
     this.emit('close');
   }
 
@@ -371,7 +404,8 @@ class ClientHttpTransport extends ClientTransport {
     // A client that reads frames says so; one that opted out, or speaks a
     // packet codec, is answered in text as before.
     if (this.attachments !== false && !this.codec) headers.Accept = ACCEPT_FRAMES;
-    const options = { method: 'POST', headers, body: data };
+    const closing = this.#closing;
+    const options = { method: 'POST', headers, body: data, signal: closing?.signal };
     const doFetch = this.fetch;
     const send = async () => {
       try {
@@ -406,7 +440,10 @@ class ClientHttpTransport extends ClientTransport {
         // SSE transport's outbound half fails the same way (see failPackets).
         this.failPackets(data, res.status);
       } catch (error) {
-        this.emit('error', error);
+        // Aborted by close(): the client settled these calls already.
+        if (closing?.signal.aborted) return;
+        // An 'error' nobody listens for throws; this one is told, not fatal.
+        if (this.listenerCount('error') > 0) this.emit('error', error);
         // A sealed request the server refused in plaintext names its status
         // only for the closed set the sealing layer vouches for (400, 409,
         // 426 — a retired key, a clock, a required mode); the outer status
@@ -417,18 +454,6 @@ class ClientHttpTransport extends ClientTransport {
     send();
   }
 }
-
-const isPongText = (data) => typeof data === 'string' && data.startsWith('{"type":"pong"');
-
-// What the other end wrote, through the codec — null for anything it does
-// not decode (an injected codec may throw on a message it did not make).
-const decodeQuietly = (codec, data) => {
-  try {
-    return codec.decode(data);
-  } catch {
-    return null;
-  }
-};
 
 class ClientEventTransport extends ClientTransport {
   static instance = null;
@@ -461,7 +486,7 @@ class ClientEventTransport extends ClientTransport {
   async open(options = {}) {
     if (this.active) return;
     const worker = options.worker ?? this.#worker;
-    if (!worker) throw new Error('Worker not provided');
+    if (!worker) throw new ConfigError('Worker not provided');
     // A SharedWorker is reached through its `port`; a ServiceWorker, a
     // dedicated Worker or a raw MessagePort posts directly. Resolved once,
     // so online()/offline() and every reopen address the same target.
@@ -480,7 +505,7 @@ class ClientEventTransport extends ClientTransport {
       // transport's — the core never asked for it. Under a packet codec it
       // is the codec's, like everything the other end writes.
       if (negotiating) {
-        const pong = codec ? decodeQuietly(codec, data) : isPongText(data) ? jsonParse(data) : null;
+        const pong = readPong(codec, data);
         if (pong?.type === 'pong') {
           negotiating = false;
           this.#modern = pong.v !== undefined;
@@ -539,7 +564,7 @@ class ClientEventTransport extends ClientTransport {
   }
 
   write(data) {
-    if (!this.#port) throw new Error('Not connected');
+    if (!this.#port) throw new ClosedError('Not connected');
     this.#port.postMessage(data);
   }
 }

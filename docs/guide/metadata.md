@@ -110,11 +110,11 @@ client says with `declared.exposed`. `carrier: 'query'` saves that second
 handshake.)
 
 ::: warning A `wrpc.v1` answer is ambiguous
-A 2.x server that sends no frames (`attachments: false`, a packet codec)
+A 2.0+ server that sends no frames (`attachments: false`, a packet codec)
 answers `wrpc.v1` too — and does read the tokens. The redial cannot tell the
 two apart, so behind such a server a page still dials twice and still puts
 its labels in the URL. The other way round, a page that offers `wrpc.v1`
-alone — its own `attachments: false` — is never redialled: against a 2.x
+alone — its own `attachments: false` — is never redialled: against a 2.0+
 server the tokens were read, against a 1.0 server they were not, and the
 client can only say so (`handshake.ambiguous`, once). Either way the answer
 is to choose the carrier: `carrier: 'query'` for a 1.0 server,

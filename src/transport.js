@@ -6,11 +6,71 @@ const { toKebab } = require('./utils.js');
 const { cacheHeadersFor, RESERVED_HEADERS, checkHeader } = require('./rpc/rest.js');
 const { STATUS_CODES } = require('./status.js');
 const { publicErrorMessage, publicErrorDetails, wireError } = require('./rpc/errors.js');
-const { ServerTransport } = require('./rpc/serverTransport.js');
+const { ServerTransport } = require('./rpc/server-transport.js');
 const { META_HEADER, META_PREFIX, CHANNEL_HEADER } = require('./wire.js');
-const { chooseEncoding, markEncoded } = require('./contentEncoding.js');
+const { chooseEncoding, markEncoded } = require('./content-encoding.js');
 const { isPromise } = require('./compression/ids.js');
 const { hasBytes, encodeAttachments, isAttachmentsFrame } = require('./attachments.js');
+const { ArgumentError } = require('./errors.js');
+
+// HSTS for the host that answered, and no more than that: this used to say
+// `includeSubdomains; preload` on every response — a commitment for the whole
+// domain tree, and consent to a browser preload list that takes months to
+// leave, made by a library on behalf of whoever owns the domain. That
+// decision is theirs: `http.hsts` takes the header they want, or `false`.
+const HSTS = 'Strict-Transport-Security';
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  [HSTS]: 'max-age=31536000',
+  'Content-Type': 'application/json',
+  // The HTTP side's version marker, on every response — the ws subprotocol
+  // ladder's counterpart (protocol.md#versioning): the newest revision the
+  // server speaks. 1 here, which is what 1.0 answers; a server that reads
+  // framed messages answers 2 through buildHeaders, and that is how an HTTP
+  // client learns it may send one.
+  'wrpc-version': '1',
+};
+
+// What an HTTP client that reads framed messages asks for, and what a
+// server looks for before it answers with one. `Accept` rather than a
+// header of wrpc's own: it is CORS-safelisted, so it costs no preflight a
+// 1.0 server — or an application's own `cors.headers` list, which REPLACES
+// the default — would refuse.
+// Building an id index makes a batch's ordering O(n), but the Map costs
+// more than the quadratic it removes until the batch gets big: the linear
+// scan wins 1.23x at 4 answers and 1.05x at 8, and loses 1.18x at 16 and
+// 3.91x at 128 (docs/guide/performance.md) — so the switch sits between 8
+// and 16; the client's default batch.maxSize of 16 is the first measured
+// size where the index wins. Re-run bench/batch-ordering.js before moving
+// either.
+const INDEX_THRESHOLD = 12;
+const FRAME_TYPE = 'application/octet-stream';
+
+const DEFAULT_CORS_METHODS = 'POST, GET, OPTIONS';
+// `x-wrpc-channel` (which event stream a POST belongs to), `last-event-id`
+// (the SSE resume header) and `x-wrpc-meta` (per-request client metadata)
+// are not CORS-safelisted, so a cross-origin peer's preflight fails before
+// the request is ever sent unless they are named here. An application whose
+// clients declare CUSTOM connection headers over http/sse must widen the
+// list via `cors.headers` the same way.
+const DEFAULT_CORS_HEADERS = `Content-Type, ${CHANNEL_HEADER}, last-event-id, ${META_HEADER}`;
+
+const CORS_META_PREFIX = META_PREFIX;
+// The per-key meta spelling (metaFormat: 'prefixed') sends one real request
+// header per key, and CORS has no wildcard for header names — so every key a
+// cross-origin client will send has to be named. Run through toKebab so
+// `metaHeaders: ['userId']` grants `x-wrpc-meta-user-id`: the name the client
+// actually sends, not the one the config happened to spell.
+//
+// Memoized on the cors OBJECT: the string derives only from the immutable
+// option (assigned once in RpcServer's constructor), yet buildHeaders runs
+// on every HTTP call — preflight, packet POST, REST, SSE — and the toKebab
+// regex passes made it cost ~1.9 µs/request with six camelCase metaHeaders,
+// against ~20 ns for the whole buildHeaders once memoized
+// (bench/cors-headers.js). Only the STRING is cached;
+// the headers object stays per-request (it carries per-origin fields and is
+// mutated by callers).
+const ALLOW_CACHE = new WeakMap();
 
 // RFC 6265 permits '=' inside cookie values (base64, JWT) — split each
 // pair on the FIRST '=' only, or the value gets silently truncated.
@@ -35,67 +95,19 @@ const parseCookies = (cookie) => {
   return Object.fromEntries(values);
 };
 
-// HSTS for the host that answered, and no more than that: this used to say
-// `includeSubdomains; preload` on every response — a commitment for the whole
-// domain tree, and consent to a browser preload list that takes months to
-// leave, made by a library on behalf of whoever owns the domain. That
-// decision is theirs: `http.hsts` takes the header they want, or `false`.
-const HSTS = 'Strict-Transport-Security';
-const SECURITY_HEADERS = {
-  'X-Content-Type-Options': 'nosniff',
-  [HSTS]: 'max-age=31536000',
-  'Content-Type': 'application/json',
-  // The HTTP side's version marker, on every response — the ws subprotocol
-  // ladder's counterpart (protocol.md#versioning): the newest revision the
-  // server speaks. 1 here, which is what 1.0 answers; a server that reads
-  // framed messages answers 2 through buildHeaders, and that is how an HTTP
-  // client learns it may send one.
-  'wrpc-version': '1',
+const withoutHeader = (headers, name) => {
+  const result = {};
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) if (keys[i] !== name) result[keys[i]] = headers[keys[i]];
+  return result;
 };
-
-// The same without HSTS, for `http: { hsts: false }` — built once, so a
-// response under that option is a spread like any other, never a `delete`.
-const PLAIN_HEADERS = Object.fromEntries(Object.entries(SECURITY_HEADERS).filter(([name]) => name !== HSTS));
-
-// What an HTTP client that reads framed messages asks for, and what a
-// server looks for before it answers with one. `Accept` rather than a
-// header of wrpc's own: it is CORS-safelisted, so it costs no preflight a
-// 1.0 server — or an application's own `cors.headers` list, which REPLACES
-// the default — would refuse.
-const FRAME_TYPE = 'application/octet-stream';
 const readsFrames = (headers) => {
   const accept = headers?.accept;
   return typeof accept === 'string' && accept.includes(FRAME_TYPE);
 };
-
-const DEFAULT_CORS_METHODS = 'POST, GET, OPTIONS';
-// `x-wrpc-channel` (which event stream a POST belongs to), `last-event-id`
-// (the SSE resume header) and `x-wrpc-meta` (per-request client metadata)
-// are not CORS-safelisted, so a cross-origin peer's preflight fails before
-// the request is ever sent unless they are named here. An application whose
-// clients declare CUSTOM connection headers over http/sse must widen the
-// list via `cors.headers` the same way.
-const DEFAULT_CORS_HEADERS = `Content-Type, ${CHANNEL_HEADER}, last-event-id, ${META_HEADER}`;
-
-const CORS_META_PREFIX = META_PREFIX;
 // `headers` accepts an array purely so composing a list stays readable; the
 // string form is what the header value has always been and is untouched.
 const corsHeaderList = (value) => (Array.isArray(value) ? value.join(', ') : value);
-// The per-key meta spelling (metaFormat: 'prefixed') sends one real request
-// header per key, and CORS has no wildcard for header names — so every key a
-// cross-origin client will send has to be named. Run through toKebab so
-// `metaHeaders: ['userId']` grants `x-wrpc-meta-user-id`: the name the client
-// actually sends, not the one the config happened to spell.
-//
-// Memoized on the cors OBJECT: the string derives only from the immutable
-// option (assigned once in RpcServer's constructor), yet buildHeaders runs
-// on every HTTP call — preflight, packet POST, REST, SSE — and the toKebab
-// regex passes made it cost ~1.9 µs/request with six camelCase metaHeaders,
-// against ~20 ns for the whole buildHeaders once memoized
-// (bench/cors-headers.js). Only the STRING is cached;
-// the headers object stays per-request (it carries per-origin fields and is
-// mutated by callers).
-const ALLOW_CACHE = new WeakMap();
 const allowedHeaders = (cors) => {
   if (!cors) return DEFAULT_CORS_HEADERS;
   const cached = ALLOW_CACHE.get(cors);
@@ -127,6 +139,25 @@ const listed = (origins, origin) => (typeof origins === 'string' ? origins === o
 
 // `hsts`: the `http.hsts` option — a header value of the application's, or
 // false for none; left out, the default above.
+// What node's own res.setHeader() throws in the same place, code included
+// (ERR_HTTP_HEADERS_SENT): a handler that wrote a header too late is told
+// what a host's response would have told it.
+const headersSent = (what) => {
+  const error = new Error(`${what}: the response was already sent`);
+  error.code = 'ERR_HTTP_HEADERS_SENT';
+  return error;
+};
+
+// A `cors.origins` function answers synchronously. A promise is truthy, and
+// `Boolean(promise)` used to allow every origin to an `async` check: it is
+// refused instead, its rejection kept from going unhandled.
+const allowedBy = (verdict) => {
+  const isPending = verdict !== null && typeof verdict === 'object' && typeof verdict.then === 'function';
+  if (!isPending) return Boolean(verdict);
+  verdict.then(undefined, () => {});
+  return false;
+};
+
 const buildHeaders = (cors, origin, revision = 1, hsts = undefined) => {
   const headers = {
     ...(hsts === false ? PLAIN_HEADERS : SECURITY_HEADERS),
@@ -141,8 +172,8 @@ const buildHeaders = (cors, origin, revision = 1, hsts = undefined) => {
     return headers;
   }
   headers['Vary'] = 'Origin';
-  const allowed =
-    typeof cors.origins === 'function' ? Boolean(origin && cors.origins(origin)) : listed(cors.origins, origin);
+  const isFunction = typeof cors.origins === 'function';
+  const allowed = isFunction ? Boolean(origin) && allowedBy(cors.origins(origin)) : listed(cors.origins, origin);
   if (allowed) {
     headers['Access-Control-Allow-Origin'] = origin;
     if (cors.credentials) headers['Access-Control-Allow-Credentials'] = 'true';
@@ -153,7 +184,7 @@ const buildHeaders = (cors, origin, revision = 1, hsts = undefined) => {
 const isOriginAllowed = (cors, origin) => {
   if (!cors || !cors.origins) return true;
   if (!origin) return true; // non-browser peers send no Origin header
-  if (typeof cors.origins === 'function') return Boolean(cors.origins(origin));
+  if (typeof cors.origins === 'function') return allowedBy(cors.origins(origin));
   return listed(cors.origins, origin);
 };
 
@@ -170,6 +201,24 @@ const matchesEtag = (header, etag) => {
   }
   return false;
 };
+
+// A REST result's body. An undefined result travels as an encoded `null` —
+// one documented behaviour with and without a codec.
+const restBody = (codec, result) => {
+  if (codec) return codec.encode(result === undefined ? null : result);
+  return result === undefined ? 'null' : JSON.stringify(result);
+};
+
+// The bytes of an answer as the host writes them.
+const bodyBytes = (data) => {
+  if (Buffer.isBuffer(data)) return data;
+  if (typeof data === 'string') return Buffer.from(data);
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+};
+
+// The same without HSTS, for `http: { hsts: false }` — built once, so a
+// response under that option is a spread like any other, never a `delete`.
+const PLAIN_HEADERS = withoutHeader(SECURITY_HEADERS, HSTS);
 
 // Net-free HTTP transport over an abstract call description:
 // { method, url, headers, body?, remoteAddress?, respond({ status, headers, body }) }.
@@ -188,7 +237,7 @@ class ServerHttpTransport extends ServerTransport {
   #rest = null;
 
   #status = null;
-  // The normalized `http.compression` option (contentEncoding.js), or null:
+  // The normalized `http.compression` option (content-encoding.js), or null:
   // the core hands it to the transports it builds for real answers.
   #compression = null;
   #failed = null;
@@ -213,11 +262,13 @@ class ServerHttpTransport extends ServerTransport {
   // The `context.http.setHeader` seam: one header onto this response,
   // refused once the answer is written or for a transport-owned name.
   setHeader(name, value) {
-    if (typeof name !== 'string' || name.length === 0) throw new TypeError('setHeader: name must be a string');
-    if (RESERVED_HEADERS.has(name.toLowerCase())) throw new TypeError(`setHeader: '${name}' is owned by the transport`);
-    if (this.#responded) throw new Error('setHeader: the response was already sent');
+    if (typeof name !== 'string' || name.length === 0) throw new ArgumentError('setHeader: name must be a string');
+    if (RESERVED_HEADERS.has(name.toLowerCase())) {
+      throw new ArgumentError(`setHeader: '${name}' is owned by the transport`);
+    }
+    if (this.#responded) throw headersSent('setHeader');
     const text = String(value);
-    checkHeader(name, text, 'setHeader');
+    checkHeader(name, text, 'setHeader', ArgumentError);
     // One header per name, whatever the spelling: a second call under
     // another case replaces the first rather than sending both.
     const lower = name.toLowerCase();
@@ -230,8 +281,8 @@ class ServerHttpTransport extends ServerTransport {
   // The `context.http.status` seam: the success status of THIS response
   // (a REST route's declared status is the default). Errors keep their code.
   setStatus(code) {
-    if (!(Number.isInteger(code) && code >= 200 && code <= 599)) throw new TypeError('status: an integer 200-599');
-    if (this.#responded) throw new Error('status: the response was already sent');
+    if (!(Number.isInteger(code) && code >= 200 && code <= 599)) throw new ArgumentError('status: an integer 200-599');
+    if (this.#responded) throw headersSent('status');
     this.#status = code;
   }
 
@@ -250,18 +301,18 @@ class ServerHttpTransport extends ServerTransport {
   // Both special modes ignore `text` deliberately: batch mode collects the
   // OBJECTS to re-order and re-serialize as one frame, and REST mode writes
   // the bare result rather than the callback envelope the text carries.
-  send(obj, code = 200, text = null) {
-    if (this.#rest && obj.type === 'callback') {
+  send(packet, code = 200, text = null) {
+    if (this.#rest && packet.type === 'callback') {
       // The REST body codec (codec.rest) encodes VALUES — the plain result
       // and the wire error object — never envelopes. Absent, JSON as ever.
       const codec = this.#rest.codec ?? null;
-      if (obj.error) {
-        return this.write(codec ? codec.encode(obj.error) : JSON.stringify(obj.error), obj.error.code ?? code);
+      if (packet.error) {
+        return this.write(codec ? codec.encode(packet.error) : JSON.stringify(packet.error), packet.error.code ?? code);
       }
       // A REST body is a plain value with no frame to carry bytes in: a
       // result holding them needs codec.rest, and says so instead of
       // shipping the objects JSON makes of typed arrays.
-      if (codec === null && this.attachments !== false && hasBytes(obj.result)) {
+      if (codec === null && this.attachments !== false && hasBytes(packet.result)) {
         const error = { message: 'Binary results on REST need codec.rest', code: 501 };
         return this.write(JSON.stringify(error), 501);
       }
@@ -269,21 +320,11 @@ class ServerHttpTransport extends ServerTransport {
       // 204 promises "no content": the result (if any) is discarded on the
       // wire by contract, not by accident.
       if (status === 204) return this.write('', 204);
-      // An undefined result travels as an encoded `null` — one documented
-      // behaviour with and without a codec.
-      const body =
-        obj.result === undefined
-          ? codec
-            ? codec.encode(null)
-            : 'null'
-          : codec
-            ? codec.encode(obj.result)
-            : JSON.stringify(obj.result);
-      return this.#writeCacheable(body, status);
+      return this.#writeCacheable(restBody(codec, packet.result), status);
     }
-    if (!this.#batch) return super.send(obj, code, text);
+    if (!this.#batch) return super.send(packet, code, text);
     if (this.#responded) return true;
-    this.#collected.push(obj);
+    this.#collected.push(packet);
     if (this.#collected.length < this.#batch.length) return true;
     const ordered = this.#ordered();
     return this.write(this.#encodeBatch(ordered), 200);
@@ -297,22 +338,16 @@ class ServerHttpTransport extends ServerTransport {
     return JSON.stringify(ordered);
   }
 
-  // Building an id index makes this O(n), but the Map costs more than the
-  // quadratic it removes until the batch gets big: the linear scan wins 1.23x
-  // at 4 answers and 1.05x at 8, and loses 1.18x at 16 and 3.91x at 128
-  // (docs/guide/performance.md) — so the switch sits between 8 and 16; the
-  // client's default batch.maxSize of 16 is the first measured size where
-  // the index wins. Re-run bench/batch-ordering.js before moving either.
-  static #INDEX_THRESHOLD = 12;
-
   #ordered() {
     const collected = this.#collected;
-    if (collected.length >= ServerHttpTransport.#INDEX_THRESHOLD) return this.#orderedIndexed();
+    if (collected.length >= INDEX_THRESHOLD) return this.#orderedIndexed();
     const pending = collected.slice();
     const answers = [];
-    for (const id of this.#batch) {
-      const index = pending.findIndex((packet) => packet.id === id);
-      if (index < 0) continue;
+    const batch = this.#batch;
+    for (let i = 0; i < batch.length; i++) {
+      let index = 0;
+      while (index < pending.length && pending[index].id !== batch[i]) index++;
+      if (index === pending.length) continue;
       answers.push(pending[index]);
       pending.splice(index, 1);
     }
@@ -382,11 +417,7 @@ class ServerHttpTransport extends ServerTransport {
   write(data, httpCode = 200) {
     if (this.#responded) return true;
     this.#responded = true;
-    const body = Buffer.isBuffer(data)
-      ? data
-      : typeof data === 'string'
-        ? Buffer.from(data)
-        : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    const body = bodyBytes(data);
     const headers = { ...this.headers };
     // An attachments frame is bytes, and says so — a client reads the body
     // as bytes only under this type.
@@ -414,7 +445,7 @@ class ServerHttpTransport extends ServerTransport {
       );
       return true;
     }
-    let encoded;
+    let encoded = null;
     try {
       encoded = encoder.encode(body);
     } catch (error) {
@@ -596,13 +627,13 @@ ServerTransport.transport = {
 };
 
 module.exports = {
-  ServerTransport,
-  buildHeaders,
-  readsFrames,
-  isOriginAllowed,
-  parseCookies,
   publicErrorMessage,
   publicErrorDetails,
   wireError,
+  ServerTransport,
   SECURITY_HEADERS,
+  parseCookies,
+  readsFrames,
+  buildHeaders,
+  isOriginAllowed,
 };

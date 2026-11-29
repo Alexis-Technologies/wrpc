@@ -12,8 +12,14 @@
 // so the subpath stays ~1 KB) — one file serves both sides, like ./query.
 
 const { META_PARAM, META_HEADER, META_PREFIX, BEARER_PROTOCOL } = require('../wire.js');
+const { ConfigError } = require('../errors.js');
 
-// ---------------------------------------------------------------------------
+// Server-side token transports (the sessions.transport injection). Both are
+// non-ambient: the credential is script-attached, so the safe-method CSRF
+// rule does not apply and write() has nothing to stamp.
+
+const MAX_DECLARED = 2048;
+
 // Client-side token stores. The contract is three functions, sync or async
 // (IndexedDB is only reachable through async, so every caller awaits):
 //   { get(key), set(key, value), delete(key) }
@@ -55,7 +61,7 @@ const webStorage = (storage, { prefix = 'wrpc:' } = {}) => ({
 const cookieStorage = (doc, { prefix = 'wrpc:', maxAge = 31536000, path = '/', secure = true } = {}) => ({
   get: (key) => {
     const name = `${encodeURIComponent(prefix + key)}=`;
-    for (const part of String(doc.cookie ?? '').split('; ')) {
+    for (const part of `${doc.cookie ?? ''}`.split('; ')) {
       if (!part.startsWith(name)) continue;
       try {
         return JSON.parse(decodeURIComponent(part.slice(name.length)));
@@ -79,7 +85,6 @@ const cookieStorage = (doc, { prefix = 'wrpc:', maxAge = 31536000, path = '/', s
   },
 });
 
-// ---------------------------------------------------------------------------
 // bearerAuth: the client-side composition this subpath exists for. Wires a
 // store, the app's signIn and (optionally) its refresh into the THREE client
 // options that make bearer work end to end:
@@ -105,9 +110,9 @@ const cookieStorage = (doc, { prefix = 'wrpc:', maxAge = 31536000, path = '/', s
 // re-binds the LIVE connection while the stored pair covers the next one.
 const bearerAuth = ({ store, signIn, refresh, key = 'tokens', on }) => {
   if (!isTokenStore(store)) {
-    throw new TypeError('bearerAuth: store must provide get/set/delete (a Map qualifies)');
+    throw new ConfigError('bearerAuth: store must provide get/set/delete (a Map qualifies)');
   }
-  if (typeof signIn !== 'function') throw new TypeError('bearerAuth: signIn must be a function');
+  if (typeof signIn !== 'function') throw new ConfigError('bearerAuth: signIn must be a function');
   const options = {
     headers: async () => {
       const tokens = await store.get(key);
@@ -128,7 +133,7 @@ const bearerAuth = ({ store, signIn, refresh, key = 'tokens', on }) => {
       on: Array.isArray(on) && on.length > 0 ? on : [401, 403],
       handler: async (client, error) => {
         const tokens = await store.get(key);
-        let next;
+        let next = null;
         try {
           next = await refresh(client, tokens, error);
         } catch (refreshError) {
@@ -145,13 +150,6 @@ const bearerAuth = ({ store, signIn, refresh, key = 'tokens', on }) => {
   }
   return options;
 };
-
-// ---------------------------------------------------------------------------
-// Server-side token transports (the sessions.transport injection). Both are
-// non-ambient: the credential is script-attached, so the safe-method CSRF
-// rule does not apply and write() has nothing to stamp.
-
-const MAX_DECLARED = 2048;
 // ^ Mirrors the server's metaMaxBytes DEFAULT, for the raw fallbacks below
 // only: every core call site hands read() the already-parsed `declared` /
 // `meta` bags, capped on the CONFIGURABLE limit — the fallbacks serve

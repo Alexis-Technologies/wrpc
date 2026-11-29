@@ -44,6 +44,7 @@ const {
   DEFAULT_MAX_BACKPRESSURE,
   DEFAULT_CLOSE_TIMEOUT,
 } = require('./channel.js');
+const { ConfigError, TransportError } = require('../errors.js');
 
 // Datagrams handed to the session and not yet taken by it. On the hosts
 // wrpc is run against the sink is synchronous and this never passes one;
@@ -117,7 +118,7 @@ class WtSocket extends EventEmitter {
     this.#log = log;
     this.remoteAddress = remoteAddress;
     if (!Number.isInteger(closeTimeout) || closeTimeout < 0) {
-      throw new TypeError('WtSocket: options.closeTimeout must be a non-negative integer of milliseconds');
+      throw new ConfigError('WtSocket: options.closeTimeout must be a non-negative integer of milliseconds');
     }
     this.#idle = idleTimeout;
     this.#channel = new WtChannel(
@@ -314,7 +315,9 @@ class WtSocket extends EventEmitter {
     clearTimeout(this.#idleTimer);
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = null;
-      this.#fault('wt.idle', new Error(`No data for ${this.#idle} ms`), { idle: this.#idle });
+      this.#fault('wt.idle', new TransportError(`No data for ${this.#idle} ms`, { code: 'ALX_ERR_TIMEOUT' }), {
+        idle: this.#idle,
+      });
       this.terminate();
     }, this.#idle);
     this.#idleTimer.unref?.();
@@ -343,10 +346,10 @@ class WtSocket extends EventEmitter {
 }
 
 module.exports = {
-  WtSocket,
   normalizeBackpressure,
   DEFAULT_HIGH_WATER_MARK,
   DEFAULT_LOW_WATER_MARK,
   DEFAULT_MAX_BACKPRESSURE,
   DEFAULT_CLOSE_TIMEOUT,
+  WtSocket,
 };

@@ -17,6 +17,11 @@ const {
 } = require('./common.js');
 const { cacheHeadersFor, RESERVED_HEADERS, checkHeader } = require('../rpc/rest.js');
 const { setupMirror } = require('./mirror.js');
+const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
+
+// A sealed request and an attachments frame: bytes under their own type
+// (the parsers registered in wrpcFastify).
+const BYTE_TYPES = ['application/wrpc-sealed', 'application/octet-stream'];
 
 // Fastify plugin. One plugin, two backends, picked by looking at what
 // fastify is actually running on:
@@ -35,16 +40,20 @@ const { setupMirror } = require('./mirror.js');
 // alternative is refusing to support the only uws-backed fastify there is.
 const findUwsApp = (server) => {
   if (!server || typeof server !== 'object') return null;
-  const key = Object.getOwnPropertySymbols(server).find((symbol) => symbol.description === 'uws.app');
-  const app = key ? server[key] : null;
-  return app && typeof app.ws === 'function' ? app : null;
+  const symbols = Object.getOwnPropertySymbols(server);
+  for (let i = 0; i < symbols.length; i++) {
+    if (symbols[i].description !== 'uws.app') continue;
+    const app = server[symbols[i]];
+    return app && typeof app.ws === 'function' ? app : null;
+  }
+  return null;
 };
 
 const resolveEngine = (fastify, options) => {
   const { engine } = options;
   if (engine) {
     if (!isEngine(engine)) {
-      throw new TypeError('wrpcFastify: options.engine does not implement the Engine contract');
+      throw new ConfigError('wrpcFastify: options.engine does not implement the Engine contract');
     }
     return engine;
   }
@@ -61,13 +70,13 @@ const resolveEngine = (fastify, options) => {
   if (server && typeof server.on === 'function' && typeof server.listen === 'function') {
     return createNodeEngine(options.ws);
   }
-  throw new TypeError(
+  throw new ConfigError(
     'wrpcFastify: could not detect a WebSocket backend for this fastify instance — ' +
       'pass one explicitly via options.engine',
   );
 };
 
-// ---- Delegated REST routes ------------------------------------------------
+// Delegated REST routes
 //
 // A procedure with an `http` mapping becomes a REAL fastify route: fastify
 // owns routing, schema validation, serialization and swagger; wrpc supplies
@@ -89,28 +98,24 @@ const resolveEngine = (fastify, options) => {
 
 const argsOf = (request) => ({ params: request.params, query: request.query, body: request.body });
 
-const forbidden = () => {
-  const error = new Error('Forbidden');
-  error.code = 403;
-  // fastify's own error handler reads statusCode; wrpc's reads code. Both
-  // are set so `restErrors: 'app'` keeps the status too.
-  error.statusCode = 403;
-  error.expose = true;
-  return error;
-};
+// fastify's own error handler reads statusCode; wrpc's reads code. Both
+// are set so `restErrors: 'app'` keeps the status too.
+const forbidden = () => new WrpcError('Forbidden', { code: 403, expose: true, statusCode: 403 });
 
 // The wrpc wire error shape, as a fastify route errorHandler: the code is
 // the status, the body is { message, code, details? } under the same
 // redaction rule every other transport applies. Fastify's own schema
 // validation failures land here too — their issue list becomes `details`.
 const wireErrorHandler = (error, request, reply) => {
-  let code =
-    typeof error.code === 'number' ? error.code : typeof error.statusCode === 'number' ? error.statusCode : 500;
+  let code = 500;
+  if (typeof error.code === 'number') code = error.code;
+  else if (typeof error.statusCode === 'number') code = error.statusCode;
   if (!Number.isInteger(code) || code < 200 || code > 599) code = 500;
   const body = { message: publicErrorMessage(code, error), code };
   if (Array.isArray(error.validation)) {
     const issues = [];
-    for (const issue of error.validation) {
+    for (let i = 0; i < error.validation.length; i++) {
+      const issue = error.validation[i];
       issues.push({ message: issue.message, path: issue.instancePath });
     }
     body.details = { issues };
@@ -144,7 +149,8 @@ const registerRestRoutes = (fastify, rpc, options) => {
     return pending;
   };
   const base = rpc.basePath;
-  for (const route of routes) {
+  for (let i = 0; i < routes.length; i++) {
+    const route = routes[i];
     const { proc, http } = route;
     const hooks = rpc.router.hooksFor(proc);
     // The same call identity a packet-mode Context carries, so cross-cutting
@@ -161,22 +167,24 @@ const registerRestRoutes = (fastify, rpc, options) => {
     const settled = (request, target) => contextOf(request, target).catch(() => null);
     const wrap = (list, payloadOf) => {
       const wrapped = [];
-      for (const hook of list) {
+      for (let j = 0; j < list.length; j++) {
+        const hook = list[j];
         wrapped.push(async (request, reply) => {
           const resolved = await settled(request, rpcTarget);
           if (resolved === null) return;
-          return void (await hook(resolved.context, payloadOf(request)));
+          await hook(resolved.context, payloadOf(request));
         });
       }
       return wrapped;
     };
     const wrapPayload = (list) => {
       const wrapped = [];
-      for (const hook of list) {
+      for (let j = 0; j < list.length; j++) {
+        const hook = list[j];
         wrapped.push(async (request, reply, payload) => {
           const resolved = await settled(request, rpcTarget);
           if (resolved === null) return;
-          return void (await hook(resolved.context, payload));
+          await hook(resolved.context, payload);
         });
       }
       return wrapped;
@@ -186,7 +194,8 @@ const registerRestRoutes = (fastify, rpc, options) => {
     // translated to fastify's "the returned value IS the payload".
     const wrapShaping = (list) => {
       const wrapped = [];
-      for (const hook of list) {
+      for (let j = 0; j < list.length; j++) {
+        const hook = list[j];
         wrapped.push(async (request, reply, payload) => {
           const resolved = await settled(request, rpcTarget);
           if (resolved === null) return payload;
@@ -206,12 +215,12 @@ const registerRestRoutes = (fastify, rpc, options) => {
         headers: request.headers,
         setHeader: (name, value) => {
           if (RESERVED_HEADERS.has(String(name).toLowerCase())) {
-            throw new TypeError(`setHeader: '${name}' is owned by the transport`);
+            throw new ArgumentError(`setHeader: '${name}' is owned by the transport`);
           }
           // The same rule the core's seam applies: fastify over uws writes
           // what it is given.
           const text = String(value);
-          checkHeader(name, text, 'setHeader');
+          checkHeader(name, text, 'setHeader', ArgumentError);
           reply.header(name, text);
         },
         status: (code) => void reply.code(code),
@@ -259,7 +268,7 @@ const registerRestRoutes = (fastify, rpc, options) => {
         copyTraceHeaders(request.headers, packet);
         const started = otel.enabled ? performance.now() : 0;
         return otel.withSpan({ client, packet, target: rpcTarget.method }, async (handle) => {
-          let result;
+          let result = undefined;
           try {
             result = await proc.invokeBare(context, argsOf(request));
           } catch (error) {
@@ -311,7 +320,7 @@ const wrpcFastify = async (fastify, options = {}) => {
   // JSON and ships msgpack — the core hosts serve binary REST natively.
   // Checked on the resolved rpc so the options.rpc path is covered too.
   if (rpc.codec?.rest && rpc.router.hasRestRoutes) {
-    throw new TypeError(
+    throw new ConfigError(
       'wrpcFastify: codec.rest and delegated REST routes (procedures with http mappings) are mutually exclusive — ' +
         'serve binary REST from a core host, or drop the http mappings under this plugin',
     );
@@ -319,7 +328,7 @@ const wrpcFastify = async (fastify, options = {}) => {
   const base = rpc.basePath;
   const engine = resolveEngine(fastify, options);
 
-  // ---- HTTP: fastify routes feeding the engine-agnostic core -------------
+  // HTTP: fastify routes feeding the engine-agnostic core
 
   const handle = async (request, reply) => {
     // Fastify already parsed the body; the core re-parses the JSON packet,
@@ -355,11 +364,11 @@ const wrpcFastify = async (fastify, options = {}) => {
         // Streaming bypasses fastify's reply machinery and writes straight
         // to the raw response: an SSE body has no end for `reply.send` to
         // wait for. `hijack()` tells fastify not to answer it as well.
-        stream(options) {
+        stream(streamOptions) {
           if (typeof reply.hijack === 'function') reply.hijack();
           settled = true;
           resolve();
-          return nodeStream(reply.raw)(options);
+          return nodeStream(reply.raw)(streamOptions);
         },
         onAbort(listener) {
           reply.raw?.on?.('close', listener);
@@ -392,7 +401,8 @@ const wrpcFastify = async (fastify, options = {}) => {
   // The same holds for a call whose arguments hold bytes: it arrives as an
   // attachments frame under `application/octet-stream`, which fastify
   // parses no more than the sealed type — two 2.x ends were answered 415.
-  for (const type of ['application/wrpc-sealed', 'application/octet-stream']) {
+  for (let i = 0; i < BYTE_TYPES.length; i++) {
+    const type = BYTE_TYPES[i];
     if (typeof fastify.hasContentTypeParser === 'function' && !fastify.hasContentTypeParser(type)) {
       fastify.addContentTypeParser(type, { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
     }
@@ -401,10 +411,10 @@ const wrpcFastify = async (fastify, options = {}) => {
     base === ''
       ? ['/', rpc.eventsPath, '/encryption-key', '/:unit/:method']
       : [base, rpc.eventsPath, `${base}/encryption-key`, `${base}/:unit/:method`];
-  for (const url of routes) {
+  for (let i = 0; i < routes.length; i++) {
     fastify.route({
       method: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      url,
+      url: routes[i],
       // The marker the mirror feature skips: wrpc must not mirror itself.
       config: { wrpc: true },
       ...(maxBodySize === undefined ? {} : { bodyLimit: maxBodySize }),
@@ -425,7 +435,7 @@ const wrpcFastify = async (fastify, options = {}) => {
   // pipeline keeps running.
   if (options.mirror) setupMirror(fastify, rpc, options);
 
-  // ---- WebSocket: engine attach ------------------------------------------
+  // WebSocket: engine attach
 
   const source = engine.attach({
     // The engine reports through the server's writer, as the Server shell
@@ -457,4 +467,4 @@ const wrpcFastify = async (fastify, options = {}) => {
 wrpcFastify[Symbol.for('skip-override')] = true;
 wrpcFastify[Symbol.for('fastify.display-name')] = '@alexify/wrpc';
 
-module.exports = { wrpcFastify, findUwsApp };
+module.exports = { findUwsApp, wrpcFastify };

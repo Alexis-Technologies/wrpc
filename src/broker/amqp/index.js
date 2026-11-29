@@ -29,7 +29,7 @@
 const { createLoggerWriter } = require('../../logging.js');
 const { backoffDelay } = require('../../utils.js');
 const { TopicTails } = require('../tail.js');
-const { codedError, toBytes, toHeaders, reasonText, encodeToken, tokenEncoder } = require('../ids.js');
+const { toBytes, toHeaders, reasonText, encodeToken, tokenEncoder } = require('../ids.js');
 const { positiveInteger } = require('../retry.js');
 const { withHealth } = require('../port.js');
 const {
@@ -42,6 +42,7 @@ const {
   SETTLE_BACKOFF,
   sleep,
   reporter,
+  stopOnAbort,
   TEXT_HEADER,
   DEFAULT_PREFETCH,
   idFactory,
@@ -51,6 +52,7 @@ const {
   checkListen,
   runDelivery,
 } = require('../adapter.js');
+const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../../errors.js');
 
 const DEFAULT_PREFIX = 'wrpc';
 const DEFAULT_INBOX_TTL = 60_000;
@@ -58,10 +60,7 @@ const DEFAULT_QUEUE_TYPE = 'quorum';
 const OFFSET = /^\d{1,19}$/;
 
 const STREAM_OFFSET = 'x-stream-offset';
-
-const isFunction = (value) => typeof value === 'function';
 const token = tokenEncoder({ maxLength: 180 });
-const name = (prefix, kind, value) => `${prefix}.${kind}.${token(value)}`;
 // A consumer's channel is re-opened on this schedule after the server
 // closed it; a lost CONNECTION stops the loop (nothing to re-open on).
 const REOPEN_BACKOFF = Object.freeze({ minDelay: 200, maxDelay: 5000, factor: 2, jitter: true });
@@ -81,6 +80,11 @@ const RANGE_IDLE = 250;
 const RANGE_TIMEOUT = 10_000;
 const RANGE_TIP_TIMEOUT = 500;
 
+const isFunction = (value) => typeof value === 'function';
+// An offset is a number inside and a string outside.
+const offsetText = (offset) => `${offset}`;
+const name = (prefix, kind, value) => `${prefix}.${kind}.${token(value)}`;
+
 const createAmqpBroker = (options = {}) => {
   const {
     connection,
@@ -94,20 +98,20 @@ const createAmqpBroker = (options = {}) => {
   // Ids: an injected generator is used verbatim — see idFactory.
   const { nextId } = idFactory(generateId, 'createAmqpBroker');
   if (!connection || !isFunction(connection.createChannel) || !isFunction(connection.createConfirmChannel)) {
-    throw new TypeError('createAmqpBroker: options.connection must be an amqplib connection');
+    throw new ConfigError('createAmqpBroker: options.connection must be an amqplib connection');
   }
   // Strict, at construction: these become queue ARGUMENTS, and RabbitMQ
   // refuses a redeclaration with different ones with a channel-level error
   // long after the typo — a `queueType` it does not know, an `inboxTtl`
   // read as a string.
   if (queueType !== 'quorum' && queueType !== 'classic') {
-    throw new TypeError("createAmqpBroker: options.queueType must be 'quorum' or 'classic'");
+    throw new ConfigError("createAmqpBroker: options.queueType must be 'quorum' or 'classic'");
   }
   if (!positiveInteger(inboxTtl)) {
-    throw new TypeError('createAmqpBroker: options.inboxTtl must be a positive integer of milliseconds');
+    throw new ConfigError('createAmqpBroker: options.inboxTtl must be a positive integer of milliseconds');
   }
   if (!Number.isInteger(streamMaxBytes) || streamMaxBytes < 0) {
-    throw new TypeError('createAmqpBroker: options.streamMaxBytes must be a non-negative integer (0 for unbounded)');
+    throw new ConfigError('createAmqpBroker: options.streamMaxBytes must be a non-negative integer (0 for unbounded)');
   }
   const log = createLoggerWriter(logger).child({ component: 'broker', broker: 'amqp' });
   const report = reporter(log);
@@ -183,10 +187,10 @@ const createAmqpBroker = (options = {}) => {
 
   // Publishes and waits for the broker's confirm: what makes an append or a
   // produce a promise the caller can trust.
-  const confirmPublish = async (exchange, routingKey, body, options = {}) => {
+  const confirmPublish = async (exchange, routingKey, body, properties = {}) => {
     const channel = await publisher();
     await new Promise((resolve, reject) => {
-      channel.publish(exchange, routingKey, Buffer.from(toBytes(body)), options, (error) => {
+      channel.publish(exchange, routingKey, Buffer.from(toBytes(body)), properties, (error) => {
         if (error) reject(error);
         else resolve();
       });
@@ -198,7 +202,6 @@ const createAmqpBroker = (options = {}) => {
     return bag;
   };
 
-  // ---------------------------------------------------------------------
   // backplane
 
   // The two exchanges this adapter declares — the backplane's and the
@@ -248,16 +251,17 @@ const createAmqpBroker = (options = {}) => {
           // used to return, as if it closed, and the backplane went deaf
           // without a line. Closed here, so onClose rebinds on a fresh one.
           if (message === null) {
-            report('broker.amqp.cancelled', new Error('consumer cancelled'), { queue: 'backplane' });
-            void closeChannel(consumerChannel);
-            return;
+            report('broker.amqp.cancelled', new ClosedError('consumer cancelled'), { queue: 'backplane' });
+            return void closeChannel(consumerChannel);
           }
           const set = handlers.get(message.fields?.routingKey);
           if (set === undefined) return;
           const text = message.content.toString();
           // Handlers are synchronous (a RoomsBackplane's), so the copy is
           // what lets one unsubscribe from inside its own callback.
-          for (const handler of Array.from(set)) {
+          const list = Array.from(set);
+          for (let i = 0; i < list.length; i++) {
+            const handler = list[i];
             try {
               handler(text);
             } catch (error) {
@@ -286,7 +290,7 @@ const createAmqpBroker = (options = {}) => {
       if (want === bound.has(key)) return;
       const consumerChannel = await consuming();
       const queue = consumerQueue;
-      if (queue === null) throw new Error('backplane channel closed');
+      if (queue === null) throw new ClosedError('backplane channel closed');
       if (want) await consumerChannel.bindQueue(queue, exchange, key);
       else await consumerChannel.unbindQueue(queue, exchange, key);
       // The queue may have gone while the bind was in flight: onClose
@@ -321,9 +325,14 @@ const createAmqpBroker = (options = {}) => {
         if (closed || lost || handlers.size === 0) return;
         try {
           await consuming();
-          await Promise.all(Array.from(handlers.keys(), (key) => reconcile(key)));
-          log.warn({ event: 'broker.amqp.backplane.rebind', channels: handlers.size, attempt: attempt + 1 });
-          return;
+          const binds = [];
+          for (const key of handlers.keys()) binds.push(reconcile(key));
+          await Promise.all(binds);
+          return void log.warn({
+            event: 'broker.amqp.backplane.rebind',
+            channels: handlers.size,
+            attempt: attempt + 1,
+          });
         } catch (error) {
           report('broker.amqp.backplane.rebind', error, { attempt: attempt + 1 });
         }
@@ -349,7 +358,7 @@ const createAmqpBroker = (options = {}) => {
       })();
     },
     subscribe(channel, handler) {
-      if (!isFunction(handler)) throw new TypeError('amqp backplane.subscribe: handler must be a function');
+      if (!isFunction(handler)) throw new ArgumentError('amqp backplane.subscribe: handler must be a function');
       const key = token(channel);
       let set = handlers.get(key);
       if (set === undefined) {
@@ -383,7 +392,6 @@ const createAmqpBroker = (options = {}) => {
     },
   };
 
-  // ---------------------------------------------------------------------
   // log — a stream queue, the offset as the id
 
   const logQueue = (topic) => name(prefix, 'log', topic);
@@ -420,12 +428,12 @@ const createAmqpBroker = (options = {}) => {
       stopped = true;
       onEnd(error);
     };
-    const channel = await openChannel(false, (error) => ended(error ?? new Error('channel closed')));
+    const channel = await openChannel(false, (error) => ended(error ?? new ClosedError('channel closed')));
     await channel.prefetch(64);
     const { consumerTag } = await channel.consume(
       queue,
       (message) => {
-        if (message === null) return void ended(new Error('consumer cancelled'));
+        if (message === null) return void ended(new ClosedError('consumer cancelled'));
         channel.ack(message);
         onMessage(message);
       },
@@ -461,7 +469,7 @@ const createAmqpBroker = (options = {}) => {
       // that one is dropped.)
       const queue = await ensureLog(topic);
       const channel = await topology();
-      let messageCount;
+      let messageCount = 0;
       try {
         ({ messageCount } = await channel.checkQueue(queue));
       } catch (error) {
@@ -523,7 +531,7 @@ const createAmqpBroker = (options = {}) => {
           // message when the requested offset is gone: a first entry past
           // the one asked for is history the retention took, not a page.
           if (entries.length === 0 && start >= 0 && entry.offset > start + 1) {
-            failure = codedError('Event history was trimmed past this id', 410);
+            failure = new WrpcError('Event history was trimmed past this id', { code: 410, expose: true });
             return void finish();
           }
           entries.push(entry);
@@ -548,18 +556,16 @@ const createAmqpBroker = (options = {}) => {
 
   const parseId = (text) => (typeof text === 'string' && OFFSET.test(text) ? text : null);
 
-  // An offset is a number inside and a string outside.
-  const stringifyIds = (inner) => guardedRead(inner, { mapId: String });
+  const stringifyIds = (inner) => guardedRead(inner, { mapId: offsetText });
 
-  const read = (topic, options = {}) => {
-    const { after = null, from = 'latest', signal = null } = options;
+  const read = (topic, { after = null, from = 'latest', signal = null } = {}) => {
     if (from !== 'latest' && from !== 'earliest') {
-      throw new TypeError("amqp log.read: from must be 'latest' or 'earliest'");
+      throw new ArgumentError("amqp log.read: from must be 'latest' or 'earliest'");
     }
     if (after === null || after === undefined) {
       return stringifyIds(tails.read(topic, from === 'earliest' ? { after: -1, signal } : { from, signal }));
     }
-    if (parseId(after) === null) return failedRead(codedError('Malformed event id', 400));
+    if (parseId(after) === null) return failedRead(new WrpcError('Malformed event id', { code: 400, expose: true }));
     const position = Number(after);
     const inner = tails.read(topic, { after: position, signal });
     // RabbitMQ silently starts a stream reader at the OLDEST retained
@@ -578,7 +584,7 @@ const createAmqpBroker = (options = {}) => {
               first = false;
               if (result.value.id > position + 1) {
                 await iterator.return?.();
-                throw codedError('Event history was trimmed past this id', 410);
+                throw new WrpcError('Event history was trimmed past this id', { code: 410, expose: true });
               }
             }
             return result;
@@ -624,14 +630,15 @@ const createAmqpBroker = (options = {}) => {
   };
 
   const append = async (topic, value, { headers = null } = {}) => {
-    if (closed || lost) throw codedError(closed ? 'Broker is closed' : 'Broker connection lost', 503);
+    if (closed || lost) {
+      throw new WrpcError(closed ? 'Broker is closed' : 'Broker connection lost', { code: 503, expose: true });
+    }
     const queue = await ensureLog(topic);
     await confirmPublish('', queue, value, { persistent: true, headers: toHeaders(headers) });
     const offset = await tipOffset(topic);
-    return String(offset === null ? 0 : offset);
+    return `${offset === null ? 0 : offset}`;
   };
 
-  // ---------------------------------------------------------------------
   // queue
 
   const workQueue = (queue) => name(prefix, 'q', queue);
@@ -671,14 +678,18 @@ const createAmqpBroker = (options = {}) => {
   };
 
   const produce = async (queue, body, { headers = null } = {}) => {
-    if (closed || lost) throw codedError(closed ? 'Broker is closed' : 'Broker connection lost', 503);
+    if (closed || lost) {
+      throw new WrpcError(closed ? 'Broker is closed' : 'Broker connection lost', { code: 503, expose: true });
+    }
     const main = await ensureQueue(queue);
     await confirmPublish('', main, body, { persistent: true, headers: toHeaders(producerHeaders(headers)) });
   };
 
-  const consume = async (queue, onDelivery, options = {}) => {
-    if (closed || lost) throw codedError(closed ? 'Broker is closed' : 'Broker connection lost', 503);
-    const { prefetch = DEFAULT_PREFETCH, deadLetter = null, signal = null } = options;
+  const consume = async (queue, onDelivery, consumeOptions = {}) => {
+    if (closed || lost) {
+      throw new WrpcError(closed ? 'Broker is closed' : 'Broker connection lost', { code: 503, expose: true });
+    }
+    const { prefetch = DEFAULT_PREFETCH, deadLetter = null, signal = null } = consumeOptions;
     checkConsume('amqp queue.consume', onDelivery, prefetch, deadLetter);
     const main = await ensureQueue(queue, deadLetter);
     const key = `${queue}|${deadLetter ?? ''}`;
@@ -709,7 +720,7 @@ const createAmqpBroker = (options = {}) => {
         state.healthy = false;
         state.tag = null;
         state.channel = null;
-        report('broker.amqp.cancelled', new Error('consumer cancelled'), { queue });
+        report('broker.amqp.cancelled', new ClosedError('consumer cancelled'), { queue });
         ensuredQueues.delete(key);
         void closeChannel(channel);
         if (state.running && !closed && !lost) void reopen();
@@ -763,7 +774,7 @@ const createAmqpBroker = (options = {}) => {
       const ack = () => channel.ack(message);
       const carry = (extra) => ({ ...headers, [REDELIVERED_HEADER]: '1', ...extra });
       const delivery = Object.freeze({
-        id: String(message.properties?.messageId ?? message.fields?.deliveryTag ?? ''),
+        id: `${message.properties?.messageId ?? message.fields?.deliveryTag ?? ''}`,
         body: message.content.toString(),
         headers,
         attempt,
@@ -773,12 +784,12 @@ const createAmqpBroker = (options = {}) => {
         // a republish — through the TTL queue when it must wait.
         retry: ({ delay = 0 } = {}) =>
           finish(ack, async () => {
-            const headersOut = carry({ [ATTEMPT_HEADER]: String(attempt + 1) });
+            const headersOut = carry({ [ATTEMPT_HEADER]: `${attempt + 1}` });
             if (delay > 0) {
               await confirmPublish('', retryQueue(queue), message.content, {
                 persistent: true,
                 headers: headersOut,
-                expiration: String(Math.round(delay)),
+                expiration: `${Math.round(delay)}`,
               });
             } else {
               await confirmPublish('', main, message.content, { persistent: true, headers: headersOut });
@@ -795,7 +806,7 @@ const createAmqpBroker = (options = {}) => {
               headers: {
                 ...headers,
                 [DEAD_REASON_HEADER]: reasonText(reason),
-                [ATTEMPT_HEADER]: String(attempt),
+                [ATTEMPT_HEADER]: `${attempt}`,
               },
             });
           }),
@@ -837,7 +848,7 @@ const createAmqpBroker = (options = {}) => {
       state.tag = null;
       if (!state.running || closed || lost) return;
       state.healthy = false;
-      report('broker.amqp.consumer.closed', error ?? new Error('channel closed'), { queue });
+      report('broker.amqp.consumer.closed', error ?? new ClosedError('channel closed'), { queue });
       // A queue that is gone is declared again on the way back.
       if (error?.code === 404) ensuredQueues.delete(key);
       void reopen();
@@ -857,11 +868,12 @@ const createAmqpBroker = (options = {}) => {
     const stop = async () => {
       if (!state.running) return;
       state.running = false;
+      unlisten?.[Symbol.dispose]();
       await cancel();
       // Closing the channel returns whatever was unacked to the queue.
       if (state.channel !== null) await closeChannel(state.channel);
     };
-    if (signal) signal.addEventListener('abort', () => void stop(), { once: true });
+    const unlisten = stopOnAbort(signal, stop);
     return {
       stop,
       // basic.cancel keeps the channel, so the messages this consumer holds
@@ -874,7 +886,10 @@ const createAmqpBroker = (options = {}) => {
         state.paused = false;
         if (!state.running || state.tag !== null) return;
         // Closed while paused: the re-open (running, or about to) starts it.
-        if (state.channel === null) return void (await reopen());
+        if (state.channel === null) {
+          await reopen();
+          return;
+        }
         await start(state.channel);
       },
       get healthy() {
@@ -883,7 +898,6 @@ const createAmqpBroker = (options = {}) => {
     };
   };
 
-  // ---------------------------------------------------------------------
   // direct
 
   // ONE direct exchange for every address, the address as the routing key:
@@ -929,7 +943,9 @@ const createAmqpBroker = (options = {}) => {
   const ensureDirect = () => ensureExchange(directExchange, 'direct');
 
   const listen = async (address, onMessage, { group = null } = {}) => {
-    if (closed || lost) throw codedError(closed ? 'Broker is closed' : 'Broker connection lost', 503);
+    if (closed || lost) {
+      throw new WrpcError(closed ? 'Broker is closed' : 'Broker connection lost', { code: 503, expose: true });
+    }
     checkListen('amqp direct.listen', address, onMessage);
     const grouped = group !== null && group !== undefined;
     const exchangeName = await ensureDirect();
@@ -983,7 +999,7 @@ const createAmqpBroker = (options = {}) => {
             if (message !== null) return void deliver(message);
             // The channel stays open and hears nothing: closed, so its close
             // brings the consumer back.
-            report('broker.amqp.cancelled', new Error('consumer cancelled'), { address });
+            report('broker.amqp.cancelled', new ClosedError('consumer cancelled'), { address });
             void closeChannel(channel);
           },
           { noAck: true },
@@ -1038,8 +1054,12 @@ const createAmqpBroker = (options = {}) => {
   };
 
   const send = async (address, body, { headers = null, correlationId = null, replyTo = null, timeout } = {}) => {
-    if (closed || lost) throw codedError(closed ? 'Broker is closed' : 'Broker connection lost', 503);
-    const [channel, exchangeName] = await Promise.all([directing(), ensureDirect()]);
+    if (closed || lost) {
+      throw new WrpcError(closed ? 'Broker is closed' : 'Broker connection lost', { code: 503, expose: true });
+    }
+    const ready = await Promise.all([directing(), ensureDirect()]);
+    const channel = ready[0];
+    const exchangeName = ready[1];
     const text = typeof body === 'string';
     const messageId = nextId();
     const properties = {
@@ -1052,21 +1072,25 @@ const createAmqpBroker = (options = {}) => {
     if (replyTo !== null && replyTo !== undefined) properties.replyTo = replyTo;
     // A request nobody takes in time is dropped by the broker rather than
     // answered late.
-    if (timeout > 0) properties.expiration = String(Math.round(timeout));
+    if (timeout > 0) properties.expiration = `${Math.round(timeout)}`;
     await new Promise((resolve, reject) => {
       channel.publish(exchangeName, routingKeyOf(address), Buffer.from(toBytes(body)), properties, (error) => {
         // A nack: the broker took nothing — the queue it routed to was
         // being deleted under a listener that just stopped, an overflow, a
         // node on its way out. Whichever, the message reached nobody, which
         // is the 503 the RPC binding retries or fails on.
-        if (error) return void reject(codedError(`Broker refused the message for ${address}: ${error.message}`, 503));
-        if (returned.delete(messageId)) return void reject(codedError(`No listener at ${address}`, 503));
+        if (error) {
+          return void reject(
+            new WrpcError(`Broker refused the message for ${address}: ${error.message}`, { code: 503, expose: true }),
+          );
+        }
+        if (returned.delete(messageId)) {
+          return void reject(new WrpcError(`No listener at ${address}`, { code: 503, expose: true }));
+        }
         resolve();
       });
     });
   };
-
-  // ---------------------------------------------------------------------
 
   const close = async () => {
     if (closed) return;
@@ -1075,7 +1099,8 @@ const createAmqpBroker = (options = {}) => {
     ensuredLogs.clear();
     ensuredQueues.clear();
     exchanges.clear();
-    for (const channel of Array.from(channels)) await closeChannel(channel);
+    const open = Array.from(channels);
+    for (let i = 0; i < open.length; i++) await closeChannel(open[i]);
     topology.reset();
     publisher.reset();
     directing.reset();
@@ -1088,7 +1113,7 @@ const createAmqpBroker = (options = {}) => {
   connection.on?.('close', () => {
     if (closed || lost) return;
     lost = true;
-    report('broker.amqp.connection', new Error('connection closed'));
+    report('broker.amqp.connection', new ClosedError('connection closed'));
     // Every memo is a corpse now, and every consumer's re-open loop reads
     // `lost` and stops: there is nothing to re-open on.
     exchanges.clear();

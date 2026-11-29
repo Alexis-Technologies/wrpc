@@ -19,6 +19,7 @@ const { fromQuico } = require('./quico.js');
 // picks for `kind: 'wt'`.
 const { ServerWtTransport } = require('./transport.js');
 const framing = require('./framing.js');
+const { ConfigError, TransportError } = require('../errors.js');
 
 // How long a session may sit without opening its control stream before it
 // is refused: a client that connected and never spoke.
@@ -27,13 +28,19 @@ const DEFAULT_ACCEPT_TIMEOUT = 10_000;
 // is refused 503 rather than queued behind them.
 const DEFAULT_MAX_PENDING = 256;
 
+const refusals = {
+  timeout: { closeCode: 408, reason: 'No control stream' },
+  stopped: { closeCode: 1001, reason: 'Server is closing' },
+  ended: { closeCode: 408, reason: 'No control stream' },
+};
+
 // The RpcServer behind whatever was handed over: a Server (its `rpc`), an
 // RpcServer, or anything else with attachSocket — a PeerHost does not
 // qualify, it has no socket path.
 const rpcOf = (server) => {
   if (typeof server?.attachSocket === 'function') return server;
   if (typeof server?.rpc?.attachSocket === 'function') return server.rpc;
-  throw new TypeError('attachSession: a Server or RpcServer (something with attachSocket) is required');
+  throw new ConfigError('attachSession: a Server or RpcServer (something with attachSocket) is required');
 };
 
 // ONE deadline for the whole accept path — verify, the session's own
@@ -78,10 +85,16 @@ const firstStream = async (session, race) => {
   }
 };
 
-const refusals = {
-  timeout: { closeCode: 408, reason: 'No control stream' },
-  stopped: { closeCode: 1001, reason: 'Server is closing' },
-  ended: { closeCode: 408, reason: 'No control stream' },
+const checkNonNegative = (value, name, label) => {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+    throw new ConfigError(`${label}: ${name} must be a non-negative integer (ms)`);
+  }
+};
+
+const checkPositive = (value, name, label) => {
+  if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
+    throw new ConfigError(`${label}: ${name} must be a positive integer`);
+  }
 };
 
 /**
@@ -108,32 +121,20 @@ const refusals = {
 const checkSessionOptions = (options, label) => {
   const { acceptTimeout = DEFAULT_ACCEPT_TIMEOUT, maxBackpressure, closeTimeout, idleTimeout, compression } = options;
   if (!Number.isInteger(acceptTimeout) || acceptTimeout <= 0) {
-    throw new TypeError(`${label}: acceptTimeout must be a positive integer (ms)`);
+    throw new ConfigError(`${label}: acceptTimeout must be a positive integer (ms)`);
   }
   normalizeBackpressure(maxBackpressure, label);
-  for (const [name, value] of [
-    ['closeTimeout', closeTimeout],
-    ['idleTimeout', idleTimeout],
-  ]) {
-    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
-      throw new TypeError(`${label}: ${name} must be a non-negative integer (ms)`);
-    }
-  }
-  for (const [name, value] of [
-    ['maxHeldStreams', options.maxHeldStreams],
-    ['holdTimeout', options.holdTimeout],
-  ]) {
-    if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
-      throw new TypeError(`${label}: ${name} must be a positive integer`);
-    }
-  }
+  checkNonNegative(closeTimeout, 'closeTimeout', label);
+  checkNonNegative(idleTimeout, 'idleTimeout', label);
+  checkPositive(options.maxHeldStreams, 'maxHeldStreams', label);
+  checkPositive(options.holdTimeout, 'holdTimeout', label);
   normalizeCompression(compression, label);
 };
 
 const attachSession = async (server, session, options = {}) => {
   const rpc = rpcOf(server);
   if (!isWtSession(session)) {
-    throw new TypeError(
+    throw new ConfigError(
       'attachSession: a WebTransport session (incomingBidirectionalStreams, close, closed) is required',
     );
   }
@@ -233,7 +234,7 @@ const iterate = (sessions) => {
     };
   }
   const iterator = sessions?.[Symbol.asyncIterator]?.() ?? sessions?.[Symbol.iterator]?.();
-  if (!iterator) throw new TypeError('acceptSessions: a ReadableStream or an iterable of sessions is required');
+  if (!iterator) throw new ConfigError('acceptSessions: a ReadableStream or an iterable of sessions is required');
   return {
     next: () => iterator.next(),
     // Not awaited: an async generator suspended on an await it owns queues
@@ -275,7 +276,7 @@ const acceptSessions = (server, sessions, options = {}) => {
     ...rest
   } = options;
   if (!Number.isInteger(maxPending) || maxPending <= 0) {
-    throw new TypeError('acceptSessions: maxPending must be a positive integer');
+    throw new ConfigError('acceptSessions: maxPending must be a positive integer');
   }
   checkSessionOptions(rest, 'acceptSessions');
   // `onError` defaulted to null, so a session that failed to attach — a
@@ -325,7 +326,7 @@ const acceptSessions = (server, sessions, options = {}) => {
   // onError, never as a rejection nobody awaited.
   const done = (async () => {
     for (;;) {
-      let next;
+      let next = null;
       try {
         next = await source.next();
       } catch (error) {
@@ -361,6 +362,13 @@ const acceptSessions = (server, sessions, options = {}) => {
   };
 };
 
+// A session's `peerAddress`, a 'host:port' string or an `{ address }`, as
+// the host alone.
+const addressOf = (address) => {
+  if (typeof address === 'string') return address.replace(/:\d+$/, '');
+  return typeof address?.address === 'string' ? address.address : '';
+};
+
 /**
  * The CONNECT request off a @fails-components/webtransport session: its
  * `header` carries the HTTP/3 pseudo-headers and the real ones; `:path`
@@ -370,18 +378,14 @@ const acceptSessions = (server, sessions, options = {}) => {
 const fromFails = (session) => {
   const header = session?.header ?? {};
   const headers = {};
-  for (const name in header) {
+  const names = Object.keys(header);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
     if (name.charCodeAt(0) === 58) continue; // ':'
     const value = header[name];
-    if (value !== undefined && value !== null) headers[name.toLowerCase()] = String(value);
+    if (value !== undefined && value !== null) headers[name.toLowerCase()] = `${value}`;
   }
-  const address = session?.peerAddress;
-  const remoteAddress =
-    typeof address === 'string'
-      ? address.replace(/:\d+$/, '')
-      : typeof address?.address === 'string'
-        ? address.address
-        : '';
+  const remoteAddress = addressOf(session?.peerAddress);
   return { headers, url: typeof header[':path'] === 'string' ? header[':path'] : '/', remoteAddress };
 };
 
@@ -415,5 +419,6 @@ module.exports = {
   DEFAULT_MAX_PENDING,
   DEFAULT_HIGH_WATER_MARK,
   DEFAULT_LOW_WATER_MARK,
+  TransportError,
   ...framing,
 };

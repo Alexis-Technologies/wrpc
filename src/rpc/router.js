@@ -3,6 +3,7 @@
 const { Semaphore } = require('../utils.js');
 const { isTracked, tracked } = require('./subscriptions.js');
 const {
+  unitVersions,
   normalizeHttp,
   normalizeRestOptions,
   effectiveHttp,
@@ -11,6 +12,7 @@ const {
   collectRestRoutes,
   publicHttp,
 } = require('./rest.js');
+const { ConfigError, WrpcError } = require('../errors.js');
 
 const DEFAULT_VERSION = '*';
 // The version token of a unit key: 'auth.v1' -> 'v1'. Closed on purpose —
@@ -23,22 +25,114 @@ const SUBSCRIPTION = 'subscription';
 
 const AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {}).constructor;
 
+// Hooks: named lifecycle phases, fastify-style. No `next` — a hook runs, and
+// either returns (letting the pipeline continue) or throws a coded error
+// (ending the call with that code). "After" is a later phase, not code after
+// a next() call, which is what keeps every hook a plain awaited function and
+// the empty case a skipped `if`.
+//
+// Registration is three-level — defineRouter(units, { hooks }), a unit's
+// reserved `hooks` key, and procedure({ preHandler }) — and the levels are
+// FLATTENED ONCE per procedure when the router is built: dispatch walks a
+// frozen array, never a chain of closures.
+
+// Phases that run around one invocation (call, subscribe, inbound event).
+const INVOCATION_PHASES = [
+  'onRequest', // packet accepted, before session restore and access
+  'preValidation', // after access, before input validation
+  'preHandler', // after input validation, before the handler
+  'preSerialization', // after the handler, before output validation
+  'onSend', // before the callback packet is written; may mutate it
+  'onResponse', // after the write; observational
+  'onError', // any failure; observational
+  'onTimeout', // a 408 specifically; observational, fires before onError
+  'onSubscribe', // after access, before a subscription starts
+  'onUnsubscribe', // after a subscription ended, whatever ended it
+];
+// Phases that run around a connection's lifetime (router-level only).
+const CONNECTION_PHASES = ['onConnect', 'onDisconnect'];
+const ROUTER_PHASES = INVOCATION_PHASES.concat(CONNECTION_PHASES);
+// The subset a single procedure can carry in its own options.
+const PROCEDURE_PHASES = ['preValidation', 'preHandler', 'preSerialization', 'onError'];
+
+const EMPTY_LIST = Object.freeze([]);
+const EMPTY_HOOKS = {};
+for (let i = 0; i < INVOCATION_PHASES.length; i++) EMPTY_HOOKS[INVOCATION_PHASES[i]] = EMPTY_LIST;
+Object.freeze(EMPTY_HOOKS);
+
+// Declarative REST mapping and the fastify-shaped schema object.
+//
+// `http: { method, path, status? }` maps a procedure onto a real HTTP
+// endpoint under the server's basePath; args then arrive structured as
+// { params, query, body }, over EVERY transport — the mapping only defines
+// how an HTTP request is unpacked, a ws caller passes the same shape itself.
+//
+// `schema` follows fastify.route.schema: `params`, `querystring` (or its
+// alias `query` — interchangeable, normalized here), `body`, `headers`,
+// `response` keyed by status code, plus any passthrough keys (tags,
+// summary, security, ...) that wrpc never interprets but forwards to hosts
+// (fastify/swagger) verbatim.
+
+// The parts wrpc itself understands; everything else on `schema` passes
+// through untouched. `query` and `querystring` are interchangeable spellings
+// of the same part — normalized to `querystring` (fastify's canon).
+const SCHEMA_PARTS = ['params', 'querystring', 'body', 'headers', 'response'];
+
+// `on` is reserved inside a unit definition: it declares the unit's inbound
+// (client -> server) event handlers rather than a method named 'on'.
+// `hooks` is reserved too: the unit's slice of the lifecycle pipeline.
+const EVENTS_KEY = 'on';
+const HOOKS_KEY = 'hooks';
+// Declaration-only: the unit's OUTBOUND (server -> client) events, as
+// `signature`-style descriptors ({ data, returns? }). No runtime behavior —
+// the map travels through introspection so `wrpc types` can generate the
+// contract's `events` key, the same way `signature` types calls.
+const EMITS_KEY = 'emits';
+// The unit's QUEUE CONSUMERS: `consumes: { 'orders.created': procedure(...) }`.
+// Each is a full Procedure (hooks, validators, access, queue, timeout) that
+// a broker binding invokes per delivered message — and that no peer can
+// call: they live apart from `methods`, so a `call` packet cannot reach one.
+const CONSUMES_KEY = 'consumes';
+
+// The schema parts and the args keys they validate.
+const INPUT_PARTS = [
+  ['params', 'params'],
+  ['querystring', 'query'],
+  ['body', 'body'],
+];
+
+// The effective fastify-shaped schema a host (fastify routes, swagger,
+// introspection consumers) receives: the user's declaration with wrpc's own
+// lifecycle error statuses documented underneath. Which statuses apply is
+// derived from the procedure's options; docs/reference/errors.md is the
+// dictionary. 499 (cancel) is deliberately absent — a cancelled HTTP
+// request gets no response to document. A user's schema.response entry for
+// the same code always overrides the default, and `false` removes it.
+
+const WIRE_ERROR_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: {
+    message: { type: 'string' },
+    code: { type: 'number' },
+    details: {},
+  },
+  required: ['message', 'code'],
+});
+
 // An async generator handler IS the subscription declaration: writing
 // `procedure.subscription({...})` around one is allowed but never required.
 const isGeneratorHandler = (handler) => handler instanceof AsyncGeneratorFunction;
 
-// Dispatcher maps `error.code` (number) onto the wire error code:
+// The router's own refusals are WrpcErrors the dispatcher maps by `code`:
 // 400 invalid input, 408 timeout, 500 invalid output, 503 queue overflow.
 // `expose` marks the message as protocol surface: these strings are written
 // for the caller, so the transport sends them verbatim even on a 5xx, where
 // an ordinary error's message is replaced by the status line.
-const codedError = (message, code, details) => {
-  const error = new Error(message);
-  error.code = code;
-  error.expose = true;
-  if (details !== undefined) error.details = details;
-  return error;
-};
+
+// The issues a validator found, as the error the router wraps — in a 400
+// for arguments, a 500 for a result: the joined messages its text, the
+// issues, with their paths, its details.
+const issuesError = (messages, issues) => new WrpcError(messages.join('; '), { code: 400, details: { issues } });
 
 // A validator is either a plain function `(value) => value | throws`
 // (returning undefined keeps the original value) or a Standard Schema
@@ -72,12 +166,13 @@ const runStandardSchema = async (validator, value) => {
     // as structured `details`, which the transport forwards on 4xx (or on
     // expose) as the wire error's optional `details` field.
     const issues = [];
-    for (const issue of result.issues) {
+    const messages = [];
+    for (let i = 0; i < result.issues.length; i++) {
+      const issue = result.issues[i];
       issues.push({ message: issue.message, path: issue.path });
+      messages.push(issue.message);
     }
-    const error = new Error(issues.map((issue) => issue.message).join('; '));
-    error.details = { issues };
-    throw error;
+    throw issuesError(messages, issues);
   }
   return result.value;
 };
@@ -85,43 +180,12 @@ const runStandardSchema = async (validator, value) => {
 const isValidator = (value) =>
   typeof value === 'function' || (typeof value === 'object' && value !== null && '~standard' in value);
 
-// ---------------------------------------------------------------------------
-// Hooks: named lifecycle phases, fastify-style. No `next` — a hook runs, and
-// either returns (letting the pipeline continue) or throws a coded error
-// (ending the call with that code). "After" is a later phase, not code after
-// a next() call, which is what keeps every hook a plain awaited function and
-// the empty case a skipped `if`.
-//
-// Registration is three-level — defineRouter(units, { hooks }), a unit's
-// reserved `hooks` key, and procedure({ preHandler }) — and the levels are
-// FLATTENED ONCE per procedure when the router is built: dispatch walks a
-// frozen array, never a chain of closures.
-
-// Phases that run around one invocation (call, subscribe, inbound event).
-const INVOCATION_PHASES = [
-  'onRequest', // packet accepted, before session restore and access
-  'preValidation', // after access, before input validation
-  'preHandler', // after input validation, before the handler
-  'preSerialization', // after the handler, before output validation
-  'onSend', // before the callback packet is written; may mutate it
-  'onResponse', // after the write; observational
-  'onError', // any failure; observational
-  'onTimeout', // a 408 specifically; observational, fires before onError
-  'onSubscribe', // after access, before a subscription starts
-  'onUnsubscribe', // after a subscription ended, whatever ended it
-];
-// Phases that run around a connection's lifetime (router-level only).
-const CONNECTION_PHASES = ['onConnect', 'onDisconnect'];
-const ROUTER_PHASES = [...INVOCATION_PHASES, ...CONNECTION_PHASES];
-// The subset a single procedure can carry in its own options.
-const PROCEDURE_PHASES = ['preValidation', 'preHandler', 'preSerialization', 'onError'];
-
 const toHookList = (value, phase, label) => {
   if (value === undefined || value === null) return [];
   const list = Array.isArray(value) ? value : [value];
-  for (const fn of list) {
-    if (typeof fn !== 'function') {
-      throw new TypeError(`${label}: hooks.${phase} must be a function or an array of functions`);
+  for (let i = 0; i < list.length; i++) {
+    if (typeof list[i] !== 'function') {
+      throw new ConfigError(`${label}: hooks.${phase} must be a function or an array of functions`);
     }
   }
   return list;
@@ -131,27 +195,29 @@ const toHookList = (value, phase, label) => {
 // authorization check that silently never runs.
 const normalizeHooks = (hooks, allowed, label) => {
   if (hooks === undefined || hooks === null) hooks = {};
-  if (typeof hooks !== 'object') throw new TypeError(`${label}: hooks must be an object of phase handlers`);
-  for (const key of Object.keys(hooks)) {
-    if (!allowed.includes(key)) throw new TypeError(`${label}: unknown hook phase '${key}'`);
+  if (typeof hooks !== 'object') throw new ConfigError(`${label}: hooks must be an object of phase handlers`);
+  const keys = Object.keys(hooks);
+  for (let i = 0; i < keys.length; i++) {
+    if (!allowed.includes(keys[i])) throw new ConfigError(`${label}: unknown hook phase '${keys[i]}'`);
   }
   const result = {};
-  for (const phase of allowed) result[phase] = toHookList(hooks[phase], phase, label);
+  for (let i = 0; i < allowed.length; i++) result[allowed[i]] = toHookList(hooks[allowed[i]], allowed[i], label);
   return result;
 };
 
-const EMPTY_LIST = Object.freeze([]);
-const EMPTY_HOOKS = Object.freeze(Object.fromEntries(INVOCATION_PHASES.map((phase) => [phase, EMPTY_LIST])));
-
 /** Runs one phase in order; a throw ends the call with the error's code. */
 const runHooks = async (hooks, context, payload) => {
-  for (const hook of hooks) await hook(context, payload);
+  for (let i = 0; i < hooks.length; i++) {
+    const hook = hooks[i];
+    await hook(context, payload);
+  }
 };
 
 // The observational phases must never break what they observe: a throwing
 // onResponse/onError/onDisconnect is reported to the log and contained.
 const runHooksSafe = async (hooks, context, payload, log, phase) => {
-  for (const hook of hooks) {
+  for (let i = 0; i < hooks.length; i++) {
+    const hook = hooks[i];
     try {
       await hook(context, payload);
     } catch (error) {
@@ -167,43 +233,25 @@ const assignKey = (target, key, value) => {
   Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 };
 
-// ---------------------------------------------------------------------------
-// Declarative REST mapping and the fastify-shaped schema object.
-//
-// `http: { method, path, status? }` maps a procedure onto a real HTTP
-// endpoint under the server's basePath; args then arrive structured as
-// { params, query, body }, over EVERY transport — the mapping only defines
-// how an HTTP request is unpacked, a ws caller passes the same shape itself.
-//
-// `schema` follows fastify.route.schema: `params`, `querystring` (or its
-// alias `query` — interchangeable, normalized here), `body`, `headers`,
-// `response` keyed by status code, plus any passthrough keys (tags,
-// summary, security, ...) that wrpc never interprets but forwards to hosts
-// (fastify/swagger) verbatim.
-
-// The parts wrpc itself understands; everything else on `schema` passes
-// through untouched. `query` and `querystring` are interchangeable spellings
-// of the same part — normalized to `querystring` (fastify's canon).
-const SCHEMA_PARTS = ['params', 'querystring', 'body', 'headers', 'response'];
-
 const normalizeSchema = (schema, label) => {
   if (schema === null || schema === undefined) return null;
   if (typeof schema !== 'object' || Array.isArray(schema)) {
-    throw new TypeError(`${label} schema must be an object (fastify route schema shape)`);
+    throw new ConfigError(`${label} schema must be an object (fastify route schema shape)`);
   }
   if (schema.query !== undefined && schema.querystring !== undefined && schema.query !== schema.querystring) {
-    throw new TypeError(`${label} schema has both 'query' and 'querystring' and they differ — use one`);
+    throw new ConfigError(`${label} schema has both 'query' and 'querystring' and they differ — use one`);
   }
   const normalized = {};
-  for (const key of Object.keys(schema)) {
-    if (key === 'query') continue; // folded into querystring below
-    assignKey(normalized, key, schema[key]);
+  const keys = Object.keys(schema);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === 'query') continue; // folded into querystring below
+    assignKey(normalized, keys[i], schema[keys[i]]);
   }
   if (schema.query !== undefined && schema.querystring === undefined) normalized.querystring = schema.query;
-  for (const part of SCHEMA_PARTS) {
-    const value = normalized[part];
+  for (let i = 0; i < SCHEMA_PARTS.length; i++) {
+    const value = normalized[SCHEMA_PARTS[i]];
     if (value !== undefined && (typeof value !== 'object' || value === null)) {
-      throw new TypeError(`${label} schema.${part} must be an object`);
+      throw new ConfigError(`${label} schema.${SCHEMA_PARTS[i]} must be an object`);
     }
   }
   return normalized;
@@ -213,11 +261,201 @@ const timeoutRace = (promise, ms) => {
   let timer = null;
   const failure = new Promise((resolve, reject) => {
     timer = setTimeout(() => {
-      reject(codedError('Procedure timeout', 408));
+      reject(new WrpcError('Procedure timeout', { code: 408, expose: true }));
     }, ms);
   });
   return Promise.race([promise, failure]).finally(() => clearTimeout(timer));
 };
+
+const procedure = (options) => {
+  if (typeof options === 'function') return new Procedure({ handler: options });
+  return new Procedure(options);
+};
+
+// Explicit spelling for a subscription. Redundant when the handler is an
+// async generator (which is detected), required when it is a plain function
+// returning an async iterable.
+procedure.subscription = (options) => {
+  if (typeof options === 'function') return new Procedure({ handler: options, kind: SUBSCRIPTION });
+  return new Procedure({ ...options, kind: SUBSCRIPTION });
+};
+
+// `consume` is a consumer's policy: on a callable method or an event handler
+// it would silently do nothing, so it is refused where it cannot apply.
+const rejectConsume = (proc, label) => {
+  if (proc.consume) throw new ConfigError(`${label}: consume is only valid inside a unit's consumes block`);
+  return proc;
+};
+
+const toProcedure = (value, unitKey, methodName) => {
+  if (value instanceof Procedure) return value;
+  if (typeof value === 'function') return new Procedure({ handler: value });
+  if (typeof value === 'object' && value !== null && typeof value.handler === 'function') {
+    return new Procedure(value);
+  }
+  throw new ConfigError(
+    `Router definition ${unitKey}/${methodName} must be a procedure, a handler function, or an options object`,
+  );
+};
+
+// unit-level hooks may not carry the connection phases: a connection is not
+// scoped to a unit, so an onConnect there could never mean anything.
+const concatHooks = (base, extra, phases) => {
+  const result = {};
+  for (let i = 0; i < phases.length; i++) {
+    const phase = phases[i];
+    result[phase] = [...(base?.[phase] ?? []), ...(extra?.[phase] ?? [])];
+  }
+  return result;
+};
+
+// Injected JSON Schema compilers. Structural, per the zero-dependency rule:
+// `ajv` is anything with compile(schema) -> validateFn (ajv-shaped: the fn
+// answers a boolean and exposes `.errors`), `serializer` anything with
+// compile(schema) -> (value) -> string (fast-json-stringify-shaped). wrpc
+// never imports either — the application passes its own.
+
+const normalizeValidation = (validation) => {
+  if (validation === null || validation === undefined) return null;
+  if (typeof validation !== 'object') {
+    throw new ConfigError('defineRouter: options.validation must be an object');
+  }
+  const { ajv = null, serializer = null } = validation;
+  if (ajv !== null && typeof ajv.compile !== 'function') {
+    throw new ConfigError('defineRouter: validation.ajv must provide compile(schema)');
+  }
+  if (serializer !== null && typeof serializer.compile !== 'function') {
+    throw new ConfigError('defineRouter: validation.serializer must provide compile(schema)');
+  }
+  if (!ajv && !serializer) return null;
+  return { ajv, serializer };
+};
+
+// An injected ajv's errors, as issues under one part's path.
+const addIssues = (issues, errors, part) => {
+  const list = errors ?? EMPTY_LIST;
+  for (let i = 0; i < list.length; i++) {
+    issues.push({ message: list[i].message, path: `/${part}${list[i].instancePath ?? ''}` });
+  }
+  return issues;
+};
+
+// Compiles the input parts into ONE function validator, fastify-style: each
+// part validates its slice of `{ params, query, body }`, issues carry
+// part-prefixed paths, and ajv's own coercions land in place. The wrapper is
+// an ordinary function validator, so `runValidator` stays the single
+// execution seam.
+const compileInput = (ajv, schema, label) => {
+  const parts = [];
+  for (let i = 0; i < INPUT_PARTS.length; i++) {
+    const part = INPUT_PARTS[i][0];
+    const argsKey = INPUT_PARTS[i][1];
+    if (schema[part] === undefined) continue;
+    let validate = null;
+    try {
+      validate = ajv.compile(schema[part]);
+    } catch (error) {
+      throw new ConfigError(`${label}: schema.${part} failed to compile: ${error.message}`, { cause: error });
+    }
+    parts.push({ part, argsKey, validate });
+  }
+  // The asymmetric part: headers are not an args slice — they live on
+  // context.meta.headers — so they get their own check instead of a row in
+  // INPUT_PARTS, and the closure takes the context runValidator forwards.
+  let headersValidate = null;
+  if (schema.headers !== undefined) {
+    try {
+      headersValidate = ajv.compile(schema.headers);
+    } catch (error) {
+      throw new ConfigError(`${label}: schema.headers failed to compile: ${error.message}`, { cause: error });
+    }
+  }
+  if (parts.length === 0 && !headersValidate) return null;
+  return (args, context) => {
+    const value = args && typeof args === 'object' ? args : {};
+    let issues = null;
+    for (let i = 0; i < parts.length; i++) {
+      const { part, argsKey, validate } = parts[i];
+      if (validate(value[argsKey] ?? {})) continue;
+      issues = addIssues(issues ?? [], validate.errors, part);
+    }
+    if (headersValidate) {
+      // A COPY on purpose: client.meta.headers is frozen, and an injected
+      // ajv compiled with coerceTypes would otherwise throw writing the
+      // coerced value back (compiled validators are strict-mode code). The
+      // copy also keeps the snapshot honest — validation observes headers,
+      // it never rewrites them.
+      if (!headersValidate({ ...context?.meta?.headers })) {
+        issues = addIssues(issues ?? [], headersValidate.errors, 'headers');
+      }
+    }
+    if (issues) {
+      const messages = [];
+      for (let i = 0; i < issues.length; i++) messages.push(`${issues[i].path} ${issues[i].message}`);
+      throw issuesError(messages, issues);
+    }
+    return value;
+  };
+};
+
+// The success-response schema: the mapped status first, then any 2xx entry.
+const successResponse = (proc) => {
+  const response = proc.schema?.response;
+  if (!response || typeof response !== 'object') return null;
+  const preferred = proc.http?.status ?? 200;
+  if (response[preferred] && response[preferred] !== false) return response[preferred];
+  const keys = Object.keys(response);
+  for (let i = 0; i < keys.length; i++) {
+    const code = Number(keys[i]);
+    if (code >= 200 && code < 300 && response[keys[i]] !== false) return response[keys[i]];
+  }
+  return null;
+};
+
+const compileOutput = (ajv, schema, label) => {
+  let validate = null;
+  try {
+    validate = ajv.compile(schema);
+  } catch (error) {
+    throw new ConfigError(`${label}: schema.response failed to compile: ${error.message}`, { cause: error });
+  }
+  return (result) => {
+    if (validate(result)) return result;
+    const issues = [];
+    const messages = [];
+    const errors = validate.errors ?? EMPTY_LIST;
+    for (let i = 0; i < errors.length; i++) {
+      issues.push({ message: errors[i].message, path: errors[i].instancePath });
+      messages.push(`${errors[i].instancePath} ${errors[i].message}`);
+    }
+    throw issuesError(messages, issues);
+  };
+};
+
+const defaultErrorResponses = (proc) => {
+  const codes = [429, 500, 503];
+  if (proc.schema || proc.input) codes.push(400);
+  if (proc.access !== 'public') codes.push(403);
+  if (proc.timeout > 0) codes.push(408);
+  const responses = {};
+  for (let i = 0; i < codes.length; i++) responses[codes[i]] = WIRE_ERROR_SCHEMA;
+  return responses;
+};
+
+const effectiveSchema = (proc) => {
+  const response = defaultErrorResponses(proc);
+  const declared = proc.schema?.response ?? {};
+  const keys = Object.keys(declared);
+  for (let i = 0; i < keys.length; i++) {
+    if (declared[keys[i]] === false) delete response[keys[i]];
+    else assignKey(response, keys[i], declared[keys[i]]);
+  }
+  const schema = { ...proc.schema };
+  schema.response = response;
+  return schema;
+};
+
+const defineRouter = (definition, options) => new Router(definition, options);
 
 class Procedure {
   constructor(options = {}) {
@@ -240,23 +478,23 @@ class Procedure {
       consume = null,
     } = options;
     if (typeof handler !== 'function') {
-      throw new TypeError('procedure() requires a handler function');
+      throw new ConfigError('procedure() requires a handler function');
     }
     // Anything but the two known levels used to silently mean 'session' —
     // an access model that LOOKS custom but is not is an auth bug waiting.
     // Custom policies are hooks' job (preValidation reads proc.meta).
     if (access !== 'public' && access !== 'session') {
-      throw new TypeError(`procedure() access must be 'public' or 'session', got '${access}'`);
+      throw new ConfigError(`procedure() access must be 'public' or 'session', got '${access}'`);
     }
     if (input !== null && !isValidator(input)) {
-      throw new TypeError('procedure() input must be a function or a Standard Schema');
+      throw new ConfigError('procedure() input must be a function or a Standard Schema');
     }
     if (output !== null && !isValidator(output)) {
-      throw new TypeError('procedure() output must be a function or a Standard Schema');
+      throw new ConfigError('procedure() output must be a function or a Standard Schema');
     }
     this.kind = kind ?? (isGeneratorHandler(handler) ? SUBSCRIPTION : CALL);
     if (this.kind !== CALL && this.kind !== SUBSCRIPTION) {
-      throw new TypeError(`procedure() kind must be '${CALL}' or '${SUBSCRIPTION}'`);
+      throw new ConfigError(`procedure() kind must be '${CALL}' or '${SUBSCRIPTION}'`);
     }
     // The procedure's own slice of the pipeline; router and unit levels are
     // merged in front of these when the router is built.
@@ -272,7 +510,7 @@ class Procedure {
     // Milliseconds a timer can hold, or 0 for none: anything else became a
     // deadline of NaN (never) or of one millisecond with a warning per call.
     if (!(typeof timeout === 'number' && timeout >= 0 && timeout < 2 ** 31)) {
-      throw new TypeError('procedure: timeout must be a number of milliseconds from 0 to 2^31 - 1');
+      throw new ConfigError('procedure: timeout must be a number of milliseconds from 0 to 2^31 - 1');
     }
     this.timeout = timeout;
     this.meta = meta;
@@ -282,31 +520,31 @@ class Procedure {
     // One declarative source of truth per direction: a schema beside a
     // programmatic validator would leave "which one ran?" ambiguous.
     if (this.schema && (input || output)) {
-      throw new TypeError('procedure() schema and input/output are mutually exclusive');
+      throw new ConfigError('procedure() schema and input/output are mutually exclusive');
     }
     if (queue && !(Number.isInteger(queue.concurrency) && queue.concurrency > 0)) {
-      throw new TypeError('procedure() queue.concurrency must be a positive integer');
+      throw new ConfigError('procedure() queue.concurrency must be a positive integer');
     }
     // A subscription lives until it is cancelled, so both of these would
     // mean something different from what they mean for a call — and quietly
     // meaning something else is worse than refusing.
     if (this.kind === SUBSCRIPTION && (queue || timeout)) {
-      throw new TypeError('procedure.subscription() does not support queue or timeout');
+      throw new ConfigError('procedure.subscription() does not support queue or timeout');
     }
     // A subscription is already refused on plain HTTP (400), so an HTTP
     // route mapping could never mean anything for one.
     if (this.kind === SUBSCRIPTION && this.http) {
-      throw new TypeError('procedure.subscription() does not support http');
+      throw new ConfigError('procedure.subscription() does not support http');
     }
     this.semaphore = queue ? new Semaphore(queue) : null;
     // A queue-consumer procedure's delivery policy (see the unit's reserved
     // `consumes` key). Plain data, shape-checked here; the broker binding
     // owns what the values mean.
     if (consume !== null && (typeof consume !== 'object' || Array.isArray(consume))) {
-      throw new TypeError('procedure() consume must be an object');
+      throw new ConfigError('procedure() consume must be an object');
     }
     if (consume && (this.kind === SUBSCRIPTION || this.http)) {
-      throw new TypeError('procedure() consume cannot be combined with a subscription or an http mapping');
+      throw new ConfigError('procedure() consume cannot be combined with a subscription or an http mapping');
     }
     this.consume = consume ? Object.freeze({ ...consume }) : null;
   }
@@ -323,7 +561,7 @@ class Procedure {
    */
   async *subscribe(context, args, options = {}, hooks = EMPTY_HOOKS, compiled = null) {
     if (this.kind !== SUBSCRIPTION) {
-      throw codedError('Not a subscription', 400);
+      throw new WrpcError('Not a subscription', { code: 400, expose: true });
     }
     const inputValidator = compiled?.input ?? this.input;
     const outputValidator = compiled?.output ?? this.output;
@@ -334,13 +572,18 @@ class Procedure {
         const checked = runValidator(inputValidator, args, context);
         input = checked && typeof checked.then === 'function' ? await checked : checked;
       } catch (error) {
-        throw codedError(`Invalid arguments: ${error.message}`, 400, error.details);
+        throw new WrpcError(`Invalid arguments: ${error.message}`, {
+          code: 400,
+          details: error.details,
+          expose: true,
+          cause: error,
+        });
       }
     }
     if (hooks.preHandler.length > 0) await runHooks(hooks.preHandler, context, input);
     const source = this.handler(context, input, options);
     if (!source || typeof source[Symbol.asyncIterator] !== 'function') {
-      throw codedError('Subscription handler must return an async iterable', 500);
+      throw new WrpcError('Subscription handler must return an async iterable', { code: 500, expose: true });
     }
     for await (const value of source) {
       if (!outputValidator) {
@@ -350,12 +593,17 @@ class Procedure {
       // Validate the payload, not the tracking wrapper: an output schema
       // describes what the client receives, not how it is labelled.
       const payload = isTracked(value) ? value.data : value;
-      let checked;
+      let checked = null;
       try {
         checked = runValidator(outputValidator, payload);
         if (checked && typeof checked.then === 'function') checked = await checked;
       } catch (error) {
-        throw codedError(`Invalid subscription value: ${error.message}`, 500, error.details);
+        throw new WrpcError(`Invalid subscription value: ${error.message}`, {
+          code: 500,
+          details: error.details,
+          expose: true,
+          cause: error,
+        });
       }
       yield isTracked(value) ? tracked(value.id, checked) : checked;
     }
@@ -371,38 +619,44 @@ class Procedure {
   // opposite problems with opposite fixes (raise the queue vs. fix the
   // handler). Both `invoke` and `invokeBare` take this path, so the two
   // cannot drift apart.
-  async #acquire(context) {
+  async #acquire(context, deadline) {
     const otel = context.client?.otel;
     // Nothing listening: no clock reads, no counter traffic.
     const started = otel?.enabled ? Date.now() : 0;
     if (started > 0) otel.recordQueue(1);
+    // The deadline bounds the wait too: a call queued behind a hung handler
+    // used to wait for the slot whatever its timeout said, and only then
+    // learn it was late.
+    const waitMs = deadline > 0 ? Math.max(1, deadline - Date.now()) : 0;
+    let entered = false;
     try {
       // Abort-aware: a queued waiter whose caller cancelled or disconnected
       // leaves the queue instead of taking a slot later.
-      await this.semaphore.enter(context.signal ?? null);
+      entered = await this.semaphore.enter(context.signal ?? null, waitMs);
     } catch (error) {
       if (started > 0) otel.recordQueue(-1);
-      throw codedError(error.message, 503);
+      throw new WrpcError(error.message, { code: 503, expose: true, cause: error });
     }
     if (started > 0) otel.recordQueue(-1, Date.now() - started);
+    if (!entered) throw new WrpcError('Procedure timeout', { code: 408, expose: true });
   }
 
   async invokeBare(context, args) {
     if (this.kind === SUBSCRIPTION) {
-      throw codedError('This procedure is a subscription: use {type:"subscribe"}', 400);
+      throw new WrpcError('This procedure is a subscription: use {type:"subscribe"}', { code: 400, expose: true });
     }
     const deadline = this.timeout > 0 ? Date.now() + this.timeout : 0;
-    if (this.semaphore) await this.#acquire(context);
+    if (this.semaphore) await this.#acquire(context, deadline);
     let handlerStarted = false;
     try {
       if (deadline > 0 && Date.now() >= deadline) {
-        throw codedError('Procedure timeout', 408);
+        throw new WrpcError('Procedure timeout', { code: 408, expose: true });
       }
       handlerStarted = true;
       // Called directly rather than through Promise.resolve().then(): the
       // handler starts now instead of a microtask later, and a synchronous
       // throw becomes the rejection it would have been (bench/bench.js).
-      let invocation;
+      let invocation = null;
       try {
         invocation = Promise.resolve(this.handler(context, args));
       } catch (error) {
@@ -420,7 +674,7 @@ class Procedure {
 
   async invoke(context, args, hooks = EMPTY_HOOKS, compiled = null, budget = 0) {
     if (this.kind === SUBSCRIPTION) {
-      throw codedError('This procedure is a subscription: use {type:"subscribe"}', 400);
+      throw new WrpcError('This procedure is a subscription: use {type:"subscribe"}', { code: 400, expose: true });
     }
     // The procedure's deadline starts NOW, queue wait included: a caller
     // that waited 900 ms of a 1000 ms timeout in the queue has 100 ms of
@@ -434,12 +688,14 @@ class Procedure {
     const cap = this.timeout > 0 ? this.timeout : 0;
     const limit = budget > 0 && (cap === 0 || budget < cap) ? budget : cap;
     const deadline = limit > 0 ? Date.now() + limit : 0;
-    if (this.semaphore) await this.#acquire(context);
-    if (deadline > 0 && Date.now() >= deadline) {
-      throw codedError('Procedure timeout', 408);
-    }
+    if (this.semaphore) await this.#acquire(context, deadline);
     let handlerStarted = false;
     try {
+      // Inside the try: a slot taken just as the deadline passed is given
+      // back by the finally below — outside it, that slot was never freed.
+      if (deadline > 0 && Date.now() >= deadline) {
+        throw new WrpcError('Procedure timeout', { code: 408, expose: true });
+      }
       const inputValidator = compiled?.input ?? this.input;
       const outputValidator = compiled?.output ?? this.output;
       if (hooks.preValidation.length > 0) await runHooks(hooks.preValidation, context, args);
@@ -448,7 +704,12 @@ class Procedure {
           const checked = runValidator(inputValidator, args, context);
           args = checked && typeof checked.then === 'function' ? await checked : checked;
         } catch (error) {
-          throw codedError(`Invalid arguments: ${error.message}`, 400, error.details);
+          throw new WrpcError(`Invalid arguments: ${error.message}`, {
+            code: 400,
+            details: error.details,
+            expose: true,
+            cause: error,
+          });
         }
       }
       if (hooks.preHandler.length > 0) await runHooks(hooks.preHandler, context, args);
@@ -456,7 +717,7 @@ class Procedure {
       // Called directly rather than through Promise.resolve().then(): the
       // handler starts now instead of a microtask later, and a synchronous
       // throw becomes the rejection it would have been (bench/bench.js).
-      let invocation;
+      let invocation = null;
       try {
         invocation = Promise.resolve(this.handler(context, args));
       } catch (error) {
@@ -473,7 +734,9 @@ class Procedure {
       // A preSerialization hook that returns something replaces the result;
       // one that returns undefined leaves it alone. Runs BEFORE the output
       // validator, so what the hook shaped is what the schema checks.
-      for (const hook of hooks.preSerialization) {
+      const preSerialization = hooks.preSerialization;
+      for (let i = 0; i < preSerialization.length; i++) {
+        const hook = preSerialization[i];
         const replaced = await hook(context, result);
         if (replaced !== undefined) result = replaced;
       }
@@ -482,7 +745,12 @@ class Procedure {
           const checked = runValidator(outputValidator, result);
           result = checked && typeof checked.then === 'function' ? await checked : checked;
         } catch (error) {
-          throw codedError(`Invalid procedure result: ${error.message}`, 500, error.details);
+          throw new WrpcError(`Invalid procedure result: ${error.message}`, {
+            code: 500,
+            details: error.details,
+            expose: true,
+            cause: error,
+          });
         }
       }
       return result;
@@ -492,186 +760,6 @@ class Procedure {
     }
   }
 }
-
-const procedure = (options) => {
-  if (typeof options === 'function') return new Procedure({ handler: options });
-  return new Procedure(options);
-};
-
-// Explicit spelling for a subscription. Redundant when the handler is an
-// async generator (which is detected), required when it is a plain function
-// returning an async iterable.
-procedure.subscription = (options) => {
-  if (typeof options === 'function') return new Procedure({ handler: options, kind: SUBSCRIPTION });
-  return new Procedure({ ...options, kind: SUBSCRIPTION });
-};
-
-// `consume` is a consumer's policy: on a callable method or an event handler
-// it would silently do nothing, so it is refused where it cannot apply.
-const rejectConsume = (proc, label) => {
-  if (proc.consume) throw new TypeError(`${label}: consume is only valid inside a unit's consumes block`);
-  return proc;
-};
-
-const toProcedure = (value, unitKey, methodName) => {
-  if (value instanceof Procedure) return value;
-  if (typeof value === 'function') return new Procedure({ handler: value });
-  if (typeof value === 'object' && value !== null && typeof value.handler === 'function') {
-    return new Procedure(value);
-  }
-  throw new TypeError(
-    `Router definition ${unitKey}/${methodName} must be a procedure, a handler function, or an options object`,
-  );
-};
-
-// `on` is reserved inside a unit definition: it declares the unit's inbound
-// (client -> server) event handlers rather than a method named 'on'.
-// `hooks` is reserved too: the unit's slice of the lifecycle pipeline.
-const EVENTS_KEY = 'on';
-const HOOKS_KEY = 'hooks';
-// Declaration-only: the unit's OUTBOUND (server -> client) events, as
-// `signature`-style descriptors ({ data, returns? }). No runtime behavior —
-// the map travels through introspection so `wrpc types` can generate the
-// contract's `events` key, the same way `signature` types calls.
-const EMITS_KEY = 'emits';
-// The unit's QUEUE CONSUMERS: `consumes: { 'orders.created': procedure(...) }`.
-// Each is a full Procedure (hooks, validators, access, queue, timeout) that
-// a broker binding invokes per delivered message — and that no peer can
-// call: they live apart from `methods`, so a `call` packet cannot reach one.
-const CONSUMES_KEY = 'consumes';
-
-// unit-level hooks may not carry the connection phases: a connection is not
-// scoped to a unit, so an onConnect there could never mean anything.
-const concatHooks = (base, extra, phases) => {
-  const result = {};
-  for (const phase of phases) result[phase] = [...(base?.[phase] ?? []), ...(extra?.[phase] ?? [])];
-  return result;
-};
-
-// ---------------------------------------------------------------------------
-// Injected JSON Schema compilers. Structural, per the zero-dependency rule:
-// `ajv` is anything with compile(schema) -> validateFn (ajv-shaped: the fn
-// answers a boolean and exposes `.errors`), `serializer` anything with
-// compile(schema) -> (value) -> string (fast-json-stringify-shaped). wrpc
-// never imports either — the application passes its own.
-
-const normalizeValidation = (validation) => {
-  if (validation === null || validation === undefined) return null;
-  if (typeof validation !== 'object') {
-    throw new TypeError('defineRouter: options.validation must be an object');
-  }
-  const { ajv = null, serializer = null } = validation;
-  if (ajv !== null && typeof ajv.compile !== 'function') {
-    throw new TypeError('defineRouter: validation.ajv must provide compile(schema)');
-  }
-  if (serializer !== null && typeof serializer.compile !== 'function') {
-    throw new TypeError('defineRouter: validation.serializer must provide compile(schema)');
-  }
-  if (!ajv && !serializer) return null;
-  return { ajv, serializer };
-};
-
-// The schema parts and the args keys they validate.
-const INPUT_PARTS = [
-  ['params', 'params'],
-  ['querystring', 'query'],
-  ['body', 'body'],
-];
-
-// Compiles the input parts into ONE function validator, fastify-style: each
-// part validates its slice of `{ params, query, body }`, issues carry
-// part-prefixed paths, and ajv's own coercions land in place. The wrapper is
-// an ordinary function validator, so `runValidator` stays the single
-// execution seam.
-const compileInput = (ajv, schema, label) => {
-  const parts = [];
-  for (const [part, argsKey] of INPUT_PARTS) {
-    if (schema[part] === undefined) continue;
-    let validate;
-    try {
-      validate = ajv.compile(schema[part]);
-    } catch (error) {
-      throw new TypeError(`${label}: schema.${part} failed to compile: ${error.message}`);
-    }
-    parts.push({ part, argsKey, validate });
-  }
-  // The asymmetric part: headers are not an args slice — they live on
-  // context.meta.headers — so they get their own check instead of a row in
-  // INPUT_PARTS, and the closure takes the context runValidator forwards.
-  let headersValidate = null;
-  if (schema.headers !== undefined) {
-    try {
-      headersValidate = ajv.compile(schema.headers);
-    } catch (error) {
-      throw new TypeError(`${label}: schema.headers failed to compile: ${error.message}`);
-    }
-  }
-  if (parts.length === 0 && !headersValidate) return null;
-  return (args, context) => {
-    const value = args && typeof args === 'object' ? args : {};
-    let issues = null;
-    for (const { part, argsKey, validate } of parts) {
-      if (validate(value[argsKey] ?? {})) continue;
-      issues ??= [];
-      for (const item of validate.errors ?? []) {
-        issues.push({ message: item.message, path: `/${part}${item.instancePath ?? ''}` });
-      }
-    }
-    if (headersValidate) {
-      // A COPY on purpose: client.meta.headers is frozen, and an injected
-      // ajv compiled with coerceTypes would otherwise throw writing the
-      // coerced value back (compiled validators are strict-mode code). The
-      // copy also keeps the snapshot honest — validation observes headers,
-      // it never rewrites them.
-      if (!headersValidate({ ...(context?.meta?.headers ?? {}) })) {
-        issues ??= [];
-        for (const item of headersValidate.errors ?? []) {
-          issues.push({ message: item.message, path: `/headers${item.instancePath ?? ''}` });
-        }
-      }
-    }
-    if (issues) {
-      const messages = [];
-      for (const issue of issues) messages.push(`${issue.path} ${issue.message}`);
-      const error = new Error(messages.join('; '));
-      error.details = { issues };
-      throw error;
-    }
-    return value;
-  };
-};
-
-// The success-response schema: the mapped status first, then any 2xx entry.
-const successResponse = (proc) => {
-  const response = proc.schema?.response;
-  if (!response || typeof response !== 'object') return null;
-  const preferred = proc.http?.status ?? 200;
-  if (response[preferred] && response[preferred] !== false) return response[preferred];
-  for (const key of Object.keys(response)) {
-    const code = Number(key);
-    if (code >= 200 && code < 300 && response[key] !== false) return response[key];
-  }
-  return null;
-};
-
-const compileOutput = (ajv, schema, label) => {
-  let validate;
-  try {
-    validate = ajv.compile(schema);
-  } catch (error) {
-    throw new TypeError(`${label}: schema.response failed to compile: ${error.message}`);
-  }
-  return (result) => {
-    if (validate(result)) return result;
-    const issues = [];
-    for (const item of validate.errors ?? []) {
-      issues.push({ message: item.message, path: item.instancePath });
-    }
-    const error = new Error(issues.map((issue) => `${issue.path} ${issue.message}`).join('; '));
-    error.details = { issues };
-    throw error;
-  };
-};
 
 class Router {
   // unit -> Map(version -> { methods: Map(name -> Procedure),
@@ -702,9 +790,8 @@ class Router {
     this.#hooks = normalizeHooks(options.hooks, ROUTER_PHASES, 'defineRouter');
     this.#validation = normalizeValidation(options.validation);
     this.#restOptions = normalizeRestOptions(options.rest);
-    for (const [unitKey, methods] of Object.entries(definition)) {
-      this.#addUnit(unitKey, methods);
-    }
+    const unitKeys = Object.keys(definition);
+    for (let i = 0; i < unitKeys.length; i++) this.#addUnit(unitKeys[i], definition[unitKeys[i]]);
     this.#rebuildChains();
   }
 
@@ -715,9 +802,10 @@ class Router {
    * tool for combining routers). Returns the router.
    */
   addUnit(unitKey, definition) {
-    const [unit, version = DEFAULT_VERSION] = String(unitKey).split('.');
-    if (this.#units.get(unit)?.has(version)) {
-      throw new TypeError(`addUnit: unit '${unitKey}' is already registered`);
+    const parts = String(unitKey).split('.');
+    const version = parts.length > 1 ? parts[1] : DEFAULT_VERSION;
+    if (this.#units.get(parts[0])?.has(version)) {
+      throw new ConfigError(`addUnit: unit '${unitKey}' is already registered`);
     }
     this.#addUnit(unitKey, definition);
     this.#rebuildChains();
@@ -727,9 +815,9 @@ class Router {
   /** Adds a router-level hook after construction. Returns the router. */
   addHook(name, fn) {
     if (!ROUTER_PHASES.includes(name)) {
-      throw new TypeError(`addHook: unknown hook phase '${name}'`);
+      throw new ConfigError(`addHook: unknown hook phase '${name}'`);
     }
-    if (typeof fn !== 'function') throw new TypeError('addHook: the hook must be a function');
+    if (typeof fn !== 'function') throw new ConfigError('addHook: the hook must be a function');
     this.#hooks[name] = [...this.#hooks[name], fn];
     this.#rebuildChains();
     return this;
@@ -777,23 +865,16 @@ class Router {
   // and an unenforced schema is an authorization bug waiting to be found.
   #rebuildCompiled() {
     this.#compiled = new Map();
-    for (const [unit, versions] of this.#units) {
-      for (const [version, entry] of versions) {
-        const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
-        for (const [methodName, proc] of entry.methods) {
-          const artifacts = this.#compileFor(proc, `${unitKey}/${methodName}`);
-          if (artifacts) this.#compiled.set(proc, artifacts);
-        }
-        for (const [eventName, proc] of entry.events) {
-          const artifacts = this.#compileFor(proc, `${unitKey}/on.${eventName}`);
-          if (artifacts) this.#compiled.set(proc, artifacts);
-        }
-        for (const [consumerName, proc] of entry.consumes) {
-          const artifacts = this.#compileFor(proc, `${unitKey}/consumes.${consumerName}`);
-          if (artifacts) this.#compiled.set(proc, artifacts);
-        }
-      }
+    for (const { unitKey, entry } of unitVersions(this.#units)) {
+      for (const method of entry.methods) this.#compileInto(method[1], `${unitKey}/${method[0]}`);
+      for (const event of entry.events) this.#compileInto(event[1], `${unitKey}/on.${event[0]}`);
+      for (const consumer of entry.consumes) this.#compileInto(consumer[1], `${unitKey}/consumes.${consumer[0]}`);
     }
+  }
+
+  #compileInto(proc, label) {
+    const artifacts = this.#compileFor(proc, label);
+    if (artifacts) this.#compiled.set(proc, artifacts);
   }
 
   #compileFor(proc, label) {
@@ -808,7 +889,7 @@ class Router {
     if (!hasInput && !success) return null; // passthrough-only schema (tags, ...)
     const ajv = this.#validation?.ajv ?? null;
     if (!ajv) {
-      throw new TypeError(
+      throw new ConfigError(
         `Router: ${label} declares schema validation but no validation.ajv compiler was injected — ` +
           'pass defineRouter(units, { validation: { ajv } })',
       );
@@ -823,7 +904,9 @@ class Router {
         try {
           artifacts.serialize = serializer.compile(success);
         } catch (error) {
-          throw new TypeError(`Router: ${label} schema.response failed to compile a serializer: ${error.message}`);
+          throw new ConfigError(`Router: ${label} schema.response failed to compile a serializer: ${error.message}`, {
+            cause: error,
+          });
         }
       }
     }
@@ -843,7 +926,8 @@ class Router {
 
   #chainFor(entry, proc) {
     const chain = {};
-    for (const phase of INVOCATION_PHASES) {
+    for (let i = 0; i < INVOCATION_PHASES.length; i++) {
+      const phase = INVOCATION_PHASES[i];
       const merged = [...this.#hooks[phase], ...(entry.hooks?.[phase] ?? []), ...(proc.hooks[phase] ?? [])];
       chain[phase] = merged.length > 0 ? Object.freeze(merged) : EMPTY_LIST;
     }
@@ -851,18 +935,20 @@ class Router {
   }
 
   #addUnit(unitKey, definition) {
-    const [unit, rawVersion, ...extra] = unitKey.split('.');
+    const parts = unitKey.split('.');
+    const unit = parts[0];
+    const rawVersion = parts[1];
     // A silent split would truncate 'unit.v1.2' into unit.v1 and merge
     // colliding registrations — reject anything but 'unit' / 'unit.vN'.
     // The vN pattern is the whole version syntax: 'auth.1' is invalid.
     if (
       !unit ||
-      extra.length > 0 ||
+      parts.length > 2 ||
       (rawVersion !== undefined && !VERSION_TOKEN.test(rawVersion)) ||
       typeof definition !== 'object' ||
       definition === null
     ) {
-      throw new TypeError(`Invalid router unit definition: ${unitKey} (a unit key is 'unit' or 'unit.vN')`);
+      throw new ConfigError(`Invalid router unit definition: ${unitKey} (a unit key is 'unit' or 'unit.vN')`);
     }
     const version = rawVersion ?? DEFAULT_VERSION;
     let versions = this.#units.get(unit);
@@ -875,7 +961,10 @@ class Router {
       entry = { methods: new Map(), events: new Map(), consumes: new Map(), emits: null, hooks: null };
       versions.set(version, entry);
     }
-    for (const [name, value] of Object.entries(definition)) {
+    const names = Object.keys(definition);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const value = definition[name];
       if (name === EVENTS_KEY) {
         this.#addEvents(unitKey, entry.events, value);
         continue;
@@ -886,7 +975,7 @@ class Router {
       }
       if (name === EMITS_KEY) {
         if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-          throw new TypeError(`Router definition ${unitKey}.emits must be an object of event descriptors`);
+          throw new ConfigError(`Router definition ${unitKey}.emits must be an object of event descriptors`);
         }
         entry.emits = entry.emits ? { ...entry.emits, ...value } : { ...value };
         continue;
@@ -902,12 +991,14 @@ class Router {
 
   #addConsumers(unitKey, consumes, definition) {
     if (typeof definition !== 'object' || definition === null || Array.isArray(definition)) {
-      throw new TypeError(`Router definition ${unitKey}.consumes must be an object of consumer procedures`);
+      throw new ConfigError(`Router definition ${unitKey}.consumes must be an object of consumer procedures`);
     }
-    for (const [name, value] of Object.entries(definition)) {
-      const proc = toProcedure(value, unitKey, `consumes.${name}`);
+    const names = Object.keys(definition);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const proc = toProcedure(definition[name], unitKey, `consumes.${name}`);
       if (proc.subscription) {
-        throw new TypeError(`Router definition ${unitKey}.consumes.${name} cannot be a subscription`);
+        throw new ConfigError(`Router definition ${unitKey}.consumes.${name} cannot be a subscription`);
       }
       consumes.set(name, proc);
     }
@@ -917,10 +1008,12 @@ class Router {
   // answers, so access control, input validation and queueing come for free.
   #addEvents(unitKey, events, definition) {
     if (typeof definition !== 'object' || definition === null) {
-      throw new TypeError(`Router definition ${unitKey}.on must be an object of event handlers`);
+      throw new ConfigError(`Router definition ${unitKey}.on must be an object of event handlers`);
     }
-    for (const [name, value] of Object.entries(definition)) {
-      events.set(name, rejectConsume(toProcedure(value, unitKey, `on.${name}`), `${unitKey}/on.${name}`));
+    const names = Object.keys(definition);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      events.set(name, rejectConsume(toProcedure(definition[name], unitKey, `on.${name}`), `${unitKey}/on.${name}`));
     }
   }
 
@@ -947,10 +1040,9 @@ class Router {
    */
   consumers() {
     const list = [];
-    for (const [unit, versions] of this.#units) {
-      for (const [version, entry] of versions) {
-        const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
-        for (const [name, proc] of entry.consumes) list.push({ unitKey, unit, version, name, procedure: proc });
+    for (const { unit, version, unitKey, entry } of unitVersions(this.#units)) {
+      for (const consumer of entry.consumes) {
+        list.push({ unitKey, unit, version, name: consumer[0], procedure: consumer[1] });
       }
     }
     return list;
@@ -976,54 +1068,54 @@ class Router {
   // Anything but an array of unit keys means "no filter" — REST calls
   // deliver plain-object args here.
   introspect(units = null, options = {}) {
-    const filter = Array.isArray(units) ? units : null;
+    // A Set once, not includes() per unit: the list is the caller's, as
+    // long as the caller makes it.
+    const filter = Array.isArray(units) ? new Set(units) : null;
     // The input schema parts travel by default: they are what a client's
     // injected ajv pre-validates against, saving the round trip a doomed
     // call would make. `schemas: false` strips them (they can be sizable).
     const { schemas = true } = options;
     const result = {};
-    for (const [unit, versions] of this.#units) {
-      for (const [version, entry] of versions) {
-        const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
-        if (filter && !filter.includes(unitKey)) continue;
-        const methodsInfo = {};
-        for (const [methodName, proc] of entry.methods) {
-          const info = { access: proc.access };
-          // Only subscriptions carry `kind`: a client scaffolds a call
-          // unless told otherwise, so the common case stays one key.
-          if (proc.subscription) info.kind = proc.kind;
-          if (Object.keys(proc.meta).length > 0) info.meta = proc.meta;
-          if (proc.signature) info.signature = proc.signature;
-          // The REST mapping travels so clients (and codegen/OpenAPI
-          // tooling) can address the same procedure as a plain endpoint —
-          // effective, so a client's REST leg calls the versioned URL.
-          if (proc.http) info.http = publicHttp(effectiveHttp(proc.http, version, this.#restOptions));
-          if (schemas && proc.schema) {
-            const parts = {};
-            if (proc.schema.params !== undefined) parts.params = proc.schema.params;
-            if (proc.schema.querystring !== undefined) parts.querystring = proc.schema.querystring;
-            if (proc.schema.body !== undefined) parts.body = proc.schema.body;
-            if (Object.keys(parts).length > 0) info.schema = parts;
-          }
-          assignKey(methodsInfo, methodName, info);
+    for (const { version, unitKey, entry } of unitVersions(this.#units)) {
+      if (filter && !filter.has(unitKey)) continue;
+      const methodsInfo = {};
+      for (const method of entry.methods) {
+        const proc = method[1];
+        const info = { access: proc.access };
+        // Only subscriptions carry `kind`: a client scaffolds a call
+        // unless told otherwise, so the common case stays one key.
+        if (proc.subscription) info.kind = proc.kind;
+        if (Object.keys(proc.meta).length > 0) info.meta = proc.meta;
+        if (proc.signature) info.signature = proc.signature;
+        // The REST mapping travels so clients (and codegen/OpenAPI
+        // tooling) can address the same procedure as a plain endpoint —
+        // effective, so a client's REST leg calls the versioned URL.
+        if (proc.http) info.http = publicHttp(effectiveHttp(proc.http, version, this.#restOptions));
+        if (schemas && proc.schema) {
+          const parts = {};
+          if (proc.schema.params !== undefined) parts.params = proc.schema.params;
+          if (proc.schema.querystring !== undefined) parts.querystring = proc.schema.querystring;
+          if (proc.schema.body !== undefined) parts.body = proc.schema.body;
+          if (Object.keys(parts).length > 0) info.schema = parts;
         }
-        // The unit's INBOUND event handlers, under the same reserved 'on'
-        // key the definition used — additive, and impossible to collide
-        // with a method ('on' routes to #addEvents at definition time).
-        // What `wrpc types` turns into the contract's `sends` key.
-        if (entry.events.size > 0) {
-          const inbound = {};
-          for (const [eventName, proc] of entry.events) {
-            const eventInfo = { access: proc.access };
-            if (proc.signature) eventInfo.signature = proc.signature;
-            assignKey(inbound, eventName, eventInfo);
-          }
-          assignKey(methodsInfo, EVENTS_KEY, inbound);
-        }
-        // The declared OUTBOUND events, verbatim — the contract's `events`.
-        if (entry.emits) assignKey(methodsInfo, EMITS_KEY, entry.emits);
-        assignKey(result, unitKey, methodsInfo);
+        assignKey(methodsInfo, method[0], info);
       }
+      // The unit's INBOUND event handlers, under the same reserved 'on'
+      // key the definition used — additive, and impossible to collide
+      // with a method ('on' routes to #addEvents at definition time).
+      // What `wrpc types` turns into the contract's `sends` key.
+      if (entry.events.size > 0) {
+        const inbound = {};
+        for (const event of entry.events) {
+          const eventInfo = { access: event[1].access };
+          if (event[1].signature) eventInfo.signature = event[1].signature;
+          assignKey(inbound, event[0], eventInfo);
+        }
+        assignKey(methodsInfo, EVENTS_KEY, inbound);
+      }
+      // The declared OUTBOUND events, verbatim — the contract's `events`.
+      if (entry.emits) assignKey(methodsInfo, EMITS_KEY, entry.emits);
+      assignKey(result, unitKey, methodsInfo);
     }
     return result;
   }
@@ -1048,77 +1140,34 @@ class Router {
     // server's router by default, and dropping it there would silently
     // unprefix every versioned route.
     const merged = new Router({}, { hooks, validation, rest: this.#restOptions ?? other.#restOptions ?? undefined });
-    for (const source of [this, other]) {
-      for (const [unit, versions] of source.#units) {
-        for (const [version, entry] of versions) {
-          const unitKey = version === DEFAULT_VERSION ? unit : `${unit}.${version}`;
-          const definition = Object.fromEntries(entry.methods);
-          if (entry.events.size > 0) definition[EVENTS_KEY] = Object.fromEntries(entry.events);
-          if (entry.consumes.size > 0) definition[CONSUMES_KEY] = Object.fromEntries(entry.consumes);
-          if (entry.emits) definition[EMITS_KEY] = entry.emits;
-          if (entry.hooks) definition[HOOKS_KEY] = entry.hooks;
-          merged.#addUnit(unitKey, definition);
-        }
-      }
-    }
+    this.#addUnitsTo(merged);
+    other.#addUnitsTo(merged);
     merged.#rebuildChains();
     return merged;
   }
+
+  #addUnitsTo(target) {
+    for (const { unitKey, entry } of unitVersions(this.#units)) {
+      const definition = Object.fromEntries(entry.methods);
+      if (entry.events.size > 0) definition[EVENTS_KEY] = Object.fromEntries(entry.events);
+      if (entry.consumes.size > 0) definition[CONSUMES_KEY] = Object.fromEntries(entry.consumes);
+      if (entry.emits) definition[EMITS_KEY] = entry.emits;
+      if (entry.hooks) definition[HOOKS_KEY] = entry.hooks;
+      target.#addUnit(unitKey, definition);
+    }
+  }
 }
 
-// ---------------------------------------------------------------------------
-// The effective fastify-shaped schema a host (fastify routes, swagger,
-// introspection consumers) receives: the user's declaration with wrpc's own
-// lifecycle error statuses documented underneath. Which statuses apply is
-// derived from the procedure's options; docs/reference/errors.md is the
-// dictionary. 499 (cancel) is deliberately absent — a cancelled HTTP
-// request gets no response to document. A user's schema.response entry for
-// the same code always overrides the default, and `false` removes it.
-
-const WIRE_ERROR_SCHEMA = Object.freeze({
-  type: 'object',
-  properties: {
-    message: { type: 'string' },
-    code: { type: 'number' },
-    details: {},
-  },
-  required: ['message', 'code'],
-});
-
-const defaultErrorResponses = (proc) => {
-  const codes = [429, 500, 503];
-  if (proc.schema || proc.input) codes.push(400);
-  if (proc.access !== 'public') codes.push(403);
-  if (proc.timeout > 0) codes.push(408);
-  const responses = {};
-  for (const code of codes) responses[code] = WIRE_ERROR_SCHEMA;
-  return responses;
-};
-
-const effectiveSchema = (proc) => {
-  const response = defaultErrorResponses(proc);
-  const declared = proc.schema?.response ?? {};
-  for (const key of Object.keys(declared)) {
-    if (declared[key] === false) delete response[key];
-    else assignKey(response, key, declared[key]);
-  }
-  const schema = { ...(proc.schema ?? {}) };
-  schema.response = response;
-  return schema;
-};
-
-const defineRouter = (definition, options) => new Router(definition, options);
-
 module.exports = {
-  runValidator,
-  Procedure,
-  Router,
-  procedure,
-  defineRouter,
-  effectiveSchema,
-  runHooks,
-  runHooksSafe,
-  EMPTY_HOOKS,
   INVOCATION_PHASES,
   CONNECTION_PHASES,
+  EMPTY_HOOKS,
+  runValidator,
+  runHooks,
+  runHooksSafe,
+  procedure,
+  effectiveSchema,
+  defineRouter,
+  Procedure,
+  Router,
 };

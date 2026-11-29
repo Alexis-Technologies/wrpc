@@ -8,6 +8,7 @@ const { createLoggerWriter } = require('../logging.js');
 const { DISABLED, SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { hasBytes, encodeAttachments, ENVELOPE_DEPTH } = require('../attachments.js');
 const { ReplayWindow, DEFAULT_REPLAY_WINDOW } = require('../encryption/envelope.js');
+const { ConfigError, ArgumentError, ProtocolError } = require('../errors.js');
 
 // Cluster: presence, introspection and node-to-node messaging across every
 // wrpc instance sharing a backplane. Built ON TOP of the pub/sub contract
@@ -49,6 +50,15 @@ const DEFAULT_MAX_FETCH = 1_000;
 // counter window only remembers what this process heard.
 const DEFAULT_MAX_SKEW = 30_000;
 
+// What an envelope's `t` may be. The metric that counts envelopes is labelled
+// with it, and the value is whatever was published to the channel: anything
+// outside this set is one `<unknown>` series, not a series of its own.
+const ENVELOPE_TYPES = new Set(['hello', 'state', 'digest', 'sync', 'delta', 'bye', 'e', 'q', 'a', 'cmd']);
+// Refusal keys remembered for rate-limiting their lines at once (#loud).
+const MAX_REFUSED_KEYS = 1024;
+// Refusals in a row for a sender's clock before it is called 'degraded'.
+const STALE_RUN = 3;
+
 // The rooms an app opts into replicating: an array, a predicate or a
 // RegExp. Null replicates everything — fine for topic rooms, expensive for
 // the per-user `user:<id>` pattern, where presence pays O(nodes x rooms)
@@ -86,6 +96,23 @@ const entryHash = (room, count) => {
 
 const instanceChannel = (instance) => INSTANCE_CHANNEL_PREFIX + instance;
 
+// `maxFetch: 0` turns the cap off; anything but a positive number is the default.
+const maxFetchOf = (value) => {
+  if (value === 0) return 0;
+  return value > 0 ? value : DEFAULT_MAX_FETCH;
+};
+
+// A fetch reply's descriptors: the reply itself, or its `list`.
+const replyList = (payload) => {
+  if (Array.isArray(payload)) return payload;
+  return Array.isArray(payload?.list) ? payload.list : null;
+};
+
+const isStringList = (list) => {
+  for (let i = 0; i < list.length; i++) if (typeof list[i] !== 'string') return false;
+  return true;
+};
+
 // The instance a prefixed client id belongs to: everything before the first
 // dot. A standalone Client's id has no dot and no instance — not addressable.
 const instanceOfClientId = (id) => {
@@ -93,15 +120,6 @@ const instanceOfClientId = (id) => {
   const dot = id.indexOf('.');
   return dot > 0 ? id.slice(0, dot) : null;
 };
-
-// What an envelope's `t` may be. The metric that counts envelopes is labelled
-// with it, and the value is whatever was published to the channel: anything
-// outside this set is one `<unknown>` series, not a series of its own.
-const ENVELOPE_TYPES = new Set(['hello', 'state', 'digest', 'sync', 'delta', 'bye', 'e', 'q', 'a', 'cmd']);
-// Refusal keys remembered for rate-limiting their lines at once (#loud).
-const MAX_REFUSED_KEYS = 1024;
-// Refusals in a row for a sender's clock before it is called 'degraded'.
-const STALE_RUN = 3;
 
 class Cluster extends Emitter {
   #backplane;
@@ -147,9 +165,9 @@ class Cluster extends Emitter {
    * `local` is the seam to the owning RpcServer: how remote requests and
    * commands reach this node's clients without Cluster knowing the server.
    *   count(room), snapshot() -> { clients, rooms }
-   *   descriptors(sel) -> Array
-   *   join(sel, rooms) / leave(sel, rooms) / disconnect(sel)
-   *   event(sel, name, data)   — deliver one event to the selected client(s)
+   *   descriptors(selector) -> Array
+   *   join(selector, rooms) / leave(selector, rooms) / disconnect(selector)
+   *   event(selector, name, data)   — deliver one event to the selected client(s)
    *   ask(rooms, name, data, timeout, onCount) -> Promise<{answers, errors}>
    */
   constructor({
@@ -180,7 +198,7 @@ class Cluster extends Emitter {
     this.#presenceInterval = interval;
     this.#presenceTimeout = options.presenceTimeout > 0 ? options.presenceTimeout : interval * 3;
     this.#requestTimeout = options.requestTimeout > 0 ? options.requestTimeout : DEFAULT_REQUEST_TIMEOUT;
-    this.#maxFetch = options.maxFetch === 0 ? 0 : options.maxFetch > 0 ? options.maxFetch : DEFAULT_MAX_FETCH;
+    this.#maxFetch = maxFetchOf(options.maxFetch);
     this.#roomsFilter = normalizeRoomsFilter(options.rooms);
     // Opt-in envelope authentication (`cluster: { secret }`). The backplane
     // is a TRUST PEER of every node: without a secret, anything that can
@@ -194,10 +212,10 @@ class Cluster extends Emitter {
     // than the lenient fallback the 1.0 options above keep.
     const { replay = 'strict', maxSkew = DEFAULT_MAX_SKEW } = options;
     if (replay !== 'strict' && replay !== 'accept') {
-      throw new TypeError("RpcServer: options.cluster.replay must be 'strict' or 'accept'");
+      throw new ConfigError("RpcServer: options.cluster.replay must be 'strict' or 'accept'");
     }
     if (!(Number.isFinite(maxSkew) && maxSkew > 0)) {
-      throw new TypeError('RpcServer: options.cluster.maxSkew must be a positive number of milliseconds');
+      throw new ConfigError('RpcServer: options.cluster.maxSkew must be a positive number of milliseconds');
     }
     this.#strict = replay === 'strict';
     this.#maxSkew = maxSkew;
@@ -230,7 +248,6 @@ class Cluster extends Emitter {
     return this.#pendingSubs === 0;
   }
 
-  // -----------------------------------------------------------------------
   // Lifecycle
 
   start() {
@@ -257,11 +274,13 @@ class Cluster extends Emitter {
     // Goodbye first, while the publish path still works: receivers evict
     // immediately instead of waiting out presenceTimeout.
     if (this.#backplane) this.#post(CLUSTER_CHANNEL, { t: 'bye' });
-    for (const off of this.#unsubscribes) this.#safeOff(off);
+    for (let i = 0; i < this.#unsubscribes.length; i++) this.#safeOff(this.#unsubscribes[i]);
     this.#unsubscribes.length = 0;
     // Whatever was waiting on the cluster resolves with what it has.
-    for (const [requestId, request] of Array.from(this.#requests)) {
-      this.#requests.delete(requestId);
+    const requests = Array.from(this.#requests);
+    for (let i = 0; i < requests.length; i++) {
+      const request = requests[i][1];
+      this.#requests.delete(requests[i][0]);
       clearTimeout(request.timer);
       request.settle(true);
     }
@@ -298,8 +317,8 @@ class Cluster extends Emitter {
           if (this.#closed) return;
           if (attempt === 0) {
             this.#pendingSubs++;
-            void Promise.resolve(this.emit('degraded', { channel, error })).catch((e) =>
-              this.#log.error({ err: e, event: 'cluster.listener', name: 'degraded' }),
+            void Promise.resolve(this.emit('degraded', { channel, error })).catch((listenerError) =>
+              this.#log.error({ err: listenerError, event: 'cluster.listener', name: 'degraded' }),
             );
           }
           // Jittered, as the rooms backplane's is: no two instances retry in step.
@@ -331,8 +350,9 @@ class Cluster extends Emitter {
     const snapshot = this.#local.snapshot();
     if (!this.#roomsFilter) return snapshot;
     const rooms = { __proto__: null };
-    for (const room in snapshot.rooms) {
-      if (this.#roomsFilter(room)) rooms[room] = snapshot.rooms[room];
+    const names = Object.keys(snapshot.rooms);
+    for (let i = 0; i < names.length; i++) {
+      if (this.#roomsFilter(names[i])) rooms[names[i]] = snapshot.rooms[names[i]];
     }
     return { rooms, clients: snapshot.clients };
   }
@@ -348,25 +368,22 @@ class Cluster extends Emitter {
   #tick() {
     const { rooms, clients } = this.#snapshot();
     let hash = 0;
-    let count = 0;
-    for (const room in rooms) {
-      hash = (hash + entryHash(room, rooms[room])) >>> 0;
-      count++;
-    }
-    this.#post(CLUSTER_CHANNEL, { t: 'digest', clients, n: count, h: hash });
+    const names = Object.keys(rooms);
+    for (let i = 0; i < names.length; i++) hash = (hash + entryHash(names[i], rooms[names[i]])) >>> 0;
+    this.#post(CLUSTER_CHANNEL, { t: 'digest', clients, n: names.length, h: hash });
     const now = Date.now();
     const deadline = now - this.#presenceTimeout;
-    for (const [instance, node] of this.#nodes) {
-      if (node.lastSeen < deadline) this.#evict(instance, 'timeout');
+    for (const node of this.#nodes) {
+      if (node[1].lastSeen < deadline) this.#evict(node[0], 'timeout');
     }
     // A sender's replay guard outlives its presence record on purpose — an
     // evicted node's envelopes are exactly what a replay would bring back —
     // and is dropped once the clock alone refuses everything it remembers.
-    for (const [instance, guard] of this.#guards) {
-      if (now - guard.newest > this.#maxSkew) this.#guards.delete(instance);
+    for (const guard of this.#guards) {
+      if (now - guard[1].newest > this.#maxSkew) this.#guards.delete(guard[0]);
     }
-    for (const [key, warned] of this.#refused) {
-      if (warned < deadline) this.#refused.delete(key);
+    for (const refusal of this.#refused) {
+      if (refusal[1] < deadline) this.#refused.delete(refusal[0]);
     }
   }
 
@@ -458,7 +475,6 @@ class Cluster extends Emitter {
     return encodeAttachments(envelope, ENVELOPE_DEPTH);
   }
 
-  // -----------------------------------------------------------------------
   // Presence: replicated counters, local reads
 
   /** Fired by the registry on every successful local join/leave. */
@@ -484,10 +500,10 @@ class Cluster extends Emitter {
       instances[this.#instance] = local;
       total += local;
     }
-    for (const [instance, node] of this.#nodes) {
-      const count = node.rooms.get(room) ?? 0;
+    for (const node of this.#nodes) {
+      const count = node[1].rooms.get(room) ?? 0;
       if (count === 0) continue;
-      instances[instance] = count;
+      instances[node[0]] = count;
       total += count;
     }
     return { total, instances };
@@ -660,12 +676,13 @@ class Cluster extends Emitter {
     node.clients = typeof clients === 'number' ? clients : 0;
     node.rooms = new Map();
     if (rooms && typeof rooms === 'object') {
-      // for...in, not Object.entries: this runs per presence snapshot per peer,
-      // and entries allocated an array plus a pair object for every room —
-      // 2.4× the time on a thousand rooms (bench/object-walk.js).
-      for (const room in rooms) {
-        const count = rooms[room];
-        if (typeof count === 'number' && count > 0) node.rooms.set(room, count);
+      // Not Object.entries: this runs per presence snapshot per peer, and
+      // entries allocated an array plus a pair object for every room — 2.4×
+      // the time on a thousand rooms (bench/object-walk.js).
+      const names = Object.keys(rooms);
+      for (let i = 0; i < names.length; i++) {
+        const count = rooms[names[i]];
+        if (typeof count === 'number' && count > 0) node.rooms.set(names[i], count);
       }
     }
   }
@@ -688,10 +705,12 @@ class Cluster extends Emitter {
   // delivered them makes the settled result incomplete even though nobody
   // is left to wait for.
   #stopWaitingFor(instance) {
-    for (const [requestId, request] of Array.from(this.#requests)) {
+    const requests = Array.from(this.#requests);
+    for (let i = 0; i < requests.length; i++) {
+      const request = requests[i][1];
       if (!request.missing.delete(instance)) continue;
       if (request.missing.size > 0) continue;
-      this.#requests.delete(requestId);
+      this.#requests.delete(requests[i][0]);
       clearTimeout(request.timer);
       request.settle(this.#hasUndelivered(request));
     }
@@ -704,7 +723,6 @@ class Cluster extends Emitter {
     return false;
   }
 
-  // -----------------------------------------------------------------------
   // Node-to-node messaging (the serverSideEmit pair)
 
   // NOTE: as everywhere in wrpc, `emit` is the LOCAL Emitter emit — it is
@@ -714,7 +732,7 @@ class Cluster extends Emitter {
   /** Fire-and-forget to every OTHER node's `cluster.on(name, ...)`. */
   sendEvent(name, data) {
     if (typeof name !== 'string' || name.length === 0) {
-      throw new TypeError('Event name must be a non-empty string');
+      throw new ArgumentError('Event name must be a non-empty string');
     }
     if (!this.#backplane || this.#closed) return;
     this.#post(CLUSTER_CHANNEL, { t: 'e', name, data }, data);
@@ -728,13 +746,14 @@ class Cluster extends Emitter {
    */
   ask(name, data, options = {}) {
     if (typeof name !== 'string' || name.length === 0) {
-      throw new TypeError('Event name must be a non-empty string');
+      throw new ArgumentError('Event name must be a non-empty string');
     }
     return this.#request('emit', { name, data }, options.timeout ?? this.#requestTimeout).then(
       ({ payloads, incomplete }) => {
         const answers = [];
         const errors = [];
-        for (const payload of payloads) {
+        for (let i = 0; i < payloads.length; i++) {
+          const payload = payloads[i];
           if (payload && typeof payload === 'object' && 'error' in payload) errors.push(payload.error);
           else answers.push(payload?.value);
         }
@@ -749,10 +768,10 @@ class Cluster extends Emitter {
    */
   respond(name, handler) {
     if (typeof handler !== 'function') {
-      throw new TypeError('Cluster.respond: handler must be a function');
+      throw new ArgumentError('Cluster.respond: handler must be a function');
     }
     if (this.#responders.has(name)) {
-      throw new Error(`Duplicate responder for '${name}'`);
+      throw new ArgumentError(`Duplicate responder for '${name}'`);
     }
     this.#responders.set(name, handler);
   }
@@ -761,27 +780,28 @@ class Cluster extends Emitter {
     return this.#responders.delete(name);
   }
 
-  // -----------------------------------------------------------------------
   // Introspection and commands
 
   /**
-   * Descriptors of matching clients across the cluster. `sel` narrows by
+   * Descriptors of matching clients across the cluster. `selector` narrows by
    * room (`{ room }`) or matches everyone (`{}`). Resolves with an array;
    * when a node never answered inside `timeout`, the partial array carries
    * a non-enumerable `incomplete: true` and the miss is logged.
    */
-  fetchClients(sel = {}, options = {}) {
-    const local = this.#local.descriptors(sel);
-    return this.#request('fetch', { sel }, options.timeout ?? this.#requestTimeout).then(({ payloads, incomplete }) => {
+  fetchClients(selector = {}, options = {}) {
+    const local = this.#local.descriptors(selector);
+    const timeout = options.timeout ?? this.#requestTimeout;
+    return this.#request('fetch', { sel: selector }, timeout).then(({ payloads, incomplete }) => {
       const clients = local;
       let truncated = false;
-      for (const payload of payloads) {
+      for (let i = 0; i < payloads.length; i++) {
+        const payload = payloads[i];
         // push(...payload) is Function.prototype.apply in disguise and throws
         // RangeError once a fan-in exceeds the engine's argument limit — a hard
         // failure on exactly the large deployments this path exists to serve.
-        const list = Array.isArray(payload) ? payload : Array.isArray(payload?.list) ? payload.list : null;
+        const list = replyList(payload);
         if (payload?.truncated === true) truncated = true;
-        if (list) for (let i = 0; i < list.length; i++) clients.push(list[i]);
+        if (list) for (let j = 0; j < list.length; j++) clients.push(list[j]);
       }
       if (incomplete) {
         this.#log.warn({ event: 'cluster.fetch.incomplete', received: clients.length });
@@ -824,10 +844,10 @@ class Cluster extends Emitter {
    */
   send(clientId, name, data, options = {}) {
     if (typeof clientId !== 'string' || clientId.length === 0) {
-      throw new TypeError('Cluster.send: clientId must be a non-empty string');
+      throw new ArgumentError('Cluster.send: clientId must be a non-empty string');
     }
     if (typeof name !== 'string' || name.length === 0) {
-      throw new TypeError('Event name must be a non-empty string');
+      throw new ArgumentError('Event name must be a non-empty string');
     }
     const room = typeof options.room === 'string' ? options.room : undefined;
     return this.#command('event', clientId, { name, data }, room);
@@ -840,11 +860,11 @@ class Cluster extends Emitter {
   // `args` is the envelope's op-specific part: { rooms } for join/leave,
   // { name, data } for event — the same keys on the wire, so a node that
   // predates an op ignores it and one that knows it reads it (additive).
-  #applyOp(op, sel, args) {
-    if (op === 'join') this.#local.join(sel, args.rooms);
-    else if (op === 'leave') this.#local.leave(sel, args.rooms);
-    else if (op === 'disconnect') this.#local.disconnect(sel);
-    else if (op === 'event') this.#local.event(sel, args.name, args.data);
+  #applyOp(op, selector, args) {
+    if (op === 'join') this.#local.join(selector, args.rooms);
+    else if (op === 'leave') this.#local.leave(selector, args.rooms);
+    else if (op === 'disconnect') this.#local.disconnect(selector);
+    else if (op === 'event') this.#local.event(selector, args.name, args.data);
     else return false;
     return true;
   }
@@ -853,30 +873,30 @@ class Cluster extends Emitter {
   // room between send and delivery is not selected — a relay bounded by a
   // membership must not outlive it.
   #command(op, target, args, room = undefined) {
-    const apply = (sel) => {
+    const apply = (selector) => {
       // `op` here is a literal from join()/leave()/disconnect()/send(), never
       // user input, so an unknown one is a bug in this file and should be loud.
-      if (!this.#applyOp(op, sel, args)) throw new Error(`Unknown cluster command op '${op}'`);
+      if (!this.#applyOp(op, selector, args)) throw new ProtocolError(`Unknown cluster command op '${op}'`);
     };
     // An addressed command rides the target instance's own channel — one
     // publish, one receiver — instead of asking every node to filter.
     // Answers whether the command was applied here or handed to the
     // backplane: false is "known not to be delivered".
     if (typeof target === 'string') {
-      const sel = room === undefined ? { id: target } : { id: target, room };
+      const selector = room === undefined ? { id: target } : { id: target, room };
       const instance = instanceOfClientId(target);
       if (instance === this.#instance || instance === null) {
-        apply(sel);
+        apply(selector);
         return true;
       }
       if (!this.#backplane || this.#closed) return false;
       // Only an event carries what an application wrote (`data`).
-      return this.#post(instanceChannel(instance), { t: 'cmd', op, sel, ...args }, args.data);
+      return this.#post(instanceChannel(instance), { t: 'cmd', op, sel: selector, ...args }, args.data);
     }
-    const sel = target && typeof target === 'object' ? target : {};
-    apply(sel);
+    const selector = target && typeof target === 'object' ? target : {};
+    apply(selector);
     if (!this.#backplane || this.#closed) return true;
-    this.#post(CLUSTER_CHANNEL, { t: 'cmd', op, sel, ...args });
+    this.#post(CLUSTER_CHANNEL, { t: 'cmd', op, sel: selector, ...args });
     return true;
   }
 
@@ -892,18 +912,18 @@ class Cluster extends Emitter {
     return this.#request('bask', { rooms, name, data, timeout }, budget).then(({ payloads, meta, incomplete }) => {
       const answers = [];
       const errors = [];
-      for (const payload of payloads) {
+      for (let i = 0; i < payloads.length; i++) {
+        const payload = payloads[i];
         if (!payload || typeof payload !== 'object') continue;
         // Appended by index, not spread: see the note on fetchClients above.
         const { answers: mine, errors: theirs } = payload;
-        if (Array.isArray(mine)) for (let i = 0; i < mine.length; i++) answers.push(mine[i]);
-        if (Array.isArray(theirs)) for (let i = 0; i < theirs.length; i++) errors.push(theirs[i]);
+        if (Array.isArray(mine)) for (let j = 0; j < mine.length; j++) answers.push(mine[j]);
+        if (Array.isArray(theirs)) for (let j = 0; j < theirs.length; j++) errors.push(theirs[j]);
       }
       return { answers, errors, expected: meta.expected, incomplete };
     });
   }
 
-  // -----------------------------------------------------------------------
   // The request/reply engine
 
   #request(op, args, timeout) {
@@ -938,6 +958,8 @@ class Cluster extends Emitter {
       // waiting out the full timeout would just park the caller.
       if (!this.#post(CLUSTER_CHANNEL, { t: 'q', q: requestId, op, args }, args.data)) {
         this.#requests.delete(requestId);
+        // Settled once: the timer that settles it otherwise is cleared here.
+        // oxlint-disable-next-line promise/no-multiple-resolved
         clearTimeout(request.timer);
         request.settle(true);
       }
@@ -996,7 +1018,7 @@ class Cluster extends Emitter {
         const { rooms, name, data, timeout } = args;
         return this.#local.ask(rooms ?? null, name, data, timeout, (count) => reply({ count }, false));
       }
-      throw new Error(`Unknown cluster op '${op}'`);
+      throw new ProtocolError(`Unknown cluster op '${op}'`);
     };
     // A CONSUMER span parented on the envelope's tp/ts (see #post): the
     // requester's client span in one process becomes the parent of the
@@ -1068,8 +1090,7 @@ class Cluster extends Emitter {
       // would trigger the epoch sweep and settle the request without the
       // answer we are holding in our hands.
       this.#answer(envelope);
-      this.#seen(from, epoch);
-      return;
+      return void this.#seen(from, epoch);
     }
     // EVERY message is a liveness proof — the snapshot only fills silence.
     const node = this.#seen(from, epoch);
@@ -1078,8 +1099,7 @@ class Cluster extends Emitter {
         this.#applySnapshot(node, envelope);
         // Addressed, not broadcast: N answers reach one newcomer instead of
         // N answers reaching N nodes.
-        this.#post(instanceChannel(from), { t: 'state', ...this.#snapshot() });
-        return;
+        return void this.#post(instanceChannel(from), { t: 'state', ...this.#snapshot() });
       case 'state':
         node.syncing = 0;
         return void this.#applySnapshot(node, envelope);
@@ -1088,12 +1108,8 @@ class Cluster extends Emitter {
         if (typeof clients === 'number') node.clients = clients;
         if (typeof n !== 'number' || typeof h !== 'number') return;
         let hash = 0;
-        let count = 0;
-        for (const [room, roomCount] of node.rooms) {
-          hash = (hash + entryHash(room, roomCount)) >>> 0;
-          count++;
-        }
-        if (count === n && hash === h) return; // the view is correct
+        for (const entry of node.rooms) hash = (hash + entryHash(entry[0], entry[1])) >>> 0;
+        if (node.rooms.size === n && hash === h) return; // the view is correct
         // One outstanding sync per node: the answering 'state' clears it,
         // so a slow answer cannot stack requests every tick. The wait is
         // BOUNDED: the answer travels at-most-once too (our own inbox
@@ -1104,8 +1120,7 @@ class Cluster extends Emitter {
         const now = Date.now();
         if (node.syncing && now - node.syncing < this.#presenceInterval * 2) return;
         node.syncing = now;
-        this.#post(instanceChannel(from), { t: 'sync' });
-        return;
+        return void this.#post(instanceChannel(from), { t: 'sync' });
       }
       case 'sync':
         // Addressed: one node's view of us drifted; hand it the table.
@@ -1128,21 +1143,20 @@ class Cluster extends Emitter {
       case 'q':
         return void this.#serve(envelope);
       case 'cmd': {
-        const { op, sel, rooms, name, data } = envelope;
+        const { op, sel: selector, rooms, name, data } = envelope;
         // Wire-shape sanity on the most powerful envelope type: op a
         // string, sel a plain object, rooms (when present) an array of
         // strings, an event's name a non-empty string — a malformed
         // command is dropped, never partially run.
         if (typeof op !== 'string') return;
-        if (sel !== undefined && (typeof sel !== 'object' || sel === null || Array.isArray(sel))) return;
-        if (rooms !== undefined && (!Array.isArray(rooms) || rooms.some((room) => typeof room !== 'string'))) {
-          return;
-        }
+        const isRecord = typeof selector === 'object' && selector !== null && !Array.isArray(selector);
+        if (selector !== undefined && !isRecord) return;
+        if (rooms !== undefined && (!Array.isArray(rooms) || !isStringList(rooms))) return;
         if (op === 'event' && (typeof name !== 'string' || name.length === 0)) return;
         try {
           // `op` arrived from a peer: an unrecognised one is ignored, the same
           // way the switch's own default ignores an unrecognised envelope type.
-          this.#applyOp(op, sel ?? {}, { rooms, name, data });
+          this.#applyOp(op, selector ?? {}, { rooms, name, data });
         } catch (error) {
           this.#log.error({ err: error, event: 'cluster.command', op });
         }
@@ -1154,4 +1168,4 @@ class Cluster extends Emitter {
   }
 }
 
-module.exports = { Cluster, instanceOfClientId, CLUSTER_CHANNEL, INSTANCE_CHANNEL_PREFIX };
+module.exports = { CLUSTER_CHANNEL, INSTANCE_CHANNEL_PREFIX, instanceOfClientId, Cluster };

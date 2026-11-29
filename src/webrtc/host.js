@@ -26,7 +26,7 @@
 // application's, in hooks, from `context.meta.data.peer`.
 
 const { Emitter, isCodec, resolveGenerateId, checkLimit } = require('../utils.js');
-const { createLoggerWriter } = require('../logging.js');
+const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
 const { defineRouter, procedure, runHooksSafe } = require('../rpc/router.js');
 const { RoomRegistry, Broadcast } = require('../rpc/rooms.js');
@@ -41,7 +41,8 @@ const {
 } = require('../rpc/client.js');
 const { dispatchMessage, dispatchBinary } = require('../rpc/dispatcher.js');
 const { DEFAULT_META_MAX } = require('../rpc/meta.js');
-const { isInboundTransport } = require('../rpc/serverTransport.js');
+const { isInboundTransport } = require('../rpc/server-transport.js');
+const { ConfigError, ArgumentError } = require('../errors.js');
 
 const TRUST = ['link', 'assertion', 'none'];
 const ONCONNECT_STALL_MS = 5000;
@@ -80,16 +81,17 @@ class PeerHost extends Emitter {
     telemetry = null,
     attachments = true,
   } = {}) {
-    super();
+    // `logger` is false unless given, so a host's listener warning is too.
+    super({ warn: emitterWarning(logger) });
     if (!router || typeof router.getProcedure !== 'function') {
-      throw new TypeError('PeerHost: options.router (a Router from defineRouter) is required');
+      throw new ConfigError('PeerHost: options.router (a Router from defineRouter) is required');
     }
     if (codec !== null && !isCodec(codec)) {
-      throw new TypeError('PeerHost: options.codec must provide encode(packet)/decode(text)');
+      throw new ConfigError('PeerHost: options.codec must provide encode(packet)/decode(text)');
     }
-    if (!TRUST.includes(trust)) throw new TypeError(`PeerHost: options.trust must be one of ${TRUST.join(', ')}`);
+    if (!TRUST.includes(trust)) throw new ConfigError(`PeerHost: options.trust must be one of ${TRUST.join(', ')}`);
     if (instanceId !== null && (typeof instanceId !== 'string' || instanceId.includes('.') || instanceId === '')) {
-      throw new TypeError('PeerHost: options.instanceId must be a non-empty string without "."');
+      throw new ConfigError('PeerHost: options.instanceId must be a non-empty string without "."');
     }
     this.#log = createLoggerWriter(logger);
     // The same server-side writer RpcServer uses: spans for the calls this
@@ -117,16 +119,16 @@ class PeerHost extends Emitter {
     // parses like a server's would (instanceOfClientId). Minted by the
     // generator, so an injected one owns this id like it owns the rest.
     this.#instance = instanceId ?? ids.first;
-    if (String(this.#instance).includes('.')) {
+    if (this.#instance.includes('.')) {
       const source =
         instanceId === null || instanceId === undefined
           ? 'generateId must not return'
           : 'options.instanceId must not contain';
-      throw new TypeError(`PeerHost: ${source} "."`);
+      throw new ConfigError(`PeerHost: ${source} "."`);
     }
     this.#router = this.#withIntrospection(router, introspection);
     if (this.#codec && this.#router.hasSerializers) {
-      throw new TypeError('PeerHost: options.codec and compiled response serializers are mutually exclusive');
+      throw new ConfigError('PeerHost: options.codec and compiled response serializers are mutually exclusive');
     }
   }
 
@@ -172,18 +174,18 @@ class PeerHost extends Emitter {
    */
   attach(transport, { peer, room = null, data = null, claims = null } = {}) {
     if (!isInboundTransport(transport)) {
-      throw new TypeError(
+      throw new ConfigError(
         'PeerHost.attach: a persistent transport (connection set) with write/send/error/close/on/once/off is required',
       );
     }
     if (typeof peer !== 'string' || peer.length === 0) {
-      throw new TypeError('PeerHost.attach: peer must be a non-empty string');
+      throw new ArgumentError('PeerHost.attach: peer must be a non-empty string');
     }
     if (claims !== null && (typeof claims !== 'object' || Array.isArray(claims))) {
-      throw new TypeError('PeerHost.attach: claims must be an object');
+      throw new ArgumentError('PeerHost.attach: claims must be an object');
     }
     if (this.#trust === 'assertion' && claims === null) {
-      throw new TypeError("PeerHost.attach: trust 'assertion' requires the peer's verified claims");
+      throw new ArgumentError("PeerHost.attach: trust 'assertion' requires the peer's verified claims");
     }
     if (this.#codec) transport.codec = this.#codec;
     // Fields, not setRevision: a transport here is structural (attach).
@@ -229,7 +231,10 @@ class PeerHost extends Emitter {
         this.#log.warn({ event: 'onConnect.stalled', peer, ms: ONCONNECT_STALL_MS });
       }, ONCONNECT_STALL_MS);
       if (typeof stall.unref === 'function') stall.unref();
-      void client.ready.then(() => clearTimeout(stall));
+      // Both ways: a session restore that failed rejects `ready` too — no
+      // stall to report then, and no unhandled rejection of this branch.
+      const unstall = () => clearTimeout(stall);
+      void client.ready.then(unstall, unstall);
     }
     transport.on('packet', (text) => dispatchMessage(client, text, this.#router, this.#limits));
     transport.on('chunk', (bytes) => dispatchBinary(client, bytes, this.#router, this.#limits));
@@ -281,7 +286,8 @@ class PeerHost extends Emitter {
 
   /** Closes every attached peer's link. */
   close() {
-    for (const client of [...this.#clients]) client.close();
+    // The snapshot: a close drops its client from the set on the spot.
+    for (const client of this.clients) client.close();
   }
 
   // Mirrors RpcServer: system/introspect mounted public unless the router
@@ -303,4 +309,4 @@ class PeerHost extends Emitter {
   }
 }
 
-module.exports = { PeerHost, isInboundTransport };
+module.exports = { isInboundTransport, PeerHost };

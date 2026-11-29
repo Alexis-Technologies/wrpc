@@ -15,20 +15,47 @@ export type Bytes = Uint8Array;
  * a truncated message are indistinguishable on purpose.
  */
 export declare class OpenError extends Error {
-  readonly code: 'open';
+  readonly name: 'OpenError';
+  readonly code: 'ALX_ERR_OPEN';
+  /** Why, for the log alone — an envelope's `replay`, `kid`, `format`; absent on most. */
+  readonly reason?: string;
+  constructor(message?: string, options?: ErrorOptions & { reason?: string });
+}
+
+/** What went wrong in the encryption layer, besides a message that does not open. */
+export type EncryptionErrorCode =
+  | 'ALX_ERR_ENCRYPTION_HANDSHAKE'
+  | 'ALX_ERR_ENCRYPTION_KEY'
+  | 'ALX_ERR_ENCRYPTION_FRAME'
+  | 'ALX_ERR_ENCRYPTION_STATE';
+
+/**
+ * A handshake that broke or ran out of order (`ALX_ERR_ENCRYPTION_HANDSHAKE`),
+ * a key that is missing, not the pinned one or not accepted
+ * (`ALX_ERR_ENCRYPTION_KEY`), a sealed frame that is none
+ * (`ALX_ERR_ENCRYPTION_FRAME`), a session used out of its state — not
+ * established, its message counter spent (`ALX_ERR_ENCRYPTION_STATE`).
+ */
+export declare class EncryptionError extends Error {
+  readonly name: 'EncryptionError';
+  readonly code: EncryptionErrorCode;
+  constructor(message: string, options: ErrorOptions & { code: EncryptionErrorCode });
 }
 
 /**
  * A sealed request (http, sse) the server answered in plaintext — a client
- * that encrypts reads none. `status` is the outer, unauthenticated status;
+ * that encrypts reads none. `statusCode` is the outer, unauthenticated status;
  * the calls the request carried fail with it only for the closed set the
  * sealing layer vouches for (400: the pinned key may be retired; 409: stale
  * or replayed — check the device's clock; 426: encryption required), and
  * with 503 otherwise. Emitted as `'error'` on the client.
  */
 export declare class EncryptionRefusedError extends Error {
-  readonly code: 'ENCRYPTION_REFUSED';
-  readonly status: number;
+  readonly name: 'EncryptionRefusedError';
+  readonly code: 'ALX_ERR_ENCRYPTION_REFUSED';
+  /** The outer, unauthenticated status the server answered with. */
+  readonly statusCode: number;
+  constructor(message: string, options: ErrorOptions & { statusCode: number });
 }
 
 /** One key of a `Cipher`, ready to use. Either method may answer a promise. */

@@ -2,9 +2,10 @@
 
 const { EventEmitter } = require('node:events');
 const { createLoggerWriter } = require('../logging.js');
-const { negotiateProtocol } = require('../websocket/upgrade.js');
+const { gateVerdict, negotiateProtocol } = require('../websocket/upgrade.js');
 
 const { MAX_BODY_SIZE, statusLine, eachHeader } = require('./common.js');
+const { ConfigError, TransportError } = require('../errors.js');
 
 // uWebSockets.js engine adapter. The module itself is NEVER a dependency of
 // @alexify/wrpc (zero-dependency rule) — the caller injects it:
@@ -47,97 +48,6 @@ const createUpgradeRequest = (path, query, headers, remoteAddress) => ({
   socket: { remoteAddress },
 });
 
-/**
- * WrpcSocket over a uws WebSocket.
- *
- * The uws handle is invalid the moment its close handler runs — every method
- * on it throws "Invalid access of closed uWS.WebSocket" afterwards — so every
- * call here is gated on #closed rather than trusting the caller's timing.
- */
-class UwsSocket extends EventEmitter {
-  #ws;
-  #closed = false;
-
-  constructor(ws, { remoteAddress = '', protocol = '', log = null } = {}) {
-    super();
-    this.#ws = ws;
-    this.remoteAddress = remoteAddress;
-    this.protocol = protocol;
-    // A writer, already normalized by the engine — this socket reports the
-    // one failure nothing above it can see (uws dropping a frame).
-    this.log = log;
-  }
-
-  get closed() {
-    return this.#closed;
-  }
-
-  get bufferedAmount() {
-    if (this.#closed) return 0;
-    try {
-      return this.#ws.getBufferedAmount();
-    } catch {
-      return 0;
-    }
-  }
-
-  // The third uws argument asks for permessage-deflate on this message;
-  // it defaults to false in uws, so without it a compressor configured on
-  // the engine never compressed a single outbound frame. `compress: false`
-  // is the per-message opt-out the built-in engine honours too.
-  send(data, options = null) {
-    if (this.#closed) return false;
-    const isBinary = typeof data !== 'string';
-    const compress = options === null || options.compress !== false;
-    let status;
-    try {
-      status = this.#ws.send(data, isBinary, compress);
-    } catch {
-      // Raced a close between the guard and the call.
-      return false;
-    }
-    if (status === DROPPED) {
-      // uws silently discarded the message (maxBackpressure hit with
-      // closeOnBackpressureLimit off). A hole in the frame stream corrupts
-      // the RPC protocol, so fail loudly instead of continuing.
-      const error = new Error('uws dropped an outgoing message: backpressure limit exceeded');
-      // Logged as well as emitted: 'error' on a socket frequently has no
-      // listener, and this is a connection dying from a limit the operator
-      // configured — exactly the thing they need to see to raise it.
-      this.log?.error({ err: error, event: 'uws.dropped', bytes: this.bufferedAmount });
-      this.emit('error', error);
-      this.terminate();
-      return false;
-    }
-    return status === SUCCESS;
-  }
-
-  close(code = 1000, reason = '') {
-    if (this.#closed) return;
-    try {
-      this.#ws.end(code, reason);
-    } catch {
-      // already gone
-    }
-  }
-
-  terminate() {
-    if (this.#closed) return;
-    try {
-      this.#ws.close();
-    } catch {
-      // already gone
-    }
-  }
-
-  // Called from the uws close handler; after this the handle is poison.
-  markClosed(code, reason) {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.emit('close', code, reason);
-  }
-}
-
 const createUwsEngine = (engineOptions = {}) => {
   const {
     uws = null,
@@ -164,13 +74,13 @@ const createUwsEngine = (engineOptions = {}) => {
   let log = createLoggerWriter(logger ?? false).child({ component: 'uws' });
 
   if (!providedApp && (typeof uws !== 'object' || uws === null || typeof uws.App !== 'function')) {
-    throw new TypeError(
+    throw new ConfigError(
       'createUwsEngine: pass the uWebSockets.js module as options.uws ' +
         '(it is injected, never a dependency of @alexify/wrpc), or an existing app as options.app',
     );
   }
   if (providedApp && !isTemplatedApp(providedApp)) {
-    throw new TypeError('createUwsEngine: options.app does not look like a uWebSockets.js TemplatedApp');
+    throw new ConfigError('createUwsEngine: options.app does not look like a uWebSockets.js TemplatedApp');
   }
 
   // Only an app we created is ours to tear down; one handed in by fastify-uws
@@ -183,6 +93,14 @@ const createUwsEngine = (engineOptions = {}) => {
   let stoppedListening = false;
   let closed = false;
   let attached = false;
+  let saidAsyncGate = false;
+
+  // What the node engine says once for the same gate (`ws.gate.async`).
+  const sayAsyncGate = () => {
+    if (saidAsyncGate) return;
+    saidAsyncGate = true;
+    log.warn({ event: 'ws.gate.async' }, 'verifyClient returned a promise: it must answer true synchronously');
+  };
 
   const behavior = (attachOptions) => {
     const { verifyClient, protocols, handleProtocols } = attachOptions;
@@ -201,6 +119,8 @@ const createUwsEngine = (engineOptions = {}) => {
         const path = req.getUrl();
         const query = req.getQuery() ?? '';
         const headers = {};
+        // uWS.HttpRequest#forEach, the one walk over its headers — not an array.
+        // oxlint-disable-next-line unicorn/no-array-for-each, no-restricted-properties
         req.forEach((key, value) => {
           headers[key] = value;
         });
@@ -229,8 +149,10 @@ const createUwsEngine = (engineOptions = {}) => {
           });
         };
         if (closed) return void reject(503);
-        if (verifyClient && !verifyClient({ req: request, socket: null, head: null })) {
-          return void reject(403);
+        if (verifyClient) {
+          const verdict = gateVerdict(verifyClient, { req: request, socket: null, head: null });
+          if (verdict === 'async') sayAsyncGate();
+          if (verdict !== 'admit') return void reject(403);
         }
         const protocol = negotiateProtocol(offeredProtocols, { protocols, handleProtocols }, request);
         if (protocol === false) return void reject(400);
@@ -278,6 +200,8 @@ const createUwsEngine = (engineOptions = {}) => {
     const path = req.getUrl();
     const query = req.getQuery() ?? '';
     const headers = {};
+    // uWS.HttpRequest#forEach, the one walk over its headers — not an array.
+    // oxlint-disable-next-line unicorn/no-array-for-each, no-restricted-properties
     req.forEach((key, value) => {
       headers[key] = value;
     });
@@ -289,7 +213,10 @@ const createUwsEngine = (engineOptions = {}) => {
     const abortListeners = [];
     res.onAborted(() => {
       aborted = true;
-      for (const listener of abortListeners) listener();
+      for (let i = 0; i < abortListeners.length; i++) {
+        const listener = abortListeners[i];
+        listener();
+      }
     });
 
     const respond = ({ status, headers: responseHeaders = {}, body }) => {
@@ -365,7 +292,7 @@ const createUwsEngine = (engineOptions = {}) => {
     // attachOptions: { path, verifyClient, protocols, handleProtocols,
     //   onHttpCall } — no `server`, this engine owns the network stack.
     attach(attachOptions = {}) {
-      if (attached) throw new Error('createUwsEngine: this engine is already attached');
+      if (attached) throw new ConfigError('createUwsEngine: this engine is already attached');
       attached = true;
       const { path = '/*', onHttpCall } = attachOptions;
       // The writer the Server shell (or an adapter) hands down, as the
@@ -434,4 +361,99 @@ const createUwsEngine = (engineOptions = {}) => {
   };
 };
 
-module.exports = { createUwsEngine, UwsSocket, BACKPRESSURE, SUCCESS, DROPPED };
+/**
+ * WrpcSocket over a uws WebSocket.
+ *
+ * The uws handle is invalid the moment its close handler runs — every method
+ * on it throws "Invalid access of closed uWS.WebSocket" afterwards — so every
+ * call here is gated on #closed rather than trusting the caller's timing.
+ */
+class UwsSocket extends EventEmitter {
+  #ws;
+  #closed = false;
+
+  constructor(ws, { remoteAddress = '', protocol = '', log = null } = {}) {
+    super();
+    this.#ws = ws;
+    this.remoteAddress = remoteAddress;
+    this.protocol = protocol;
+    // A writer, already normalized by the engine — this socket reports the
+    // one failure nothing above it can see (uws dropping a frame).
+    this.log = log;
+  }
+
+  get closed() {
+    return this.#closed;
+  }
+
+  get bufferedAmount() {
+    if (this.#closed) return 0;
+    try {
+      return this.#ws.getBufferedAmount();
+    } catch {
+      return 0;
+    }
+  }
+
+  // The third uws argument asks for permessage-deflate on this message;
+  // it defaults to false in uws, so without it a compressor configured on
+  // the engine never compressed a single outbound frame. `compress: false`
+  // is the per-message opt-out the built-in engine honours too.
+  send(data, options = null) {
+    if (this.#closed) return false;
+    const isBinary = typeof data !== 'string';
+    const compress = options === null || options.compress !== false;
+    let status = -1;
+    try {
+      status = this.#ws.send(data, isBinary, compress);
+    } catch {
+      // Raced a close between the guard and the call.
+      return false;
+    }
+    if (status === DROPPED) {
+      // uws silently discarded the message (maxBackpressure hit with
+      // closeOnBackpressureLimit off). A hole in the frame stream corrupts
+      // the RPC protocol, so fail loudly instead of continuing.
+      const error = new TransportError('uws dropped an outgoing message: backpressure limit exceeded', {
+        code: 'ALX_ERR_BACKPRESSURE',
+      });
+      // Logged as well as emitted: 'error' on a socket frequently has no
+      // listener, and this is a connection dying from a limit the operator
+      // configured — exactly the thing they need to see to raise it.
+      this.log?.error({ err: error, event: 'uws.dropped', bytes: this.bufferedAmount });
+      // A node EventEmitter throws an 'error' nobody listens for, and the
+      // terminate() below would never run.
+      if (this.listenerCount('error') > 0) this.emit('error', error);
+      this.terminate();
+      return false;
+    }
+    return status === SUCCESS;
+  }
+
+  close(code = 1000, reason = '') {
+    if (this.#closed) return;
+    try {
+      this.#ws.end(code, reason);
+    } catch {
+      // already gone
+    }
+  }
+
+  terminate() {
+    if (this.#closed) return;
+    try {
+      this.#ws.close();
+    } catch {
+      // already gone
+    }
+  }
+
+  // Called from the uws close handler; after this the handle is poison.
+  markClosed(code, reason) {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.emit('close', code, reason);
+  }
+}
+
+module.exports = { BACKPRESSURE, SUCCESS, DROPPED, createUwsEngine, UwsSocket };

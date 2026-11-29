@@ -99,12 +99,12 @@ features:
     linkText: Type the client
   - icon: 🌍
     title: Node.js and the browser
-    details: One protocol implementation, under 31 KB min+gzip in a browser bundle with no Node builtins — a budget CI enforces — plus one socket for every tab through a Service Worker or a SharedWorker, and TanStack Query bindings at ~1 KB.
+    details: One protocol implementation, under 32 KB min+gzip in a browser bundle with no Node builtins — a budget CI enforces — plus one socket for every tab through a Service Worker or a SharedWorker, and TanStack Query bindings at ~1 KB.
     link: /guide/client
     linkText: Client guide
   - icon: 🔁
     title: Upgrade in any order
-    details: The wire protocol is a versioned reference. Revision 2 is negotiated per connection, so a 2.x client or server still speaks 1.0 to a 1.0 peer — and the published 1.0 is tested against this one, both ways.
+    details: The wire protocol is a versioned reference. Revision 2 is negotiated per connection, so a 2.0+ client or server still speaks 1.0 to a 1.0 peer — and the published 1.0 is tested against this one, both ways.
     link: /reference/protocol#versioning
     linkText: Read the protocol
 ---

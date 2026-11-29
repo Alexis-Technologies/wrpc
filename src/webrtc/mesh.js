@@ -28,6 +28,7 @@
 const { Emitter, backoffDelay } = require('../utils.js');
 const { hasRoster } = require('./signaler.js');
 const { isPeerId } = require('./ids.js');
+const { ConfigError, ArgumentError } = require('../errors.js');
 
 // How an edge to a member still in the room is dialled again once its link
 // is gone: full-jitter backoff from a second to a minute, and then every
@@ -41,7 +42,9 @@ const normalizeRelink = (value) => {
   const relink = { ...RELINK, ...value };
   const { minDelay, maxDelay } = relink;
   if (!(Number.isFinite(minDelay) && minDelay >= 0 && Number.isFinite(maxDelay) && maxDelay >= minDelay)) {
-    throw new TypeError('Mesh: relink must be false or { minDelay, maxDelay, jitter } with 0 <= minDelay <= maxDelay');
+    throw new ConfigError(
+      'Mesh: relink must be false or { minDelay, maxDelay, jitter } with 0 <= minDelay <= maxDelay',
+    );
   }
   return relink;
 };
@@ -65,7 +68,7 @@ class Mesh extends Emitter {
 
   constructor(peer, room, { data = null, relink } = {}) {
     super();
-    if (!hasRoster(peer.signaler)) throw new TypeError('Mesh: the signaler must carry a roster (join/leave)');
+    if (!hasRoster(peer.signaler)) throw new ConfigError('Mesh: the signaler must carry a roster (join/leave)');
     this.#peer = peer;
     this.#room = room;
     this.#data = data;
@@ -85,8 +88,7 @@ class Mesh extends Emitter {
       // linked — the old tab's goodbye, landing after the new tab was
       // linked — is not about this link; acting on it would drop the fresh one.
       if (link && isPeerId(event.instance) && link.instance !== null && event.instance !== link.instance) {
-        peer.log.debug({ event: 'mesh.leave.stale', room, peer: event.id, instance: event.instance });
-        return;
+        return void peer.log.debug({ event: 'mesh.leave.stale', room, peer: event.id, instance: event.instance });
       }
       // The same guard for a member not linked right now: a stale goodbye
       // must not take the incarnation the roster holds off it.
@@ -109,9 +111,9 @@ class Mesh extends Emitter {
       this.#dropId(event.id, true, event.reason === 'replaced');
     });
     on(peer, 'reset', (event) => {
-      const entry = Array.isArray(event?.rooms) ? event.rooms.find((item) => item.room === room) : null;
-      if (!entry) return;
-      for (const member of entry.members) this.#ensure(member.id, member.data ?? null, member.instance ?? null);
+      const rooms = event?.rooms;
+      if (!Array.isArray(rooms)) return;
+      for (let i = 0; i < rooms.length; i++) if (rooms[i].room === room) return void this.#ensureAll(rooms[i].members);
     });
     on(peer, 'link', (link) => this.#adopt(link));
     this.#joined = this.#join();
@@ -132,7 +134,7 @@ class Mesh extends Emitter {
   /** Ids of the members this peer has an open link with (a copy). */
   get peers() {
     const ids = new Set();
-    for (const [id, link] of this.#members) if (link.open) ids.add(id);
+    for (const entry of this.#members) if (entry[1].open) ids.add(entry[0]);
     return ids;
   }
 
@@ -177,7 +179,7 @@ class Mesh extends Emitter {
 
   /** Answers asks from every member, current and future. */
   respond(name, handler) {
-    if (typeof handler !== 'function') throw new TypeError('Mesh.respond: handler must be a function');
+    if (typeof handler !== 'function') throw new ArgumentError('Mesh.respond: handler must be a function');
     this.#responders.set(name, handler);
     for (const link of this.#members.values()) link.respond(name, handler);
   }
@@ -203,23 +205,32 @@ class Mesh extends Emitter {
   detach() {
     if (this.#left) return;
     this.#left = true;
-    for (const unbind of this.#unbind) unbind();
+    const unbind = this.#unbind;
+    for (let i = 0; i < unbind.length; i++) unbind[i]();
     this.#unbind = [];
-    for (const id of [...this.#roster.keys()]) this.#forget(id);
-    for (const link of [...this.#members.values()]) this.#drop(link, false);
+    for (const id of this.#roster.keys()) this.#forget(id);
+    // A copy: a dropped link's close runs listeners while the members are walked.
+    for (const link of this.links.values()) this.#drop(link, false);
     void this.emit('left').catch((error) => this.#peer.escalate(error, this));
   }
 
   #host(what) {
     const host = this.#peer.host;
-    if (!host) throw new Error(`Mesh.${what}: this peer has no router, so no host to fan out from`);
+    if (!host) throw new ConfigError(`Mesh.${what}: this peer has no router, so no host to fan out from`);
     return host;
   }
 
   async #join() {
     const members = await this.#signaler.join(this.#room, this.#data);
     if (this.#left) return;
-    for (const member of members) this.#ensure(member.id, member.data ?? null, member.instance ?? null);
+    this.#ensureAll(members);
+  }
+
+  // for...of, as before 2.3: a signaler's roster is any iterable of members.
+  #ensureAll(members) {
+    for (const member of members) {
+      this.#ensure(member.id, member.data ?? null, member.instance ?? null);
+    }
   }
 
   // A member: link if not yet linked (from either side), and keep its host
@@ -255,11 +266,13 @@ class Mesh extends Emitter {
     if (known) this.#release(known);
     this.#members.set(link.id, link);
     link.join(this.hostRoom);
-    for (const [name, handler] of this.#responders) link.respond(name, handler);
+    for (const entry of this.#responders) link.respond(entry[0], entry[1]);
     const onOpen = () => {
       // The edge is back: whatever was waiting to dial it again is over.
       this.#settle(link.id);
-      void this.emit('join', { id: link.id, data: data ?? link.data }).catch((e) => this.#peer.escalate(e, this));
+      void this.emit('join', { id: link.id, data: data ?? link.data }).catch((listenerError) =>
+        this.#peer.escalate(listenerError, this),
+      );
     };
     if (link.open) onOpen();
     else link.once('open', onOpen);
@@ -310,7 +323,9 @@ class Mesh extends Emitter {
     if (!pending.said && relink.minDelay * 2 ** pending.attempt >= relink.maxDelay) {
       pending.said = true;
       this.#peer.log.warn({ event: 'mesh.unreachable', room: this.#room, peer: id, attempts: pending.attempt });
-      void this.emit('unreachable', { id, attempts: pending.attempt }).catch((e) => this.#peer.escalate(e, this));
+      void this.emit('unreachable', { id, attempts: pending.attempt }).catch((listenerError) =>
+        this.#peer.escalate(listenerError, this),
+      );
     }
     pending.attempt++;
     clearTimeout(pending.timer);

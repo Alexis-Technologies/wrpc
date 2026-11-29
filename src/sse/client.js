@@ -3,6 +3,7 @@
 const { WrpcClient, ClientTransport, metaHeaders } = require('../client.js');
 const { refusedStatus } = require('../client/core.js');
 const { CHANNEL_HEADER } = require('./constants.js');
+const { ConfigError, TransportError, ClosedError, WrpcError } = require('../errors.js');
 
 // The client half of the SSE transport. Browser-safe: `fetch`, streams and
 // TextDecoder only — no node builtins, and deliberately not `EventSource`,
@@ -34,6 +35,8 @@ const { CHANNEL_HEADER } = require('./constants.js');
 // while it is being put together is `maxMessage` characters now (16 MiB,
 // the default of the other carriers): past it the stream is an error.
 const MAX_MESSAGE = 16 * 1024 * 1024;
+
+const joinUrl = (base, path) => (base.endsWith('/') ? base.slice(0, -1) : base) + path;
 
 class SseParser {
   #pieces = [];
@@ -90,7 +93,9 @@ class SseParser {
   }
 
   #bound() {
-    if (this.#held + this.#open > this.#max) throw new Error('SSE event exceeds maxMessage');
+    if (this.#held + this.#open > this.#max) {
+      throw new TransportError('SSE event exceeds maxMessage', { code: 'ALX_ERR_MESSAGE_TOO_BIG' });
+    }
   }
 
   #line(line) {
@@ -125,8 +130,6 @@ class SseParser {
     return event;
   }
 }
-
-const joinUrl = (base, path) => (base.endsWith('/') ? base.slice(0, -1) : base) + path;
 
 class ClientSseTransport extends ClientTransport {
   // Carries `options.encryption`, per request like http — see open().
@@ -181,7 +184,7 @@ class ClientSseTransport extends ClientTransport {
     const { encryption = null } = options;
     if (encryption !== null) {
       if (typeof encryption.fetch !== 'function') {
-        throw new TypeError('options.encryption has no serverKey to seal a request to — the sse transport needs one');
+        throw new ConfigError('options.encryption has no serverKey to seal a request to — the sse transport needs one');
       }
       this.#fetch = encryption.fetch(this.#fetch, this.url);
     }
@@ -218,7 +221,7 @@ class ClientSseTransport extends ClientTransport {
       return this.#open(false);
     }
     if (!response.ok || !response.body) {
-      throw new Error(`SSE stream refused with ${response.status}`);
+      throw new WrpcError(`SSE stream refused with ${response.status}`, { code: response.status });
     }
     // Not connected until the server names the channel: a POST before the
     // `ready` frame would have no channel to belong to.
@@ -238,10 +241,14 @@ class ClientSseTransport extends ClientTransport {
         settled = true;
         resolve();
       };
-      controller.signal.addEventListener('abort', () => fail(new Error('SSE stream aborted')), { once: true });
+      controller.signal.addEventListener(
+        'abort',
+        () => fail(new ClosedError('SSE stream aborted', { code: 'ALX_ERR_ABORTED' })),
+        { once: true },
+      );
       // A stream that ends (or dies) before `ready` never connected. After
       // `ready` both callbacks are no-ops: the consume loop owns the stream.
-      consuming.then(() => fail(new Error('SSE stream ended before ready')), fail);
+      consuming.then(() => fail(new ClosedError('SSE stream ended before ready')), fail);
     });
     this.active = true;
     this.emit('open');
@@ -280,8 +287,7 @@ class ClientSseTransport extends ClientTransport {
       this.log?.warn({ event: 'sse.gap' });
       this.#channel = null;
       this.#lastEventId = null;
-      this.close();
-      return;
+      return void this.close();
     }
     if (event.event === 'ready') {
       const ready = JSON.parse(event.data);
@@ -316,10 +322,10 @@ class ClientSseTransport extends ClientTransport {
   }
 
   write(data) {
-    if (!this.active || this.#channel === null) throw new Error('Not connected');
+    if (!this.active || this.#channel === null) throw new ClosedError('Not connected');
     // Only a binary packet codec gets here with bytes: revision 1 sends a
     // packet's bytes as JSON.
-    if (typeof data !== 'string') throw new TypeError('SSE carries text only: a binary codec needs a WebSocket');
+    if (typeof data !== 'string') throw new ConfigError('SSE carries text only: a binary codec needs a WebSocket');
     const headers = {
       ...this.#headers,
       ...this.#meta,
@@ -327,11 +333,16 @@ class ClientSseTransport extends ClientTransport {
       [CHANNEL_HEADER]: this.#channel,
     };
     const doFetch = this.#fetch;
+    // The event stream's controller: close() aborts the POSTs in flight too.
+    const signal = this.#controller?.signal;
     const post = async () => {
-      const response = await doFetch(this.url, { method: 'POST', headers, body: data });
+      const response = await doFetch(this.url, { method: 'POST', headers, body: data, signal });
       // 202 is the expected answer: everything a call produces comes back
       // on the event stream, not in this response.
-      if (response.status === 202) return void (await response.body?.cancel?.());
+      if (response.status === 202) {
+        await response.body?.cancel?.();
+        return;
+      }
       const text = await response.text();
       if (response.ok) return void (text && this.emit('message', text));
       // 409: the channel died server-side (retention, restart, another
@@ -342,11 +353,15 @@ class ClientSseTransport extends ClientTransport {
       // A refused POST answers nothing on the event stream, so the exact
       // calls this request carried settle now instead of waiting out
       // callTimeout — same contract as the plain HTTP transport.
-      this.emit('error', new Error(`SSE post failed with ${response.status}: ${text}`));
+      const failed = new WrpcError(`SSE post failed with ${response.status}: ${text}`, { code: response.status });
+      if (this.listenerCount('error') > 0) this.emit('error', failed);
       this.failPackets(data, response.status);
     };
     post().catch((error) => {
-      this.emit('error', error);
+      // Aborted by close(): the client settled these calls already.
+      if (signal?.aborted) return;
+      // An 'error' nobody listens for throws; this one is told, not fatal.
+      if (this.listenerCount('error') > 0) this.emit('error', error);
       // A sealed POST refused in plaintext: the sealing layer's closed set
       // of statuses (400, 409, 426) reaches the calls, a 409 from it never
       // closes the channel (that branch above is the plain transport's
@@ -359,4 +374,4 @@ class ClientSseTransport extends ClientTransport {
 
 WrpcClient.transport.sse = ClientSseTransport;
 
-module.exports = { ClientSseTransport, SseParser, CHANNEL_HEADER };
+module.exports = { CHANNEL_HEADER, SseParser, ClientSseTransport };

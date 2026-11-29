@@ -43,6 +43,7 @@
 // messages — for all three families alike.
 
 const zlib = require('node:zlib');
+const { ConfigError } = require('../errors.js');
 
 const ID = 'deflate-raw';
 const THRESHOLD = 1024;
@@ -55,33 +56,6 @@ const LEVELS = Object.freeze({
   brotli: Object.freeze([4, 0, 11]),
   zstd: Object.freeze([1, 1, 22]),
 });
-
-/** Whether this zlib has Zstandard — node:zlib does since 22.15 / 23.8. */
-const hasZstd = (lib) => typeof lib.zstdCompressSync === 'function' && typeof lib.zstdDecompressSync === 'function';
-
-const promised = (run, bytes, options) =>
-  new Promise((resolve, reject) => {
-    run(bytes, options, (error, out) => (error ? reject(error) : resolve(out)));
-  });
-
-/**
- * An `encode` that is synchronous under `asyncAbove` bytes (or always, for
- * null) and a promise from the threadpool at and past it. `optionsOf(bytes)`
- * answers the zlib options of one call — Brotli's size hint and zstd's
- * pledged size are per message.
- */
-const thresholdEncoder = (sync, callback, optionsOf, asyncAbove) => {
-  if (asyncAbove === null) return (bytes) => sync(bytes, optionsOf(bytes));
-  return (bytes) =>
-    bytes.length >= asyncAbove ? promised(callback, bytes, optionsOf(bytes)) : sync(bytes, optionsOf(bytes));
-};
-
-/**
- * A raw-deflate `encode` over fixed zlib `options`. Shared with the
- * dictionary codec, whose options carry the dictionary.
- */
-const deflateEncoder = (asyncAbove, options = undefined) =>
-  thresholdEncoder(zlib.deflateRawSync, zlib.deflateRaw, () => options, asyncAbove);
 
 const families = {
   __proto__: null,
@@ -116,6 +90,33 @@ const families = {
   },
 };
 
+/** Whether this zlib has Zstandard — node:zlib does since 22.15 / 23.8. */
+const hasZstd = (lib) => typeof lib.zstdCompressSync === 'function' && typeof lib.zstdDecompressSync === 'function';
+
+const promised = (run, bytes, options) =>
+  new Promise((resolve, reject) => {
+    run(bytes, options, (error, out) => (error ? reject(error) : resolve(out)));
+  });
+
+/**
+ * An `encode` that is synchronous under `asyncAbove` bytes (or always, for
+ * null) and a promise from the threadpool at and past it. `optionsOf(bytes)`
+ * answers the zlib options of one call — Brotli's size hint and zstd's
+ * pledged size are per message.
+ */
+const thresholdEncoder = (sync, callback, optionsOf, asyncAbove) => {
+  if (asyncAbove === null) return (bytes) => sync(bytes, optionsOf(bytes));
+  return (bytes) =>
+    bytes.length >= asyncAbove ? promised(callback, bytes, optionsOf(bytes)) : sync(bytes, optionsOf(bytes));
+};
+
+/**
+ * A raw-deflate `encode` over fixed zlib `options`. Shared with the
+ * dictionary codec, whose options carry the dictionary.
+ */
+const deflateEncoder = (asyncAbove, options = undefined) =>
+  thresholdEncoder(zlib.deflateRawSync, zlib.deflateRaw, () => options, asyncAbove);
+
 /**
  * A platform codec. `algorithm` is 'deflate-raw' (default), 'brotli' or
  * 'zstd'; `level` the family's own (Brotli's quality), its measured default
@@ -126,18 +127,20 @@ const families = {
  */
 const nativeCompressor = ({ algorithm = ID, level, async = null, optional = false, zlib: lib = zlib } = {}) => {
   if (typeof algorithm !== 'string' || !(algorithm in LEVELS)) {
-    throw new TypeError(`compression: unknown algorithm ${JSON.stringify(algorithm)} — deflate-raw, brotli or zstd`);
+    throw new ConfigError(`compression: unknown algorithm ${JSON.stringify(algorithm)} — deflate-raw, brotli or zstd`);
   }
-  const [standard, lowest, highest] = LEVELS[algorithm];
+  const levels = LEVELS[algorithm];
+  const lowest = levels[1];
+  const highest = levels[2];
   if (level !== undefined && !(Number.isInteger(level) && level >= lowest && level <= highest)) {
-    throw new TypeError(`compression: ${algorithm} level must be an integer from ${lowest} to ${highest}`);
+    throw new ConfigError(`compression: ${algorithm} level must be an integer from ${lowest} to ${highest}`);
   }
   if (algorithm === 'zstd' && !hasZstd(lib)) {
     if (optional) return null;
-    throw new TypeError('compression: this Node has no zstd in node:zlib (22.15+ / 23.8+)');
+    throw new ConfigError('compression: this Node has no zstd in node:zlib (22.15+ / 23.8+)');
   }
-  const { encode, decode } = families[algorithm](lib, level ?? standard, async);
+  const { encode, decode } = families[algorithm](lib, level ?? levels[0], async);
   return { id: algorithm, threshold: THRESHOLD, async, encode, decode };
 };
 
-module.exports = { nativeCompressor, deflateEncoder, hasZstd, NATIVE_ID: ID, ALGORITHMS: Object.keys(LEVELS) };
+module.exports = { NATIVE_ID: ID, hasZstd, deflateEncoder, nativeCompressor, ALGORITHMS: Object.keys(LEVELS) };

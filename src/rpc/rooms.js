@@ -3,6 +3,7 @@
 const { jsonParse, backoffDelay } = require('../utils.js');
 const { createLoggerWriter } = require('../logging.js');
 const { hasBytes, encodeAttachments } = require('../attachments.js');
+const { ConfigError, ArgumentError } = require('../errors.js');
 
 // Rooms: named groups of clients, layered on top of the existing
 // `{ type: 'event' }` packets — no new wire type is needed, a room broadcast
@@ -26,13 +27,32 @@ const ENVELOPE_VERSION = 1;
 const DEFAULT_ASK_TIMEOUT = 7_000;
 const EMPTY_ASK = { answers: [], errors: [], expected: 0, incomplete: false };
 
-const roomChannel = (room) => ROOM_CHANNEL_PREFIX + room;
-
 const EMPTY = new Set();
+
+// Binds a room registry to an injected backplane.
+//
+// Channel scheme (the socket.io Redis-adapter shape): a broadcast, or an emit
+// targeting more than one room, goes to the single `broadcast` channel every
+// instance subscribes to; a single-room emit goes to that room's own channel,
+// which only instances holding members of it subscribe to. Either way an
+// envelope reaches a given instance through exactly ONE channel, so no
+// receiver-side deduplication is needed.
+// How long an emptied room's channel stays subscribed (ms): the grace
+// window that absorbs reconnect churn. 0 disables (`rooms: { linger: 0 }`).
+const DEFAULT_LINGER = 5_000;
+// Channels whose publish counters are kept per generation (see #seq).
+const DEFAULT_MAX_TRACKED = 16384;
+// The publishers a channel remembers the sequence of: one per instance that
+// ever published to it, so a long-lived room met a new one with every
+// deploy and forgot none. Past this many the oldest is let go — a publisher
+// it meets again starts over, its first gap unseen.
+const MAX_PEERS = 1024;
+
+const roomChannel = (room) => ROOM_CHANNEL_PREFIX + room;
 
 const checkRoom = (room) => {
   if (typeof room !== 'string' || room.length === 0) {
-    throw new TypeError('Room name must be a non-empty string');
+    throw new ArgumentError('Room name must be a non-empty string');
   }
   return room;
 };
@@ -123,7 +143,8 @@ class RoomRegistry {
     const rooms = this.#joined.get(client);
     if (!rooms) return;
     // Copy: leave() mutates the very set being iterated.
-    for (const room of Array.from(rooms)) this.leave(client, room);
+    const list = Array.from(rooms);
+    for (let i = 0; i < list.length; i++) this.leave(client, list[i]);
     this.#joined.delete(client);
   }
 
@@ -132,7 +153,7 @@ class RoomRegistry {
     this.#rooms.clear();
     this.#joined.clear();
     if (!this.#onUnsubscribe) return;
-    for (const room of rooms) this.#onUnsubscribe(room);
+    for (let i = 0; i < rooms.length; i++) this.#onUnsubscribe(rooms[i]);
   }
 }
 
@@ -202,7 +223,7 @@ class Broadcast {
   // with an empty list is the dangerous case — the reading where it falls
   // back to every connected client is the `WHERE id IN ()` mistake.
   to(...rooms) {
-    for (const room of rooms) checkRoom(room);
+    for (let i = 0; i < rooms.length; i++) checkRoom(rooms[i]);
     const targets = this.#targets ? [...this.#targets, ...rooms] : [...rooms];
     return this.#derive({ targets });
   }
@@ -210,7 +231,7 @@ class Broadcast {
   except(...clients) {
     if (clients.length === 0) return this;
     const excluded = new Set(this.#excluded);
-    for (const client of clients) excluded.add(client);
+    for (let i = 0; i < clients.length; i++) excluded.add(clients[i]);
     return this.#derive({ excluded });
   }
 
@@ -229,8 +250,8 @@ class Broadcast {
     if (!this.#targets) return this.#clients();
     if (this.#targets.length === 1) return this.#registry.members(this.#targets[0]);
     const recipients = new Set();
-    for (const room of this.#targets) {
-      for (const client of this.#registry.members(room)) recipients.add(client);
+    for (let i = 0; i < this.#targets.length; i++) {
+      for (const client of this.#registry.members(this.#targets[i])) recipients.add(client);
     }
     return recipients;
   }
@@ -247,7 +268,7 @@ class Broadcast {
    */
   emit(name, data, options = null) {
     if (typeof name !== 'string' || name.length === 0) {
-      throw new TypeError('Event name must be a non-empty string');
+      throw new ArgumentError('Event name must be a non-empty string');
     }
     const unreliable = options?.unreliable === true;
     // Narrowed to no rooms at all: nobody here, nobody anywhere — so there
@@ -257,7 +278,7 @@ class Broadcast {
     // JSON.stringify (and utf8 encoding downstream) N times for one emit.
     // A payload that cannot serialize (circular) is reported, not thrown:
     // the broadcaster is usually far from whoever built the value.
-    let text;
+    let text = null;
     let binary = false;
     const packet = { type: 'event', name, data };
     try {
@@ -344,7 +365,7 @@ class Broadcast {
    */
   ask(name, data, options = {}) {
     if (typeof name !== 'string' || name.length === 0) {
-      throw new TypeError('Event name must be a non-empty string');
+      throw new ArgumentError('Event name must be a non-empty string');
     }
     // Narrowed to no rooms at all: nobody here, nobody anywhere — the same
     // short-circuit emit() has, extended to the cluster leg. Without it the
@@ -361,19 +382,23 @@ class Broadcast {
       !this.#localOnly && this.#cluster
         ? this.#cluster.broadcastAsk(this.#targets, name, data, timeout)
         : Promise.resolve(EMPTY_ASK);
-    return Promise.all([local.done, remote]).then(([mine, theirs]) => ({
-      answers: [...mine.answers, ...theirs.answers],
-      errors: [...mine.errors, ...theirs.errors],
-      expected: local.expected + theirs.expected,
-      incomplete: Boolean(theirs.incomplete),
-    }));
+    return Promise.all([local.done, remote]).then((legs) => {
+      const mine = legs[0];
+      const theirs = legs[1];
+      return {
+        answers: mine.answers.concat(theirs.answers),
+        errors: mine.errors.concat(theirs.errors),
+        expected: local.expected + theirs.expected,
+        incomplete: Boolean(theirs.incomplete),
+      };
+    });
   }
 
   // The local leg. The payload is serialized ONCE for the whole fan-out —
   // an ack needs a per-recipient id, but that is a suffix concatenation on
   // the shared prefix, not a second JSON.stringify of the data.
   #askLocal(name, data, timeout) {
-    let prefix;
+    let prefix = null;
     try {
       // The suffix surgery below splices a per-recipient id into JSON text;
       // under a codec the whole packet is encoded per recipient instead —
@@ -407,7 +432,8 @@ class Broadcast {
     const done = Promise.allSettled(pending).then((settled) => {
       const answers = [];
       const errors = [];
-      for (const outcome of settled) {
+      for (let i = 0; i < settled.length; i++) {
+        const outcome = settled[i];
         if (outcome.status === 'fulfilled') {
           answers.push(outcome.value);
           continue;
@@ -421,20 +447,6 @@ class Broadcast {
     return { expected: pending.length, done };
   }
 }
-
-// Binds a room registry to an injected backplane.
-//
-// Channel scheme (the socket.io Redis-adapter shape): a broadcast, or an emit
-// targeting more than one room, goes to the single `broadcast` channel every
-// instance subscribes to; a single-room emit goes to that room's own channel,
-// which only instances holding members of it subscribe to. Either way an
-// envelope reaches a given instance through exactly ONE channel, so no
-// receiver-side deduplication is needed.
-// How long an emptied room's channel stays subscribed (ms): the grace
-// window that absorbs reconnect churn. 0 disables (`rooms: { linger: 0 }`).
-const DEFAULT_LINGER = 5_000;
-// Channels whose publish counters are kept per generation (see #seq).
-const DEFAULT_MAX_TRACKED = 16384;
 
 class RoomsBackplane {
   #backplane;
@@ -489,7 +501,7 @@ class RoomsBackplane {
     maxTracked = DEFAULT_MAX_TRACKED,
   }) {
     if (!Number.isInteger(maxTracked) || maxTracked < 1) {
-      throw new TypeError('RoomsBackplane: maxTracked must be a positive integer');
+      throw new ConfigError('RoomsBackplane: maxTracked must be a positive integer');
     }
     this.#backplane = backplane;
     this.#instance = instance;
@@ -497,7 +509,7 @@ class RoomsBackplane {
     this.#log = createLoggerWriter(log);
     this.#linger = linger > 0 ? linger : 0;
     this.#maxTracked = maxTracked;
-    this.#epoch = String(epoch);
+    this.#epoch = `${epoch}`;
     this.#onGap = typeof onGap === 'function' ? onGap : null;
     this.#envelope = envelope;
   }
@@ -759,7 +771,10 @@ class RoomsBackplane {
       this.#peers.set(channel, peers);
     }
     const peer = peers.get(instance);
-    if (peer === undefined) return void peers.set(instance, { epoch, seq });
+    if (peer === undefined) {
+      if (peers.size >= MAX_PEERS) peers.delete(peers.keys().next().value);
+      return void peers.set(instance, { epoch, seq });
+    }
     if (peer.epoch !== epoch) {
       peer.epoch = epoch;
       peer.seq = seq;
@@ -784,7 +799,10 @@ class RoomsBackplane {
     this.#closed = true;
     this.#seq.clear();
     this.#seqOld.clear();
-    for (const [channel, record] of Array.from(this.#channels)) {
+    const channels = Array.from(this.#channels);
+    for (let i = 0; i < channels.length; i++) {
+      const channel = channels[i][0];
+      const record = channels[i][1];
       if (record.off) {
         this.#dispose(channel, record);
         continue;
@@ -803,11 +821,4 @@ class RoomsBackplane {
   }
 }
 
-module.exports = {
-  RoomRegistry,
-  Broadcast,
-  RoomsBackplane,
-  roomChannel,
-  BROADCAST_CHANNEL,
-  ENVELOPE_VERSION,
-};
+module.exports = { BROADCAST_CHANNEL, ENVELOPE_VERSION, roomChannel, RoomRegistry, Broadcast, RoomsBackplane };

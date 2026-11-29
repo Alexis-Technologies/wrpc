@@ -122,6 +122,7 @@ The first table is the request path and the engines; the ones after it are
 | `ws.frame`, `ws.protocol`, `ws.invalid-utf8` | warn | A peer's frame violated the protocol; the connection was closed |
 | `ws.upgrade` | error | The node engine's upgrade handling threw (`err`) — a `verifyClient`, `handleProtocols` or deflate `filter` of the application, or a `'connection'` listener; the socket was answered `500`. Emitted as `'error'` on the `WebsocketServer` too, when something listens |
 | `cors.option` | warn | `options.cors` holds a `key` nothing reads (the allowlist is `origins`; a `cors.origin` key is a `TypeError`) — at construction, so a mistyped option does not leave the origin gate open in silence |
+| `ws.gate.async` | warn | A `verifyClient` gate answered with a promise. A gate answers `true` synchronously or the upgrade is refused (`403`, a `ws.refused` line each) — a promise is truthy, and an `async` gate used to admit every peer. Once per engine |
 | `ws.refused` | warn, debug | A WebSocket upgrade that was not accepted (`status`, the request `path` clipped to 128 characters; on the node engine the `reason` it was answered with). **warn** for `403` — the `verifyClient` gate, which under the shells is the [origin allowlist](./security#origin-on-the-upgrade); **debug** for the rest (a wrong path, a handshake no WebSocket client sends) |
 | `ws.heartbeat` | debug | The node engine terminated a connection that did not answer its protocol ping within `pingInterval` (`peer`) — the one end of a connection the peer's own Close never explains |
 | `ws.too-big`, `ws.overflow`, `ws.backpressure` | warn | A configured limit closed the connection — the entry names the limit |
@@ -141,7 +142,7 @@ The first table is the request path and the engines; the ones after it are
 | `backplane.seal`, `cluster.seal` | error | A sealing envelope could not seal (a keyring without its current key); the event stayed local, nothing left in the clear |
 | `cluster.unsigned`, `cluster.badsig`, `cluster.verify` | warn/error | The three ways envelope authentication fails. `unsigned` and `badsig` are a warn once per sender and reason each `presenceTimeout`, debug in between, like `cluster.replay` |
 | `cluster.replay` | warn, then debug | A correctly signed envelope refused all the same (`from`, `channel`, `reason`): `seq` — a counter already accepted, `channel` — signed for another channel, `stale` — outside `maxSkew` (with the `skew` in ms), or a previous life of a restarted sender, `unsequenced` — no counter at all, a 1.x node (`replay: 'accept'` during the upgrade). One warn per sender and reason each `presenceTimeout`, debug in between |
-| `cluster.unsequenced` | info, then debug | An envelope with no counter — a 1.x node's — accepted under `cluster: { replay: 'accept' }` (`from`): once per sender each `presenceTimeout`. When no line has come for a while, every node is 2.x and the option can go |
+| `cluster.unsequenced` | info, then debug | An envelope with no counter — a 1.x node's — accepted under `cluster: { replay: 'accept' }` (`from`): once per sender each `presenceTimeout`. When no line has come for a while, every node is 2.0+ and the option can go |
 | `cluster.bytes` | warn | Bytes in what a `Cluster` constructed by hand — without the envelope an `RpcServer` injects — was asked to send to another instance (`type`, `name`): nothing left, rather than the object JSON makes of bytes. Never logged by a server's own cluster, which carries them as a binary envelope |
 | `encryption.refused` | warn/error | A session handshake or a sealed request refused — ONE line, with `kind` (`ws`, `wt`, `http`), `reason` and, on a socket, the `peer`. A peer's doing is warn: `plaintext`, `handshake`, `protocol` (with the name when it is shaped like one, else `nameLength`), `kid` (the kid when it is one, else `kidLength`), `authorize`, `timeout`, `queue`, `held` (more than 4,096 frames or 4 MiB sent while the handshake was still running), `crypto`; on http `format`, `open`, `stale`, `replay`. This side's failure is error, with `err`: `keys` (the key provider threw), `hook` (`authorize` threw), `replay-store` |
 | `encryption.established` | debug | A session handshake completed (`protocol`, `kind`, `peer`) |
@@ -240,6 +241,7 @@ where it has one, the `queue`, `channel`, `topic` or `address`.
 | ------- | ----- | ----- |
 | `broker.ack`, `broker.retry`, `broker.release` | debug | What a delivery's outcome became (`queue`, `method`, `code`, `attempt`, `delay`) — the narration next to `broker.dead`, built only when a logger takes debug |
 | `broker.dispatch` | error | A procedure threw outside the call pipeline while a delivery was dispatched (`queue`, `method`, `id`); the delivery is settled by its code all the same |
+| `broker.stop`, `broker.rpc.stop` | error | Pausing a binding's consumers on `draining`, or stopping them on `close` (`phase`), failed — `attachConsumers` and `attachBrokerRpc` stop with the server, and the server's `close()` waits for them |
 | `broker.settle` | error | The broker refused the settlement of a delivery (`queue`); the message comes back by redelivery — a duplicate, not a loss |
 | `broker.attach` | error | A delivery's client could not be attached (`queue`) — a session store that threw; the delivery is retried, then dead-lettered |
 | `broker.onDeadLetter` | error | The `onDeadLetter` hook threw |
@@ -295,7 +297,8 @@ one — and bound to the remote `peer`.
 | `close` | error | The HTTP server's `close()` reported an error. (The client logs `close` at info: the connection ended) |
 | `hook.error` | warn | An observational router hook — `onResponse`, `onError`, `onDisconnect` and the like — threw (`phase`, `err`): reported and contained, what it observed is unaffected |
 | `onConnect.stalled` | warn | An `onConnect` hook has not settled within the stall window (`peer`, `ms`): the client's calls are waiting on it |
-| `listener.close`, `listener.attach`, `listener.detach` | error | An application listener of a client's `close`, or of a peer host's `attach`/`detach`, threw |
+| `listener.close`, `listener.draining`, `listener.attach`, `listener.detach` | error | An application listener of a client's `close`, of the server's `close`/`draining`, or of a peer host's `attach`/`detach`, threw. The server's `close()` still resolves — it awaits its `close` listeners, and one that fails is this line |
+| `emitter.listeners` | warn | `MaxListenersExceededWarning`: one event of a server, a client, a connection or a peer has more listeners than its `maxListeners` — usually a leak, never a throw. Without a `logger` option it goes to `console.warn`; a peer host and a peer, whose `logger` is `false` unless given, stay silent |
 
 ### Client events
 
@@ -309,7 +312,7 @@ They are what a "connection that works but is missing something" looks like:
 | `declared.unsendable` | warn | A declared header could not travel on this carrier at all (a value the carrier's grammar refuses) |
 | `declared.exposed` | warn | Declared headers were put in the connect URL's query, where access logs keep them: a credential (`key: 'authorization'`) because `carrier: 'query'` (or WebTransport) left no other carrier, or every declared header (`keys`) when the client redialled with the query on its own (`handshake.requery`) — an `x-api-key` belongs in the `authorization` header a server reads, never in a declared bag |
 | `handshake.requery` | warn | The server answered `wrpc.v1` to a handshake that offered `wrpc.v2` and carried `headers`/`meta` as subprotocol tokens — possibly a 1.0 server, which reads them from the connect URL only. The client dialled again with the query carrier, and keeps it for every later reconnect; `carrier: 'query'` up front saves the extra handshake, `carrier: 'protocol'` forbids the query |
-| `handshake.ambiguous` | warn | A browser client that offered `wrpc.v1` alone (`attachments: false`, or its own `protocols`) carried `headers`/`meta` as subprotocol tokens and was answered `wrpc.v1`: a 2.x server read them, a 1.0 server did not, and the answer is the same — so there was no redial. Once per transport. Against a 1.0 server set `carrier: 'query'` |
+| `handshake.ambiguous` | warn | A browser client that offered `wrpc.v1` alone (`attachments: false`, or its own `protocols`) carried `headers`/`meta` as subprotocol tokens and was answered `wrpc.v1`: a 2.0+ server read them, a 1.0 server did not, and the answer is the same — so there was no redial. Once per transport. Against a 1.0 server set `carrier: 'query'` |
 | `handshake.fallback` | warn | The Node WebSocket constructor refused the headers init bag (`reason` is the error's name, never the message: undici repeats a header value in it); the browser carriers were used instead |
 | `transport.fallback` | warn | A transport of the list could not connect; the next one was tried |
 | `authenticate.failed`, `refresh.failed`, `restore.failed` | warn | The `authenticate` hook, the `refresh` hook, or the re-`load()`/re-subscribe after a reconnect failed |
@@ -337,7 +340,7 @@ An error the client has no caller to hand to is **escalated**: logged at
 | `stream.capacity`, `stream.buffer` | Not an `'error'`: the client's own debug lines when it refuses a stream its server announced past `maxStreams` (`429`), or fails one past `maxStreamBuffer` (`413`) — the server's rows of the same names, for the other direction |
 | `subscription.error` | A subscription ended with an error and had no `onError` to tell |
 | `subscription.listener` | A subscription's own `onEnd`/release callback threw |
-| `listener.open`, `listener.close`, `listener.drain`, `listener.reconnecting`, `listener.reconnect-failed`, `listener.heartbeat-timeout`, `listener.authenticate-failed`, `listener.refresh-failed`, `listener.restore-failed`, `listener.transport-fallback` | A listener of yours for that client event threw |
+| `listener.error`, `listener.open`, `listener.close`, `listener.drain`, `listener.reconnecting`, `listener.reconnect-failed`, `listener.heartbeat-timeout`, `listener.authenticate-failed`, `listener.refresh-failed`, `listener.restore-failed`, `listener.transport-fallback` | A listener of yours for that client event threw |
 | `client.error` | An escalated error with no more specific origin |
 
 ### Why some refusals are `debug`
@@ -405,6 +408,8 @@ new Server({ router, logger: false });
 Silent — not "writes to a sink that discards", but never called at all. The
 disabled writer is a frozen no-op singleton whose `child()` returns itself, so
 the per-connection and per-call bindings cost nothing when logging is off.
+`logger: false` silences the `emitter.listeners` warning too, which an
+instance without a `logger` option prints with `console.warn`.
 
 ## Fastify
 

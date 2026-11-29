@@ -10,11 +10,25 @@
 // a receiver can tell from JSON at a glance.
 
 const { normalizeCompression, negotiate, codecById, isPromise } = require('./index.js');
+const { ConfigError } = require('../errors.js');
 
 // The inflated-size cap, the same 16 MiB the WebTransport and WebRTC
 // carriers bound one message at.
 const DEFAULT_MAX_MESSAGE = 16 * 1024 * 1024;
 const EMPTY = new Uint8Array(0);
+
+// A backplane message is a string. A compressed envelope is the JSON text
+// (signed already, when the cluster signs) deflated and base64'd under
+// `wrpc-enc:<id>:` — JSON never starts with a `w`, so the first character
+// tells the two apart, and a receiver that holds no such codec, or none,
+// knows it holds something it cannot read rather than garbage.
+//
+// Nothing is negotiated on a backplane, so the list means something else
+// here: an instance ENCODES with the head of its list and DECODES any
+// codec on it — the marker names which. That is what makes a change of
+// codec a rollout without a lost message: first every instance lists both
+// (`['deflate-raw', 'zstd']`), then the order is swapped.
+const ENVELOPE_PREFIX = 'wrpc-enc:';
 
 /**
  * `normalizeCompression`, then two checks at construction rather than at
@@ -27,14 +41,16 @@ const EMPTY = new Uint8Array(0);
 const normalizeSyncCompression = (value, name) => {
   const normalized = normalizeCompression(value, name);
   if (normalized === null) return null;
-  for (const { codec } of normalized.codecs) {
+  const codecs = normalized.codecs;
+  for (let i = 0; i < codecs.length; i++) {
+    const codec = codecs[i].codec;
     if (codec.async !== undefined && codec.async !== null) {
-      throw new TypeError(
+      throw new ConfigError(
         `${name}: compression.codec declares async — this carrier has no ordering queue for a promise`,
       );
     }
     if (isPromise(codec.encode(EMPTY))) {
-      throw new TypeError(`${name}: compression.codec must answer synchronously on this carrier`);
+      throw new ConfigError(`${name}: compression.codec must answer synchronously on this carrier`);
     }
   }
   return normalized;
@@ -61,7 +77,7 @@ const headerNegotiator = (local) => {
 
 const maxMessageOf = (value, name) => {
   if (value === undefined || value === null) return DEFAULT_MAX_MESSAGE;
-  if (!(Number.isInteger(value) && value > 0)) throw new TypeError(`${name}: maxMessage must be a positive integer`);
+  if (!(Number.isInteger(value) && value > 0)) throw new ConfigError(`${name}: maxMessage must be a positive integer`);
   return value;
 };
 
@@ -79,7 +95,7 @@ const asBuffer = (bytes) =>
 const encodeIfSmaller = (active, body, onError = null) => {
   const bytes = typeof body === 'string' ? Buffer.from(body) : body;
   if (bytes.length < active.threshold) return null;
-  let out;
+  let out = null;
   try {
     out = active.codec.encode(bytes);
   } catch (error) {
@@ -120,18 +136,7 @@ const createFailureReporter = (log, otel = null) => {
   };
 };
 
-// A backplane message is a string. A compressed envelope is the JSON text
-// (signed already, when the cluster signs) deflated and base64'd under
-// `wrpc-enc:<id>:` — JSON never starts with a `w`, so the first character
-// tells the two apart, and a receiver that holds no such codec, or none,
-// knows it holds something it cannot read rather than garbage.
-//
-// Nothing is negotiated on a backplane, so the list means something else
-// here: an instance ENCODES with the head of its list and DECODES any
-// codec on it — the marker names which. That is what makes a change of
-// codec a rollout without a lost message: first every instance lists both
-// (`['deflate-raw', 'zstd']`), then the order is swapped.
-const ENVELOPE_PREFIX = 'wrpc-enc:';
+const byMarkerLength = (a, b) => b.marker.length - a.marker.length;
 
 const isEncodedEnvelope = (message) => typeof message === 'string' && message.startsWith(ENVELOPE_PREFIX);
 
@@ -154,9 +159,12 @@ const createEnvelopeCodec = (option, name, maxMessage = DEFAULT_MAX_MESSAGE, fai
   // An id may hold a colon (`deflate-raw+dict:<hash>`), so a marker is
   // matched whole, never parsed — longest first, so one id that is a prefix
   // of another cannot claim its envelopes.
-  const markers = local.codecs
-    .map((entry) => ({ entry, marker: `${ENVELOPE_PREFIX}${entry.id}:`, failed: hear('decode', entry.id) }))
-    .sort((a, b) => b.marker.length - a.marker.length);
+  const markers = [];
+  for (let i = 0; i < local.codecs.length; i++) {
+    const entry = local.codecs[i];
+    markers.push({ entry, marker: `${ENVELOPE_PREFIX}${entry.id}:`, failed: hear('decode', entry.id) });
+  }
+  markers.sort(byMarkerLength);
   const headMarker = `${ENVELOPE_PREFIX}${head.id}:`;
   return {
     id: head.id,
@@ -179,11 +187,11 @@ const createEnvelopeCodec = (option, name, maxMessage = DEFAULT_MAX_MESSAGE, fai
 };
 
 module.exports = {
+  negotiate,
+  codecById,
   DEFAULT_MAX_MESSAGE,
   ENVELOPE_PREFIX,
   normalizeSyncCompression,
-  negotiate,
-  codecById,
   headerNegotiator,
   maxMessageOf,
   encodeIfSmaller,

@@ -4,6 +4,19 @@ const { destroy: destroyStream } = require('node:stream');
 
 const { WRPC_V1 } = require('../wire.js');
 
+const { isOriginAllowed } = require('../transport.js');
+const { STATUS_CODES } = require('../status.js');
+
+const { getPathname } = require('../websocket/upgrade.js');
+const { ConfigError, WrpcError } = require('../errors.js');
+
+// Shared plumbing for everything that turns a host framework's request into
+// the abstract call description RpcServer.handleHttpCall consumes:
+// { method, url, headers, body, remoteAddress, respond, onAbort }.
+// Node-only by construction — adapters are never bundled for the browser.
+
+const MAX_BODY_SIZE = 10 * 1024 * 1024;
+
 // The streaming half of the abstract HTTP call, implemented once for every
 // host that hands over a node ServerResponse (the built-in shell, express
 // and fastify all do). Returning null means the response is already gone.
@@ -25,18 +38,6 @@ const nodeStream =
       onDrain: (listener) => void res.on('drain', listener),
     };
   };
-
-const { isOriginAllowed } = require('../transport.js');
-const { STATUS_CODES } = require('../status.js');
-
-// Shared plumbing for everything that turns a host framework's request into
-// the abstract call description RpcServer.handleHttpCall consumes:
-// { method, url, headers, body, remoteAddress, respond, onAbort }.
-// Node-only by construction — adapters are never bundled for the browser.
-
-const MAX_BODY_SIZE = 10 * 1024 * 1024;
-
-const { getPathname } = require('../websocket/upgrade.js');
 
 // The one upgrade gate every host shares. With an explicit ws.path the
 // engine already gates the pathname, and the default RPC-path gate would
@@ -90,7 +91,7 @@ const prematureClose = () => {
 // is settled, as the loop's did: a late error is swallowed, never thrown.
 const receiveBody = (stream, limit = MAX_BODY_SIZE) => {
   if (!Number.isSafeInteger(limit) || limit < 0) {
-    return Promise.reject(new TypeError('Body size limit must be a non-negative safe integer'));
+    return Promise.reject(new ConfigError('Body size limit must be a non-negative safe integer'));
   }
   if (stream.errored) return Promise.reject(stream.errored);
   if (stream.readableEnded) return Promise.resolve(null);
@@ -113,11 +114,12 @@ const receiveBody = (stream, limit = MAX_BODY_SIZE) => {
       // server request is let go of its socket first, so the 400 still
       // reaches the peer over a connection that stays usable.
       destroyStream(stream);
-      reject(new Error('Body size limit exceeded'));
+      reject(new WrpcError('Body size limit exceeded', { code: 400 }));
     };
     const onEnd = () => {
       settle();
-      resolve(chunks.length === 0 ? null : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size));
+      if (chunks.length === 0) return void resolve(null);
+      resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size));
     };
     const onError = (error) => {
       if (settled) return;
@@ -158,16 +160,16 @@ const statusLine = (code) => `${code} ${STATUS_CODES[code] ?? 'Unknown'}`;
 // The core answers with `Set-Cookie` as an array and Content-Length as a
 // number; frameworks want strings and repeated header lines.
 const eachHeader = (headers, visit) => {
-  // for...in over the core's own header literal: Object.entries allocated an
-  // array plus a [name, value] pair per header, per HTTP response — 5.5 M
-  // walks a second against 7.9 M (bench/object-walk.js).
+  // for...in over the core's own header literal, per HTTP response: 9.9 M
+  // walks a second against 6.8 M for Object.entries and for Object.keys with
+  // an index loop alike (bench/object-walk.js).
   for (const name in headers) {
     const value = headers[name];
     if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) visit(name, String(value[i]));
+      for (let i = 0; i < value.length; i++) visit(name, `${value[i]}`);
       continue;
     }
-    visit(name, String(value));
+    visit(name, `${value}`);
   }
 };
 
@@ -182,15 +184,15 @@ const revisionProtocols = (rpc, ws = {}) =>
   rpc.revision === 1 && !ws.protocols && !ws.handleProtocols ? { protocols: [WRPC_V1] } : null;
 
 module.exports = {
+  getPathname,
   MAX_BODY_SIZE,
+  nodeStream,
+  createUpgradeGate,
+  shutdown,
+  respondBodyError,
   receiveBody,
   normalizeBody,
   statusLine,
   eachHeader,
-  nodeStream,
-  getPathname,
-  createUpgradeGate,
-  shutdown,
   revisionProtocols,
-  respondBodyError,
 };

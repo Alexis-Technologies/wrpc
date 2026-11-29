@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same ref makes the run in progress moot.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -24,6 +29,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm format:check
+      # Every hand-written d.ts through the repo's own TypeScript (7.x); tsd
+      # checks the tests against 5.9.
+      - run: pnpm check:dts
       # Smoke: keeps the bundle-size script working and its numbers visible in CI logs.
       - run: pnpm size
 
@@ -34,10 +42,14 @@ jobs:
     # rather than let a hang burn the six-hour default.
     timeout-minutes: 20
     strategy:
+      # One Node line failing says nothing about the others: let them finish.
+      fail-fast: false
       matrix:
-        # Every LTS line `engines` admits: 22 and 24, and 26 since it went
+        # The floor of `engines` written exactly (`>=22` admits 22.0.0, and
+        # `22` alone is the newest 22.x, which proves nothing about it), then
+        # every LTS line `engines` admits: 22 and 24, and 26 since it went
         # LTS — the one Vercel and `>=22` pick by default now.
-        node-version: [22, 24, 26]
+        node-version: ['22.0.0', 22, 24, 26]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -52,12 +64,13 @@ jobs:
       # on every run. uWebSockets.js ships its binaries inside the package, and
       # esbuild runs from its platform package without its postinstall.
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      # test:coverage with a guard: a file that outlives its tests (a leaked
-      # listen socket, a timer nobody cleared) is cut off and FAILS here in
-      # minutes, where it used to hang until the job's own timeout with no
-      # summary. `pnpm test` and `pnpm test:coverage` stay without it — a
-      # leak must stay visible locally. WRPC_INTEGRATION_STRICT turns a
-      # suite that would SKIP for a missing devDependency (the interop
+      # test:coverage with a per-test timeout. No --test-force-exit: it exits
+      # a file while its report is still in the pipe (nodejs/node#64833, on
+      # 22, 24 and 26), so the run counted fewer tests and still passed —
+      # 3297 of 3370 on 22.0.0. A file that outlives its tests (a leaked
+      # listen socket, a timer nobody cleared) hangs to the job's timeout
+      # instead: a slow failure, never a short green. WRPC_INTEGRATION_STRICT
+      # turns a suite that would SKIP for a missing devDependency (the interop
       # suite's `wrpc-v1` alias) into a failure: here, everything is installed.
       - run: pnpm test:ci
         env:
@@ -99,7 +112,7 @@ jobs:
           WRPC_INTEGRATION_STRICT: 1
 
   # The NATS leg of the broker suites against a real server WITH JetStream;
-  # the in-repo fake in tests/broker/fakeNats.js is what `pnpm test` runs.
+  # the in-repo fake in tests/broker/fake-nats.js is what `pnpm test` runs.
   # Not a `services:` container: GitHub cannot pass a command to one, and a
   # nats without `-js` makes the log, queue and feed suites skip — green
   # and untested. compose.yaml is the one place the flags live.
@@ -123,7 +136,7 @@ jobs:
         if: always()
 
   # The RabbitMQ leg of the broker suites against a real server; the in-repo
-  # fake in tests/broker/fakeAmqp.js is what `pnpm test` runs.
+  # fake in tests/broker/fake-amqp.js is what `pnpm test` runs.
   rabbitmq:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -151,7 +164,7 @@ jobs:
 
   # The Kafka leg of the broker suites against a real broker (KRaft), on
   # whichever KafkaJS-shaped clients are installed; the in-repo fake in
-  # tests/broker/fakeKafka.js covers both shapes in `pnpm test`.
+  # tests/broker/fake-kafka.js covers both shapes in `pnpm test`.
   kafka:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -205,3 +218,17 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       # A broken docs build (including dead links) should fail the PR, not the deploy.
       - run: pnpm run docs:build
+
+  # The one job branch protection requires: it fails when any job it needs
+  # failed, was cancelled or was skipped — a skipped job is not a passed one,
+  # and a new matrix leg is required without a change to the protection.
+  ci-success:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [lint, test, redis, nats, rabbitmq, kafka, docs]
+    if: always()
+    steps:
+      - name: Fail when a needed job failed, was cancelled or was skipped
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
+      - run: echo "All CI jobs passed"

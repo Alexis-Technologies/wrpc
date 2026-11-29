@@ -1,6 +1,8 @@
 import { expectAssignable, expectError, expectType } from 'tsd';
 import { trace as otelTrace } from '@opentelemetry/api';
 import * as wrpc from '../index.js';
+import { ConfigError, ArgumentError } from '../index.js';
+import type { ErrorCode } from '../index.js';
 
 // A type only: the wt transport is reached through WrpcClient.transport.wt.
 expectError(wrpc.ClientWtTransport);
@@ -518,7 +520,9 @@ expectType<Record<string, string>>(wrpc.buildHeaders(null, undefined, 2));
 // Every server transport says the revision it speaks, and changes it in one place.
 declare const anyTransport: wrpc.ServerTransport;
 expectType<1 | 2>(anyTransport.revision);
-expectType<boolean | undefined>(anyTransport.attachments);
+// Declared from birth: every transport has both fields, the send path one shape.
+expectType<boolean>(anyTransport.attachments);
+expectType<wrpc.WrpcCodec | null>(anyTransport.codec);
 expectType<void>(anyTransport.setRevision(1));
 declare const portTransport: InstanceType<typeof wrpc.ServerTransport.transport.event>;
 expectType<1 | 2>(portTransport.negotiate(2));
@@ -744,7 +748,21 @@ expectType<WrpcWritable>(
 // error.details: optional wire field on WrpcError and ask errors
 declare const wrpcError: wrpc.WrpcError;
 expectAssignable<unknown>(wrpcError.details);
-expectAssignable<wrpc.WrpcError>(new wrpc.WrpcError({ message: 'x', code: 400, details: { issues: [] } }));
+expectAssignable<wrpc.WrpcError>(new wrpc.WrpcError('x', { code: 400, details: { issues: [] } }));
+expectAssignable<wrpc.WrpcError>(new wrpc.WrpcError('x', { code: 503, expose: true, cause: new Error('y') }));
+expectType<'WrpcError'>(wrpcError.name);
+expectError(new wrpc.WrpcError({ message: 'x', code: 400 }));
+
+// Every class takes (message, options), as Error does
+expectType<'ALX_ERR_CONFIG'>(new wrpc.ConfigError('x', { cause: wrpcError }).code);
+expectType<'ALX_ERR_ARGUMENT'>(new wrpc.ArgumentError('x').code);
+// What is gone, what a peer broke, what a carrier gave up on
+expectType<wrpc.ClosedErrorCode>(new wrpc.ClosedError('x').code);
+expectAssignable<wrpc.ClosedError>(new wrpc.ClosedError('x', { code: 'ALX_ERR_ABORTED', cause: wrpcError }));
+expectError(new wrpc.ClosedError('x', { code: 'ALX_ERR_PROTOCOL' }));
+expectType<'ALX_ERR_PROTOCOL'>(new wrpc.ProtocolError('x').code);
+expectType<wrpc.TransportErrorCode>(new wrpc.TransportError('x', { code: 'ALX_ERR_TIMEOUT' }).code);
+expectAssignable<wrpc.ErrorCode>('ALX_ERR_QUEUE_FULL');
 
 // Declarative REST: http + fastify-shaped schema on a procedure
 const mapped = wrpc.procedure({
@@ -966,3 +984,10 @@ expectAssignable<object | null | undefined>(clientWs.encryption);
   expectType<1 | 2>(peer.revision);
   expectType<boolean>(peer.attachments);
 }
+
+// The errors a program's own mistakes are thrown as: TypeErrors with a string code.
+declare const configError: ConfigError;
+expectType<'ALX_ERR_CONFIG'>(configError.code);
+expectAssignable<TypeError>(configError);
+expectType<'ALX_ERR_ARGUMENT'>(new ArgumentError('x', { cause: configError }).code);
+expectAssignable<ErrorCode>(configError.code);

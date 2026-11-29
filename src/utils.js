@@ -1,22 +1,184 @@
 'use strict';
 
 const { generateUUID } = require('./runtime/node.js');
+const { ConfigError, ArgumentError, ClosedError, TransportError } = require('./errors.js');
 
 // Every emit() answers with a promise, and a listener's SYNCHRONOUS throw has
-// to become a rejection: `void emitter.emit('close')` is the house style, and a
-// throw escaping it would land in a socket handler. The async-arrow wrapper on
-// the slow path buys exactly that, at one closure and one promise per listener
-// per emit. The overwhelmingly common shape is a single sync listener — a
+// to become a rejection: a throw escaping emit() would land in a socket
+// handler. `void emitter.emit('close')` is for events whose listeners are
+// wRPC's own; one the application listens to gets a `.catch` (src/CLAUDE.md).
+// The async-arrow wrapper on the slow path buys exactly that, at one closure
+// and one promise per listener per emit. The overwhelmingly common shape is a single sync listener — a
 // transport's 'message', a stream's chunk push — so it is spelled out by hand:
 // 4.0 -> 14.3 M emit/s awaited, 4.8 -> 63.9 M fire-and-forget; bench/emitter.js.
 const RESOLVED = Promise.resolve();
 
+const DEFAULT_HIGH_WATER_MARK = 1024;
+
+// camelCase -> kebab-case for declared header and meta keys, applied on BOTH
+// ends so `schema.headers` and the meta bag see one casing convention whatever
+// transport carried them. Two passes: the acronym pass keeps XMLHttpRequest
+// from becoming x-m-l-http-request, the boundary pass does the ordinary case
+// change. The output is all-lowercase and both patterns need an uppercase
+// char, so toKebab(toKebab(x)) === toKebab(x) by construction.
+//
+// Two deliberate non-goals. Underscores are left alone: user_id -> user-id
+// would silently merge two keys an application may have meant to keep apart,
+// widening the rule from "one casing convention" to "one spelling convention".
+// And collisions are not detected — userId and userID both yield user-id,
+// last write wins — because a per-key guard costs an Object.hasOwn on a
+// byte-budgeted path and would be the one place this pipeline warns about a
+// single key rather than refusing the bag.
+//
+// It also cannot repair what it never sees: every HTTP stack lowercases header
+// names before wrpc is reached, so an external caller's `x-wrpc-meta-userId`
+// arrives as `userid` with the word boundary already gone. The guarantee holds
+// for keys wrpc's own client produced; everyone else writes kebab themselves.
+const KEBAB_ACRONYM = /([A-Z]+)([A-Z][a-z])/g;
+const KEBAB_BOUNDARY = /([a-z0-9])([A-Z])/g;
+
+const consoleWarn = (message) => void globalThis.console.warn(message);
+
+const invoke = async (listener, value) => listener(value);
+
+const toUndefined = () => undefined;
+
+// An emit with several listeners settles once EVERY listener has. Promise.all
+// rejected at the first failure and left the rest running, so an
+// `await emit('close')` returned while listeners still worked; the rest are
+// waited for on that path only — when none fails, Promise.all already waits
+// for all (bench/emitter.js: the success rows unchanged).
+const settled = (promises) =>
+  Promise.all(promises).then(toUndefined, (error) =>
+    Promise.allSettled(promises).then(() => {
+      throw error;
+    }),
+  );
+
+const jsonParse = (data = null) => {
+  if (data === null) return null;
+  try {
+    return JSON.parse(data);
+  } catch {
+    return null;
+  }
+};
+
+const createEventStream = (options) => new EventStream(options);
+
+// Reconnect pacing: truncated exponential backoff with AWS "full jitter"
+// (https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/).
+//
+//   window = min(maxDelay, minDelay * factor ** attempt)
+//   delay  = jitter ? random_between(0, window) : window
+//
+// Jittering the WHOLE window rather than adding a small offset is what
+// actually breaks up the thundering herd: after a server restart, a thousand
+// clients that all disconnected in the same millisecond would otherwise all
+// come back in the same millisecond. `attempt` is 0-based, so the first
+// retry waits inside the minDelay window.
+const backoffDelay = ({ attempt = 0, minDelay, maxDelay, factor = 2, jitter = true, random = Math.random }) => {
+  const growth = factor > 0 ? factor ** attempt : 1;
+  // Infinity * 0 is NaN, and an overflowing exponential must still cap.
+  const window = Math.min(maxDelay, minDelay * growth);
+  const capped = Number.isFinite(window) ? window : maxDelay;
+  if (!jitter) return Math.round(capped);
+  return Math.round(random() * capped);
+};
+
+// Structural check for an injected wire codec. The packet half —
+// { encode(packet) -> string, decode(text) -> packet, contentType? } — is
+// text-only by design: binary output would collide with the chunk framing
+// on ws and the line protocol on SSE. The optional `rest` section is a BODY
+// codec for REST mode — { encode(value), decode(body), contentType? } —
+// where binary is fine (whole HTTP bodies, no framing to collide with).
+// A codec may carry either half or both; a declared rest section must be
+// complete. Shared here because both the server core and the browser
+// client run it.
+const isRestSection = (value) =>
+  value !== null &&
+  typeof value === 'object' &&
+  typeof value.encode === 'function' &&
+  typeof value.decode === 'function' &&
+  (value.contentType === undefined || typeof value.contentType === 'string');
+
+const isCodec = (value) => {
+  if (value === null || typeof value !== 'object') return false;
+  const packet = typeof value.encode === 'function' && typeof value.decode === 'function';
+  if (value.rest !== undefined && !isRestSection(value.rest)) return false;
+  return packet || value.rest !== undefined;
+};
+const toKebab = (key) => key.replace(KEBAB_ACRONYM, '$1-$2').replace(KEBAB_BOUNDARY, '$1-$2').toLowerCase();
+
+// One resolver for every `generateId` option in the package. The three
+// call-site spellings this replaces had drifted — one threw, one fell back
+// silently, one assigned only when the value happened to be a function —
+// so a user who mistyped the option learned about it in three different
+// ways, or in none.
+//
+// A bad generator is a TypeError at construction, on every option alike. In
+// 1.x the three that shipped in 1.0 (`RpcServer`, `WrpcClient`, `PeerHost`)
+// could not throw — they had silently ignored a bad value, and turning that
+// into a throw inside a major is the kind of break the stability policy
+// exists to prevent — so they logged `options.generateId` and fell back to
+// uuid v4, with the promise that 2.0 would make them throw. 2.0 does.
+//
+// The generator is PROBED once here rather than trusted: one that answers a
+// number or an empty string otherwise produces ids that fail much later, on
+// the wire, as a malformed packet. The 255-character cap is the binary chunk
+// header's own limit (see createStream in src/client/core.js), applied to
+// every id so one generator cannot be valid for calls and invalid for
+// streams.
+//
+// The probe's id comes back as `first` rather than being thrown away, and
+// every caller that needs an id AT construction — a server's instanceId, a
+// signaler's instance — uses it. That is what keeps the probe free: a
+// counter-based generator still starts at 1, and "the instance is generated
+// once" stays true. A caller with no such id discards `first` and pays one.
+//
+// Returning a pair rather than a self-replacing wrapper is deliberate: the
+// generator runs per call packet, and a wrapper would put a branch on that
+// path forever to save one id at boot.
+const resolveGenerateId = (value, label) => {
+  const fail = (message) => {
+    throw new ConfigError(`${label}: generateId ${message}`);
+  };
+  if (value === null || value === undefined) return { generate: generateUUID, first: generateUUID() };
+  if (typeof value !== 'function') return fail('must be a function');
+  let first = '';
+  try {
+    first = value();
+  } catch (error) {
+    return fail(`threw when called: ${error.message}`);
+  }
+  if (typeof first !== 'string' || first.length === 0 || first.length > 255) {
+    return fail('must return a non-empty string of at most 255 characters');
+  }
+  return { generate: value, first };
+};
+
+// A limit an option sets — a count, a number of bytes, of milliseconds: a
+// non-negative integer, or Infinity for none. Checked where the option is
+// taken, because what a limit that is none of these did was worse than a
+// throw: every limit is one comparison, and a comparison with '64mb' or NaN
+// is always false — the limit was silently lifted — while `null` and -1
+// refused everything.
+const checkLimit = (label, name, value) => {
+  if ((Number.isInteger(value) && value >= 0) || value === Infinity) return value;
+  throw new ConfigError(`${label}: ${name} must be a non-negative integer or Infinity`);
+};
+
 class Emitter {
   #events = new Map();
   #maxListeners = 10;
+  #warn = null;
 
+  // `warn` is where the listener warning goes: the console when it is not
+  // given, `null` for nowhere. An owner that takes a `logger` passes
+  // emitterWarning(logger) from logging.js, so `logger: false` silences it.
   constructor(options = {}) {
     this.#maxListeners = options.maxListeners ?? 10;
+    this.#warn = options.warn === undefined ? consoleWarn : options.warn;
   }
 
   emit(eventName, value) {
@@ -26,14 +188,17 @@ class Emitter {
       // With what was emitted as its cause: an 'error' nobody listens for
       // used to surface as this message and nothing else — the error itself
       // gone, in an unhandled rejection that said only "Unhandled error".
-      throw new Error('Unhandled error', { cause: value });
+      // node's EventEmitter throws the same, under the same code.
+      const unhandled = new Error('Unhandled error', { cause: value });
+      unhandled.code = 'ERR_UNHANDLED_ERROR';
+      throw unhandled;
     }
     const on = event.on;
-    // Gated on once.size because the sweep below may delete the whole record,
-    // and off() splices without deleting, so an emptied `on` is reachable too.
+    // Gated on once.size because the sweep below may delete the whole record;
+    // an empty `on` is still answered, for a record emptied mid-emit.
     if (event.once.size === 0 && on.length < 2) {
       if (on.length === 0) return RESOLVED;
-      let result;
+      let result = undefined;
       try {
         result = on[0](value);
       } catch (error) {
@@ -44,10 +209,16 @@ class Emitter {
     }
     // More than one listener, or a once to sweep: snapshot first, because a
     // listener may call off() while the eager invocation below is still going.
-    const listeners = on.slice();
-    const promises = listeners.map(async (fn) => fn(value));
-    if (event.once.size > 0) {
+    // Each slot of the snapshot then takes its listener's promise.
+    const promises = on.slice();
+    for (let i = 0; i < promises.length; i++) promises[i] = invoke(promises[i], value);
+    // Only the record this emit read: a listener that removed the last of
+    // them and added a new one meanwhile made a record the sweep must keep.
+    if (event.once.size > 0 && this.#events.get(eventName) === event) {
       const len = event.on.length;
+      // Preallocate + index cursor + truncate in place of a filter, measured
+      // by bench/emitter.js (the lone once listener row).
+      // oxlint-disable-next-line unicorn/no-new-array
       const remaining = new Array(len);
       let index = 0;
       for (let i = 0; i < len; i++) {
@@ -61,7 +232,7 @@ class Emitter {
         this.#events.set(eventName, { on: remaining, once: new Set() });
       }
     }
-    return Promise.all(promises).then(() => undefined);
+    return settled(promises);
   }
 
   #addListener(eventName, listener, once) {
@@ -72,7 +243,7 @@ class Emitter {
       this.#events.set(eventName, event);
     } else {
       if (event.on.includes(listener)) {
-        throw new Error('Duplicate listeners detected');
+        throw new ArgumentError('Duplicate listeners detected');
       }
       event.on.push(listener);
       if (once) event.once.add(listener);
@@ -80,8 +251,8 @@ class Emitter {
     // A warning, not a throw: exceeding the cap usually signals a leak,
     // but killing legitimate fan-out (many streams awaiting one 'drain')
     // is worse than a noisy console (cross-platform, so no process API).
-    if (event.on.length > this.#maxListeners) {
-      globalThis.console.warn(
+    if (event.on.length > this.#maxListeners && this.#warn !== null) {
+      this.#warn(
         `MaxListenersExceededWarning: Possible ${String(eventName)} memory leak. ` +
           `${event.on.length} listeners added, current maxListeners is ${this.#maxListeners}.`,
       );
@@ -103,6 +274,10 @@ class Emitter {
     const index = event.on.indexOf(listener);
     if (index > -1) event.on.splice(index, 1);
     event.once.delete(listener);
+    // An emptied record goes: emit() reads a missing one as nobody
+    // listening, which for 'error' is a throw. An emptied one that stayed
+    // made the last listener's removal swallow every later 'error'.
+    if (event.on.length === 0) this.#events.delete(eventName);
   }
 
   clear(eventName) {
@@ -111,13 +286,15 @@ class Emitter {
   }
 
   listeners(eventName) {
-    if (!eventName) throw new Error('Expected eventName');
+    if (!eventName) throw new ArgumentError('Expected eventName');
     const event = this.#events.get(eventName);
-    return event ? event.on : [];
+    // A copy: the live array is what emit() walks, and a caller's splice
+    // would remove a listener behind off()'s back.
+    return event ? event.on.slice() : [];
   }
 
   listenerCount(eventName) {
-    if (!eventName) throw new Error('Expected eventName');
+    if (!eventName) throw new ArgumentError('Expected eventName');
     const event = this.#events.get(eventName);
     return event ? event.on.length : 0;
   }
@@ -126,17 +303,6 @@ class Emitter {
     return Array.from(this.#events.keys());
   }
 }
-
-const jsonParse = (data = null) => {
-  if (data === null) return null;
-  try {
-    return JSON.parse(data);
-  } catch {
-    return null;
-  }
-};
-
-const DEFAULT_HIGH_WATER_MARK = 1024;
 
 // Push -> pull adapter: the missing primitive between "something calls me
 // with a value" (an emitter, a backplane message, a websocket frame) and
@@ -152,7 +318,7 @@ class EventStream {
   #waiting = null;
   #done = false;
   #error = null;
-  #highWaterMark;
+  #highWaterMark = 0;
   #onAbort = null;
   #signal = null;
 
@@ -233,7 +399,7 @@ class EventStream {
     }
     if (this.#done) return Promise.resolve({ value: undefined, done: true });
     if (this.#waiting) {
-      return Promise.reject(new Error('EventStream: concurrent next() is not supported'));
+      return Promise.reject(new ArgumentError('EventStream: concurrent next() is not supported'));
     }
     return new Promise((resolve, reject) => {
       this.#waiting = { resolve, reject };
@@ -252,37 +418,21 @@ class EventStream {
   }
 }
 
-const createEventStream = (options) => new EventStream(options);
-
-// Reconnect pacing: truncated exponential backoff with AWS "full jitter"
-// (https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/).
-//
-//   window = min(maxDelay, minDelay * factor ** attempt)
-//   delay  = jitter ? random_between(0, window) : window
-//
-// Jittering the WHOLE window rather than adding a small offset is what
-// actually breaks up the thundering herd: after a server restart, a thousand
-// clients that all disconnected in the same millisecond would otherwise all
-// come back in the same millisecond. `attempt` is 0-based, so the first
-// retry waits inside the minDelay window.
-const backoffDelay = ({ attempt = 0, minDelay, maxDelay, factor = 2, jitter = true, random = Math.random }) => {
-  const growth = factor > 0 ? factor ** attempt : 1;
-  // Infinity * 0 is NaN, and an overflowing exponential must still cap.
-  const window = Math.min(maxDelay, minDelay * growth);
-  const capped = Number.isFinite(window) ? window : maxDelay;
-  if (!jitter) return Math.round(capped);
-  return Math.round(random() * capped);
-};
-
 // Counting semaphore with a bounded wait queue (ported from metautil):
 // enter() resolves when a slot frees up, rejects on queue overflow or
 // after `timeout` ms in the queue.
 class Semaphore {
-  #concurrency;
-  #counter;
-  #size;
-  #timeout;
-  #queue = [];
+  #concurrency = 0;
+  #counter = 0;
+  #size = 0;
+  #timeout = 0;
+  // A Set, not an array: a waiter leaves from anywhere when it gives up, and
+  // a timeout fires for every waiter queued at about the same time — each
+  // indexOf + splice shifted what was left, N² in all; a delete is O(1), and
+  // a Set still answers its oldest member first. bench/semaphore.js: 10,000
+  // removals 2.0 M -> 19 M/s; 10,000 waiters aborted through the semaphore
+  // 104 k -> 120 k/s, its promises the rest of the cost.
+  #queue = new Set();
 
   constructor({ concurrency, size = 0, timeout = 0 } = {}) {
     this.#concurrency = concurrency;
@@ -296,164 +446,79 @@ class Semaphore {
   }
 
   // `signal` (optional) makes a queued waiter abortable: a caller that gave
-  // up — cancelled, disconnected, timed out — leaves the queue immediately
-  // instead of taking a slot later and doing work nobody will read.
-  enter(signal = null) {
+  // up — cancelled, disconnected — leaves the queue immediately instead of
+  // taking a slot later and doing work nobody will read. `waitMs` (optional)
+  // is the caller's own deadline: past it the waiter leaves the queue and the
+  // promise resolves `false` — an outcome, not a failure, so the caller
+  // answers it in its own words (the router's 408). Resolves `true` with a
+  // slot taken.
+  enter(signal = null, waitMs = 0) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
-        return void reject(new Error('Semaphore entry aborted'));
+        return void reject(new ClosedError('Semaphore entry aborted', { code: 'ALX_ERR_ABORTED' }));
       }
       if (this.#counter > 0) {
         this.#counter--;
-        return void resolve();
+        return void resolve(true);
       }
-      if (this.#queue.length >= this.#size) {
-        return void reject(new Error('Semaphore queue is full'));
+      if (this.#queue.size >= this.#size) {
+        return void reject(new TransportError('Semaphore queue is full', { code: 'ALX_ERR_QUEUE_FULL' }));
       }
       const waiter = { resolve, reject, timer: null, release: null };
-      const evict = (error) => {
-        const index = this.#queue.indexOf(waiter);
-        if (index > -1) this.#queue.splice(index, 1);
+      const evict = () => {
+        this.#queue.delete(waiter);
         if (waiter.timer) clearTimeout(waiter.timer);
-        reject(error);
       };
-      if (this.#timeout > 0) {
-        waiter.timer = setTimeout(() => evict(new Error('Semaphore timeout')), this.#timeout);
+      const isOwnFirst = this.#timeout > 0 && (waitMs <= 0 || this.#timeout < waitMs);
+      if (isOwnFirst) {
+        waiter.timer = setTimeout(() => {
+          evict();
+          waiter.release?.();
+          reject(new TransportError('Semaphore timeout', { code: 'ALX_ERR_TIMEOUT' }));
+        }, this.#timeout);
+      } else if (waitMs > 0) {
+        waiter.timer = setTimeout(() => {
+          evict();
+          waiter.release?.();
+          resolve(false);
+        }, waitMs);
       }
       if (signal) {
-        const onAbort = () => evict(new Error('Semaphore entry aborted'));
+        // `once`: the abort that runs this has taken the listener off already.
+        const onAbort = () => {
+          evict();
+          reject(new ClosedError('Semaphore entry aborted', { code: 'ALX_ERR_ABORTED' }));
+        };
         signal.addEventListener('abort', onAbort, { once: true });
         waiter.release = () => signal.removeEventListener('abort', onAbort);
       }
-      this.#queue.push(waiter);
+      this.#queue.add(waiter);
     });
   }
 
   leave() {
-    const waiter = this.#queue.shift();
-    if (!waiter) {
+    const head = this.#queue.values().next();
+    if (head.done) {
       if (this.#counter < this.#concurrency) this.#counter++;
       return;
     }
+    const waiter = head.value;
+    this.#queue.delete(waiter);
     if (waiter.timer) clearTimeout(waiter.timer);
     waiter.release?.();
-    waiter.resolve();
+    waiter.resolve(true);
   }
 }
 
-// Structural check for an injected wire codec. The packet half —
-// { encode(packet) -> string, decode(text) -> packet, contentType? } — is
-// text-only by design: binary output would collide with the chunk framing
-// on ws and the line protocol on SSE. The optional `rest` section is a BODY
-// codec for REST mode — { encode(value), decode(body), contentType? } —
-// where binary is fine (whole HTTP bodies, no framing to collide with).
-// A codec may carry either half or both; a declared rest section must be
-// complete. Shared here because both the server core and the browser
-// client run it.
-const isRestSection = (value) =>
-  value !== null &&
-  typeof value === 'object' &&
-  typeof value.encode === 'function' &&
-  typeof value.decode === 'function' &&
-  (value.contentType === undefined || typeof value.contentType === 'string');
-
-const isCodec = (value) => {
-  if (value === null || typeof value !== 'object') return false;
-  const packet = typeof value.encode === 'function' && typeof value.decode === 'function';
-  if (value.rest !== undefined && !isRestSection(value.rest)) return false;
-  return packet || value.rest !== undefined;
-};
-
-// camelCase -> kebab-case for declared header and meta keys, applied on BOTH
-// ends so `schema.headers` and the meta bag see one casing convention whatever
-// transport carried them. Two passes: the acronym pass keeps XMLHttpRequest
-// from becoming x-m-l-http-request, the boundary pass does the ordinary case
-// change. The output is all-lowercase and both patterns need an uppercase
-// char, so toKebab(toKebab(x)) === toKebab(x) by construction.
-//
-// Two deliberate non-goals. Underscores are left alone: user_id -> user-id
-// would silently merge two keys an application may have meant to keep apart,
-// widening the rule from "one casing convention" to "one spelling convention".
-// And collisions are not detected — userId and userID both yield user-id,
-// last write wins — because a per-key guard costs an Object.hasOwn on a
-// byte-budgeted path and would be the one place this pipeline warns about a
-// single key rather than refusing the bag.
-//
-// It also cannot repair what it never sees: every HTTP stack lowercases header
-// names before wrpc is reached, so an external caller's `x-wrpc-meta-userId`
-// arrives as `userid` with the word boundary already gone. The guarantee holds
-// for keys wrpc's own client produced; everyone else writes kebab themselves.
-const KEBAB_ACRONYM = /([A-Z]+)([A-Z][a-z])/g;
-const KEBAB_BOUNDARY = /([a-z0-9])([A-Z])/g;
-const toKebab = (key) => key.replace(KEBAB_ACRONYM, '$1-$2').replace(KEBAB_BOUNDARY, '$1-$2').toLowerCase();
-
-// One resolver for every `generateId` option in the package. The three
-// call-site spellings this replaces had drifted — one threw, one fell back
-// silently, one assigned only when the value happened to be a function —
-// so a user who mistyped the option learned about it in three different
-// ways, or in none.
-//
-// A bad generator is a TypeError at construction, on every option alike. In
-// 1.x the three that shipped in 1.0 (`RpcServer`, `WrpcClient`, `PeerHost`)
-// could not throw — they had silently ignored a bad value, and turning that
-// into a throw inside a major is the kind of break the stability policy
-// exists to prevent — so they logged `options.generateId` and fell back to
-// uuid v4, with the promise that 2.0 would make them throw. 2.0 does.
-//
-// The generator is PROBED once here rather than trusted: one that answers a
-// number or an empty string otherwise produces ids that fail much later, on
-// the wire, as a malformed packet. The 255-character cap is the binary chunk
-// header's own limit (see createStream in src/client/core.js), applied to
-// every id so one generator cannot be valid for calls and invalid for
-// streams.
-//
-// The probe's id comes back as `first` rather than being thrown away, and
-// every caller that needs an id AT construction — a server's instanceId, a
-// signaler's instance — uses it. That is what keeps the probe free: a
-// counter-based generator still starts at 1, and "the instance is generated
-// once" stays true. A caller with no such id discards `first` and pays one.
-//
-// Returning a pair rather than a self-replacing wrapper is deliberate: the
-// generator runs per call packet, and a wrapper would put a branch on that
-// path forever to save one id at boot.
-const resolveGenerateId = (value, label) => {
-  const fail = (message) => {
-    throw new TypeError(`${label}: generateId ${message}`);
-  };
-  if (value === null || value === undefined) return { generate: generateUUID, first: generateUUID() };
-  if (typeof value !== 'function') return fail('must be a function');
-  let first;
-  try {
-    first = value();
-  } catch (error) {
-    return fail(`threw when called: ${error.message}`);
-  }
-  if (typeof first !== 'string' || first.length === 0 || first.length > 255) {
-    return fail('must return a non-empty string of at most 255 characters');
-  }
-  return { generate: value, first };
-};
-
-// A limit an option sets — a count, a number of bytes, of milliseconds: a
-// non-negative integer, or Infinity for none. Checked where the option is
-// taken, because what a limit that is none of these did was worse than a
-// throw: every limit is one comparison, and a comparison with '64mb' or NaN
-// is always false — the limit was silently lifted — while `null` and -1
-// refused everything.
-const checkLimit = (label, name, value) => {
-  if ((Number.isInteger(value) && value >= 0) || value === Infinity) return value;
-  throw new TypeError(`${label}: ${name} must be a non-negative integer or Infinity`);
-};
-
 module.exports = {
-  Emitter,
   jsonParse,
-  checkLimit,
+  createEventStream,
+  backoffDelay,
   isCodec,
   toKebab,
-  Semaphore,
-  backoffDelay,
-  EventStream,
-  createEventStream,
   resolveGenerateId,
+  checkLimit,
+  Emitter,
+  EventStream,
+  Semaphore,
 };

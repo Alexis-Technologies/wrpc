@@ -26,9 +26,10 @@
 
 const crypto = require('node:crypto');
 const { aead } = require('./aead.js');
-const { isCipher, OpenError } = require('./contracts.js');
+const { isCipher, OpenError, EncryptionError } = require('./contracts.js');
 const { normalizeKeys } = require('./keyring.js');
 const { isPromise } = require('../compression/ids.js');
+const { ConfigError } = require('../errors.js');
 
 const VERSION = 1;
 const SALT_LENGTH = 16;
@@ -51,28 +52,28 @@ const SUITES = Object.freeze({ __proto__: null, 'aes-256-gcm': SUITE_AES, 'chach
 const resolveCipher = (value, name) => {
   if (value === undefined || value === null || value === true) return { cipher: aead(), injected: false };
   if (typeof value === 'string') return { cipher: aead({ algorithm: value }), injected: false };
-  if (!isCipher(value)) throw new TypeError(`${name}: cipher must be a cipher name or a Cipher`);
+  if (!isCipher(value)) throw new ConfigError(`${name}: cipher must be a cipher name or a Cipher`);
   // The nonce is the message counter, 64 bits at its end.
-  if (value.nonceLength < 8) throw new TypeError(`${name}: cipher needs a nonce of 8 bytes or more`);
+  if (value.nonceLength < 8) throw new ConfigError(`${name}: cipher needs a nonce of 8 bytes or more`);
   // Probed where it is built, like a codec in normalizeSyncCompression: a
   // cipher over crypto.subtle answers promises, and nothing here can wait.
   // A round trip under a random key, so a cipher that seals but cannot
   // open — or opens anything — fails at boot, not in a log line later.
   const synchronous = `${name}: cipher must answer synchronously on this carrier`;
   const key = value.key(crypto.randomBytes(value.keyLength));
-  if (isPromise(key)) throw new TypeError(synchronous);
+  if (isPromise(key)) throw new ConfigError(synchronous);
   const nonce = new Uint8Array(value.nonceLength);
   const sealed = key.seal(nonce, Buffer.from('probe'), null);
-  if (isPromise(sealed)) throw new TypeError(synchronous);
+  if (isPromise(sealed)) throw new ConfigError(synchronous);
   let opened = null;
   try {
     opened = key.open(nonce, sealed, null);
   } catch {
     opened = null;
   }
-  if (isPromise(opened)) throw new TypeError(synchronous);
+  if (isPromise(opened)) throw new ConfigError(synchronous);
   if (opened === null || Buffer.from(opened).toString() !== 'probe') {
-    throw new TypeError(`${name}: cipher does not open what it sealed`);
+    throw new ConfigError(`${name}: cipher does not open what it sealed`);
   }
   return { cipher: value, injected: true };
 };
@@ -89,7 +90,7 @@ const resolveCipher = (value, name) => {
 const normalizeEnvelopeEncryption = (value, name) => {
   if (value === undefined || value === null || value === false) return null;
   if (typeof value !== 'object' || Array.isArray(value) || value.keys === undefined) {
-    throw new TypeError(
+    throw new ConfigError(
       `${name}: encryption must be { keys, cipher?, seal?, acceptPlaintext?, replayWindow?, maxSenders? }`,
     );
   }
@@ -99,18 +100,18 @@ const normalizeEnvelopeEncryption = (value, name) => {
     replayWindow = DEFAULT_REPLAY_WINDOW,
     maxSenders = MAX_SENDERS,
   } = value;
-  if (typeof seal !== 'boolean') throw new TypeError(`${name}: encryption.seal must be a boolean`);
+  if (typeof seal !== 'boolean') throw new ConfigError(`${name}: encryption.seal must be a boolean`);
   if (typeof acceptPlaintext !== 'boolean') {
-    throw new TypeError(`${name}: encryption.acceptPlaintext must be a boolean`);
+    throw new ConfigError(`${name}: encryption.acceptPlaintext must be a boolean`);
   }
   if (replayWindow !== false && !(Number.isInteger(replayWindow) && replayWindow > 0 && replayWindow <= 65536)) {
-    throw new TypeError(`${name}: encryption.replayWindow must be false or an integer from 1 to 65536`);
+    throw new ConfigError(`${name}: encryption.replayWindow must be false or an integer from 1 to 65536`);
   }
   if (!(Number.isInteger(maxSenders) && maxSenders > 0 && maxSenders <= 1048576)) {
-    throw new TypeError(`${name}: encryption.maxSenders must be an integer from 1 to 1048576`);
+    throw new ConfigError(`${name}: encryption.maxSenders must be an integer from 1 to 1048576`);
   }
   if (!seal && !acceptPlaintext) {
-    throw new TypeError(`${name}: encryption with seal: false must accept plaintext — it sends nothing else`);
+    throw new ConfigError(`${name}: encryption with seal: false must accept plaintext — it sends nothing else`);
   }
   const { cipher, injected } = resolveCipher(value.cipher, `${name}: encryption`);
   return Object.freeze({
@@ -123,42 +124,6 @@ const normalizeEnvelopeEncryption = (value, name) => {
     maxSenders,
   });
 };
-
-/**
- * A sliding anti-replay window over one sender's counters, as IPsec and
- * DTLS keep: the highest counter seen and a ring of flags under it. A
- * receiver hears only the channels it subscribed to, so GAPS are normal and
- * cost nothing; what is refused is a counter seen before, or one older than
- * the window.
- */
-class ReplayWindow {
-  #seen;
-  #size;
-  #top = -1;
-
-  constructor(size) {
-    this.#size = size;
-    this.#seen = new Uint8Array(size);
-  }
-
-  /** True when `counter` is fresh — and marks it; call only after the tag verified. */
-  accept(counter) {
-    const size = this.#size;
-    const top = this.#top;
-    if (counter > top) {
-      const advance = counter - top;
-      if (advance >= size) this.#seen.fill(0);
-      else for (let c = top + 1; c < counter; c++) this.#seen[c % size] = 0;
-      this.#seen[counter % size] = 1;
-      this.#top = counter;
-      return true;
-    }
-    if (top - counter >= size) return false;
-    if (this.#seen[counter % size] === 1) return false;
-    this.#seen[counter % size] = 1;
-    return true;
-  }
-}
 
 const writeCounter = (buffer, offset, counter) => {
   buffer.writeUInt32BE(Math.floor(counter / 0x100000000), offset);
@@ -229,7 +194,11 @@ const createEnvelopeSealer = ({ encryption, layer, echo = false, randomBytes = c
     if (sender !== null && sender.kid === kid && sender.counter < RESEED_AFTER) return sender;
     const salt = randomBytes(SALT_LENGTH);
     const key = derive(kid, suite, salt);
-    if (key === null) throw new Error(`encryption: the keyring does not hold its current key ${JSON.stringify(kid)}`);
+    if (key === null) {
+      throw new EncryptionError(`encryption: the keyring does not hold its current key ${JSON.stringify(kid)}`, {
+        code: 'ALX_ERR_ENCRYPTION_KEY',
+      });
+    }
     const header = Buffer.alloc(HEADER_LENGTH);
     header[0] = VERSION;
     header[1] = suite;
@@ -270,9 +239,7 @@ const createEnvelopeSealer = ({ encryption, layer, echo = false, randomBytes = c
   const senders = new Map();
 
   const refuse = (reason) => {
-    const error = new OpenError();
-    error.reason = reason;
-    throw error;
+    throw new OpenError(undefined, { reason });
   };
 
   const remember = (id, entry) => {
@@ -306,7 +273,7 @@ const createEnvelopeSealer = ({ encryption, layer, echo = false, randomBytes = c
       senders.delete(id);
       refuse('kid');
     }
-    let bytes;
+    let bytes = null;
     try {
       bytes = entry.key.open(
         nonceOf(active, counter),
@@ -329,11 +296,47 @@ const createEnvelopeSealer = ({ encryption, layer, echo = false, randomBytes = c
   return { seal, open };
 };
 
+/**
+ * A sliding anti-replay window over one sender's counters, as IPsec and
+ * DTLS keep: the highest counter seen and a ring of flags under it. A
+ * receiver hears only the channels it subscribed to, so GAPS are normal and
+ * cost nothing; what is refused is a counter seen before, or one older than
+ * the window.
+ */
+class ReplayWindow {
+  #seen;
+  #size = 0;
+  #top = -1;
+
+  constructor(size) {
+    this.#size = size;
+    this.#seen = new Uint8Array(size);
+  }
+
+  /** True when `counter` is fresh — and marks it; call only after the tag verified. */
+  accept(counter) {
+    const size = this.#size;
+    const top = this.#top;
+    if (counter > top) {
+      const advance = counter - top;
+      if (advance >= size) this.#seen.fill(0);
+      else for (let c = top + 1; c < counter; c++) this.#seen[c % size] = 0;
+      this.#seen[counter % size] = 1;
+      this.#top = counter;
+      return true;
+    }
+    if (top - counter >= size) return false;
+    if (this.#seen[counter % size] === 1) return false;
+    this.#seen[counter % size] = 1;
+    return true;
+  }
+}
+
 module.exports = {
-  normalizeEnvelopeEncryption,
-  createEnvelopeSealer,
-  ReplayWindow,
   HEADER_LENGTH,
   DEFAULT_REPLAY_WINDOW,
   MAX_SENDERS,
+  normalizeEnvelopeEncryption,
+  createEnvelopeSealer,
+  ReplayWindow,
 };

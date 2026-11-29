@@ -5,8 +5,9 @@ const { ServerTransport } = require('../transport.js');
 const { resolveGenerateId } = require('../utils.js');
 const { createLoggerWriter } = require('../logging.js');
 const { UNKNOWN_TARGET } = require('../rpc/dispatcher.js');
-const { normalizeCompression, chooseEncoding, markEncoded, encodedWriter } = require('../contentEncoding.js');
+const { normalizeCompression, chooseEncoding, markEncoded, encodedWriter } = require('../content-encoding.js');
 const { createFailureReporter } = require('../compression/sync.js');
+const { ArgumentError } = require('../errors.js');
 
 // Server-Sent Events as a wrpc transport.
 //
@@ -122,7 +123,7 @@ class ServerSseTransport extends ServerTransport {
 
   write(data) {
     if (typeof data !== 'string') {
-      throw new Error('SSE transport carries text only: binary streams need a WebSocket');
+      throw new ArgumentError('SSE transport carries text only: binary streams need a WebSocket');
     }
     return this.emitPacket(data);
   }
@@ -163,6 +164,7 @@ class SseChannel {
     // for the ring — bench/replay-buffer.js; same shape as EventLog and
     // SegmentQueue. Capacity is `replay` (the frame-count budget); the byte
     // budget below can hold the COUNT lower, never higher.
+    // oxlint-disable-next-line unicorn/no-new-array
     this.buffer = new Array(replay);
     this.head = 0;
     this.count = 0;
@@ -523,11 +525,11 @@ class SseChannels {
 }
 
 module.exports = {
-  ServerSseTransport,
-  SseChannel,
-  SseChannels,
-  SSE_HEADERS,
   CHANNEL_HEADER,
   DEFAULT_RETENTION,
   DEFAULT_REPLAY,
+  SSE_HEADERS,
+  ServerSseTransport,
+  SseChannel,
+  SseChannels,
 };

@@ -287,7 +287,7 @@ and `contextTakeover` is the tool instead.
 ## The dictionary in a browser: `@alexify/wrpc/deflate` {#deflate}
 
 A DEFLATE codec in plain JavaScript, on its own subpath so a page that
-does not inject it never loads a byte of it (4.4 KB min+gzip when it does):
+does not inject it never loads a byte of it (4.8 KB min+gzip when it does):
 
 ```js
 import { createDeflateCodec } from '@alexify/wrpc/deflate';

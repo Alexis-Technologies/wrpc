@@ -1,15 +1,17 @@
 'use strict';
 
+const { ConfigError, ArgumentError } = require('../errors.js');
+
 // TanStack Query bindings, in the shape tRPC v11 settled on: not hooks, but
 // OPTION FACTORIES. `wq.queryOptions(['chat', 'list'], args)` hands back the
 // `{ queryKey, queryFn }` a user spreads into their own `useQuery`, so this
 // file works with React Query, Solid Query, Svelte Query and query-core alike
 // — and never imports any of them.
 //
-// Nothing is required here, by design. The wrpc client and the queryClient are
-// INJECTED and checked structurally, which is the same rule the engine, the
-// backplane and the framework adapters follow: zero runtime dependencies, and
-// duck typing instead of instanceof.
+// Nothing is required here but src/errors.js, by design: the wrpc client and
+// the queryClient are INJECTED and checked structurally, which is the same
+// rule the engine, the backplane and the framework adapters follow: zero
+// runtime dependencies, and duck typing instead of instanceof.
 //
 //   const { QueryClient, useQuery } = ...              // the user's own
 //   const wq = createQueryUtils(client, { queryClient });
@@ -25,13 +27,13 @@ const isFunction = (value) => typeof value === 'function';
 
 const requireClient = (client) => {
   if (!client || typeof client.api !== 'object' || client.api === null) {
-    throw new TypeError('createQueryUtils(client): client must be a WrpcClient (an object with an `api`)');
+    throw new ConfigError('createQueryUtils(client): client must be a WrpcClient (an object with an `api`)');
   }
 };
 
 const requireQueryClient = (queryClient, where) => {
   if (!queryClient || !isFunction(queryClient.setQueryData)) {
-    throw new TypeError(`${where}: pass a queryClient with a setQueryData() method (TanStack QueryClient)`);
+    throw new ConfigError(`${where}: pass a queryClient with a setQueryData() method (TanStack QueryClient)`);
   }
 };
 
@@ -43,18 +45,16 @@ const replace = (_previous, data) => data;
 const createQueryUtils = (client, options = {}) => {
   requireClient(client);
   const { prefix = [], queryClient: defaultQueryClient = null } = options;
-  if (!Array.isArray(prefix)) throw new TypeError('createQueryUtils: prefix must be an array');
+  if (!Array.isArray(prefix)) throw new ConfigError('createQueryUtils: prefix must be an array');
   if (defaultQueryClient !== null) requireQueryClient(defaultQueryClient, 'createQueryUtils');
 
   const checkPath = (path) => {
     if (!Array.isArray(path) || path.length !== 2) {
-      throw new TypeError(`wrpc/query: a path is [unit, method], got ${JSON.stringify(path)}`);
+      throw new ArgumentError(`wrpc/query: a path is [unit, method], got ${JSON.stringify(path)}`);
     }
-    const [unit, method] = path;
-    if (typeof unit !== 'string' || typeof method !== 'string') {
-      throw new TypeError(`wrpc/query: a path is [unit, method] of strings, got ${JSON.stringify(path)}`);
+    if (typeof path[0] !== 'string' || typeof path[1] !== 'string') {
+      throw new ArgumentError(`wrpc/query: a path is [unit, method] of strings, got ${JSON.stringify(path)}`);
     }
-    return [unit, method];
   };
 
   // Own properties only, both hops. A unit object is an Emitter, so
@@ -63,32 +63,36 @@ const createQueryUtils = (client, options = {}) => {
   // ['constructor', 'x'] would reach Object.prototype.
   const member = (unit, method) => {
     if (!Object.hasOwn(client.api, unit)) {
-      throw new Error(`wrpc/query: unit '${unit}' is not loaded — await client.load('${unit}') first`);
+      throw new ArgumentError(`wrpc/query: unit '${unit}' is not loaded — await client.load('${unit}') first`);
     }
     const loaded = client.api[unit];
     if (!Object.hasOwn(loaded, method)) {
-      throw new Error(`wrpc/query: unit '${unit}' has no method '${method}'`);
+      throw new ArgumentError(`wrpc/query: unit '${unit}' has no method '${method}'`);
     }
     return loaded[method];
   };
 
   const resolveCall = (path) => {
-    const [unit, method] = checkPath(path);
+    checkPath(path);
+    const unit = path[0];
+    const method = path[1];
     const found = member(unit, method);
     if (found?.kind === 'subscription') {
-      throw new Error(`wrpc/query: ${unit}/${method} is a subscription — use subscriptionHandler()`);
+      throw new ArgumentError(`wrpc/query: ${unit}/${method} is a subscription — use subscriptionHandler()`);
     }
-    if (!isFunction(found)) throw new Error(`wrpc/query: ${unit}/${method} is not callable`);
+    if (!isFunction(found)) throw new ArgumentError(`wrpc/query: ${unit}/${method} is not callable`);
     return found;
   };
 
   const resolveSubscription = (path) => {
-    const [unit, method] = checkPath(path);
+    checkPath(path);
+    const unit = path[0];
+    const method = path[1];
     const found = member(unit, method);
     if (isFunction(found)) {
-      throw new Error(`wrpc/query: ${unit}/${method} is a call — use queryOptions() or mutationOptions()`);
+      throw new ArgumentError(`wrpc/query: ${unit}/${method} is a call — use queryOptions() or mutationOptions()`);
     }
-    if (found?.kind !== 'subscription') throw new Error(`wrpc/query: ${unit}/${method} is not a subscription`);
+    if (found?.kind !== 'subscription') throw new ArgumentError(`wrpc/query: ${unit}/${method} is not a subscription`);
     return found;
   };
 
@@ -100,7 +104,9 @@ const createQueryUtils = (client, options = {}) => {
    */
   const queryKey = (path, args) => {
     const base = Array.isArray(path) ? path : [path];
-    return args === undefined ? [...prefix, ...base] : [...prefix, ...base, args];
+    const key = prefix.concat(base);
+    if (args !== undefined) key.push(args);
+    return key;
   };
 
   return Object.freeze({
@@ -142,7 +148,7 @@ const createQueryUtils = (client, options = {}) => {
       checkPath(path);
       const { cursorKey = 'cursor', ...rest } = extra;
       if (typeof cursorKey !== 'string' || cursorKey.length === 0) {
-        throw new TypeError('wrpc/query: infiniteQueryOptions cursorKey must be a non-empty string');
+        throw new ArgumentError('wrpc/query: infiniteQueryOptions cursorKey must be a non-empty string');
       }
       return {
         ...rest,
@@ -180,7 +186,7 @@ const createQueryUtils = (client, options = {}) => {
     subscriptionHandler(path, args, handlerOptions = {}) {
       // The path first: a path that is not a path is a more fundamental
       // mistake than a missing queryClient, and it names the one in the message.
-      const [unit, method] = checkPath(path);
+      checkPath(path);
       const {
         queryClient = defaultQueryClient,
         queryKey: key = queryKey(path, args),
@@ -190,8 +196,8 @@ const createQueryUtils = (client, options = {}) => {
         onEnd,
         lastEventId,
       } = handlerOptions;
-      requireQueryClient(queryClient, `wrpc/query: subscriptionHandler(${unit}/${method})`);
-      if (!isFunction(update)) throw new TypeError('wrpc/query: subscriptionHandler update must be a function');
+      requireQueryClient(queryClient, `wrpc/query: subscriptionHandler(${path[0]}/${path[1]})`);
+      if (!isFunction(update)) throw new ArgumentError('wrpc/query: subscriptionHandler update must be a function');
       const subscription = resolveSubscription(path);
       return subscription.subscribe(args ?? {}, {
         lastEventId,
@@ -206,8 +212,7 @@ const createQueryUtils = (client, options = {}) => {
             queryClient.setQueryData(key, (previous) => update(previous, data));
           } catch (error) {
             if (!onError) throw error;
-            onError(error);
-            return;
+            return void onError(error);
           }
           onData?.(data);
         },

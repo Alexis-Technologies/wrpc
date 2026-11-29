@@ -33,6 +33,7 @@ const { isRtcAdapter, isRtcPeerConnection } = require('./port.js');
 const { negotiateMessageSize, MIN_MESSAGE_SIZE } = require('./framing.js');
 const { sdpFingerprint } = require('./assertions.js');
 const { deferred } = require('./ids.js');
+const { ConfigError, ArgumentError, ClosedError, TransportError } = require('../errors.js');
 
 // Candidates held until the remote description arrives; past it they are
 // dropped, said once per dial — a peer used to be able to fill memory
@@ -59,25 +60,30 @@ const STATES = ['new', 'connecting', 'connected', 'reconnecting', 'failed', 'clo
 // bounded. 'abandoned' never crosses the wire: it is this side closing
 // without a word (a stale incarnation, a responder giving up).
 const CLOSE_REASONS = Object.freeze(['goodbye', 'refused', 'gave-up']);
-const closeReason = (value) => (value === undefined ? 'goodbye' : CLOSE_REASONS.includes(value) ? value : 'unknown');
+const closeReason = (value) => {
+  if (value === undefined) return 'goodbye';
+  return CLOSE_REASONS.includes(value) ? value : 'unknown';
+};
+
+const checkChannelId = (name, id) => {
+  if (!Number.isInteger(id) || id < 0 || id > MAX_CHANNEL_ID) {
+    throw new ConfigError(`channels.${name} must be an integer in 0..${MAX_CHANNEL_ID}`);
+  }
+};
 
 const normalizeChannels = (channels = {}) => {
-  if (typeof channels !== 'object' || channels === null) throw new TypeError('channels must be an object');
+  if (typeof channels !== 'object' || channels === null) throw new ConfigError('channels must be an object');
   const {
     initiator = DEFAULT_CHANNELS.initiator,
     responder = DEFAULT_CHANNELS.responder,
     label = DEFAULT_CHANNELS.label,
   } = channels;
-  for (const [name, id] of [
-    ['initiator', initiator],
-    ['responder', responder],
-  ]) {
-    if (!Number.isInteger(id) || id < 0 || id > MAX_CHANNEL_ID) {
-      throw new TypeError(`channels.${name} must be an integer in 0..${MAX_CHANNEL_ID}`);
-    }
+  checkChannelId('initiator', initiator);
+  checkChannelId('responder', responder);
+  if (initiator === responder) throw new ConfigError('channels.initiator and channels.responder must differ');
+  if (typeof label !== 'string' || label.length === 0) {
+    throw new ConfigError('channels.label must be a non-empty string');
   }
-  if (initiator === responder) throw new TypeError('channels.initiator and channels.responder must differ');
-  if (typeof label !== 'string' || label.length === 0) throw new TypeError('channels.label must be a non-empty string');
   return Object.freeze({ initiator, responder, label });
 };
 
@@ -152,16 +158,18 @@ class RtcLink extends Emitter {
   }) {
     super();
     if (caps !== null && (typeof caps !== 'object' || Array.isArray(caps))) {
-      throw new TypeError('caps must be an object or null');
+      throw new ConfigError('caps must be an object or null');
     }
     this.#caps = caps;
-    if (typeof localId !== 'string' || localId.length === 0) throw new TypeError('localId must be a non-empty string');
-    if (typeof remoteId !== 'string' || remoteId.length === 0) {
-      throw new TypeError('remoteId must be a non-empty string');
+    if (typeof localId !== 'string' || localId.length === 0) {
+      throw new ConfigError('localId must be a non-empty string');
     }
-    if (localId === remoteId) throw new TypeError('localId and remoteId must differ');
-    if (!isRtcAdapter(adapter)) throw new TypeError('adapter must satisfy the RtcAdapter contract');
-    if (typeof signal !== 'function') throw new TypeError('signal must be a function');
+    if (typeof remoteId !== 'string' || remoteId.length === 0) {
+      throw new ConfigError('remoteId must be a non-empty string');
+    }
+    if (localId === remoteId) throw new ConfigError('localId and remoteId must differ');
+    if (!isRtcAdapter(adapter)) throw new ConfigError('adapter must satisfy the RtcAdapter contract');
+    if (typeof signal !== 'function') throw new ConfigError('signal must be a function');
     this.#localId = localId;
     this.#remoteId = remoteId;
     this.#adapter = adapter;
@@ -228,7 +236,7 @@ class RtcLink extends Emitter {
 
   /** Dials: creates the connection and both channels; the initiator offers. */
   start() {
-    if (this.#state !== 'new') throw new Error(`RtcLink.start(): already ${this.#state}`);
+    if (this.#state !== 'new') throw new ArgumentError(`RtcLink.start(): already ${this.#state}`);
     this.#dial('connecting');
   }
 
@@ -247,9 +255,9 @@ class RtcLink extends Emitter {
   /** Resolves when both channels are open; rejects when this dial fails or the link closes. */
   waitOpen() {
     if (this.#state === 'connected') return Promise.resolve();
-    if (this.#state === 'closed') return Promise.reject(new Error('RtcLink is closed'));
-    if (this.#state === 'failed') return Promise.reject(new Error('RtcLink failed'));
-    if (this.#state === 'new') return Promise.reject(new Error('RtcLink not started'));
+    if (this.#state === 'closed') return Promise.reject(new ClosedError('RtcLink is closed'));
+    if (this.#state === 'failed') return Promise.reject(new ClosedError('RtcLink failed'));
+    if (this.#state === 'new') return Promise.reject(new ClosedError('RtcLink not started'));
     return this.#opened.promise;
   }
 
@@ -304,7 +312,7 @@ class RtcLink extends Emitter {
   /** Tells the peer why (a goodbye by default), closes the connection, emits 'close' once. */
   close(reason = 'goodbye') {
     if (!CLOSE_REASONS.includes(reason)) {
-      throw new TypeError(`RtcLink.close: reason must be one of ${CLOSE_REASONS.join(', ')}`);
+      throw new ArgumentError(`RtcLink.close: reason must be one of ${CLOSE_REASONS.join(', ')}`);
     }
     this.#finish(reason, true, false);
   }
@@ -317,7 +325,7 @@ class RtcLink extends Emitter {
    */
   abandon(reason = 'abandoned') {
     if (reason !== 'abandoned' && !CLOSE_REASONS.includes(reason)) {
-      throw new TypeError(`RtcLink.abandon: reason must be 'abandoned' or one of ${CLOSE_REASONS.join(', ')}`);
+      throw new ArgumentError(`RtcLink.abandon: reason must be 'abandoned' or one of ${CLOSE_REASONS.join(', ')}`);
     }
     this.#finish(reason, false, false);
   }
@@ -333,24 +341,24 @@ class RtcLink extends Emitter {
     return true;
   }
 
-  // ---- dialling
+  // dialling
 
   #dial(state) {
     // A dial still in progress is replaced: whoever waited on it learns so.
     const replaced = this.#opened;
     this.#opened = null;
     this.#teardownPc();
-    if (replaced) replaced.reject(new Error('RtcLink re-dialled'));
+    if (replaced) replaced.reject(new ClosedError('RtcLink re-dialled', { code: 'ALX_ERR_ABORTED' }));
     const { initiator, responder, label } = this.#channels;
     const mine = this.initiator ? initiator : responder;
     const theirs = this.initiator ? responder : initiator;
     let pc = null;
-    let clientChannel;
-    let hostChannel;
+    let clientChannel = null;
+    let hostChannel = null;
     try {
       pc = this.#adapter.createPeerConnection(this.#configuration);
       if (!isRtcPeerConnection(pc)) {
-        throw new TypeError('adapter.createPeerConnection() did not return a peer connection');
+        throw new ConfigError('adapter.createPeerConnection() did not return a peer connection');
       }
       // Both channels exist before the first offer: the SDP needs an
       // m=application section, and a negotiated channel is never announced.
@@ -370,8 +378,7 @@ class RtcLink extends Emitter {
         }
       }
       if (state === 'connecting') throw error;
-      this.#error(error, 'dial');
-      return;
+      return void this.#error(error, 'dial');
     }
     this.#pc = pc;
     this.#makingOffer = false;
@@ -420,12 +427,15 @@ class RtcLink extends Emitter {
       // A channel does not come back on its own: the link is down until a
       // redial, whichever side closed it.
       if (this.#state === 'connected' || this.#state === 'connecting' || this.#state === 'reconnecting') {
-        this.#fail(new Error(`data channel '${which}' closed`));
+        this.#fail(new ClosedError(`data channel '${which}' closed`));
       }
     };
     const onChannelError = (event) => {
       if (this.#pc !== pc) return;
-      this.#error(event?.error ?? new Error('data channel error'), 'channel');
+      this.#error(
+        event?.error ?? new TransportError('data channel error', { code: 'ALX_ERR_CHANNEL_ERROR' }),
+        'channel',
+      );
     };
     const onClientClose = onChannelClose('client');
     const onHostClose = onChannelClose('host');
@@ -470,7 +480,7 @@ class RtcLink extends Emitter {
     }
   }
 
-  // ---- perfect negotiation
+  // perfect negotiation
 
   async #offer(options = undefined) {
     const pc = this.#pc;
@@ -566,7 +576,7 @@ class RtcLink extends Emitter {
     }
   }
 
-  // ---- connection lifecycle
+  // connection lifecycle
 
   #onConnectionState(pc) {
     const ice = pc.iceConnectionState;
@@ -585,7 +595,7 @@ class RtcLink extends Emitter {
       return;
     }
     if (connection === 'closed') {
-      if (this.#state !== 'closed' && this.#state !== 'failed') this.#fail(new Error('peer connection closed'));
+      if (this.#state !== 'closed' && this.#state !== 'failed') this.#fail(new ClosedError('peer connection closed'));
       return;
     }
     if ((ice === 'connected' || ice === 'completed' || connection === 'connected') && this.#restarting) {
@@ -600,7 +610,7 @@ class RtcLink extends Emitter {
     if (this.#state === 'connected') return;
     // A peer demanding fragments under 1 KiB is refused here, before the
     // link is 'connected': the failure runs the ordinary redial cycle.
-    let maxMessageSize;
+    let maxMessageSize = 0;
     try {
       maxMessageSize = negotiateMessageSize(pc.sctp ?? null);
     } catch (error) {
@@ -637,11 +647,11 @@ class RtcLink extends Emitter {
     this.#opened = null;
     this.#teardownPc();
     this.#setState('closed', closure);
-    if (opened) opened.reject(new Error('RtcLink is closed'));
+    if (opened) opened.reject(new ClosedError('RtcLink is closed'));
     void this.emit('close', closure).catch((error) => this.#error(error, 'listener.close'));
   }
 
-  // ---- timers
+  // timers
 
   #armConnectTimer() {
     this.#clearConnectTimer();
@@ -649,7 +659,9 @@ class RtcLink extends Emitter {
     this.#connectTimer = unref(
       setTimeout(() => {
         this.#connectTimer = null;
-        this.#fail(new Error(`RtcLink connect timeout after ${this.#connectTimeout} ms`));
+        this.#fail(
+          new TransportError(`RtcLink connect timeout after ${this.#connectTimeout} ms`, { code: 'ALX_ERR_TIMEOUT' }),
+        );
       }, this.#connectTimeout),
     );
   }
@@ -661,7 +673,11 @@ class RtcLink extends Emitter {
       setTimeout(() => {
         this.#restartTimer = null;
         void this.emit('restart', { outcome: 'failed' }).catch((error) => this.#error(error, 'listener.restart'));
-        this.#fail(new Error(`ICE restart did not reconnect within ${this.#restartTimeout} ms`));
+        this.#fail(
+          new TransportError(`ICE restart did not reconnect within ${this.#restartTimeout} ms`, {
+            code: 'ALX_ERR_TIMEOUT',
+          }),
+        );
       }, this.#restartTimeout),
     );
   }
@@ -681,7 +697,7 @@ class RtcLink extends Emitter {
     this.#clearRestartTimer();
   }
 
-  // ---- plumbing
+  // plumbing
 
   // A description signal, with this side's caps when it has any — every
   // description, so a redial's fresh pc and an ICE restart announce them
@@ -701,7 +717,7 @@ class RtcLink extends Emitter {
   }
 
   #send(message) {
-    let result;
+    let result = null;
     try {
       result = this.#signal(message);
     } catch (error) {
@@ -726,11 +742,11 @@ class RtcLink extends Emitter {
 }
 
 module.exports = {
-  RtcLink,
-  normalizeChannels,
   DEFAULT_CHANNELS,
-  DEFAULT_CONNECT_TIMEOUT,
   MAX_CHANNEL_ID,
+  DEFAULT_CONNECT_TIMEOUT,
   STATES,
   CLOSE_REASONS,
+  normalizeChannels,
+  RtcLink,
 };

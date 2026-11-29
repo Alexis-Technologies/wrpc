@@ -21,10 +21,11 @@
 // sender's clock) must be fresh and an `enc` is accepted once.
 //
 // This file is the client half and what the two share — bundled for a page.
-// The server half is httpServer.js, Node-only.
+// The server half is http-server.js, Node-only.
 
 const { concat, utf8, counterNonce, fromBase64, toBase64Url } = require('./bytes.js');
 const { OpenError } = require('./contracts.js');
+const { ArgumentError } = require('../errors.js');
 
 const CONTENT_TYPE = 'application/wrpc-sealed';
 const VERSION = 1;
@@ -41,6 +42,21 @@ const KEY_LABEL = utf8('key');
 const NONCE_LABEL = utf8('nonce');
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
+
+const STREAM_NONCE_PARAM = /;\s*n=([A-Za-z0-9_-]+)/;
+
+// The one way a sealed request fails that the application can act on: the
+// server answered in plaintext, which a client that encrypts does not
+// read. The outer status is unauthenticated (anything on the path could
+// have written it), so only a closed set is named — and a transport maps
+// only that set onto the calls it carried; anything else is a 503.
+const REFUSAL_MESSAGES = {
+  __proto__: null,
+  400: 'the sealed request was not accepted — the pinned server key may be retired',
+  409: "the sealed request was refused as stale or replayed — check this device's clock",
+  426: 'the server requires encryption and this request did not carry it',
+  503: 'the server cannot vouch a sealed request fresh right now (its replay memory is full or out of reach) — retry later',
+};
 
 const isSealedType = (value) => typeof value === 'string' && value.toLowerCase().startsWith(CONTENT_TYPE);
 
@@ -61,7 +77,7 @@ const unpack = (bytes) => {
   if (bytes.length < 4) throw new OpenError();
   const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
   if (4 + length > bytes.length) throw new OpenError();
-  let header;
+  let header = null;
   try {
     header = JSON.parse(decoder.decode(bytes.subarray(4, 4 + length)));
   } catch {
@@ -76,7 +92,7 @@ const bodyBytes = (body) => {
   if (typeof body === 'string') return utf8(body);
   if (body instanceof Uint8Array) return body;
   if (body instanceof ArrayBuffer) return new Uint8Array(body);
-  throw new TypeError('encryption: a sealed request body is a string or bytes');
+  throw new ArgumentError('encryption: a sealed request body is a string or bytes');
 };
 
 // The response key: derived from a secret only the two ends of THIS request
@@ -84,11 +100,11 @@ const bodyBytes = (body) => {
 const responseKey = async ({ kdf, cipher }, context, enc, nonce) => {
   const secret = await context.export(RESPONSE_LABEL, cipher.keyLength);
   const prk = await kdf.extract(concat(enc, nonce), secret);
-  const [key, iv] = await Promise.all([
+  const derived = await Promise.all([
     kdf.expand(prk, KEY_LABEL, cipher.keyLength),
     kdf.expand(prk, NONCE_LABEL, cipher.nonceLength),
   ]);
-  return { key: await cipher.key(key), iv };
+  return { key: await cipher.key(derived[0]), iv: derived[1] };
 };
 
 // The key of a sealed event stream: the secret only the two ends of the
@@ -104,8 +120,6 @@ const streamKey = async ({ kdf, cipher }, context, enc, nonce) => {
   const prk = await kdf.extract(concat(enc, nonce), secret);
   return cipher.key(await kdf.expand(prk, KEY_LABEL, cipher.keyLength));
 };
-
-const STREAM_NONCE_PARAM = /;\s*n=([A-Za-z0-9_-]+)/;
 
 /** The Content-Type of a sealed stream under `nonce`. */
 const sealedStreamType = (nonce) => `${SEALED_STREAM_TYPE}; n=${toBase64Url(nonce)}`;
@@ -151,27 +165,8 @@ const openSealedStream = (body, key) => {
   });
 };
 
-// The one way a sealed request fails that the application can act on: the
-// server answered in plaintext, which a client that encrypts does not
-// read. The outer status is unauthenticated (anything on the path could
-// have written it), so only a closed set is named — and a transport maps
-// only that set onto the calls it carried; anything else is a 503.
-const REFUSAL_MESSAGES = {
-  __proto__: null,
-  400: 'the sealed request was not accepted — the pinned server key may be retired',
-  409: "the sealed request was refused as stale or replayed — check this device's clock",
-  426: 'the server requires encryption and this request did not carry it',
-  503: 'the server cannot vouch a sealed request fresh right now (its replay memory is full or out of reach) — retry later',
-};
-
-class EncryptionRefusedError extends Error {
-  constructor(status) {
-    super(`encryption: ${REFUSAL_MESSAGES[status] ?? `the server answered in plaintext (${status})`}`);
-    this.name = 'EncryptionRefusedError';
-    this.code = 'ENCRYPTION_REFUSED';
-    this.status = status;
-  }
-}
+const refusalMessage = (status) =>
+  `encryption: ${REFUSAL_MESSAGES[status] ?? `the server answered in plaintext (${status})`}`;
 
 /**
  * The client half: `sealedFetch({ hpke, kdf, cipher, serverKey })`
@@ -211,7 +206,9 @@ const sealedFetch = ({ hpke, kdf, cipher, serverKey, now = Date.now }) => {
         const stream = openSealedStream(response.body, await streamKey({ kdf, cipher }, context, enc, nonce));
         return new Response(stream, { status: 200, headers: { 'Content-Type': STREAM_TYPE } });
       }
-      if (!isSealedType(type)) throw new EncryptionRefusedError(response.status);
+      if (!isSealedType(type)) {
+        throw new EncryptionRefusedError(refusalMessage(response.status), { statusCode: response.status });
+      }
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (bytes.length < RESPONSE_NONCE) throw new OpenError();
       const nonce = bytes.subarray(0, RESPONSE_NONCE);
@@ -226,23 +223,33 @@ const sealedFetch = ({ hpke, kdf, cipher, serverKey, now = Date.now }) => {
   };
 };
 
+// `options.statusCode` is that outer status.
+class EncryptionRefusedError extends Error {
+  constructor(message, options = {}) {
+    super(message, options);
+    this.name = 'EncryptionRefusedError';
+    this.code = 'ALX_ERR_ENCRYPTION_REFUSED';
+    this.statusCode = options.statusCode;
+  }
+}
+
 module.exports = {
-  EncryptionRefusedError,
-  sealedFetch,
-  responseKey,
-  streamKey,
-  streamNonce,
-  sealedStreamType,
-  openSealedStream,
-  isSealedStream,
-  SEALED_STREAM_TYPE,
-  STREAM_TYPE,
-  pack,
-  unpack,
-  isSealedType,
-  decoder,
   CONTENT_TYPE,
   VERSION,
   RESPONSE_NONCE,
   INFO,
+  STREAM_TYPE,
+  SEALED_STREAM_TYPE,
+  decoder,
+  isSealedType,
+  isSealedStream,
+  pack,
+  unpack,
+  responseKey,
+  streamKey,
+  sealedStreamType,
+  streamNonce,
+  openSealedStream,
+  sealedFetch,
+  EncryptionRefusedError,
 };

@@ -28,7 +28,7 @@
 // ws/http/event transports and the Service Worker proxy, none of which a
 // peer needs — and every byte here lands in the webrtc browser bundle.
 const { ClientTransport, WrpcClient } = require('../client/core.js');
-const { ServerTransport } = require('../rpc/serverTransport.js');
+const { ServerTransport } = require('../rpc/server-transport.js');
 const { isRtcDataChannel } = require('./port.js');
 const {
   FrameEncoder,
@@ -44,6 +44,7 @@ const {
   checkMessageSize,
 } = require('./framing.js');
 const { normalizeCompression, negotiate, Sequencer, INFLIGHT_LIMIT } = require('../compression/index.js');
+const { ConfigError, ArgumentError, TransportError, ClosedError } = require('../errors.js');
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -53,8 +54,6 @@ const TEXT_ENCODER = new TextEncoder();
 const DEFAULT_HIGH_WATER_MARK = 1024 * 1024;
 const DEFAULT_LOW_WATER_MARK = 256 * 1024;
 
-const positiveInteger = (value) => Number.isInteger(value) && value > 0;
-
 // The cap behind the high-water mark: a message that would put the channel
 // past it — its own buffer, the codec's pending bytes and the message
 // together — is refused and the CHANNEL is closed, locally: over a link
@@ -63,10 +62,14 @@ const positiveInteger = (value) => Number.isInteger(value) && value > 0;
 // out of send(); this is the same outcome, announced. 0 switches it off.
 const DEFAULT_MAX_BACKPRESSURE = 64 * 1024 * 1024;
 
+const CLOSED_CHANNEL = 'The data channel is closed; pass a factory as `channel` to reconnect';
+
+const positiveInteger = (value) => Number.isInteger(value) && value > 0;
+
 const normalizeBackpressure = (value, label) => {
   if (value === undefined) return DEFAULT_MAX_BACKPRESSURE;
   if (!Number.isInteger(value) || value < 0) {
-    throw new TypeError(`${label}: maxBackpressure must be a non-negative integer of bytes (0 = off)`);
+    throw new ConfigError(`${label}: maxBackpressure must be a non-negative integer of bytes (0 = off)`);
   }
   return value;
 };
@@ -76,14 +79,14 @@ const normalizeBackpressure = (value, label) => {
 // low mark above the high one used to mean a 'drain' that never came.
 const normalizeWaterMarks = (highWaterMark, lowWaterMark, label) => {
   if (highWaterMark !== undefined && !positiveInteger(highWaterMark)) {
-    throw new TypeError(`${label}: highWaterMark must be a positive integer of bytes`);
+    throw new ConfigError(`${label}: highWaterMark must be a positive integer of bytes`);
   }
   if (lowWaterMark !== undefined && !positiveInteger(lowWaterMark)) {
-    throw new TypeError(`${label}: lowWaterMark must be a positive integer of bytes`);
+    throw new ConfigError(`${label}: lowWaterMark must be a positive integer of bytes`);
   }
   const high = highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
   if (lowWaterMark === undefined) return { high, low: Math.min(DEFAULT_LOW_WATER_MARK, high) };
-  if (lowWaterMark > high) throw new TypeError(`${label}: lowWaterMark must not exceed highWaterMark`);
+  if (lowWaterMark > high) throw new ConfigError(`${label}: lowWaterMark must not exceed highWaterMark`);
   return { high, low: lowWaterMark };
 };
 
@@ -91,10 +94,8 @@ const toBytes = (data) => {
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  throw new TypeError('write() takes a string or bytes');
+  throw new ArgumentError('write() takes a string or bytes');
 };
-
-const CLOSED_CHANNEL = 'The data channel is closed; pass a factory as `channel` to reconnect';
 
 const closeChannelQuietly = (channel) => {
   try {
@@ -110,7 +111,7 @@ const closeChannelQuietly = (channel) => {
 const waitChannelOpen = (channel) =>
   new Promise((resolve, reject) => {
     if (channel.readyState === 'open') return void resolve();
-    if (channel.readyState !== 'connecting') return void reject(new Error(CLOSED_CHANNEL));
+    if (channel.readyState !== 'connecting') return void reject(new ClosedError(CLOSED_CHANNEL));
     const settle = (fn, value) => {
       channel.removeEventListener('open', onOpen);
       channel.removeEventListener('close', onClose);
@@ -118,8 +119,9 @@ const waitChannelOpen = (channel) =>
       fn(value);
     };
     const onOpen = () => settle(resolve);
-    const onClose = () => settle(reject, new Error(CLOSED_CHANNEL));
-    const onError = (event) => settle(reject, event?.error ?? new Error('data channel error'));
+    const onClose = () => settle(reject, new ClosedError(CLOSED_CHANNEL));
+    const onError = (event) =>
+      settle(reject, event?.error ?? new TransportError('data channel error', { code: 'ALX_ERR_CHANNEL_ERROR' }));
     channel.addEventListener('open', onOpen);
     channel.addEventListener('close', onClose);
     channel.addEventListener('error', onError);
@@ -144,6 +146,11 @@ const activeCompression = (compression, link) => {
 // used to send each other frames the other refused unread. A raw channel has
 // no handshake: there the two applications agree, as on compression.
 const peerReads = (link, bit) => link === null || ((link.peerCaps?.f ?? 0) & bit) !== 0;
+
+// An inflate failure is the peer's protocol violation, reported in the
+// decoder's own shape so both transports treat it as they treat a bad frame.
+const inflateError = (error) =>
+  new FramingError(`inflate failed: ${error?.message ?? error}`, { code: 'ALX_ERR_FRAMING_INFLATE', cause: error });
 
 // One place for what both halves do with a channel: encode outbound frames
 // into it and decode inbound ones from it. `sink` is bound once so the hot
@@ -284,8 +291,12 @@ class ChannelCodec {
     const queued = this.#channel.bufferedAmount + this.#pending;
     if (max === 0 || queued <= max) return false;
     this.#faulted = true;
-    const error = new Error(`Backpressure limit exceeded (${queued} bytes queued over ${max}), closing the channel`);
-    error.code = 'backpressure';
+    const error = new TransportError(
+      `Backpressure limit exceeded (${queued} bytes queued over ${max}), closing the channel`,
+      {
+        code: 'ALX_ERR_BACKPRESSURE',
+      },
+    );
     if (this.#onFault !== null) this.#onFault(error);
     this.#channel.close();
     return true;
@@ -314,9 +325,13 @@ class ChannelCodec {
     const closed = this.#channel.readyState !== 'open';
     if (partial || closed) this.#faulted = true;
     if (closed && !partial) return;
-    const wrapped = new Error(`data channel send failed${partial ? ' mid-message' : ''}: ${error?.message ?? error}`);
-    wrapped.code = partial ? 'desync' : 'send';
-    wrapped.cause = error;
+    const wrapped = new TransportError(
+      `data channel send failed${partial ? ' mid-message' : ''}: ${error?.message ?? error}`,
+      {
+        code: partial ? 'ALX_ERR_CHANNEL_DESYNC' : 'ALX_ERR_CHANNEL_SEND',
+        cause: error,
+      },
+    );
     if (this.#onFault !== null) this.#onFault(wrapped);
     if (partial) this.#channel.close();
   }
@@ -424,14 +439,6 @@ class ChannelCodec {
   }
 }
 
-// An inflate failure is the peer's protocol violation, reported in the
-// decoder's own shape so both transports treat it as they treat a bad frame.
-const inflateError = (error) => {
-  const wrapped = new FramingError(`inflate failed: ${error?.message ?? error}`, 'inflate');
-  wrapped.cause = error;
-  return wrapped;
-};
-
 class ClientRtcTransport extends ClientTransport {
   // A data channel can die silently exactly like a socket (ICE stalls, the
   // peer's tab is suspended): the client's app-level ping/pong is the
@@ -457,9 +464,7 @@ class ClientRtcTransport extends ClientTransport {
   // Bumped by terminate(): an open() that was waiting on the link when the
   // core gave up must not come back to life on top of a later attempt.
   #attempt = 0;
-  #onLinkState = (state) => {
-    if (state === 'failed' || state === 'closed') this.#down();
-  };
+  #onLinkState = null;
 
   constructor(
     url,
@@ -475,7 +480,7 @@ class ClientRtcTransport extends ClientTransport {
     } = {},
   ) {
     super(url);
-    if (link && channel) throw new TypeError('ClientRtcTransport: link and channel are mutually exclusive');
+    if (link && channel) throw new ConfigError('ClientRtcTransport: link and channel are mutually exclusive');
     checkMessageSize(maxMessageSize, 'ClientRtcTransport: options');
     this.#maxBackpressure = normalizeBackpressure(maxBackpressure, 'ClientRtcTransport: options');
     this.#link = link;
@@ -486,6 +491,7 @@ class ClientRtcTransport extends ClientTransport {
     this.#highWater = marks.high;
     this.#lowWater = marks.low;
     this.#compression = normalizeCompression(compression, 'ClientRtcTransport: options');
+    this.#onLinkState = (state) => this.#linkState(state);
     if (link) this.#bindLink(link);
   }
 
@@ -517,7 +523,9 @@ class ClientRtcTransport extends ClientTransport {
     const link = this.#link ?? options.link ?? null;
     const source = link ? null : (this.#source ?? options.channel ?? null);
     if (!link && !source) {
-      throw new Error('WebRTC transport needs a link or a channel: pass options.link or options.channel to connect()');
+      throw new ConfigError(
+        'WebRTC transport needs a link or a channel: pass options.link or options.channel to connect()',
+      );
     }
     if (link && this.#link !== link) {
       this.#link = link;
@@ -548,9 +556,9 @@ class ClientRtcTransport extends ClientTransport {
   async #openLink(link) {
     const attempt = ++this.#attempt;
     await link.waitOpen();
-    if (attempt !== this.#attempt) throw new Error('Connection terminated');
+    if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
     const channel = link.clientChannel;
-    if (!channel || channel.readyState !== 'open') throw new Error('The link has no open client channel');
+    if (!channel || channel.readyState !== 'open') throw new ClosedError('The link has no open client channel');
     this.revision = this.attachments !== false && !this.codec && peerReads(link, 1) ? 2 : 1;
     this.#attach(channel, link.maxMessageSize, activeCompression(this.#compression, link));
   }
@@ -562,14 +570,14 @@ class ClientRtcTransport extends ClientTransport {
       // terminate() won while the factory was working: what it made is
       // closed, not left open for nobody.
       if (isRtcDataChannel(channel)) closeChannelQuietly(channel);
-      throw new Error('Connection terminated');
+      throw new ClosedError('Connection terminated');
     }
     if (!isRtcDataChannel(channel)) {
-      throw new TypeError('WebRTC transport: channel must be a data channel, or a factory returning one');
+      throw new ConfigError('WebRTC transport: channel must be a data channel, or a factory returning one');
     }
     this.#channel = channel;
     await waitChannelOpen(channel);
-    if (attempt !== this.#attempt) throw new Error('Connection terminated');
+    if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
     // A browser's default is 'blob'; the framing reads bytes.
     channel.binaryType = 'arraybuffer';
     this.#attach(channel, this.#maxMessageSize, activeCompression(this.#compression, null));
@@ -598,7 +606,8 @@ class ClientRtcTransport extends ClientTransport {
     const onMessage = ({ data }) => this.#receive(data);
     const onClose = () => this.#down();
     const onDrain = () => codec.drained();
-    const onError = (event) => this.#escalate(event?.error ?? new Error('data channel error'));
+    const onError = (event) =>
+      this.#escalate(event?.error ?? new TransportError('data channel error', { code: 'ALX_ERR_CHANNEL_ERROR' }));
     channel.addEventListener('message', onMessage);
     channel.addEventListener('close', onClose);
     channel.addEventListener('bufferedamountlow', onDrain);
@@ -621,7 +630,7 @@ class ClientRtcTransport extends ClientTransport {
    * the high-water mark, after which 'drain' follows.
    */
   write(data) {
-    if (!this.active) throw new Error('Not connected');
+    if (!this.active) throw new ClosedError('Not connected');
     return this.#codec.send(data);
   }
 
@@ -661,6 +670,10 @@ class ClientRtcTransport extends ClientTransport {
 
   #bindLink(link) {
     link.on('state', this.#onLinkState);
+  }
+
+  #linkState(state) {
+    if (state === 'failed' || state === 'closed') this.#down();
   }
 
   #receive(data) {
@@ -709,9 +722,7 @@ class RtcPeerTransport extends ServerTransport {
   #up = true;
   #detach = null;
   #onError;
-  #onLinkState = (state) => {
-    if (state === 'failed' || state === 'closed') this.#down();
-  };
+  #onLinkState = null;
 
   /**
    * Over a link (its host channel) or over a raw data channel. `peer` is
@@ -735,11 +746,13 @@ class RtcPeerTransport extends ServerTransport {
   ) {
     const raw = isRtcDataChannel(source);
     const channel = raw ? source : (source?.hostChannel ?? null);
-    if (!channel) throw new Error('RtcPeerTransport: no host channel — pass a data channel or a link that has one');
+    if (!channel) {
+      throw new ConfigError('RtcPeerTransport: no host channel — pass a data channel or a link that has one');
+    }
     // A channel that is closing or closed never opens again: refused here,
     // not discovered at the first write.
     if (raw && (channel.readyState === 'closing' || channel.readyState === 'closed')) {
-      throw new TypeError(`RtcPeerTransport: the data channel is ${channel.readyState}`);
+      throw new ConfigError(`RtcPeerTransport: the data channel is ${channel.readyState}`);
     }
     super(raw ? (peer ?? (channel.label || 'data channel')) : peer);
     // Over a link the size is the link's (negotiated); the option is a raw
@@ -772,11 +785,13 @@ class RtcPeerTransport extends ServerTransport {
     const onMessage = ({ data }) => this.#receive(data);
     const onClose = () => this.#down();
     const onDrain = () => codec.drained();
-    const onChannelError = (event) => this.#error(event?.error ?? new Error('data channel error'));
+    const onChannelError = (event) =>
+      this.#error(event?.error ?? new TransportError('data channel error', { code: 'ALX_ERR_CHANNEL_ERROR' }));
     channel.addEventListener('message', onMessage);
     channel.addEventListener('close', onClose);
     channel.addEventListener('bufferedamountlow', onDrain);
     channel.addEventListener('error', onChannelError);
+    this.#onLinkState = (state) => this.#linkState(state);
     if (link) link.on('state', this.#onLinkState);
     this.#detach = () => {
       channel.removeEventListener('message', onMessage);
@@ -842,6 +857,10 @@ class RtcPeerTransport extends ServerTransport {
     this.close();
   }
 
+  #linkState(state) {
+    if (state === 'failed' || state === 'closed') this.#down();
+  }
+
   #down() {
     if (this.#detach) this.#detach();
     this.#detach = null;
@@ -863,11 +882,11 @@ WrpcClient.transport.webrtc = ClientRtcTransport;
 WrpcClient.initialize();
 
 module.exports = {
-  ClientRtcTransport,
-  RtcPeerTransport,
-  normalizeWaterMarks,
-  normalizeBackpressure,
   DEFAULT_HIGH_WATER_MARK,
   DEFAULT_LOW_WATER_MARK,
   DEFAULT_MAX_BACKPRESSURE,
+  normalizeBackpressure,
+  normalizeWaterMarks,
+  ClientRtcTransport,
+  RtcPeerTransport,
 };

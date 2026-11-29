@@ -101,9 +101,14 @@
 //   or a Uint8Array, as sent.
 
 const { isBackplane } = require('../scaling/index.js');
+const { ConfigError } = require('../errors.js');
 
 const isObject = (value) => typeof value === 'object' && value !== null;
-const hasFunctions = (value, names) => isObject(value) && names.every((name) => typeof value[name] === 'function');
+const hasFunctions = (value, names) => {
+  if (!isObject(value)) return false;
+  for (let i = 0; i < names.length; i++) if (typeof value[names[i]] !== 'function') return false;
+  return true;
+};
 
 const isBrokerLog = (value) => hasFunctions(value, ['append', 'read', 'parseId']);
 const isBrokerQueue = (value) => hasFunctions(value, ['produce', 'consume']);
@@ -111,13 +116,6 @@ const isBrokerDirect = (value) => hasFunctions(value, ['inbox', 'listen', 'send'
 
 // A listener's stop() that also answers `healthy` (see the direct contract).
 const withHealth = (stop, healthy) => Object.defineProperty(stop, 'healthy', { get: healthy, enumerable: true });
-
-const CAPABILITIES = Object.freeze({
-  backplane: isBackplane,
-  log: isBrokerLog,
-  queue: isBrokerQueue,
-  direct: isBrokerDirect,
-});
 
 // A broker exposes at least one capability, each one well-shaped when
 // present, and a close(). A present-but-malformed capability is a broken
@@ -140,7 +138,7 @@ const capabilityOf = (value, name, label) => {
   if (check(value)) return value;
   if (isObject(value) && check(value[name])) return value[name];
   const what = isObject(value) && typeof value.name === 'string' ? `the '${value.name}' broker` : 'the given broker';
-  throw new TypeError(`${label}: ${what} has no '${name}' capability`);
+  throw new ConfigError(`${label}: ${what} has no '${name}' capability`);
 };
 
 // The broker's name for metric labels and log fields; 'custom' for a bare
@@ -148,13 +146,20 @@ const capabilityOf = (value, name, label) => {
 const brokerName = (value) =>
   isObject(value) && typeof value.name === 'string' && value.name.length > 0 ? value.name : 'custom';
 
+const CAPABILITIES = Object.freeze({
+  backplane: isBackplane,
+  log: isBrokerLog,
+  queue: isBrokerQueue,
+  direct: isBrokerDirect,
+});
+
 module.exports = {
-  isBroker,
+  isBackplane,
   isBrokerLog,
   isBrokerQueue,
   isBrokerDirect,
-  isBackplane,
+  withHealth,
+  isBroker,
   capabilityOf,
   brokerName,
-  withHealth,
 };

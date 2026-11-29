@@ -5,6 +5,7 @@
 // (the `browser` types condition) re-exports ONLY this.
 
 import type { Encryption, EncryptionInfo } from './encryption/browser.js';
+import type { WrpcError } from './errors.js';
 
 /**
  * Structural view of a node Writable — what finalize()/pipe() need. Typed
@@ -19,7 +20,12 @@ export interface WritableLike {
 }
 
 export declare class Emitter {
-  constructor(options?: { maxListeners?: number });
+  /**
+   * `warn` takes the warning printed past `maxListeners`: the console when it
+   * is not given, nowhere for `null`. A class that takes a `logger` routes it
+   * there, and `logger: false` silences it.
+   */
+  constructor(options?: { maxListeners?: number; warn?: ((message: string) => void) | null });
   emit(eventName: PropertyKey, value?: unknown): Promise<void>;
   on(eventName: PropertyKey, listener: (value: any) => void): void;
   once(eventName: PropertyKey, listener: (value: any) => void): void;
@@ -138,12 +144,18 @@ export interface CompressionOptions {
   async?: boolean | { threshold?: number };
 }
 
-export class WrpcError extends Error {
-  code: number;
-  /** Structured issue lists the server attached; an optional wire field. */
-  details?: unknown;
-  constructor(options: { message: string; code: number; details?: unknown });
-}
+export {
+  ConfigError,
+  ArgumentError,
+  ClosedError,
+  ClosedErrorCode,
+  ProtocolError,
+  TransportError,
+  TransportErrorCode,
+  ErrorCode,
+  WrpcError,
+  WrpcErrorOptions,
+} from './errors.js';
 
 export interface ReadableOptions {
   highWaterMark?: number;
@@ -259,7 +271,7 @@ export class WrpcReadable extends Emitter {
 }
 
 export interface Transport {
-  send(obj: object): void;
+  send(packet: object): void;
   /** `false` means above the high-water mark: wait for 'drain'. `void` counts as accepted. */
   write(data: string | ArrayBufferView): boolean | void;
 }
@@ -385,12 +397,16 @@ declare class ClientTransport extends Emitter {
   persistent: boolean;
   /** Opts into the client's app-level ping/pong; the client owns the timers. */
   heartbeat: boolean;
+  /** The packet codec the client binds the transport with, or null for JSON. */
+  codec: WrpcCodec | null;
+  /** False while a packet holding bytes leaves as JSON — the client's `attachments: false`, or a packet codec. */
+  attachments: boolean;
   constructor(url: string);
   open(options?: WrpcClientOptions): Promise<void>;
   close(): void;
   /** Synchronous, unconditional: flips `active` and emits 'close' without a peer handshake. */
   terminate(): void;
-  send(obj: object): void;
+  send(packet: object): void;
   /** Returns the flow-control signal when the wire has one (`false` = above the high-water mark, then 'drain'). */
   write(data: string | ArrayBufferView): boolean | void;
   /**
@@ -567,7 +583,7 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
   getStream(id: string): WrpcReadable | WrpcWritable;
   createStream(name: string, size: number): WrpcWritable;
   createBlobUploader(blob: Blob): BlobUploader;
-  send(obj: object): void;
+  send(packet: object): void;
   /** Fire-and-forget event to the server; `name` is 'unit/event'. */
   sendEvent<Name extends ClientSendName<Api> | (string & {})>(
     name: Name,

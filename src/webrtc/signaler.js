@@ -46,8 +46,12 @@
 
 const { Emitter, resolveGenerateId } = require('../utils.js');
 const { isPeerId: isId } = require('./ids.js');
+const { ConfigError, ArgumentError, ClosedError } = require('../errors.js');
 
 const SIGNAL_MESSAGE_TYPES = Object.freeze(['description', 'candidate', 'close', 'connect']);
+// The peer addresses a signaler remembers: every signal and roster names
+// one, and only a `leave` let one go. Past this many the oldest goes.
+const MAX_ADDRESSES = 4096;
 
 const isSignalMessage = (message) =>
   typeof message === 'object' && message !== null && SIGNAL_MESSAGE_TYPES.includes(message.type);
@@ -77,11 +81,14 @@ const isWrpcClientLike = (client) =>
   isFunction(client.off);
 
 const checkRoom = (room) => {
-  if (typeof room !== 'string' || room.length === 0) throw new TypeError('room must be a non-empty string');
+  if (typeof room !== 'string' || room.length === 0) throw new ArgumentError('room must be a non-empty string');
   return room;
 };
 
 const optionalId = (value) => (isId(value) ? value : null);
+
+/** The client half of createSignalingUnit, over an open or opening WrpcClient. */
+const wrpcSignaler = (client, options) => new WrpcSignaler(client, options);
 
 class WrpcSignaler extends Emitter {
   #client;
@@ -101,12 +108,12 @@ class WrpcSignaler extends Emitter {
   constructor(client, options = {}) {
     super();
     if (!isWrpcClientLike(client)) {
-      throw new TypeError('wrpcSignaler: client must be a WrpcClient (call, sendEvent, use, on, off)');
+      throw new ConfigError('wrpcSignaler: client must be a WrpcClient (call, sendEvent, use, on, off)');
     }
     const { unit = 'signaling', identity = null, generateId = null } = options;
-    if (typeof unit !== 'string' || unit.length === 0) throw new TypeError('wrpcSignaler: unit must be a unit name');
+    if (typeof unit !== 'string' || unit.length === 0) throw new ConfigError('wrpcSignaler: unit must be a unit name');
     if (identity !== null && !isId(identity) && !isFunction(identity)) {
-      throw new TypeError('wrpcSignaler: identity must be a non-empty string or a function');
+      throw new ConfigError('wrpcSignaler: identity must be a non-empty string or a function');
     }
     const { first: instance } = resolveGenerateId(generateId, 'wrpcSignaler');
     this.#client = client;
@@ -127,7 +134,7 @@ class WrpcSignaler extends Emitter {
         if (isId(payload.to) && payload.to !== this.#id) return;
         if (isId(payload.toInstance) && payload.toInstance !== this.#instance) return;
         const address = optionalId(payload.address);
-        if (address) this.#addresses.set(payload.from, address);
+        if (address) this.#remember(payload.from, address);
         return this.emit('signal', {
           from: payload.from,
           instance: optionalId(payload.instance),
@@ -138,7 +145,7 @@ class WrpcSignaler extends Emitter {
       },
       join: (payload) => {
         if (typeof payload !== 'object' || payload === null) return;
-        if (isId(payload.id) && isId(payload.address)) this.#addresses.set(payload.id, payload.address);
+        if (isId(payload.id) && isId(payload.address)) this.#remember(payload.id, payload.address);
         return this.emit('join', payload);
       },
       leave: (payload) => {
@@ -157,7 +164,9 @@ class WrpcSignaler extends Emitter {
         if (typeof payload !== 'object' || payload === null) return;
         return this.#onReplaced(payload);
       },
-      reconnect: () => void this.#reset(),
+      // Nobody awaits a reconnect's re-join: what a listener of 'reset' or
+      // 'error' threw went unhandled. It is told to 'error' instead.
+      reconnect: () => void this.#reset().catch((error) => this.#tell(error)),
     };
     api.on('signal', this.#listeners.signal);
     api.on('join', this.#listeners.join);
@@ -176,12 +185,10 @@ class WrpcSignaler extends Emitter {
     return this.#instance;
   }
 
-  /** The WrpcClient this signaler rides. */
   get client() {
     return this.#client;
   }
 
-  /** The unit name on the server. */
   get unit() {
     return this.#unit;
   }
@@ -202,8 +209,8 @@ class WrpcSignaler extends Emitter {
   }
 
   ready() {
-    if (this.#closed) return Promise.reject(new Error('Signaler is closed'));
-    if (this.#replaced) return Promise.reject(new Error('Signaler was replaced'));
+    if (this.#closed) return Promise.reject(new ClosedError('Signaler is closed'));
+    if (this.#replaced) return Promise.reject(new ClosedError('Signaler was replaced', { code: 'ALX_ERR_ABORTED' }));
     if (this.#ready === null) {
       // Any failure — a refused call, an answer without an id — forgets the
       // attempt, so the next ready() asks again instead of caching it.
@@ -219,13 +226,13 @@ class WrpcSignaler extends Emitter {
     const identity = this.#identity;
     const proposed = isFunction(identity) ? await identity() : identity;
     if (proposed !== null && proposed !== undefined && !isId(proposed)) {
-      throw new TypeError('wrpcSignaler: identity must produce a non-empty string');
+      throw new ConfigError('wrpcSignaler: identity must produce a non-empty string');
     }
     const args = { instance: this.#instance };
     if (isId(proposed)) args.id = proposed;
     const result = await this.#client.call(`${this.#unit}/whoami`, args);
-    if (this.#closed) throw new Error('Signaler is closed');
-    if (this.#replaced) throw new Error('Signaler was replaced');
+    if (this.#closed) throw new ClosedError('Signaler is closed');
+    if (this.#replaced) throw new ClosedError('Signaler was replaced', { code: 'ALX_ERR_ABORTED' });
     if (typeof result?.id !== 'string' || result.id.length === 0) {
       throw new TypeError(`${this.#unit}/whoami answered without an id`);
     }
@@ -234,11 +241,11 @@ class WrpcSignaler extends Emitter {
   }
 
   send(to, message, options = {}) {
-    if (!isId(to)) throw new TypeError('send: to must be a peer id');
+    if (!isId(to)) throw new ArgumentError('send: to must be a peer id');
     if (!isSignalMessage(message)) {
-      throw new TypeError('send: message.type must be description, candidate, close or connect');
+      throw new ArgumentError('send: message.type must be description, candidate, close or connect');
     }
-    if (this.#replaced) throw new Error('Signaler was replaced');
+    if (this.#replaced) throw new ClosedError('Signaler was replaced', { code: 'ALX_ERR_ABORTED' });
     const room = options.room === undefined ? null : checkRoom(options.room);
     const address = optionalId(options.address) ?? this.#addresses.get(to) ?? null;
     const payload = { to, room, message };
@@ -256,7 +263,7 @@ class WrpcSignaler extends Emitter {
     const members = Array.isArray(result?.members) ? result.members : [];
     for (let i = 0; i < members.length; i++) {
       const member = members[i];
-      if (isId(member?.id) && isId(member.address)) this.#addresses.set(member.id, member.address);
+      if (isId(member?.id) && isId(member.address)) this.#remember(member.id, member.address);
     }
     return members;
   }
@@ -276,7 +283,7 @@ class WrpcSignaler extends Emitter {
   /** A trust assertion binding this peer's id to one of its certificates: `<unit>/assert`. */
   async assert({ fingerprint } = {}) {
     if (typeof fingerprint !== 'string' || fingerprint.length === 0) {
-      throw new TypeError('assert: fingerprint must be a non-empty string');
+      throw new ArgumentError('assert: fingerprint must be a non-empty string');
     }
     await this.ready();
     const result = await this.#client.call(`${this.#unit}/assert`, { fingerprint });
@@ -307,9 +314,9 @@ class WrpcSignaler extends Emitter {
     const rooms = [];
     try {
       await this.ready();
-      for (const [room, data] of this.#rooms) {
-        const members = await this.join(room, data);
-        rooms.push({ room, members });
+      for (const entry of this.#rooms) {
+        const members = await this.join(entry[0], entry[1]);
+        rooms.push({ room: entry[0], members });
       }
     } catch (error) {
       if (!this.#closed && !this.#replaced && this.listenerCount('error') > 0) await this.emit('error', error);
@@ -318,6 +325,20 @@ class WrpcSignaler extends Emitter {
     // close() may have run while the calls above were in flight.
     if (this.#closed || this.#replaced) return;
     await this.emit('reset', { id: this.#id, previous, rooms });
+  }
+
+  #remember(id, address) {
+    if (this.#addresses.size >= MAX_ADDRESSES && !this.#addresses.has(id)) {
+      this.#addresses.delete(this.#addresses.keys().next().value);
+    }
+    this.#addresses.set(id, address);
+  }
+
+  // A failure nobody awaits, for the 'error' listeners when there are any.
+  // One of them that throws as well has nowhere left to go.
+  #tell(error) {
+    if (this.listenerCount('error') === 0) return;
+    this.emit('error', error).catch(() => {});
   }
 
   // A newer connection identified as this peer id: this incarnation is
@@ -351,15 +372,12 @@ class WrpcSignaler extends Emitter {
   }
 }
 
-/** The client half of createSignalingUnit, over an open or opening WrpcClient. */
-const wrpcSignaler = (client, options) => new WrpcSignaler(client, options);
-
 module.exports = {
-  WrpcSignaler,
-  wrpcSignaler,
+  SIGNAL_MESSAGE_TYPES,
+  isSignalMessage,
   isSignaler,
   hasRoster,
   hasAssertions,
-  isSignalMessage,
-  SIGNAL_MESSAGE_TYPES,
+  wrpcSignaler,
+  WrpcSignaler,
 };
