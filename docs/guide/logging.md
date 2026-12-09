@@ -112,6 +112,7 @@ The first table is the request path and the engines; the ones after it are
 | `stream.capacity` | debug | `maxStreams` reached on one connection: a `stream` packet answered `429` |
 | `stream.buffer` | debug | `maxStreamBuffer` reached on one connection (`max`): the stream whose chunk went past it failed, answered `413`. A peer sending into streams no handler reads — an upload that never had a reader, or one far ahead of the call that reads it |
 | `stream.cancelled` | debug | The peer ended a stream this end was sending to it (`id`, `code`): its reader let go of it (`499`), or it failed there. The writable closed with that reason |
+| `stream.stalled` | debug | This end stopped a stream it was sending (`id`, `code` 408): its receiver held it at a [limit](./streams#backpressure) and said nothing for two sweeps of `streamIdleTimeout` — a page that left behind a worker, a peer whose program hangs. The writable closed with that reason, and the receiver was sent a `terminate` |
 | `call.draining` | info | Refused because the server is shutting down |
 | `packet.malformed` | warn, then debug | A frame that would not parse — one line per frame, whatever it was; [the first is a warning](#what-a-peer-can-do-in-a-loop) |
 | `packet.unknown` | warn, then debug | Valid JSON that is not a packet — version skew, or somebody else's client; [the first is a warning](#what-a-peer-can-do-in-a-loop) |

@@ -959,8 +959,10 @@ export class Client extends Emitter {
   createStream(name: string, size: number): WrpcWritable;
   /**
    * Arms the sweep behind `streamIdleTimeout`, while this client holds
-   * streams of the peer's. What the dispatcher calls when it registers one;
-   * a host with a dispatch of its own calls it too.
+   * streams of either direction: what the peer announced and nobody reads,
+   * and what this end sends to a receiver that holds it back and went
+   * silent. What the dispatcher calls when it registers one, and
+   * `createStream()`; a host with a dispatch of its own calls it too.
    */
   watchStreams(): void;
   /**
@@ -971,6 +973,14 @@ export class Client extends Emitter {
    * the dispatcher calls; a host with a dispatch of its own calls it too.
    */
   cancelStream(packet: { id: string; error: { message?: unknown; code?: unknown } }): boolean;
+  /**
+   * The peer's word on how far a stream this end is sending may go — a
+   * `stream` packet of status `limit` on the stream's id, from a receiver
+   * whose carrier cannot hold this end back any other way. The writable
+   * keeps to it (`WrpcWritable.pace`). What the dispatcher calls; a host
+   * with a dispatch of its own calls it too.
+   */
+  paceStream(packet: { id: string; limit: number }): void;
   initializeSession(token?: string, data?: State): boolean;
   finalizeSession(): Promise<boolean>;
   startSession(token?: string, data?: State): boolean;

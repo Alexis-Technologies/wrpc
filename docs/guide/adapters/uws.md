@@ -86,16 +86,19 @@ engine.capabilities;
   so a room broadcast reaches each member through `send(text)` rather than
   the built-in engine's shared frame. uws' topic `publish()` is the
   equivalent seam; mapping rooms onto it is future work.
-- **`pause: false`** — uws exposes no socket-level pause, so receive-side flow
-  control is missing: a fast uploader is not throttled by a slow
-  [stream](../streams) consumer the way it is on the built-in engine. What it
-  gets instead is a bound: the bytes a stream's reader is behind by count
-  against [`maxStreamBuffer`](../streams#limits) (64 MiB a connection by
-  default), and the stream that goes past it **fails** with `413` — handler
-  and uploader both told — where it used to be read with a hole in it. A
-  handler that writes each chunk to a sink slower than the network (object
-  storage, a transcoder) is the case to size that option for, or to put on
-  the built-in engine. Outbound backpressure works normally.
+- **`pause: false`** — uws exposes no socket-level pause, so a slow
+  [stream](../streams) consumer cannot hold its uploader back through TCP
+  the way it does on the built-in engine. The server holds it back by its
+  word instead: it [says how far the upload may be sent](../streams#limit) —
+  a share of [`maxStreamBuffer`](../streams#limits) past what the handler
+  has read — and a client from 3.1 keeps to it, so a handler that writes
+  each chunk to a sink slower than the network (object storage, a
+  transcoder) gets every byte: 256 MiB into a sink that stalls arrives
+  whole, where it was refused. An older client asks for no limit, and for it
+  the bound is what it was: the bytes a stream's reader is behind by count
+  against `maxStreamBuffer` (64 MiB a connection by default), and the stream
+  that goes past it **fails** with `413` — handler and uploader both told.
+  Outbound backpressure works normally.
 
 See [the engine reference](../../reference/engine) for the full contract.
 

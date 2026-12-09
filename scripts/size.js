@@ -143,7 +143,17 @@ const ENTRIES = [
   // close, a ws error that is an Error, and refusals that are a ConfigError
   // or an ArgumentError with a code. Measured 31,765 B against 31,744 (it
   // stood at 31,555); the operational codes that come next need the rest.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 32 },
+  // 32 -> 33 for a stream's window (2026-12-09): where a carrier cannot hold
+  // a sender back — uWebSockets.js, a WebRTC channel, a broker session, a
+  // browser's WebSocket — the receiver says how far the stream may be sent
+  // (`pace` on the announcement, `status: 'limit'` back) and the sender's
+  // write() answers false there; a reader that leaves chunks waiting and a
+  // receiver that goes silent both end in a 408 instead of a wait. An
+  // upload into slow storage over uWebSockets.js was a 413; 256 MiB arrives
+  // whole. The owner's word on bytes: raise the budget as far as the fix
+  // needs. Measured 33,362 B against 32,768 (it stood at 32,717 with the ws
+  // transport's own pacing, 32,022 before that).
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 33 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },

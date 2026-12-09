@@ -215,6 +215,17 @@ export class WrpcReadable extends Emitter {
    * Never called for a stream read to its end.
    */
   onCancel: ((error: (Error & { code: number }) | null) => void) | null;
+  /**
+   * Who tells the sender how far it may send — up to byte `limit` of the
+   * stream — where nothing else holds it back: set, with `window`, by
+   * whoever feeds the stream over a carrier it cannot pause, for a sender
+   * whose announcement carried `pace`, and dropped with the stream. Called
+   * once a reader is there, then each time half a window more was read, and
+   * again after ten seconds for a reader that is slower than that.
+   */
+  onPace: ((limit: number) => void) | null;
+  /** With `onPace`: how many bytes past what was read the sender may go. */
+  window: (() => number) | null;
   highWaterMark: number;
   constructor(id: string, name: string, size: number, options?: ReadableOptions);
   /**
@@ -339,6 +350,23 @@ export class WrpcWritable extends Emitter {
    * arrives on the stream's id; a no-op on a stream that is already over.
    */
   cancel(error: Error & { code: number }): void;
+  /**
+   * The receiver's word on how far the stream may be sent: up to byte
+   * `limit`. From there `write()` answers `false` — the chunk is sent all
+   * the same — and `'drain'` follows once a later limit is past what went
+   * and the transport is not full itself. Until a receiver says one, nothing
+   * but the transport holds the stream back. The limit only moves forward;
+   * what is no non-negative integer is ignored. What a client and a
+   * server-side `Client` call when a `stream` packet of status `limit`
+   * arrives on the stream's id.
+   */
+  pace(limit: number): void;
+  /**
+   * Whether its receiver holds the stream back and has said nothing for two
+   * asks in a row: what a connection's sweep asks of every stream it sends,
+   * and stops with a `408` when the answer is yes.
+   */
+  stalled(): boolean;
 }
 
 export interface BlobUploader {
@@ -384,6 +412,14 @@ declare class ClientTransport extends Emitter {
   static encrypts?: boolean | 'request' | 'keys';
   /** @experimental The facts of the encrypted session once established — a `static encrypts = true` transport sets it before `'open'`. */
   encryption?: EncryptionInfo | null;
+  /**
+   * Whether the far end carries a stream's limit (`pace` on an announcement,
+   * `status: 'limit'` back): `true` on every transport that reaches a wRPC
+   * end directly — one that reads neither ignores the field and says
+   * nothing — and on a worker's port only once its first pong said `pace`.
+   * A transport of your own that fronts something else sets it `false`.
+   */
+  pacing: boolean;
   /**
    * The protocol revision this connection speaks: 2 by default (the carriers
    * 1.0 never had); a transport a 1.0 peer can be behind starts at 1 and
@@ -582,6 +618,13 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    * 1.0 made of them (`{ "0": 137, … }`).
    */
   readonly revision: 1 | 2;
+  /**
+   * Whether the connection carries a stream's limit: a stream this client
+   * sends asks to be told one (`pace` on its announcement) and one it
+   * receives is told one only where this is true. False behind a worker of
+   * an older release, which carries none.
+   */
+  readonly pacing: boolean;
 
   constructor(url: string, transport: ClientTransport, options?: WrpcClientOptions);
   /** Reconnect attempts made since the last successful open. */

@@ -21,6 +21,23 @@ narrower promise — see
   is no positive integer, a low mark above the high one or a ceiling below
   it is a `ConfigError`. `WrpcClientProxy` takes the same option for the
   socket it owns.
+- **A stream's window: `pace` on its announcement, and the `limit` its
+  receiver says.** Where a carrier cannot hold a sender back — a
+  uWebSockets.js socket has no pause, nor has a WebRTC data channel, a broker
+  session, a worker's port or a browser's WebSocket — the receiver says how
+  far the stream may be sent, `{ type: 'stream', id, status: 'limit', limit }`,
+  and the sender's `write()` answers `false` there until the next one. The
+  window is an equal share of half of `maxStreamBuffer` among the
+  connection's open streams, 2 MiB at most and 64 KiB at least; nothing is
+  said before the stream has a reader, so an upload sent ahead of its call is
+  bounded as before. Opt-in per stream, like `cancel`: every wRPC writer
+  asks from this release, an older peer neither asks nor answers, and what an
+  older peer does is in the protocol's
+  [Changes since 1.0](./docs/reference/protocol.md#changes-since-1-0). New on
+  the classes: `WrpcWritable.pace(limit)` and `stalled()`,
+  `WrpcReadable.onPace` and `window`, a server-side `Client.paceStream()`,
+  `pacing` on `WrpcClient` and on a client transport. A worker's port says
+  `pace` in its first `pong` once it carries the limit.
 
 ### Changed
 
@@ -40,6 +57,27 @@ narrower promise — see
 
 ### Fixed
 
+- **An upload into slow storage arrives whole on uWebSockets.js, over
+  WebRTC and over a broker session — and a slow reader of a download in a
+  browser.** None of those carriers can be paused from the receiving side,
+  so a reader slower than its sender ended in `413` (`Stream … is too far
+  ahead of its reader`) at `maxStreamBuffer`: a handler writing each chunk to
+  object storage failed where it should have waited. The receiver says how
+  far the sender may go instead (see Added), and a sender that waits on
+  `write()`'s answer — `writeAll()`, `upload()`, `pipe()` — keeps to it:
+  256 MiB into a sink that stalls is stored whole over uWebSockets.js, with a
+  megabyte in the client's socket. The `413` stays for a sender that asked
+  for no limit, or wrote past it.
+- **Nobody waits for good on a stream that is held back.** A reader that
+  takes nothing of what waits for it for a whole `streamIdleTimeout`, while
+  its sender is held to a limit, fails the stream with `408` and its sender
+  is told — the `413` that used to end such a wait is gone for a sender
+  that keeps to its limit. And a sender held by a receiver that says nothing
+  for two sweeps of its own `streamIdleTimeout` stops the stream itself:
+  its `writable.error` is a `408`, its receiver is sent a `terminate`, and
+  a server says `stream.stalled` at debug. A receiver whose reader is taking
+  chunks repeats its limit every ten seconds, so a reader that is slow and
+  alive is not cut for it.
 - **A large upload over a WebSocket no longer sits in the socket's buffer
   whole.** A WebSocket takes whatever it is sent, and the client's `ws`
   transport answered nothing — which a stream's `write()`, `writeAll()` and a

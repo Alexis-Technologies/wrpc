@@ -68,6 +68,37 @@ describe('interop with the published 2.0.1', () => {
       assert.deepStrictEqual(await client.api.echo.upload({ id: upload.id }), { name: 'ahead.bin', size });
     });
 
+    // `pace` is per stream too: an older peer never sets it, so it is never
+    // told a limit — a status it would answer 400 to, or throw on — and it
+    // never says one: a stream this tree sends it is held back by its
+    // transport alone, as before.
+    it(
+      `should say no limit to a peer that asks for none, and hear none from it — ${pair.name}`,
+      { skip },
+      async (t) => {
+        const paced = t.mock.method(next.WrpcWritable.prototype, 'pace');
+        const { ws } = await boot(t, pair.server);
+        const client = await connect(t, pair.client, ws);
+        const escalated = [];
+        client.on('error', (error) => escalated.push(error));
+        const pieces = 8;
+        const size = pieces * 64 * 1024;
+        const upload = client.createStream('up.bin', size);
+        const received = client.api.echo.upload({ id: upload.id });
+        for (let i = 0; i < pieces; i++) upload.write(new Uint8Array(size / pieces));
+        upload.end();
+        assert.deepStrictEqual(await received, { name: 'up.bin', size });
+        const readable = client.getStream(await client.api.echo.download({ size, pieces }));
+        let downloaded = 0;
+        for await (const chunk of readable) downloaded += chunk.length;
+        assert.strictEqual(downloaded, size);
+        // A round trip later nothing more is on its way.
+        assert.deepStrictEqual(await client.api.echo.say({ at: 9 }), { at: 9 });
+        assert.strictEqual(paced.mock.callCount(), 0, 'a limit was said on a pairing with an older peer');
+        assert.deepStrictEqual(escalated, []);
+      },
+    );
+
     // `cancel` is per stream: 2.0.1 never announces it, so it is never told
     // that a reader let go — it would report a callback nobody waited for —
     // and it never tells: the stream is sent whole and dropped on arrival.

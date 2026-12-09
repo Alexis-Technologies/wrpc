@@ -34,6 +34,13 @@ const STREAM_IDLE_TIMEOUT = 30_000;
 // already lets one connection buffer for a message (`maxBuffer`, 100 MiB).
 const MAX_STREAMS = 256;
 const MAX_STREAM_BUFFER = 64 * 1024 * 1024;
+// How far past what its reader has taken a stream may be sent, where its
+// receiver says so (windowOf): this at most.
+const MAX_WINDOW = 2 * 1024 * 1024;
+// How long a receiver whose reader is taking chunks may go without saying
+// its limit again: what keeps a sender's deadline (stalled) from firing on a
+// reader that is slow and alive.
+const PACE_REPEAT = 10_000;
 
 // The writables waiting to hear of their transport — that it closed, that
 // it drained — by transport, behind ONE listener on it for each. Each
@@ -167,6 +174,11 @@ const overCap = (streams, stream, length, cap, paced) => {
 // connection lived; enough of them and the connection's next upload was
 // refused for room they were never going to give back.
 //
+// And one its reader left: a stream whose sender is held to a limit and
+// whose reader has taken nothing of what waited for it since the last sweep
+// (idle). The sender is waiting for room that reader will not make — where
+// it used to run ahead into a 413, which at least ended the wait.
+//
 // The stream FAILS (408): what it held is let go of, and its sender is told
 // to stop — unless it arrived whole, when there is nothing left to stop.
 // Then the sweep reads it, as the reader that comes for a stream nobody came
@@ -179,10 +191,44 @@ const sweepStreams = (streams) => {
     if (!stream.idle()) continue;
     if (stream.streaming) {
       if (stream.bytesReceived === stream.size) stream.onCancel = null;
-      stream.fail(`Stream ${stream.label} was never read`, 408);
+      const what = stream.consuming ? 'was left unread by its reader' : 'was never read';
+      stream.fail(`Stream ${stream.label} ${what}`, 408);
     }
     if (stream.error !== null) void stream.read();
   }
+};
+
+// How far past what its reader has taken one of `count` open streams of a
+// connection may be sent: an equal share of half of what the connection may
+// hold in streams (`cap`), so that every one of them held to it stays under
+// the cap together — forty slow uploads at two megabytes each were eighty —
+// and MAX_WINDOW at most, one piece of writeAll() at least, in whole bytes
+// (a limit that is no integer is one its sender ignores).
+const windowOf = (cap, count) => Math.max(CHUNK_SIZE, Math.floor(Math.min(MAX_WINDOW, cap / (2 * count))));
+
+// Ends what its receiver holds back and says nothing about: a stream this
+// end sends, stopped at its limit for two sweeps with no word (stalled). Its
+// receiver's own sweep answers a reader that stopped reading sooner — one
+// ask, where this takes two — so this is for a receiver that went away
+// without the connection saying so: a page that left behind a worker, a
+// peer whose program hangs. Contained: the terminate goes out through a
+// transport, and a tick has nobody to throw to.
+//
+// Answers the ids of the streams it stopped, or null: their receiver's own
+// word on one may still be on its way, and whoever routes it is to know.
+const sweepWritables = (writables) => {
+  let stopped = null;
+  for (const stream of writables.values()) {
+    if (!stream.stalled()) continue;
+    const message = `Stream ${shown(stream.name)} was held back by a receiver that went silent`;
+    (stopped ??= []).push(stream.id);
+    try {
+      stream.cancel(new WrpcError(message, { code: 408 }));
+    } catch {
+      // The transport is gone: its close ends the stream.
+    }
+  }
+  return stopped;
 };
 
 class WrpcReadable extends Emitter {
@@ -196,8 +242,13 @@ class WrpcReadable extends Emitter {
   // against 36 million at 65,536 queued (bench/stream-queue.js).
   #chunks = [];
   #head = 0;
-  // What `bytesReceived` read when idle() was last asked.
+  // What `bytesReceived` read when idle() was last asked — and, for a
+  // stream whose reader was behind then, what `bytesRead` did.
   #mark = -1;
+  #read = -1;
+  // The limit its sender was last told (onPace), and when.
+  #granted = 0;
+  #saidAt = 0;
   streaming = true;
   status = 'active';
   bytesRead = 0;
@@ -213,6 +264,13 @@ class WrpcReadable extends Emitter {
   // the stream itself (the sender's own terminate, a connection that
   // closed) takes it off first.
   onCancel = null;
+  // Who tells the sender how far it may send, where nothing else holds it
+  // back (see #pace): set, with `window`, by whoever feeds the stream over a
+  // carrier it cannot pause — for a sender that asked (`pace` on its
+  // announcement) — and dropped with the stream. `window` answers how far
+  // past what was read the sender may go (windowOf).
+  onPace = null;
+  window = null;
   highWaterMark = DEFAULT_HIGH_WATER_MARK;
 
   constructor(id, name, size, options = {}) {
@@ -238,8 +296,20 @@ class WrpcReadable extends Emitter {
   // came, no byte arrived. What a sweep asks of every stream it visits
   // (sweepStreams) — so a stream is idle for one whole interval at least
   // before it answers yes.
+  //
+  // A stream that HAS a reader answers yes too, where its sender is held to
+  // a limit (onPace): its reader has had chunks waiting, and has taken none,
+  // since this was last asked — and its sender is waiting for the room that
+  // reader will not make. Elsewhere such a reader ends in the 413 of a
+  // sender that runs ahead of it; a sender that keeps to its limit never
+  // gets there.
   idle() {
-    if (this.#consuming) return false;
+    if (this.#consuming) {
+      const behind = this.onPace !== null && this.queued > 0 && this.bytesReceived < this.size;
+      if (behind && this.#read === this.bytesRead) return true;
+      this.#read = behind ? this.bytesRead : -1;
+      return false;
+    }
     if (this.#mark === this.bytesReceived) return true;
     this.#mark = this.bytesReceived;
     return false;
@@ -282,7 +352,11 @@ class WrpcReadable extends Emitter {
     if (this.bytesReceived > this.size) {
       throw this.fail(`Stream ${this.label} exceeds its announced size of ${this.size} bytes`);
     }
-    while (this.#consuming && this.queued > this.highWaterMark) {
+    // A chunk waits for room only where the wait holds its sender back — a
+    // socket paused while it waits. A sender told how far it may send
+    // (onPace) is held by that word: the chunk is here already, and parked
+    // it would be a listener, and one more towards a failure by count.
+    while (this.onPace === null && this.#consuming && this.queued > this.highWaterMark) {
       this.checkStreamLimits();
       await this.waitEvent(PULL_EVENT);
     }
@@ -407,6 +481,7 @@ class WrpcReadable extends Emitter {
     this.#head = 0;
     const { onCancel } = this;
     this.onCancel = null;
+    this.onPace = null;
     if (onCancel && status !== 'closed') onCancel(this.error ?? reason);
     this.emit(PUSH_EVENT, null);
     this.emit(PULL_EVENT);
@@ -421,6 +496,7 @@ class WrpcReadable extends Emitter {
     if (!this.#consuming) {
       this.#consuming = true;
       this.emit(PULL_EVENT);
+      this.#pace();
     }
     if (!this.streaming) return null;
     const finisher = await this.waitEvent(PUSH_EVENT);
@@ -450,7 +526,40 @@ class WrpcReadable extends Emitter {
     }
     this.bytesRead += data.length;
     this.emit(PULL_EVENT);
+    this.#pace();
     return data;
+  }
+
+  // Tells the sender how far it may send (onPace): a window past what the
+  // reader has taken — once a reader is there, then each time half a window
+  // more was read, and again after PACE_REPEAT for a reader that takes
+  // longer than that over half a window. Never before there is a reader:
+  // the call that brings one may be sent after the upload, and a sender held
+  // to a limit meanwhile would wait for a reader its own wait kept away —
+  // such a stream is bounded by what nobody reads yet (overCap). Never less
+  // than was said, and nothing once every byte is here.
+  //
+  // The word goes out through a transport that may be gone. A reader is not
+  // failed for that: its stream ends with the connection.
+  //
+  // Asked on every chunk a reader takes — a subtraction, a comparison and
+  // the clock: 4.2 M chunks a second pushed and read with it, 4.3 M without
+  // (bench/stream-window.js).
+  #pace() {
+    const { onPace } = this;
+    if (onPace === null || !this.streaming || this.bytesReceived === this.size) return;
+    const window = this.window();
+    const limit = Math.max(this.bytesRead + window, this.#granted);
+    const now = Date.now();
+    const isDue = this.#granted === 0 || (limit - this.#granted) * 2 >= window || now - this.#saidAt >= PACE_REPEAT;
+    if (!isDue) return;
+    this.#granted = limit;
+    this.#saidAt = now;
+    try {
+      onPace(limit);
+    } catch {
+      // Nobody to tell: the connection that closed ends the stream.
+    }
   }
 
   // A reader that has ten chunks waiting for room behind it is given a
@@ -491,6 +600,13 @@ class WrpcWritable extends Emitter {
   // A write was answered false and no 'drain' was announced since: one is
   // owed to whoever wrote (#release).
   #owed = false;
+  // How far its receiver said the stream may be sent (pace) — nothing, until
+  // it says — how far it has been, and whether that is as far as it may go.
+  #limit = Infinity;
+  #sent = 0;
+  #held = false;
+  // How many times stalled() found it held with no word from its receiver.
+  #silent = 0;
   #closed = false;
   #ended = false;
   #onClose = null;
@@ -583,15 +699,17 @@ class WrpcWritable extends Emitter {
       forgetEvent(this.transport, 'drain', this.#draining, this.#onDrain);
       this.#draining = null;
     }
+    this.#held = false;
     this.#release();
     announce(this, 'close');
   }
 
   // The 'drain' a producer that was answered false waits for: announced
   // once, when nothing holds the stream back any more — its transport
-  // drained, or the stream is closed and nothing will.
+  // drained AND its receiver made room — or the stream is over on this
+  // side, closed or ended, and nothing will.
   #release() {
-    if (!this.#owed || this.#congested) return;
+    if (!this.#owed || this.#congested || this.#held) return;
     this.#owed = false;
     this.#detach();
     announce(this, 'drain');
@@ -612,11 +730,18 @@ class WrpcWritable extends Emitter {
   // cancel()), which only an owner that routes answers by id can deliver.
   // A receiver tells a sender that its READER let go only where it asked —
   // one that does not know the answer reports a callback nobody waited for.
+  //
+  // `pace`: this end keeps to the limit its receiver says (see pace()) —
+  // asked for like `cancel`, by the same owner, and only over a transport
+  // through which that word can come back (a worker's port says whether its
+  // far end carries it: `pacing`).
   init() {
-    const { id, name, size } = this;
-    // One shape or the other, never one grown into the other.
+    const { id, name, size, transport } = this;
+    // One shape or another, never one grown into the other.
     const type = 'stream';
-    this.transport.send(this.#registry ? { type, id, name, size, cancel: true } : { type, id, name, size });
+    if (!this.#registry) return void transport.send({ type, id, name, size });
+    if (transport.pacing === false) return void transport.send({ type, id, name, size, cancel: true });
+    transport.send({ type, id, name, size, cancel: true, pace: true });
   }
 
   // Reports the transport's real acceptance: false means the socket buffer
@@ -629,15 +754,49 @@ class WrpcWritable extends Emitter {
     if (this.#closed || this.#ended) return false;
     const chunk = chunkEncode(this.id, data);
     this.otel?.recordStreamBytes('send', chunk.byteLength ?? chunk.length);
-    if (this.transport.write(chunk) !== false) return true;
+    const accepted = this.transport.write(chunk) !== false;
+    this.#sent += data.length;
     // One listener on the transport for every stream it holds back
     // (awaitEvent), and one 'drain' here for however many writes it refused.
-    if (!this.#congested && this.#onDrain !== null) {
+    if (!accepted && !this.#congested && this.#onDrain !== null) {
       this.#congested = true;
       this.#draining = awaitEvent(this.transport, 'drain', this.#onDrain);
     }
-    this.#owed = this.#congested;
+    // As far as its receiver said it may go. Not a stream whose every byte
+    // went: nothing is left to hold back, and its writer is waiting to end
+    // it — on a 'drain' no reader that let go of a whole stream would bring.
+    this.#held = this.#sent >= this.#limit && this.#sent < this.size;
+    if (accepted && !this.#held) return true;
+    this.#owed = this.#congested || this.#held;
     return false;
+  }
+
+  // The receiver's word on how far the stream may be sent: up to byte
+  // `limit` — handed over by the owner of the transport, which found the
+  // stream by the id the word came on. A receiver that cannot pause its
+  // carrier says it once it has a reader, and again as that reader takes
+  // what was sent (WrpcReadable's onPace); until it does, nothing but the
+  // transport holds the stream back. The limit only moves forward, and any
+  // well-formed one is a word from a receiver that is there (stalled) —
+  // behind a worker it may be the lowest of several pages', and no higher
+  // than the last. Anything else of a peer's is not a limit.
+  pace(limit) {
+    if (this.#closed || this.#ended || !Number.isSafeInteger(limit) || limit < 0) return;
+    this.#silent = 0;
+    if (limit <= this.#limit && this.#limit !== Infinity) return;
+    this.#limit = limit;
+    if (!this.#held || this.#sent >= limit) return;
+    this.#held = false;
+    this.#release();
+  }
+
+  // Whether its receiver holds it back and has said nothing for two asks in
+  // a row — what a sweep asks of every stream it sends (sweepWritables), so
+  // a receiver has two whole intervals at least to say its limit again.
+  stalled() {
+    if (!this.#held) this.#silent = 0;
+    else this.#silent++;
+    return this.#silent > 2;
   }
 
   // Every byte of `data`, in pieces of `chunkSize`, each handed over when
@@ -675,6 +834,10 @@ class WrpcWritable extends Emitter {
     this.otel?.recordStream('send', outcome, code);
     this.#registry?.delete(this.id);
     this.transport.send({ type: 'stream', id: this.id, status });
+    // Out of the registry, so no limit reaches it any more: a producer its
+    // receiver held back is let go here, to find the stream ended.
+    this.#held = false;
+    this.#release();
     this.#detach();
   }
 
@@ -713,6 +876,8 @@ module.exports = {
   heldBytes,
   overCap,
   sweepStreams,
+  windowOf,
+  sweepWritables,
   WrpcReadable,
   WrpcWritable,
 };

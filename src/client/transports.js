@@ -583,6 +583,11 @@ class ClientEventTransport extends ClientTransport {
   // or a server the port is attached to — said it reads framed messages,
   // this side sends none. A 1.0 worker answers a plain pong.
   revision = 1;
+  // And until that pong said `pace`: what is behind a port may be a worker
+  // of an older release, which routes a stream's limit to no page at all
+  // (2.0.1 hands one that crossed the stream's end to every page, each of
+  // which had never heard of the stream).
+  pacing = false;
 
   #port = null;
   #worker = null;
@@ -614,6 +619,7 @@ class ClientEventTransport extends ClientTransport {
     const { port1, port2 } = new MessageChannel();
     this.#port = port1;
     this.revision = 1;
+    this.pacing = false;
     this.#modern = false;
     // What this side reads: 2, or 1 under `attachments: false` / a codec.
     const { codec } = this;
@@ -630,6 +636,7 @@ class ClientEventTransport extends ClientTransport {
           negotiating = false;
           this.#modern = pong.v !== undefined;
           this.revision = pong.v === 2 && mine === 2 ? 2 : 1;
+          this.pacing = pong.pace === true;
           return;
         }
       }

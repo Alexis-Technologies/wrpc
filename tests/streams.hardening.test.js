@@ -643,7 +643,7 @@ describe('a stream of no bytes, on both ends', () => {
     stream.end();
     assert.deepStrictEqual(sent, [
       // `cancel`: this end hears a receiver that no longer wants the stream.
-      { type: 'stream', id: stream.id, name: 'empty', size: 0, cancel: true },
+      { type: 'stream', id: stream.id, name: 'empty', size: 0, cancel: true, pace: true },
       { type: 'stream', id: stream.id, status: 'end' },
     ]);
     const size = {
@@ -858,7 +858,8 @@ describe('a sender hears what became of its stream', () => {
       const stream = new WrpcWritable('s', 'blob', 10, transport, null, registry);
       // Registered, so the answer finds it — and announced as listening.
       assert.strictEqual(registry.get('s'), stream);
-      assert.deepStrictEqual(transport.sent, [{ type: 'stream', id: 's', name: 'blob', size: 10, cancel: true }]);
+      const announced = { type: 'stream', id: 's', name: 'blob', size: 10, cancel: true, pace: true };
+      assert.deepStrictEqual(transport.sent, [announced]);
       let closes = 0;
       stream.on('close', () => closes++);
       const error = refusal('Too many bytes in streams nobody reads yet', 413);

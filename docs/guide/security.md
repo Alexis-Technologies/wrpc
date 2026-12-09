@@ -135,8 +135,8 @@ spend on your behalf.
 | `maxSubscriptions` | `256` | Live subscriptions per connection. |
 | `maxBatch` | `128` | Packets in one [batch frame](./client#batching). |
 | `maxStreams` | `256` | Binary [streams](./streams#limits) a connection holds open — each is the peer's to announce. |
-| `maxStreamBuffer` | 64 MiB | Bytes a connection may have sent into streams no handler reads yet — a chunk counted with what it costs to hold, not by its bytes alone; the stream past it fails with `413`. On a carrier that cannot pause (uWebSockets.js, a WebRTC channel, a broker session) what a reader is behind by counts too. |
-| `streamIdleTimeout` | 30 s | How long a stream nobody reads keeps its bytes and its slot before it fails with `408`. |
+| `maxStreamBuffer` | 64 MiB | Bytes a connection may have sent into streams no handler reads yet — a chunk counted with what it costs to hold, not by its bytes alone; the stream past it fails with `413`. On a carrier that cannot pause (uWebSockets.js, a WebRTC channel, a broker session) what a reader is behind by counts too. A sender that asked is [told how far it may send](./streams#limit) there and never gets that far; the cap is for the one that did not ask, or did not wait. |
+| `streamIdleTimeout` | 30 s | How long a stream nobody reads keeps its bytes and its slot before it fails with `408`. Also how long a reader may leave chunks waiting while its sender is held back, and — twice it — how long a peer may hold a stream this server sends and say nothing, before the server stops it: a peer that pauses a download and goes quiet does not pin its handler for the connection's life. |
 | `maxBuffer` | 100 MiB | Largest inbound WebSocket message — every message, compressed or not (the built-in engine; uWebSockets.js has one limit, `maxPayloadLength`, 16 MiB). |
 | `maxPayload` | 16 MiB | Largest **inflated** message under permessage-deflate: what a few kilobytes on the wire may become. It does not bound a message sent uncompressed — `maxBuffer` does. |
 | `maxBodySize` | 10 MiB | Largest HTTP body. |

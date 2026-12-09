@@ -1,7 +1,7 @@
 'use strict';
 
 const { jsonParse } = require('../utils.js');
-const { WrpcReadable, overCap, shown } = require('../streams.js');
+const { WrpcReadable, overCap, shown, windowOf } = require('../streams.js');
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
 const { hasBytes, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
@@ -540,6 +540,18 @@ const tellSender = (client, stream, asked) => (reason) => {
   client.error(code, { id: stream.id, error, level: 'debug' });
 };
 
+// Where the carrier cannot hold a sender back — uWebSockets.js, whatever
+// `attach` binds — a sender that asked (`pace` on its announcement) is told
+// how far it may send instead: a window past what its reader has taken
+// (WrpcReadable's onPace), a share of what the connection may hold
+// (windowOf). Its reader falling behind then stops the sender at the limit,
+// where it used to fail the stream with the 413 of `maxStreamBuffer`.
+const paceSender = (client, readable) => {
+  const { id } = readable;
+  readable.window = () => windowOf(client.maxStreamBuffer, client.streams.size);
+  readable.onPace = (limit) => void client.send({ type: 'stream', id, status: 'limit', limit });
+};
+
 // A peer that breaks the stream protocol — a chunk for a stream it never
 // announced, an `end` short of the size it promised, a packet that is none —
 // is answered 400 every time, and can do it in a loop: each used to be an
@@ -566,6 +578,10 @@ const handleStream = async (client, packet) => {
     // call would register a stream and never answer, hanging the request
     if (!client.persistent) throw new WrpcError('Streams require a persistent connection', { code: 400 });
     if (!client.binary) throw new WrpcError('Streams require a binary transport', { code: 400 });
+    // The receiver's word on a stream this end SENDS: how far it may go
+    // (Client.paceStream). Told apart by its status, never by which map
+    // holds the id — both ends make ids, and one of each may be the same.
+    if (status === 'limit') return void client.paceStream(packet);
     const stream = client.streams.get(id);
     if (status) {
       // A terminate promises nothing, so one for a stream this end does not
@@ -625,6 +641,7 @@ const handleStream = async (client, packet) => {
     {
       const readable = new WrpcReadable(id, name, size);
       readable.onCancel = tellSender(client, readable, packet.cancel === true);
+      if (packet.pace === true && !client.paced) paceSender(client, readable);
       // Counted when it is over, however that comes about: read to its end
       // (closed), cut short or refused by a cap (failed, with its code), or
       // let go of by its reader (terminated).
@@ -838,7 +855,10 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
     // names this end's. Anywhere else the field means nothing.
     if (packet.v !== undefined) {
       const v = client.negotiateRevision(packet.v);
-      if (v !== 0) return void client.send({ type: 'pong', v });
+      // `pace`: this end keeps to a stream's limit and says its own — what
+      // a port's page asks before it sets `pace` on an announcement, since
+      // what is behind a port may be a worker that carries neither.
+      if (v !== 0) return void client.send({ type: 'pong', v, pace: true });
     }
     return void client.send({ type: 'pong' });
   } else if (type === 'pong' && client.persistent) {

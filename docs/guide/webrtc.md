@@ -619,9 +619,12 @@ commands):
 
 ## What it cannot do
 
-- **Receive-side backpressure.** A data channel has no `pause()`: a fast
-  peer streaming a large file to a slow consumer accumulates in the
-  receiving `WrpcReadable`. Size uploads accordingly, or ask before sending.
+- **Pause a channel.** A data channel has no `pause()`, so a slow consumer
+  cannot hold a fast peer back through the channel itself. The host says
+  [how far a stream may be sent](./streams#limit) instead — a share of its
+  `maxStreamBuffer` past what the consumer has read — and a peer from 3.1
+  keeps to it; facing an older peer, the stream that runs ahead of its
+  reader fails with `413` at `maxStreamBuffer`.
 - **Real sessions.** A peer has no session store. `trust: 'link'` trusts
   the relay's word, [trust assertions](./webrtc-trust) verify the server's
   signed word about a peer at issue time — neither is revocable while a

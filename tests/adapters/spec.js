@@ -23,9 +23,11 @@ const http = require('node:http');
 const zlib = require('node:zlib');
 const { randomUUID } = require('node:crypto');
 const { Blob } = require('node:buffer');
+const timers = require('node:timers/promises');
 
 const { WrpcClient, defineRouter, procedure, createEventStream, tracked } = require('../../index.js');
 const { waitFor } = require('../helpers/wait.js');
+const { KIB, MIB, rawPeer } = require('../helpers/streams.js');
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
@@ -653,38 +655,72 @@ const runAdapterSpec = (entry) => {
     assert.strictEqual(await downloaded.text(), 'payload from the server');
   });
 
-  // A handler whose sink stalls while the upload keeps coming. An engine
-  // that can pause its socket holds the sender back and every byte arrives;
-  // one that cannot (uWebSockets.js) has nothing to hold it with, so the
-  // stream FAILS at `maxStreamBuffer` — the handler and the sender both told.
-  // What no boot may do is what uws did: read 75 of 100 MiB and never answer.
-  it('should give a sink that stalls every byte or a failed stream, never a hole', caseOptions, async (t) => {
+  // A handler whose sink stalls while the upload keeps coming. Whatever the
+  // engine, the sender is held back — by a socket the engine pauses, or,
+  // where it cannot (uWebSockets.js), by the limit the server says — and
+  // every byte arrives once the sink goes on. What no boot may do is what
+  // uws did: read 75 of 100 MiB and never answer — and then, from 2.1,
+  // refuse with a 413 an upload whose sender had no way to slow down.
+  it(
+    'should hold an upload back while its sink stalls, and store every byte once it goes on',
+    caseOptions,
+    async (t) => {
+      if (!entry.streams) return;
+      const small = await boot(t, { maxStreamBuffer: MIB });
+      const url = `ws://127.0.0.1:${small.port}/api`;
+      // A quarter of a megabyte in the socket at most: what goes up before the
+      // handler has come for the stream stays under the megabyte nobody reads.
+      const ws = { highWaterMark: 256 * KIB };
+      const [client, other] = await Promise.all([WrpcClient.connect(url, { ws }), WrpcClient.connect(url)]);
+      t.after(() => {
+        client.close();
+        other.close();
+      });
+      const escalated = [];
+      client.on('error', (error) => escalated.push(error));
+      await Promise.all([client.load('test'), other.load('test')]);
+      const size = 4 * MIB;
+      const upload = client.createStream('stalled', size);
+      const answer = client.api.test.stalledUpload({ id: upload.id }).then(
+        (value) => ({ value }),
+        (error) => ({ code: error.code }),
+      );
+      // Not awaited before the sink goes on: a writer is held back, so
+      // writeAll() resolves only once the sink has let the upload through.
+      const writing = upload.writeAll(new Uint8Array(size)).then((whole) => {
+        if (whole) upload.end();
+        return whole;
+      });
+      await waitFor(async () => (await other.api.test.sinkState()).stalled, 'the upload never reached its sink');
+      await timers.setTimeout(50);
+      const state = await other.api.test.sinkState();
+      assert.strictEqual(state.failed, false, 'an upload that could be held back was refused');
+      assert.ok(state.received < size, 'the whole upload was sent into a sink that had stalled');
+      await other.api.test.releaseSink();
+      assert.deepStrictEqual(await answer, { value: { stored: size } });
+      assert.strictEqual(await writing, true);
+      assert.deepStrictEqual(escalated, []);
+    },
+  );
+
+  // A sender that does not ask to be told a limit — a 2.0.1 client, a
+  // 3.0.0 one — is held back where the engine can pause its socket, and
+  // where it cannot it still ends at `maxStreamBuffer`: the handler and the
+  // sender both told, never a hole.
+  it('should give a sender that asks for no limit every byte or a 413, never a hole', caseOptions, async (t) => {
     if (!entry.streams) return;
-    const MIB = 1024 * 1024;
     const small = await boot(t, { maxStreamBuffer: MIB });
     const url = `ws://127.0.0.1:${small.port}/api`;
-    const [client, other] = await Promise.all([WrpcClient.connect(url), WrpcClient.connect(url)]);
-    t.after(() => {
-      client.close();
-      other.close();
-    });
-    const escalated = [];
-    client.on('error', (error) => escalated.push(error));
-    await Promise.all([client.load('test'), other.load('test')]);
-    const paced = await client.api.test.paced();
+    const other = await WrpcClient.connect(url);
+    t.after(() => other.close());
+    await other.load('test');
+    const paced = await other.api.test.paced();
+    const peer = await rawPeer(t, url, { ping: 'test/paced' });
     const size = 4 * MIB;
-    const upload = client.createStream('stalled', size);
-    const answer = client.api.test.stalledUpload({ id: upload.id }).then(
-      (value) => ({ value }),
-      (error) => ({ code: error.code }),
-    );
-    // Not awaited before the sink goes on: a writer is held back by the
-    // socket it writes to now, so against a paused one writeAll() resolves
-    // only once the sink has let the upload through.
-    const writing = upload.writeAll(new Uint8Array(size)).then((whole) => {
-      if (whole) upload.end();
-      return whole;
-    });
+    peer.announce('up', size, 'stalled');
+    peer.call('c', 'test/stalledUpload', { id: 'up' });
+    for (let i = 0; i < 64; i++) peer.chunk('up', new Uint8Array(64 * KIB));
+    peer.end('up');
     // The sink goes on once the whole upload is at the server — or as much
     // of it as a paused socket lets through, or the stream has failed.
     await waitFor(async () => {
@@ -692,17 +728,17 @@ const runAdapterSpec = (entry) => {
       return state.stalled && (paced || state.failed || state.received === size);
     }, 'the upload never reached a stalled sink');
     await other.api.test.releaseSink();
-    const outcome = await answer;
-    assert.strictEqual(await writing, paced, 'writeAll() did not say whether all of it went');
+    await waitFor(() => peer.answer('c'), 'the handler was never answered');
     if (paced) {
-      assert.deepStrictEqual(outcome, { value: { stored: size } }, 'a paced upload lost bytes');
-      assert.deepStrictEqual(escalated, []);
+      assert.deepStrictEqual(peer.answer('c').result, { stored: size }, 'a paced upload lost bytes');
     } else {
-      assert.deepStrictEqual(outcome, { code: 413 }, 'an upload nothing could pace was neither whole nor refused');
-      await waitFor(
-        () => upload.error?.code === 413 || escalated.some((error) => error.code === 413),
-        'the sender was not told',
+      assert.strictEqual(
+        peer.answer('c').error.code,
+        413,
+        'an upload nothing could pace was neither whole nor refused',
       );
+      await waitFor(() => peer.answer('up'), 'the sender was not told');
+      assert.strictEqual(peer.answer('up').error.code, 413);
     }
   });
 

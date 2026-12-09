@@ -133,7 +133,7 @@ then gzipped):
 
 | Entry | min | min+gzip | budget |
 | ----- | ---:| --------:| ------:|
-| `@alexify/wrpc` — browser (client, streams, chunks) | 92.7 KB | **31.3 KB** | 32.0 KB |
+| `@alexify/wrpc` — browser (client, streams, chunks) | 92.7 KB | **31.3 KB** | 33.0 KB |
 | `@alexify/wrpc` — node (client + server) | 325.6 KB | 110.0 KB | — |
 | `@alexify/wrpc/ws` (WebSocket engine) | 37.7 KB | 13.0 KB | — |
 | `@alexify/wrpc/engine` (engine port) | 38.3 KB | 13.2 KB | — |

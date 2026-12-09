@@ -27,6 +27,8 @@ const {
   shown,
   overCap,
   sweepStreams,
+  sweepWritables,
+  windowOf,
   STREAM_IDLE_TIMEOUT,
   MAX_STREAMS,
   MAX_STREAM_BUFFER,
@@ -396,6 +398,12 @@ class ClientTransport extends Emitter {
   // birth, read on every send and message.
   codec = null;
   attachments = true;
+  // Whether the far end carries a stream's limit (protocol.md, `pace`): a
+  // stream this client sends asks to be told one, and one it receives is
+  // told one, only where this is true. Every carrier that reaches a wRPC
+  // end directly does — one that reads neither ignores the field and says
+  // nothing. A worker's port finds out from its first pong.
+  pacing = true;
 
   constructor(url) {
     super();
@@ -1512,6 +1520,11 @@ class WrpcClient extends Emitter {
     return this.#transport.write(data);
   }
 
+  /** Whether the connection carries a stream's limit (ClientTransport.pacing). */
+  get pacing() {
+    return this.#transport.pacing !== false;
+  }
+
   send(data) {
     // Only calls batch: everything else is a control packet whose value is
     // that it leaves now.
@@ -1635,7 +1648,11 @@ class WrpcClient extends Emitter {
     if (typeof id !== 'string' || id.length === 0 || id.length > 255) {
       throw new ConfigError('createStream: generateId must return a string of at most 255 characters');
     }
-    return new WrpcWritable(id, name, size, this, null, this.#writables);
+    const stream = new WrpcWritable(id, name, size, this, null, this.#writables);
+    // What its receiver holds back and says nothing about is not sent for
+    // the connection's life.
+    this.#watchStreams();
+    return stream;
   }
 
   createBlobUploader(blob) {
@@ -1929,6 +1946,11 @@ class WrpcClient extends Emitter {
 
   async #handleStream(packet) {
     const { id, name, size, status } = packet;
+    // The server's word on a stream this client SENDS: how far it may go
+    // (WrpcWritable.pace). Told apart by its status, never by which map
+    // holds the id — both ends make ids, and one of each may be the same.
+    // One for a stream that is over crossed its end on the wire.
+    if (status === 'limit') return void this.#writables.get(id)?.pace(packet.limit);
     const stream = this.#streams.get(id);
     if (status === undefined) {
       if (stream) {
@@ -1966,6 +1988,16 @@ class WrpcClient extends Emitter {
           this.send({ type: 'callback', id, error: { message, code: error ? error.code : 499 } });
         };
       }
+      // Nothing in a browser pauses a WebSocket, so a server that asked
+      // (`pace`) is told how far it may send instead: a window past what
+      // this stream's reader has taken, a share of what the client may hold
+      // (windowOf). A reader that falls behind then stops the server at the
+      // limit, where it used to fail the stream with the 413 of
+      // `maxStreamBuffer`. Behind a worker only the page that reads says it.
+      if (packet.pace === true && this.pacing) {
+        readableStream.window = () => windowOf(this.#maxStreamBuffer, this.#streams.size);
+        readableStream.onPace = (limit) => this.send({ type: 'stream', id, status: 'limit', limit });
+      }
       this.#streams.set(id, readableStream);
       return void this.#watchStreams();
     }
@@ -1998,17 +2030,30 @@ class WrpcClient extends Emitter {
     if (this.#streams.get(id) === stream) this.#streams.delete(id);
   }
 
-  // Armed while this client holds streams of the server's: each tick ends
-  // what has had no reader and no byte since the tick before (sweepStreams)
-  // and arms the next while any are left. A download nobody asked for —
-  // behind a worker every page is sent every stream — used to be kept, whole,
-  // for as long as the connection lived.
+  // Armed while this client holds streams of either direction: each tick
+  // ends what the server sent and has had no reader and no byte since the
+  // tick before, or a reader that took nothing of what waited for it
+  // (sweepStreams), and what this client sends to a server that holds it
+  // back and went silent (sweepWritables) — and arms the next while any are
+  // left. A download nobody asked for — behind a worker every page is sent
+  // every stream — used to be kept, whole, for as long as the connection
+  // lived; an upload held to a limit nobody raised would wait as long.
   #watchStreams() {
     if (this.#sweeper !== null || !(this.#streamIdleTimeout <= 2 ** 31 - 1)) return;
     this.#sweeper = setTimeout(() => {
       this.#sweeper = null;
       sweepStreams(this.#streams);
-      if (this.#streams.size > 0) this.#watchStreams();
+      // What the server still says of a stream this client stopped is late,
+      // not an error: remembered as a cancelled call's id is (#unmatched).
+      const stopped = sweepWritables(this.#writables);
+      if (stopped !== null) {
+        const cancelled = this.#cancelled;
+        for (let i = 0; i < stopped.length; i++) {
+          cancelled.add(stopped[i]);
+          if (cancelled.size > MAX_CANCELLED) cancelled.delete(cancelled.values().next().value);
+        }
+      }
+      if (this.#streams.size > 0 || this.#writables.size > 0) this.#watchStreams();
     }, this.#streamIdleTimeout);
     // Node: not a reason to keep a process alive. A browser's timer has none.
     this.#sweeper.unref?.();

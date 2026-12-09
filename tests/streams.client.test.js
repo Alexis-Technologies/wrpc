@@ -7,6 +7,7 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const timers = require('node:timers/promises');
 
 const { defineRouter, procedure } = require('../index.js');
 const { bootServer, connectClient, waitFor } = require('./helpers/server.js');
@@ -41,6 +42,22 @@ const fixture = () => {
           queueMicrotask(async () => {
             for (let sent = 0; sent < size && !stream.closed; sent += piece) {
               await stream.writeAll(bytes(piece));
+              await new Promise((resolve) => setImmediate(resolve));
+            }
+            stream.end();
+          });
+          return stream.id;
+        },
+      }),
+      // The same, by a writer that does not look at what write() answers.
+      gush: procedure({
+        access: 'public',
+        handler: async (context, { size, piece }) => {
+          const stream = context.client.createStream('gush.bin', size);
+          downloads.set(stream.id, stream);
+          queueMicrotask(async () => {
+            for (let sent = 0; sent < size && !stream.closed; sent += piece) {
+              stream.write(bytes(piece));
               await new Promise((resolve) => setImmediate(resolve));
             }
             stream.end();
@@ -105,13 +122,38 @@ describe('client streams', () => {
     assert.strictEqual(error.code, 413);
   });
 
-  it('should hold a reader that falls behind to the same cap — nothing pauses a server here', async (t) => {
+  // Nothing in a browser pauses a WebSocket, so a reader that fell behind
+  // used to end in the 413 below, whatever its server did. A server that
+  // looks at what write() answers is told how far it may send, and waits.
+  it('should hold a server to the limit of a reader that falls behind, and take every byte once it reads on', async (t) => {
+    const { router, downloads } = fixture();
+    const { url } = await bootServer(t, { router });
+    const client = await connectClient(t, url, { maxStreamBuffer: 512 * KIB });
+    const escalated = [];
+    client.on('error', (error) => escalated.push(error));
+    await client.load('files');
+    const size = 4 * MIB;
+    const piece = 16 * KIB;
+    const id = await client.api.files.pour({ size, piece });
+    const readable = client.getStream(id);
+    const first = await readable.read(); // a reader, which then stalls
+    const writable = downloads.get(id);
+    await waitFor(() => readable.bytesReceived >= 256 * KIB, 'the download never reached its limit');
+    await timers.setTimeout(50);
+    // Half the cap for the one stream open, and the piece that reached it.
+    assert.ok(readable.bytesReceived <= 256 * KIB + piece, `${readable.bytesReceived} bytes ran past the limit`);
+    assert.deepStrictEqual([writable.closed, readable.error], [false, null], 'held back, not failed');
+    assert.strictEqual(first.length + (await drain(readable)), size);
+    assert.deepStrictEqual(escalated, []);
+  });
+
+  it('should hold a reader that falls behind to the same cap, for a server that does not wait', async (t) => {
     const { router, downloads } = fixture();
     const { url } = await bootServer(t, { router });
     const client = await connectClient(t, url, { maxStreamBuffer: 512 * KIB });
     client.on('error', () => {});
     await client.load('files');
-    const id = await client.api.files.pour({ size: 16 * MIB, piece: 16 * KIB });
+    const id = await client.api.files.gush({ size: 16 * MIB, piece: 16 * KIB });
     const readable = client.getStream(id);
     assert.ok((await readable.read()).length > 0); // a reader, which then stalls
     const writable = downloads.get(id);
