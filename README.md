@@ -133,29 +133,29 @@ then gzipped):
 
 | Entry | min | min+gzip | budget |
 | ----- | ---:| --------:| ------:|
-| `@alexify/wrpc` — browser (client, streams, chunks) | 92.7 KB | **31.3 KB** | 34.0 KB |
-| `@alexify/wrpc` — node (client + server) | 325.6 KB | 110.0 KB | — |
+| `@alexify/wrpc` — browser (client, streams, chunks) | 98.3 KB | **33.1 KB** | 34.0 KB |
+| `@alexify/wrpc` — node (client + server) | 331.8 KB | 112.1 KB | — |
 | `@alexify/wrpc/ws` (WebSocket engine) | 37.7 KB | 13.0 KB | — |
 | `@alexify/wrpc/engine` (engine port) | 38.3 KB | 13.2 KB | — |
-| `@alexify/wrpc/uws` (uWebSockets.js adapter) | 48.1 KB | 18.0 KB | — |
-| `@alexify/wrpc/fastify` | 265.8 KB | 91.4 KB | — |
-| `@alexify/wrpc/express` | 251.2 KB | 85.8 KB | — |
+| `@alexify/wrpc/uws` (uWebSockets.js adapter) | 48.5 KB | 18.1 KB | — |
+| `@alexify/wrpc/fastify` | 268.6 KB | 92.4 KB | — |
+| `@alexify/wrpc/express` | 254.0 KB | 86.7 KB | — |
 | `@alexify/wrpc/scaling` (rooms backplane) | 7.0 KB | 2.7 KB | — |
-| `@alexify/wrpc/broker` (broker core, memory broker) | 183.3 KB | 63.9 KB | — |
-| `@alexify/wrpc/broker/redis` | 38.8 KB | 14.7 KB | — |
-| `@alexify/wrpc/broker/nats` | 36.8 KB | 13.8 KB | — |
-| `@alexify/wrpc/broker/amqp` | 40.6 KB | 15.0 KB | — |
-| `@alexify/wrpc/broker/kafka` | 35.1 KB | 13.2 KB | — |
-| `@alexify/wrpc/sse` — browser (client transport) | 96.5 KB | **32.6 KB** | 35.0 KB |
-| `@alexify/wrpc/sse` — node | 160.9 KB | 54.5 KB | — |
+| `@alexify/wrpc/broker` (broker core, memory broker) | 186.1 KB | 64.9 KB | — |
+| `@alexify/wrpc/broker/redis` | 39.3 KB | 14.8 KB | — |
+| `@alexify/wrpc/broker/nats` | 37.3 KB | 13.9 KB | — |
+| `@alexify/wrpc/broker/amqp` | 41.1 KB | 15.1 KB | — |
+| `@alexify/wrpc/broker/kafka` | 35.6 KB | 13.3 KB | — |
+| `@alexify/wrpc/sse` — browser (client transport) | 102.1 KB | **34.4 KB** | 35.0 KB |
+| `@alexify/wrpc/sse` — node | 166.7 KB | 56.5 KB | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` (token strategies) | 4.8 KB | **2.0 KB** | 3.0 KB |
 | `@alexify/wrpc/deflate` (pure-JS DEFLATE codec) | 12.1 KB | **4.8 KB** | 5.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 33.9 KB | **12.2 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 47.8 KB | 17.4 KB | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 195.0 KB | **64.0 KB** | 65.0 KB |
-| `@alexify/wrpc/webrtc` — node | 209.1 KB | 68.5 KB | — |
-| `@alexify/wrpc/wt` (WebTransport server half) | 66.7 KB | 23.8 KB | — |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 197.7 KB | **64.9 KB** | 65.0 KB |
+| `@alexify/wrpc/webrtc` — node | 211.9 KB | 69.5 KB | — |
+| `@alexify/wrpc/wt` (WebTransport server half) | 67.2 KB | 24.0 KB | — |
 
 The Node-only rows are reported for visibility into what each subpath pulls in
 — they never ship to a browser, and the adapter rows include the whole core

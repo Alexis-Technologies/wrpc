@@ -142,6 +142,20 @@ narrower promise — see
   writable had already put itself in the client's registry and on its
   `'close'`, where it stayed for as long as the client lived.
 
+### Documentation
+
+- **[Across transports](./docs/guide/performance.md#across-transports) is
+  measured again**, one run each of `bench/transports.js` and
+  `pnpm bench:browser transports` (Chrome 158) on the tree with the pacing
+  in it: a small call under upload load over a WebSocket is 2.3 ms from
+  Chrome and 3.0 ms from Node, where the page said 46 and 15 — which was the
+  page's case for WebTransport's streams, and is no longer the WebSocket's
+  weakness on a network that loses nothing. The passages that quoted the old
+  figures (the WebTransport and WebRTC guides, "Why wRPC") say the new ones.
+- **The size tables** in the README and the browser guide are the figures
+  of this tree: the main browser entry is 33.1 KB min+gzip under a 34 KB
+  budget, SSE 34.4 under 35, WebRTC 64.9 under 65.
+
 ## [3.0.0] - 2026-11-29
 
 ### Changed (breaking)

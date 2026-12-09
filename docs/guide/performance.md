@@ -36,8 +36,9 @@ and which knobs are worth turning for your traffic shape.
   no sticky load balancer, no manual failover. See
   [Across instances](#across-instances).
 - **A call that does not queue behind an upload.** From Chrome, a small call
-  made while uploads saturate the connection answers in 9 ms over
-  WebTransport against 46 ms over a WebSocket — each binary stream has a QUIC
+  made while uploads saturate the connection answers in 2.3 ms over a
+  WebSocket and 7 ms over WebTransport: a client hands its socket a megabyte
+  of an upload at a time, and over WebTransport each binary stream has a QUIC
   stream of its own. And on every transport the stack sets the ceiling, not
   wRPC: over WebTransport and WebRTC in Node, wRPC's calls run at 85–100% of a
   raw echo over the same stack. See [Across transports](#across-transports).
@@ -344,11 +345,11 @@ Opening, streaming, and a call under load (`bench/transports.js`, one run):
 
 | Transport | open + load + first call, p50 | 16 MiB up + 16 MiB down | the same bytes, bare stack | small call, idle p50 | small call under upload load, p50 / p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 1.1 ms | 575 MiB/s | 545 MiB/s | 0.09 ms | 15.2 / 30.0 ms |
-| WebTransport | 2.6 ms | 44.5 MiB/s | 52.9 MiB/s | 0.09 ms | 15.3 / 18.0 ms |
-| WebRTC | 507 ms¹ | 35.2 MiB/s | 38.9 MiB/s | 0.14 ms | 84 / 154 ms |
+| WebSocket | 0.9 ms | 632.6 MiB/s | 707.2 MiB/s | 0.06 ms | 3.0 / 5.8 ms |
+| WebTransport | 1.6 ms | 56.1 MiB/s | 62.8 MiB/s | 0.08 ms | 11.1 / 13.4 ms |
+| WebRTC | 510 ms¹ | 51.9 MiB/s | 55.2 MiB/s | 0.11 ms | 40.5 / 54.1 ms |
 
-¹ 506 ms of it is the pair's own offer/answer, ICE and DTLS in
+¹ 508 ms of it is the pair's own offer/answer, ICE and DTLS in
 libdatachannel, timed alone; wRPC's share of opening is about a millisecond.
 In Chrome the same pair opens in a few milliseconds (below).
 
@@ -357,50 +358,60 @@ Read it honestly:
 - **On every transport, the stack sets the ceiling — not wRPC.** Over the
   same libquiche session, wRPC's calls run at 85% of a raw echo's on small
   payloads, 98% at 10 KB and 91% with 64 in flight; over the same data
-  channel at 95%, 100% and 99%. A wRPC stream moves 84% of what the bare WebTransport stream does,
-  90% of the bare data channel, and 105% of the bare `ws` package.
+  channel at 95%, 100% and 99%. A wRPC stream moves 89% of what the bare WebTransport stream does,
+  94% of the bare data channel, and 89% of the bare `ws` package — the last
+  since 3.1, where a ws client asks its socket before it hands it more (below).
 - **In Node, both native stacks are far behind the WebSocket.** A third to a
-  half of the small calls, a sixth to a tenth of the 10 KB ones, a thirteenth to a
-  sixteenth of the stream throughput: a binding into a userspace QUIC or SCTP stack, against
+  half of the small calls, a sixth to a tenth of the 10 KB ones, an eleventh to a
+  twelfth of the stream throughput: a binding into a userspace QUIC or SCTP stack, against
   TCP on loopback, where the kernel is at its best. Reach for them in Node
   for what only they do — a peer-to-peer link, datagrams, a client whose
   only way in is HTTP/3 — not for throughput.
-- **Under load, the Node rows do not isolate head-of-line blocking.** A call
-  under a saturating upload has a lower p99 on WebTransport (18 ms) than on
-  the WebSocket (30 ms), but the WebSocket is moving about ten times the
-  bytes meanwhile. The browser rows below compare like with like.
+- **Under load, a call no longer waits behind the upload on a WebSocket.** A
+  ws client hands its socket a megabyte at a time and waits for it to drain
+  ([backpressure](./streams#backpressure)), so a call made meanwhile is
+  behind a megabyte, not behind everything the upload had written: 3.0 ms at
+  the median, where it was 15 ms before 3.1 — while moving eleven times the
+  bytes WebTransport does. The price is in the stream column: the socket is
+  asked on a timer, a timer is slower than loopback, and the same machine
+  moved 838 MiB/s without the pacing.
 
 ### In Chrome
 
-`pnpm bench:browser transports` — Chrome 154 against the same Node `Server`
+`pnpm bench:browser transports` — Chrome 158 against the same Node `Server`
 (the WebRTC row is a pair inside the page, with a `PeerHost` at the far end):
 
 <BenchChart set="transport-chrome" />
 
 | Transport | open + first call | small | 10 KB | small ×64 | 16 MiB up + down | small call under upload load, p50 / p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 12.5 ms | 10,789 | 6,009 | 44,769 | 330 MiB/s | 46.3 / 54.5 ms |
-| WebTransport | 12.0 ms | 8,848 | 3,202 | 23,806 | 79 MiB/s | **9.0 / 11.4 ms** |
-| WebRTC² | 5.4 ms | 5,353 | 1,020 | 10,400 | 14 MiB/s | 40 / 53 ms |
+| WebSocket | 11.8 ms | 13,889 | 7,407 | 58,804 | 258.7 MiB/s | **2.3 / 5.9 ms** |
+| WebTransport | 10.4 ms | 10,800 | 3,785 | 29,442 | 100.2 MiB/s | 7.0 / 8.9 ms |
+| WebRTC² | 4.0 ms | 7,085 | 1,403 | 14,775 | 30.8 MiB/s | 29.7 / 50.3 ms |
 
 calls in ops/sec; ² both peers in one page, so one renderer runs both
 ends' SCTP and DTLS, and the far end is a `PeerHost` in that page rather than
 the Node server — a lower bound on a real link, not a measurement of one.
 
-- **A call does not wait behind an upload on WebTransport.** While uploads
-  keep the connection busy, a small call answers in 9 ms at the median over
-  WebTransport and in 46 ms over the WebSocket — five times faster, with no
-  packet loss involved. Over the WebSocket the call is queued in one TCP
-  stream behind whatever the upload has buffered; over WebTransport every
-  binary stream has a [QUIC stream of its own](./wt#streams-without-head-of-line-blocking)
-  and the call waits behind none of them. The WebSocket moves the upload
-  about four times faster; if what you need is a lot of bytes on one quiet
-  connection, that is the one to use.
+- **A call does not wait behind an upload — on either.** While uploads keep
+  the connection busy, a small call answers in 2.3 ms at the median over the
+  WebSocket and in 7.0 ms over WebTransport. Over WebTransport every binary
+  stream has a [QUIC stream of its own](./wt#streams-without-head-of-line-blocking)
+  and the call waits behind none of them. Over the WebSocket there is one
+  TCP stream, and the call used to be queued behind whatever the upload had
+  buffered — 46 ms, before 3.1, when a client handed its socket the upload
+  whole. It hands it a megabyte at a time now
+  ([backpressure](./streams#backpressure)), so the call waits behind a
+  megabyte. What a stream of its own buys beyond that — one lost segment
+  stalls everything behind it on TCP, and only its own stream on QUIC — is
+  not in these numbers: loopback loses nothing. The WebSocket moves the
+  upload about two and a half times faster; if what you need is a lot of
+  bytes on one quiet connection, that is the one to use.
 - **Opening is not faster on loopback.** A WebTransport session and a
-  WebSocket both open in about 12 ms here; the round trips QUIC saves are
+  WebSocket both open in about 11 ms here; the round trips QUIC saves are
   network round trips, and loopback has none.
-- **Calls are cheaper over the WebSocket** — 1.2× on small payloads and
-  1.9× at 10 KB in Chrome; 2.3× and 5.9× in Node, where WebTransport's stack
+- **Calls are cheaper over the WebSocket** — 1.3× on small payloads and
+  2.0× at 10 KB in Chrome; 2.3× and 5.9× in Node, where WebTransport's stack
   is a binding rather than the browser's own.
 
 ## Compression is off by default

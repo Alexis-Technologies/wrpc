@@ -607,12 +607,12 @@ commands):
 
 - **wRPC adds little to the channel.** Over the same node-datachannel pair,
   wRPC's calls run at 95–100% of a raw echo with no RPC layer, and its
-  streams at 90% of the bare channel. Opening a pair took 506 ms in
+  streams at 94% of the bare channel. Opening a pair took 508 ms in
   node-datachannel — its own ICE and DTLS; wRPC's share was under a
   millisecond — and about 5 ms in Chrome.
 - **The channel is not a WebSocket.** From Chrome, with both peers in one
-  page, a data channel carried about 5,000 small calls a second and 14 MiB/s
-  of stream; in Node, between a third (small calls) and a sixteenth
+  page, a data channel carried about 7,000 small calls a second and 31 MiB/s
+  of stream; in Node, between a third (small calls) and a twelfth
   (streams) of what the WebSocket carries. A
   peer-to-peer link is worth it for what it removes — the server from the
   data path — not for throughput.

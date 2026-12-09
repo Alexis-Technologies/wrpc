@@ -77,10 +77,11 @@ hard to make fast:
   messages; at 10 KB, wRPC is at or ahead of every raw WebSocket library
   measured against it, because the send path never re-encodes or
   re-copies what it already built.
-- **A call that does not wait behind an upload.** Over WebTransport every
-  binary stream has a QUIC stream of its own: from Chrome, a small call made
-  while uploads saturate the connection answers in 9 ms at the median, against
-  46 ms over a WebSocket. And on every transport the stack, not wRPC, sets the
+- **A call that does not wait behind an upload.** A client hands its socket
+  a megabyte of an upload at a time, and over WebTransport every binary
+  stream has a QUIC stream of its own: from Chrome, a small call made while
+  uploads saturate the connection answers in 2.3 ms at the median over a
+  WebSocket and 7 ms over WebTransport. And on every transport the stack, not wRPC, sets the
   ceiling — over WebTransport and WebRTC, wRPC's calls run at 85–100% of a raw
   echo over the same stack.
 - **Failure.** An instance can die with clients on it and, with a shared

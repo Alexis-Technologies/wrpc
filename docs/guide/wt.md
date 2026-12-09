@@ -391,12 +391,16 @@ Measured end to end on loopback, next to a WebSocket on the same machine
 the commands):
 
 - **From Chrome**, a small call made while uploads keep the session busy
-  answers in **9 ms** at the median, against 46 ms over a WebSocket, whose
-  call waits in one TCP stream behind the upload's chunks. Plain calls are
-  1.2–1.9× cheaper over the WebSocket, and it moves a single large upload
-  about four times faster.
+  answers in **7 ms** at the median: every binary stream has a QUIC stream
+  of its own, and the call waits behind none of them. A WebSocket answers in
+  2.3 ms on the same loopback — since 3.1 its client hands the socket a
+  megabyte of an upload at a time, so a call waits behind a megabyte rather
+  than behind the upload (it was 46 ms). What a stream of its own buys
+  beyond that is on a network that loses packets, which loopback is not.
+  Plain calls are 1.3–2.0× cheaper over the WebSocket, and it moves a single
+  large upload about two and a half times faster.
 - **In Node**, the stack sets the ceiling: wRPC's calls run at 85–98% of a
-  raw echo over the same libquiche session, and its streams at 84% of the
+  raw echo over the same libquiche session, and its streams at 89% of the
   bare QUIC stream. That stack is a binding, and on loopback it moves a
   fraction of what Node's WebSocket does — use WebTransport in Node for what
   only it does, not for throughput.
