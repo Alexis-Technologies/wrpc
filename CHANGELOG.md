@@ -24,6 +24,19 @@ narrower promise — see
   dropped. It waits with `once()` now, which both have; a sink that closes
   while its `'drain'` is waited for ends the wait, and a `WrpcWritable` used
   as the sink — a relay — is done at its `end()`.
+- **Many uploads held back at once print no listener warning.** Every
+  `WrpcWritable` its transport answered `false` to parked its own
+  `once('drain')` on it, and a `WrpcClient` is an emitter of ten: the
+  eleventh stream held back on a WebTransport or WebRTC client printed
+  `MaxListenersExceededWarning`, and a listener outlived a stream that
+  closed while it waited. One listener on the transport serves every stream
+  it holds back now, as one has served `'close'` since 2.1, and it is there
+  only while a stream waits. A stream is owed one `'drain'` for however many
+  writes were refused.
+- **A stream that could not be announced leaves nothing behind.**
+  `createStream()` on a client between two connections throws — and the
+  writable had already put itself in the client's registry and on its
+  `'close'`, where it stayed for as long as the client lived.
 
 ## [3.0.0] - 2026-11-29
 

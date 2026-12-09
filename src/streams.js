@@ -35,14 +35,16 @@ const STREAM_IDLE_TIMEOUT = 30_000;
 const MAX_STREAMS = 256;
 const MAX_STREAM_BUFFER = 64 * 1024 * 1024;
 
-// The writables waiting to hear that their transport closed, by transport,
-// behind ONE 'close' listener on it. Each writable used to add its own: the
-// eleventh upload in flight on a client printed a MaxListenersExceededWarning
-// (a client is an Emitter of ten), and every listener added was compared with
-// all the others first. The listener is there while a writable waits and no
-// longer: a transport outlives its streams — a client's for every reconnect —
-// and is left as it was found.
-const closing = new WeakMap();
+// The writables waiting to hear of their transport — that it closed, that
+// it drained — by transport, behind ONE listener on it for each. Each
+// writable used to add its own: the eleventh upload in flight on a client
+// printed a MaxListenersExceededWarning (a client is an Emitter of ten), and
+// every listener added was compared with all the others first — for 'close'
+// from the start, and for 'drain' as soon as a client's transport began to
+// answer false. The listener is there while a writable waits and no longer:
+// a transport outlives its streams — a client's for every reconnect — and is
+// left as it was found.
+const hubs = { close: new WeakMap(), drain: new WeakMap() };
 
 // A stream's name as a message may carry it. The name is the SENDER's: a
 // megabyte of it, with a line break in the middle, was a megabyte in the
@@ -80,30 +82,34 @@ const heard = (sink, name) =>
     sink.once(name, done);
     if (name !== 'close') sink.once('close', done);
   });
-const awaitClose = (transport, shut) => {
-  let hub = closing.get(transport);
+// `waiter` is told, once, when `transport` next announces `name`. The hub
+// is forgotten BEFORE its waiters are told: one that is told of a drain may
+// write, be answered false and wait again — in a hub of its own.
+const awaitEvent = (transport, name, waiter) => {
+  const waiters = hubs[name];
+  let hub = waiters.get(transport);
   if (hub === undefined) {
     const waiting = new Set();
     const listener = () => {
-      closing.delete(transport);
-      transport.off?.('close', listener);
-      // A copy: each of them lets go of its own entry as it shuts.
-      const shuts = Array.from(waiting);
-      for (let i = 0; i < shuts.length; i++) shuts[i]();
+      waiters.delete(transport);
+      transport.off?.(name, listener);
+      // A copy: each of them lets go of its own entry as it is told.
+      const told = Array.from(waiting);
+      for (let i = 0; i < told.length; i++) told[i]();
     };
     hub = { waiting, listener };
-    closing.set(transport, hub);
-    transport.on('close', listener);
+    waiters.set(transport, hub);
+    transport.on(name, listener);
   }
-  hub.waiting.add(shut);
+  hub.waiting.add(waiter);
   return hub;
 };
 // A writable that finished is not waiting any more; the last one out takes
 // the listener with it.
-const forgetClose = (transport, hub, shut) => {
-  if (!hub.waiting.delete(shut) || hub.waiting.size > 0 || closing.get(transport) !== hub) return;
-  closing.delete(transport);
-  transport.off?.('close', hub.listener);
+const forgetEvent = (transport, name, hub, waiter) => {
+  if (!hub.waiting.delete(waiter) || hub.waiting.size > 0 || hubs[name].get(transport) !== hub) return;
+  hubs[name].delete(transport);
+  transport.off?.(name, hub.listener);
 };
 
 // What a set of readables holds for readers that have not taken it: the
@@ -479,12 +485,19 @@ class WrpcReadable extends Emitter {
 }
 
 class WrpcWritable extends Emitter {
-  #waitingDrain = false;
+  // The transport answered false and has not drained since: #onDrain waits
+  // for it to.
+  #congested = false;
+  // A write was answered false and no 'drain' was announced since: one is
+  // owed to whoever wrote (#release).
+  #owed = false;
   #closed = false;
   #ended = false;
   #onClose = null;
-  // Where #onClose waits for the transport's close (awaitClose).
+  #onDrain = null;
+  // Where #onClose and #onDrain wait for the transport (awaitEvent).
   #closing = null;
+  #draining = null;
   #registry;
   // Why the receiver ended the stream (see cancel()), or null: a transport
   // that closed gives no reason.
@@ -532,9 +545,25 @@ class WrpcWritable extends Emitter {
         this.#onClose = null;
         this.#shut();
       };
-      this.#closing = awaitClose(transport, this.#onClose);
+      this.#closing = awaitEvent(transport, 'close', this.#onClose);
+      this.#onDrain = () => {
+        this.#congested = false;
+        this.#draining = null;
+        this.#release();
+      };
     }
-    this.init();
+    try {
+      this.init();
+    } catch (error) {
+      // Never announced, so no stream: a transport that refuses the
+      // announcement — a client between two connections throws — used to
+      // leave the writable in its owner's registry and on the transport's
+      // close, for as long as the owner lived.
+      this.#closed = true;
+      registry?.delete(id);
+      if (this.#onClose !== null) forgetEvent(transport, 'close', this.#closing, this.#onClose);
+      throw error;
+    }
   }
 
   get closed() {
@@ -549,13 +578,21 @@ class WrpcWritable extends Emitter {
     // Under a writer that had not ended it: the transport went away.
     if (!this.#ended) this.otel?.recordStream('send', 'lost');
     this.#registry?.delete(this.id);
-    this.#releaseDrain();
+    if (this.#congested) {
+      this.#congested = false;
+      forgetEvent(this.transport, 'drain', this.#draining, this.#onDrain);
+      this.#draining = null;
+    }
+    this.#release();
     announce(this, 'close');
   }
 
-  #releaseDrain() {
-    if (!this.#waitingDrain) return;
-    this.#waitingDrain = false;
+  // The 'drain' a producer that was answered false waits for: announced
+  // once, when nothing holds the stream back any more — its transport
+  // drained, or the stream is closed and nothing will.
+  #release() {
+    if (!this.#owed || this.#congested) return;
+    this.#owed = false;
     this.#detach();
     announce(this, 'drain');
   }
@@ -566,8 +603,8 @@ class WrpcWritable extends Emitter {
   // owed to a producer, which only the close listener could release on a
   // transport that dies first.
   #detach() {
-    if (!this.#ended || this.#waitingDrain || this.#onClose === null) return;
-    forgetClose(this.transport, this.#closing, this.#onClose);
+    if (!this.#ended || this.#owed || this.#onClose === null) return;
+    forgetEvent(this.transport, 'close', this.#closing, this.#onClose);
     this.#onClose = null;
   }
 
@@ -592,12 +629,15 @@ class WrpcWritable extends Emitter {
     if (this.#closed || this.#ended) return false;
     const chunk = chunkEncode(this.id, data);
     this.otel?.recordStreamBytes('send', chunk.byteLength ?? chunk.length);
-    const accepted = this.transport.write(chunk) !== false;
-    if (!accepted && !this.#waitingDrain && typeof this.transport.once === 'function') {
-      this.#waitingDrain = true;
-      this.transport.once('drain', () => this.#releaseDrain());
+    if (this.transport.write(chunk) !== false) return true;
+    // One listener on the transport for every stream it holds back
+    // (awaitEvent), and one 'drain' here for however many writes it refused.
+    if (!this.#congested && this.#onDrain !== null) {
+      this.#congested = true;
+      this.#draining = awaitEvent(this.transport, 'drain', this.#onDrain);
     }
-    return accepted;
+    this.#owed = this.#congested;
+    return false;
   }
 
   // Every byte of `data`, in pieces of `chunkSize`, each handed over when
