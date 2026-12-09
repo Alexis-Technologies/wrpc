@@ -678,8 +678,13 @@ const runAdapterSpec = (entry) => {
       (value) => ({ value }),
       (error) => ({ code: error.code }),
     );
-    await upload.writeAll(new Uint8Array(size));
-    upload.end();
+    // Not awaited before the sink goes on: a writer is held back by the
+    // socket it writes to now, so against a paused one writeAll() resolves
+    // only once the sink has let the upload through.
+    const writing = upload.writeAll(new Uint8Array(size)).then((whole) => {
+      if (whole) upload.end();
+      return whole;
+    });
     // The sink goes on once the whole upload is at the server — or as much
     // of it as a paused socket lets through, or the stream has failed.
     await waitFor(async () => {
@@ -688,6 +693,7 @@ const runAdapterSpec = (entry) => {
     }, 'the upload never reached a stalled sink');
     await other.api.test.releaseSink();
     const outcome = await answer;
+    assert.strictEqual(await writing, paced, 'writeAll() did not say whether all of it went');
     if (paced) {
       assert.deepStrictEqual(outcome, { value: { stored: size } }, 'a paced upload lost bytes');
       assert.deepStrictEqual(escalated, []);

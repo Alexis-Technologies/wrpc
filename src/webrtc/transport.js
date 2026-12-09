@@ -29,6 +29,7 @@
 // peer needs — and every byte here lands in the webrtc browser bundle.
 const { ClientTransport, WrpcClient } = require('../client/core.js');
 const { ServerTransport } = require('../rpc/server-transport.js');
+const { normalizeWaterMarks } = require('../utils.js');
 const { isRtcDataChannel } = require('./port.js');
 const {
   FrameEncoder,
@@ -50,9 +51,8 @@ const TEXT_ENCODER = new TextEncoder();
 
 // Outbound flow control, in bytes queued on the channel: write() answers
 // false above the high-water mark, and 'drain' fires once the channel is
-// back under the low-water mark (bufferedAmountLowThreshold).
-const DEFAULT_HIGH_WATER_MARK = 1024 * 1024;
-const DEFAULT_LOW_WATER_MARK = 256 * 1024;
+// back under the low-water mark (bufferedAmountLowThreshold). The marks and
+// their check are normalizeWaterMarks' (utils.js), one for every carrier.
 
 // The cap behind the high-water mark: a message that would put the channel
 // past it — its own buffer, the codec's pending bytes and the message
@@ -64,30 +64,12 @@ const DEFAULT_MAX_BACKPRESSURE = 64 * 1024 * 1024;
 
 const CLOSED_CHANNEL = 'The data channel is closed; pass a factory as `channel` to reconnect';
 
-const positiveInteger = (value) => Number.isInteger(value) && value > 0;
-
 const normalizeBackpressure = (value, label) => {
   if (value === undefined) return DEFAULT_MAX_BACKPRESSURE;
   if (!Number.isInteger(value) || value < 0) {
     throw new ConfigError(`${label}: maxBackpressure must be a non-negative integer of bytes (0 = off)`);
   }
   return value;
-};
-
-// The two marks, checked: positive integers, the low one no higher than the
-// high one, and a low default that follows a high mark set below it — a
-// low mark above the high one used to mean a 'drain' that never came.
-const normalizeWaterMarks = (highWaterMark, lowWaterMark, label) => {
-  if (highWaterMark !== undefined && !positiveInteger(highWaterMark)) {
-    throw new ConfigError(`${label}: highWaterMark must be a positive integer of bytes`);
-  }
-  if (lowWaterMark !== undefined && !positiveInteger(lowWaterMark)) {
-    throw new ConfigError(`${label}: lowWaterMark must be a positive integer of bytes`);
-  }
-  const high = highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
-  if (lowWaterMark === undefined) return { high, low: Math.min(DEFAULT_LOW_WATER_MARK, high) };
-  if (lowWaterMark > high) throw new ConfigError(`${label}: lowWaterMark must not exceed highWaterMark`);
-  return { high, low: lowWaterMark };
 };
 
 const toBytes = (data) => {
@@ -882,11 +864,8 @@ WrpcClient.transport.webrtc = ClientRtcTransport;
 WrpcClient.initialize();
 
 module.exports = {
-  DEFAULT_HIGH_WATER_MARK,
-  DEFAULT_LOW_WATER_MARK,
   DEFAULT_MAX_BACKPRESSURE,
   normalizeBackpressure,
-  normalizeWaterMarks,
   ClientRtcTransport,
   RtcPeerTransport,
 };

@@ -203,6 +203,9 @@ The engine limits decide when a slow peer stops being your problem:
 
 For streams, honour `write()`'s return value and `'drain'` — that is what
 carries backpressure all the way into TCP; see [Binary streams](./streams#backpressure).
+A client's `ws` transport answers too: it holds at most `ws.highWaterMark`
+(1 MiB) of an upload unsent, so what a browser keeps of a large file is the
+file and a megabyte, not the file twice.
 
 ## A deploy checklist
 

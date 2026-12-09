@@ -434,6 +434,32 @@ export interface SendEventOptions {
   unreliable?: boolean;
 }
 
+/**
+ * The `ws` option of connect(): the outbound flow control of the WebSocket
+ * transport, in a browser and in Node alike. A WebSocket takes whatever it
+ * is sent, so the transport paces its writers itself: `write()` answers
+ * `false` while the socket holds more than the high-water mark unsent
+ * (`bufferedAmount`), and `'drain'` follows once it is back at the low one —
+ * which is what a stream's `write()`, `writeAll()` and a Blob uploader wait
+ * on.
+ */
+export interface WsTransportOptions {
+  /** Bytes the socket holds unsent above which write() answers false (default 1 MiB). */
+  highWaterMark?: number;
+  /** Level at which 'drain' follows a refused write (default 256 KiB, never above `highWaterMark`). */
+  lowWaterMark?: number;
+  /**
+   * How far `highWaterMark` may grow on a page whose timers are throttled
+   * (default 16 MiB, never below `highWaterMark`). A WebSocket has no drain
+   * event, so the socket is asked on a timer — and a hidden tab is granted
+   * one timer a second, then one a minute: the mark doubles each time the
+   * socket ran dry behind a late tick, so such a page sends more per tick,
+   * and is back at `highWaterMark` on the next connection. Equal to
+   * `highWaterMark`, the mark never grows.
+   */
+  maxHighWaterMark?: number;
+}
+
 /** @experimental The `wt` option of connect(), and ClientWtTransport's constructor options. */
 export interface WtTransportOptions {
   /** `new WebTransport(url, init)` — an implementation; the global one by default. */
@@ -1259,6 +1285,12 @@ export interface WrpcClientOptions {
   channel?: import('./webrtc/browser.js').ChannelSource;
   /** With `channel`: the message size to fragment at (default 16 KiB). */
   maxMessageSize?: number;
+  /**
+   * Options of the `ws` transport: the marks its writers are paced by
+   * (`highWaterMark` 1 MiB, `lowWaterMark` 256 KiB, `maxHighWaterMark`
+   * 16 MiB). A `WrpcClientProxy` hands them to the socket it owns.
+   */
+  ws?: WsTransportOptions;
   /**
    * @experimental Options of the `wt` transport (WebTransport over HTTP/3):
    * the `WebTransportOptions` handed to the constructor, plus the

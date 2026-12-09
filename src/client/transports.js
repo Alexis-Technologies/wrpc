@@ -5,7 +5,7 @@
 // one seam every transport, built-in or not, goes through.
 
 const { WrpcClient, ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus } = require('./core.js');
-const { jsonParse } = require('../utils.js');
+const { jsonParse, positiveInteger, normalizeWaterMarks } = require('../utils.js');
 const { decodeAttachments } = require('../attachments.js');
 const { createWsCompression } = require('./ws-compression.js');
 const { openSocket } = require('./ws-handshake.js');
@@ -18,6 +18,32 @@ const { WebSocket } = globalThis;
 // names it, and a 1.0 server ignores the header. CORS-safelisted, so it adds
 // no preflight.
 const ACCEPT_FRAMES = 'application/octet-stream, application/json';
+
+// How far the ws transport's high-water mark may grow (`ws.maxHighWaterMark`)
+// unless an option says otherwise, and how it looks at the socket: a
+// WebSocket has no 'bufferedamountlow', so while a write is owed a 'drain'
+// ONE timer asks — a millisecond after the refusal, then twice as late each
+// time up to POLL_MAX, so a fast link is asked often and a slow one rarely.
+// A tick that fires POLL_LATE past its time is a page whose timers are
+// throttled (a hidden tab: one a second, then one a minute): the mark then
+// doubles, so that such a page sends more per tick instead of a megabyte.
+const MAX_HIGH_WATER_MARK = 16 * 1024 * 1024;
+const POLL_MIN = 1;
+const POLL_MAX = 64;
+const POLL_LATE = 500;
+
+// The `ws` option, checked: the two marks (normalizeWaterMarks) and the
+// ceiling the high one may grow to — at least the mark itself, which is
+// what switches the growth off.
+const wsMarks = (options = {}) => {
+  const { highWaterMark, lowWaterMark, maxHighWaterMark } = options;
+  const { high, low } = normalizeWaterMarks(highWaterMark, lowWaterMark, 'WebSocket: options.ws');
+  if (maxHighWaterMark === undefined) return { high, low, ceiling: Math.max(MAX_HIGH_WATER_MARK, high) };
+  if (!positiveInteger(maxHighWaterMark) || maxHighWaterMark < high) {
+    throw new ConfigError('WebSocket: options.ws: maxHighWaterMark must be an integer of bytes, highWaterMark or more');
+  }
+  return { high, low, ceiling: maxHighWaterMark };
+};
 
 const isPongText = (data) => typeof data === 'string' && data.startsWith('{"type":"pong"');
 
@@ -67,6 +93,21 @@ class ClientWsTransport extends ClientTransport {
   // Said once: tokens rode an offer of `wrpc.v1` alone, and `wrpc.v1` came
   // back — which a 1.0 server and a 2.x one without frames both answer.
   #ambiguous = false;
+  // Outbound flow control (wsMarks): write() answers false while the socket
+  // holds more than `#mark` — the `ws.highWaterMark` of this open, grown on
+  // a late tick up to `#ceiling` — and 'drain' follows at `#lowWater`.
+  #mark = 0;
+  #lowWater = 0;
+  #ceiling = 0;
+  // A write was answered false and no 'drain' followed yet: #poll is armed.
+  #blocked = false;
+  #poll = null;
+  #delay = POLL_MIN;
+  // What the sealer of an encrypted connection was handed and has not
+  // written yet, in bytes and in messages: sealing is asynchronous in a
+  // browser, so until it has caught up none of it is in `bufferedAmount`.
+  #sealing = 0;
+  #unsealed = 0;
 
   /** The session's facts once established (see WrpcClient#encryption), or null. */
   encryption = null;
@@ -83,6 +124,11 @@ class ClientWsTransport extends ClientTransport {
     // would not be either: the option is left off there.
     this.#compression = this.codec ? null : createWsCompression(options.compression);
     this.#negotiating = this.#compression !== null;
+    const { high, low, ceiling } = wsMarks(options.ws);
+    this.#idle();
+    this.#mark = high;
+    this.#lowWater = low;
+    this.#ceiling = ceiling;
     const opening = new Promise((resolve, reject) => {
       // The client OFFERS the protocol revisions it speaks, newest first, and
       // the server selects one (see protocol.md#versioning): a 1.0 server
@@ -117,6 +163,7 @@ class ClientWsTransport extends ClientTransport {
         // replacement a reconnect has already installed.
         if (this.#socket !== socket) return;
         this.#socket = null;
+        this.#idle();
         // What arrives is the socket's Event or CloseEvent, never an Error:
         // an 'error' listener and a rejected ready() get an Error that
         // carries it as its cause.
@@ -182,7 +229,13 @@ class ClientWsTransport extends ClientTransport {
         // is what rejects the pending open.
         this.#secure = encryption.secure({
           kind: 'ws',
-          write: (bytes) => socket.send(bytes),
+          write: (bytes) => {
+            socket.send(bytes);
+            // The sealer caught up with what it was handed (#send): from
+            // here its bytes are the socket's to count. Not for a frame of
+            // the handshake, which nothing was counted for.
+            if (this.#unsealed > 0 && --this.#unsealed === 0) this.#sealing = 0;
+          },
           deliver: (data) => this.#deliver(data),
           fail: (error) => {
             this.log?.warn({ event: 'encryption.failed', err: error });
@@ -228,6 +281,7 @@ class ClientWsTransport extends ClientTransport {
     const socket = this.#socket;
     this.active = false;
     this.#socket = null;
+    this.#idle();
     this.#secure?.cancel();
     this.#secure = null;
     this.encryption = null;
@@ -240,22 +294,88 @@ class ClientWsTransport extends ClientTransport {
     // Only until the first pong answered the offer — a plain pong is a
     // no, and either way nothing is inspected after that.
     if (this.#negotiating && this.#compression.accept(data) !== null) this.#negotiating = false;
+    // A message is a turn of the loop no timer had to grant: a held writer
+    // is looked at here too, which is what a throttled page has plenty of.
+    if (this.#blocked) this.#drained();
     this.emit('message', data);
   }
 
   // Compress, then seal: ciphertext does not compress.
   #send(data) {
-    if (this.#secure !== null) return void this.#secure.send(data);
-    this.#socket.send(data);
+    if (this.#secure === null) return void this.#socket.send(data);
+    // Counted before the sealer is handed it: where sealing is synchronous
+    // (Node) the write below has happened by the time send() returns.
+    this.#sealing += data.length ?? data.byteLength ?? 0;
+    this.#unsealed++;
+    this.#secure.send(data);
   }
 
+  // No writer is owed anything: a connection that opens, closes or is let
+  // go of starts from here.
+  #idle() {
+    if (this.#poll !== null) clearTimeout(this.#poll);
+    this.#poll = null;
+    this.#blocked = false;
+    this.#sealing = 0;
+    this.#unsealed = 0;
+  }
+
+  // What this connection took and has not sent yet.
+  #queued() {
+    return this.#socket.bufferedAmount + this.#sealing;
+  }
+
+  // The 'drain' a refused write is owed, once the socket is back at the low
+  // mark. Answers whether it was announced.
+  #drained() {
+    if (this.#queued() > this.#lowWater) return false;
+    if (this.#poll !== null) clearTimeout(this.#poll);
+    this.#poll = null;
+    this.#blocked = false;
+    // wRPC's own listeners: the client's re-announcement, the streams' hub.
+    void this.emit('drain');
+    return true;
+  }
+
+  // Asks the socket again in `#delay`, for as long as a write is owed its
+  // 'drain'. Scoped to the socket it was armed for: a tick that outlived it
+  // has nobody to tell — the close did, and a reconnect starts anew.
+  #watch() {
+    const socket = this.#socket;
+    const delay = this.#delay;
+    const due = Date.now() + delay;
+    this.#poll = setTimeout(() => {
+      this.#poll = null;
+      if (this.#socket !== socket) return;
+      const late = Date.now() - due >= POLL_LATE;
+      if (!this.#drained()) {
+        this.#delay = Math.min(delay * 2, POLL_MAX);
+        return void this.#watch();
+      }
+      // The socket ran dry behind a tick that came late: what the mark let
+      // through was all this page could send until its next one.
+      if (late) this.#mark = Math.min(this.#mark * 2, this.#ceiling);
+    }, delay);
+    // Node: not a reason to keep a process alive. A browser's timer has none.
+    this.#poll.unref?.();
+  }
+
+  // Reports whether the socket is under its high-water mark: false means
+  // wait for 'drain'. A WebSocket takes whatever it is sent — a whole upload,
+  // which used to sit in `bufferedAmount` in one piece (63.5 of 64 MiB) —
+  // so the pacing is this transport's: the answer every writer above it
+  // already waited on (WrpcWritable, writeAll, the Blob uploader).
   write(data) {
     if (!this.active) throw new ClosedError('Not connected');
-    if (this.#compression !== null) {
-      const frame = this.#compression.encode(data);
-      if (frame !== null) return void this.#send(frame);
+    const frame = this.#compression === null ? null : this.#compression.encode(data);
+    this.#send(frame ?? data);
+    if (this.#queued() <= this.#mark) return true;
+    if (!this.#blocked) {
+      this.#blocked = true;
+      this.#delay = POLL_MIN;
+      this.#watch();
     }
-    this.#send(data);
+    return false;
   }
 }
 

@@ -623,8 +623,8 @@ class WrpcWritable extends Emitter {
   // is above its high-water mark — wait for this stream's 'drain' event.
   // A false return can also mean the transport closed: check `closed` (or
   // listen for 'close') — after it, no 'drain' will ever follow.
-  // Transports without flow-control reporting (browser WebSocket, HTTP)
-  // always count as accepted.
+  // A transport without flow-control reporting (HTTP, a worker's port)
+  // always counts as accepted.
   write(data) {
     if (this.#closed || this.#ended) return false;
     const chunk = chunkEncode(this.id, data);

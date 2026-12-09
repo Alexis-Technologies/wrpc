@@ -408,6 +408,12 @@ expectAssignable<wrpc.CompressionOptions>({ threshold: 2048 });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: 'wt', compression: true });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { compression: { threshold: 4096 } } });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { maxBackpressure: 0 } });
+// The marks the ws transport paces its writers by, on connect() and on the
+// worker proxy, which owns the socket there.
+expectAssignable<wrpc.WsTransportOptions>({ highWaterMark: 1 << 20, lowWaterMark: 1 << 18, maxHighWaterMark: 1 << 24 });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: 65536 } });
+expectAssignable<wrpc.WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: '1mb' } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ compression: 'zstd' });
 // A platform codec by name, or built with its own level — the name lives under `codec`
 expectAssignable<wrpc.CompressionOptions>({ codec: 'zstd' });

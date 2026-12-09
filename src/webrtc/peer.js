@@ -20,12 +20,12 @@
 // `held` used to be public methods marked @internal, absent from the types
 // and callable all the same.
 
-const { Emitter } = require('../utils.js');
+const { Emitter, normalizeWaterMarks } = require('../utils.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
 const { isRtcAdapter, createW3cAdapter } = require('./port.js');
 const { RtcLink, DEFAULT_CHANNELS, normalizeChannels } = require('./link.js');
-const { normalizeWaterMarks, normalizeBackpressure } = require('./transport.js');
+const { normalizeBackpressure } = require('./transport.js');
 const { PeerLink, normalizeRedial, REDIAL } = require('./peer-link.js');
 const { PeerHost } = require('./host.js');
 const { isSignaler, isSignalMessage } = require('./signaler.js');

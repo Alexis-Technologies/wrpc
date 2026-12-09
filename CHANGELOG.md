@@ -13,8 +13,49 @@ narrower promise — see
 
 ### Changed (breaking)
 
+### Added
+
+- **`ws` on `connect()`: the marks the WebSocket transport paces its writers
+  by** — `highWaterMark` (1 MiB), `lowWaterMark` (256 KiB) and
+  `maxHighWaterMark` (16 MiB), in bytes the socket holds unsent. A value that
+  is no positive integer, a low mark above the high one or a ceiling below
+  it is a `ConfigError`. `WrpcClientProxy` takes the same option for the
+  socket it owns.
+
+### Changed
+
+- **A stream's `write()` over a WebSocket answers `false`, and `writeAll()`
+  and `upload()` wait.** They resolve once the socket has taken the bytes,
+  where they used to resolve as soon as the bytes were handed to it — against
+  a server that reads slowly, later than before. A writer that ignores the
+  answer still writes; it is the one whose bytes pile up. What it costs and
+  buys, from Chrome 158 against a Node `Server` on loopback
+  (`pnpm bench:browser transports`): 16 MiB up and down at 255 MiB/s where it
+  was 310 — the socket is asked on a timer, and loopback is faster than a
+  timer — and a small call while uploads keep the connection busy at 2.3 ms
+  (p99 5.5 ms) where it was 38 ms (p99 42 ms): the call no longer waits
+  behind an upload the socket had already been handed. From a Node client
+  (`bench/transports.js`): 638 MiB/s where it was 838, and 3.0 ms where it
+  was 10.1.
+
 ### Fixed
 
+- **A large upload over a WebSocket no longer sits in the socket's buffer
+  whole.** A WebSocket takes whatever it is sent, and the client's `ws`
+  transport answered nothing — which a stream's `write()`, `writeAll()` and a
+  Blob uploader all read as "accepted", so nothing ever waited: 63.5 MiB of a
+  64 MiB upload was in `bufferedAmount` at once, in a browser and in Node
+  alike, beside the file itself. The transport answers `false` above
+  `ws.highWaterMark` now and `'drain'` follows at `ws.lowWaterMark`: the same
+  upload holds 1 MiB. A WebSocket has no event for it, so while a write is
+  owed its `'drain'` one timer asks the socket — a millisecond after the
+  refusal, then twice as late each time up to 64 ms — and on each message
+  that arrives. A hidden tab's timers are throttled to one a second, then one
+  a minute: the mark doubles each time the socket ran dry behind a late tick,
+  up to `ws.maxHighWaterMark`, and is back at `ws.highWaterMark` on the next
+  connection. On an encrypted connection the bytes still being sealed count
+  too — in a browser sealing is asynchronous, and none of them had reached
+  the socket by the time `writeAll()` was done writing.
 - **`readable.pipe()` into a sink that answers `false` stores every byte.**
   `pipe()` waited for a sink's `'drain'` and `'close'` through a
   `waitEvent()` method that neither a node `Writable` nor a `WrpcWritable`

@@ -204,7 +204,15 @@ const ENTRIES = [
   // 2.x codes — the classes live in src/errors.js, which every entry loads.
   // Measured 32,802 B against 32,768; the main entry grew by the same 119 B
   // and stays under its 31 KB.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 33 },
+  // 33 -> 34 for a ws transport that paces its writers (2026-12-09): write()
+  // answers false above `ws.highWaterMark` and 'drain' follows at the low
+  // mark, asked of the socket on one timer — a WebSocket has no event for it
+  // — with the mark growing behind a late tick and the bytes an encrypted
+  // connection is still sealing counted too. A 64 MiB upload held 63.5 MiB
+  // in `bufferedAmount`; it holds 1 MiB. +541 B, of which the `ws` option's
+  // check is 150. Measured 34,071 B against 33,792; the main entry grew by
+  // the same and stands at 32,717 B of its 32,768.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 34 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -348,7 +356,15 @@ const ENTRIES = [
   // wire status in place of a hand-coded Error, TransportError, and the
   // ALX_ERR_ codes of the framing and the trust assertions — the longer
   // strings are most of it. Measured 64,813 B against 64,512.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 64 },
+  // 64 -> 65 for the stream's drain bookkeeping (2026-12-09): one 'drain'
+  // listener per transport for every stream it holds back, as 'close' has
+  // had since 2.1 — twelve uploads held back were twelve listeners and a
+  // MaxListenersExceededWarning — one release over "the transport is
+  // congested" and "a drain is owed", a pipe() that waits for its sink with
+  // once(), and a writable that takes itself out of the registry when its
+  // announcement throws. Measured 65,660 B against 65,536 (it stood at
+  // 65,503, 33 B under).
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 65 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

@@ -63,6 +63,8 @@ class WrpcClientProxy extends Emitter {
   #logger = undefined;
   #telemetry = null;
   #encryption = null;
+  // The marks of the socket this worker writes to (`ws` of connect()).
+  #ws = undefined;
   #url = undefined;
 
   // The control bus: `wrpc:*` objects, a transferred port riding on
@@ -78,7 +80,7 @@ class WrpcClientProxy extends Emitter {
 
   constructor(options = {}) {
     super();
-    const { callTimeout, heartbeat, logger, telemetry, url, encryption } = options;
+    const { callTimeout, heartbeat, logger, telemetry, url, encryption, ws } = options;
     if (callTimeout) this.#callTimeout = callTimeout;
     this.#reconnect = normalizeReconnect(options);
     this.#heartbeat = heartbeat;
@@ -89,6 +91,7 @@ class WrpcClientProxy extends Emitter {
     // The hop that leaves the machine is this worker's, so session
     // encryption (createEncryption) is configured here, not on the page.
     this.#encryption = encryption ?? null;
+    this.#ws = ws;
     this.#url = url;
     if (typeof self === 'undefined') {
       throw new ConfigError('WrpcClientProxy must run in a worker context');
@@ -126,6 +129,7 @@ class WrpcClientProxy extends Emitter {
       logger: this.#logger,
       telemetry: this.#telemetry ?? undefined,
       encryption: this.#encryption ?? undefined,
+      ws: this.#ws,
       proxy: (data, packet, chunk) => (chunk ? this.#proxyChunk(data) : this.#proxyPacket(data, packet)),
     };
     this.#connection = await WrpcClient.connect(url, options);

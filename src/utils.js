@@ -14,6 +14,12 @@ const { ConfigError, ArgumentError, ClosedError, TransportError } = require('./e
 const RESOLVED = Promise.resolve();
 
 const DEFAULT_HIGH_WATER_MARK = 1024;
+// Outbound flow control of a carrier, in bytes it has taken and not sent
+// yet: its write() answers false above the high-water mark, and 'drain'
+// follows once it is back at the low one — what a WebSocket client and a
+// WebRTC channel start from unless an option says otherwise.
+const WRITE_HIGH_WATER_MARK = 1024 * 1024;
+const WRITE_LOW_WATER_MARK = 256 * 1024;
 
 // camelCase -> kebab-case for declared header and meta keys, applied on BOTH
 // ends so `schema.headers` and the meta bag see one casing convention whatever
@@ -166,6 +172,26 @@ const resolveGenerateId = (value, label) => {
 const checkLimit = (label, name, value) => {
   if ((Number.isInteger(value) && value >= 0) || value === Infinity) return value;
   throw new ConfigError(`${label}: ${name} must be a non-negative integer or Infinity`);
+};
+
+const positiveInteger = (value) => Number.isInteger(value) && value > 0;
+
+// The two marks of a carrier's outbound flow control, checked: positive
+// integers, the low one no higher than the high one, and a low default that
+// follows a high mark set below it — a low mark above the high one used to
+// mean a 'drain' that never came. One check for every carrier that takes
+// the pair (a WebSocket client, a WebRTC channel).
+const normalizeWaterMarks = (highWaterMark, lowWaterMark, label) => {
+  if (highWaterMark !== undefined && !positiveInteger(highWaterMark)) {
+    throw new ConfigError(`${label}: highWaterMark must be a positive integer of bytes`);
+  }
+  if (lowWaterMark !== undefined && !positiveInteger(lowWaterMark)) {
+    throw new ConfigError(`${label}: lowWaterMark must be a positive integer of bytes`);
+  }
+  const high = highWaterMark ?? WRITE_HIGH_WATER_MARK;
+  if (lowWaterMark === undefined) return { high, low: Math.min(WRITE_LOW_WATER_MARK, high) };
+  if (lowWaterMark > high) throw new ConfigError(`${label}: lowWaterMark must not exceed highWaterMark`);
+  return { high, low: lowWaterMark };
 };
 
 class Emitter {
@@ -518,6 +544,8 @@ module.exports = {
   toKebab,
   resolveGenerateId,
   checkLimit,
+  positiveInteger,
+  normalizeWaterMarks,
   Emitter,
   EventStream,
   Semaphore,

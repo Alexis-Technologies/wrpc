@@ -124,8 +124,27 @@ if (!stream.write(chunk)) {
 
 `write()` returns the **transport's real answer**: `false` means the socket
 buffer is above its high-water mark. Wait for `'drain'` before writing more.
-A transport with no flow-control reporting (a browser `WebSocket`, HTTP)
-always reports accepted.
+`writeAll()` and a Blob uploader's `upload()` do exactly that for you.
+
+Every transport that carries streams answers. A WebSocket takes whatever it
+is handed and has no event for "drained", so the client's `ws` transport —
+in a browser and in Node — paces its writers itself: it answers `false`
+while the socket holds more than `ws.highWaterMark` unsent (1 MiB of
+`bufferedAmount`), and asks the socket on a timer until it is back at
+`ws.lowWaterMark` (256 KiB). A 64 MiB upload used to sit in the socket's
+buffer whole; it holds a megabyte. The marks are [options of
+`connect()`](./client#options). A worker's port has nothing to report and
+always counts as accepted.
+
+::: warning A hidden tab
+A browser grants a hidden tab one timer a second, and after five minutes one
+a minute, so there the socket is asked that seldom. The mark grows to make
+up for it — it doubles each time the socket ran dry behind a late tick, up
+to `ws.maxHighWaterMark` (16 MiB) — but an upload in a tab nobody looks at is
+slower than one in front. Raise `ws.maxHighWaterMark` for more per tick, or
+keep the connection in a [worker](./client#workers), whose timers are not
+throttled the same way.
+:::
 
 `false` can also mean the stream was closed under you — the transport went
 away, or the [receiver ended the stream](#ended-by-the-receiver) — and no
