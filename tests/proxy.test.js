@@ -793,6 +793,170 @@ describe('WrpcClientProxy', () => {
     }
   });
 
+  // A page writes into a port, the worker into ONE socket for every page. A
+  // port has no `bufferedAmount`, and the worker looked at no answer of its
+  // socket: the upload of a page behind a worker sat in the worker's socket
+  // whole. A page paces itself by a ping the worker answers — once it has
+  // taken what the page posted, and not while its socket is full.
+  describe('a page paces what it posts by the worker', () => {
+    const PACE_PING = JSON.stringify({ type: 'ping', pace: true });
+    const pongsOf = (received) => received.filter((data) => data === '{"type":"pong"}');
+
+    const stage = async () => {
+      savedSelf = globalThis.self;
+      globalThis.self = createSwEnv();
+      const proxy = new WrpcClientProxy();
+      const page = new MessageChannel();
+      const received = [];
+      globalThis.self.dispatch({ data: { type: 'wrpc:connect' }, ports: [page.port2] });
+      page.port1.onmessage = (event) => received.push(event.data);
+      page.port1.start();
+      const close = () => {
+        proxy.close();
+        page.port1.close();
+        page.port2.close();
+      };
+      return { proxy, page, received, close };
+    };
+
+    it('should answer the ping once what the page posted before it has gone up', async () => {
+      const { page, received, close } = await stage();
+      try {
+        // Not opened yet: the chunk and the ping wait for the same connection.
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-1', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-1', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => pongsOf(received).length === 1);
+        const upstream = MockWebSocket.last;
+        assert.strictEqual(upstream.sentData.length, 2, 'the page was answered before its chunk went up');
+      } finally {
+        close();
+      }
+    });
+
+    it('should hold the answer while its socket is full, and give it when the socket drained', async () => {
+      const { proxy, page, received, close } = await stage();
+      try {
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        // Two megabytes unsent: over the socket's mark, so its write says so.
+        upstream.bufferedAmount = 2 * 1024 * 1024;
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-2', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-2', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => upstream.sentData?.length === 2);
+        for (let i = 0; i < 4; i++) await tick();
+        assert.deepStrictEqual(pongsOf(received), [], 'a page was told to go on into a socket that is full');
+        // A heartbeat is not a pacing ping: answered at once, as it always was.
+        page.port1.postMessage(JSON.stringify({ type: 'ping' }));
+        await until(() => pongsOf(received).length === 1);
+        upstream.bufferedAmount = 0;
+        await until(() => pongsOf(received).length === 2);
+      } finally {
+        close();
+      }
+    });
+
+    it('should answer at once while its socket has room', async () => {
+      const { proxy, page, received, close } = await stage();
+      try {
+        await proxy.open();
+        page.port1.postMessage(PACE_PING);
+        await until(() => pongsOf(received).length === 1);
+      } finally {
+        close();
+      }
+    });
+
+    it('should answer a page whose worker cannot connect, and one that waited when the connection is lost', async () => {
+      const { proxy, page, received, close } = await stage();
+      const originalConnect = WrpcClient.connect;
+      try {
+        WrpcClient.connect = async () => {
+          throw Object.assign(new Error('upstream refused'), { code: 502 });
+        };
+        page.port1.postMessage(PACE_PING);
+        await until(() => pongsOf(received).length === 1);
+        WrpcClient.connect = originalConnect;
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        upstream.bufferedAmount = 2 * 1024 * 1024;
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-3', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-3', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => upstream.sentData?.length === 2);
+        for (let i = 0; i < 4; i++) await tick();
+        assert.strictEqual(pongsOf(received).length, 1);
+        upstream.close();
+        await until(() => pongsOf(received).length === 2);
+      } finally {
+        WrpcClient.connect = originalConnect;
+        close();
+      }
+    });
+
+    // Both halves together: a page's client over its port, the worker, its
+    // socket. writeAll() over one buffer never yields — every answer of a
+    // port was "accepted" — so all of it was in the port, and then in the
+    // worker's socket, before anything else could happen.
+    it('should make a page’s writeAll() wait for the worker a megabyte at a time, and carry every byte up', async () => {
+      savedSelf = globalThis.self;
+      globalThis.self = createSwEnv();
+      const proxy = new WrpcClientProxy();
+      const worker = { postMessage: (data, transfer) => globalThis.self.dispatch({ data, ports: transfer ?? [] }) };
+      const page = await WrpcClient.connect('ws://page.test', { worker, heartbeat: false, reconnect: false });
+      try {
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        // The worker answered the port's first ping: from here it is asked.
+        await until(() => page.revision === 2);
+        const size = 4 * 1024 * 1024;
+        const upload = page.createStream('big.bin', size);
+        let settled = false;
+        const writing = upload.writeAll(new Uint8Array(size)).then((whole) => {
+          settled = true;
+          return whole;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.strictEqual(settled, false, 'four megabytes were posted in one go');
+        assert.strictEqual(await writing, true);
+        upload.end();
+        const uploaded = () => {
+          let bytes = 0;
+          for (const data of upstream.sentData ?? []) {
+            if (typeof data !== 'string') bytes += chunkDecode(bytesOf(data)).payload.length;
+          }
+          return bytes;
+        };
+        await until(() => uploaded() === size);
+      } finally {
+        page.close();
+        proxy.close();
+      }
+    });
+
+    it('should forget a page that left while it waited', async () => {
+      const { proxy, page, received, close } = await stage();
+      try {
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        upstream.bufferedAmount = 2 * 1024 * 1024;
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-4', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-4', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => upstream.sentData?.length === 2);
+        page.port1.postMessage({ type: 'wrpc:close' });
+        await until(() => upstream.sentData.length === 3); // its upload, terminated
+        upstream.bufferedAmount = 0;
+        for (let i = 0; i < 8; i++) await tick();
+        assert.deepStrictEqual(pongsOf(received), []);
+      } finally {
+        close();
+      }
+    });
+  });
+
   it('should terminate the stream upstream of a page that leaves mid-upload', async () => {
     savedSelf = globalThis.self;
     globalThis.self = createSwEnv();

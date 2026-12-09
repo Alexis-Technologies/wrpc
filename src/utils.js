@@ -537,6 +537,7 @@ class Semaphore {
 }
 
 module.exports = {
+  WRITE_HIGH_WATER_MARK,
   jsonParse,
   createEventStream,
   backoffDelay,

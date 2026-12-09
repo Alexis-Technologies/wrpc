@@ -222,7 +222,14 @@ const ENTRIES = [
   // in `bufferedAmount`; it holds 1 MiB. +541 B, of which the `ws` option's
   // check is 150. Measured 34,071 B against 33,792; the main entry grew by
   // the same and stands at 32,717 B of its 32,768.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 34 },
+  // 34 -> 35 with the main entry's 32 -> 33 for a stream's window (see
+  // there: 34,707 B, 109 under), and for a worker's port that paces what it
+  // posts — a megabyte, a ping, and the pong is its 'drain' — with a proxy
+  // that holds that pong while its own socket is full: the upload of a page
+  // behind a worker used to sit in the worker's socket whole. +221 B.
+  // Measured 34,928 B against 34,816; the main entry stands at 33,565 B of
+  // its 33,792.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 35 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

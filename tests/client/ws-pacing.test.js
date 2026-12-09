@@ -157,6 +157,15 @@ describe('ClientWsTransport: write() paces on bufferedAmount', () => {
     assert.strictEqual(state.socket.asked, asked, 'its timer went with the drain');
   });
 
+  // `undefined + 0` is NaN, and NaN is under no mark: every write was a
+  // refusal, and a timer asked a socket that had nothing to say.
+  it('should take a socket that reports no bufferedAmount for one that holds nothing', async (t) => {
+    const state = await opened(t, { highWaterMark: 100, lowWaterMark: 40 });
+    Object.defineProperty(state.socket, 'bufferedAmount', { value: undefined });
+    assert.strictEqual(state.transport.write(new Uint8Array(150)), true);
+    assert.strictEqual(state.transport.write(new Uint8Array(150)), true);
+  });
+
   it('should take its timer with the connection: a close, a terminate, and a clean slate on reopen', async (t) => {
     const state = await opened(t, { highWaterMark: 100, lowWaterMark: 40 });
     const { transport } = state;

@@ -493,6 +493,16 @@ every port, sends a binary stream's chunks after its announcement, and lets
 go of a port when its page closes it, terminating any upload it left half
 sent.
 
+An upload is [held back](./streams#backpressure) across both hops. A port
+takes whatever it is posted and has no buffer to ask about, so the page asks
+the worker instead: a megabyte posted, a ping, and the pong is the stream's
+`'drain'`. The worker answers once it has taken what the page posted — and
+not while its own socket is full, which is what keeps a large upload out of
+the worker's memory. No timer is involved, so a hidden tab uploads as fast
+as one in front; the socket's own marks are the proxy's
+[`ws` option](#options). Nothing is asked before the worker's first answer
+to the port — the moment `connect()` resolves is a few messages earlier.
+
 This is also how a purely local backend — one fronting `IndexedDB`, say —
 joins a client that otherwise talks to remote services over `ws`/`http`/`wt`;
 see [Multiple backends](./multiple-backends#a-local-backend-behind-a-worker)

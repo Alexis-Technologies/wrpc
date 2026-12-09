@@ -78,6 +78,19 @@ narrower promise — see
   a server says `stream.stalled` at debug. A receiver whose reader is taking
   chunks repeats its limit every ten seconds, so a reader that is slow and
   alive is not cut for it.
+- **An upload from a page behind a worker no longer sits in the worker.** A
+  `MessagePort` takes whatever it is posted and has no `bufferedAmount`, and
+  `WrpcClientProxy` looked at no answer of the socket it forwards to: a
+  page's upload went into the port, and from there into the worker's socket,
+  whole — and a `writeAll()` over one buffer, which never yields, could not
+  even be told to wait. The page's port paces itself by the worker now: a
+  megabyte posted, a `ping` carrying `pace`, and the `pong` is the stream's
+  `'drain'`. The worker answers once what the page posted before the ping
+  has gone up, and holds the answer while its own socket is full. No timer
+  is involved, so a hidden tab is paced like one in front. An older worker
+  answers at once, and an older page asks nothing.
+- **A WebSocket that reports no `bufferedAmount`** is taken for one that
+  holds nothing, instead of refusing every write.
 - **A large upload over a WebSocket no longer sits in the socket's buffer
   whole.** A WebSocket takes whatever it is sent, and the client's `ws`
   transport answered nothing — which a stream's `write()`, `writeAll()` and a

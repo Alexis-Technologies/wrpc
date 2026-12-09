@@ -65,6 +65,10 @@ class WrpcClientProxy extends Emitter {
   #encryption = null;
   // The marks of the socket this worker writes to (`ws` of connect()).
   #ws = undefined;
+  // That socket is full — its last write answered false and it has not
+  // drained — and the pages whose pacing ping waits for it to (#ack).
+  #choked = false;
+  #waiting = new Set();
   #url = undefined;
 
   // The control bus: `wrpc:*` objects, a transferred port riding on
@@ -138,7 +142,9 @@ class WrpcClientProxy extends Emitter {
     // packets. Each page hears it now, where it used to wait out its
     // callTimeout: a call its error, a subscription its end. A reconnect
     // starts with none.
+    this.#connection.on('drain', () => this.#unchoke());
     this.#connection.on('close', () => {
+      this.#unchoke();
       const error = { message: 'The worker lost its connection to the server', code: 503 };
       for (const entry of this.#pending) {
         const id = entry[0];
@@ -166,6 +172,7 @@ class WrpcClientProxy extends Emitter {
   // of the connection with nobody to hear the answer.
   #release(port) {
     if (!this.#ports.delete(port)) return;
+    this.#waiting.delete(port);
     const connection = this.#connection;
     const live = connection !== null && connection.active;
     for (const entry of this.#pending) {
@@ -247,6 +254,9 @@ class WrpcClientProxy extends Emitter {
     // ping that names a revision is the page's first, and is answered with
     // this end's: the proxy reads frames, whatever is upstream of it.
     if (packet.type === 'ping') {
+      // The ping a page paces what it posts by: answered when this worker
+      // has taken it, not before (#ack).
+      if (packet.pace === true) return this.#ack(port);
       if (packet.v === undefined) return void port.postMessage('{"type":"pong"}');
       if (packet.v === 2) this.#modern.add(port);
       return void port.postMessage('{"type":"pong","v":2}');
@@ -297,9 +307,42 @@ class WrpcClientProxy extends Emitter {
   // unless the server speaks revision 1 and reads none, where it leaves as
   // the JSON of the packet it carries.
   #forward(data, packet) {
-    if (typeof data === 'string') return void this.#connection.write(data);
-    if (this.#connection.revision !== 2) return void this.#connection.write(JSON.stringify(packet));
-    this.#connection.write(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+    if (typeof data === 'string') return void this.#write(data);
+    if (this.#connection.revision !== 2) return void this.#write(JSON.stringify(packet));
+    this.#write(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+  }
+
+  // What the pages wrote goes up through ONE socket, and that socket says
+  // when it is full. A page cannot see it — a port has no `bufferedAmount`
+  // — so the worker remembers, and holds back the answer the page paces
+  // itself by (#ack): the upload of a page behind a worker used to sit in
+  // the worker's socket whole.
+  #write(data) {
+    if (this.#connection.write(data) === false) this.#choked = true;
+  }
+
+  // The answer to a page's pacing ping (its port's write): given once what
+  // the page posted before the ping has gone up — behind the same wait as
+  // its packets and its chunks, so a page is not answered a megabyte at a
+  // time while this worker is still connecting — and, while the socket is
+  // full, once that drained. Answered whatever became of the connection: a
+  // page is told of a worker that cannot connect by the calls it refuses,
+  // not by a writer parked for good.
+  async #ack(port) {
+    try {
+      await this.#upstream();
+    } catch {
+      // Nothing to wait for: the page goes on, into packets that are refused.
+    }
+    if (this.#choked) return void this.#waiting.add(port);
+    port.postMessage('{"type":"pong"}');
+  }
+
+  // The socket drained, or is gone: every page that waited for it goes on.
+  #unchoke() {
+    this.#choked = false;
+    for (const port of this.#waiting) port.postMessage('{"type":"pong"}');
+    this.#waiting.clear();
   }
 
   // The connection the pages' traffic goes up on, opened if it is not.
@@ -318,7 +361,7 @@ class WrpcClientProxy extends Emitter {
       throw new ProtocolError('Invalid JSON packet');
     }
     await this.#upstream();
-    this.#connection.write(view);
+    this.#write(view);
   }
 
   // The page's call could not be forwarded: it hears a coded error now

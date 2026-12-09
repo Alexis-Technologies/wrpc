@@ -146,7 +146,7 @@ then gzipped):
 | `@alexify/wrpc/broker/nats` | 36.8 KB | 13.8 KB | — |
 | `@alexify/wrpc/broker/amqp` | 40.6 KB | 15.0 KB | — |
 | `@alexify/wrpc/broker/kafka` | 35.1 KB | 13.2 KB | — |
-| `@alexify/wrpc/sse` — browser (client transport) | 96.5 KB | **32.6 KB** | 34.0 KB |
+| `@alexify/wrpc/sse` — browser (client transport) | 96.5 KB | **32.6 KB** | 35.0 KB |
 | `@alexify/wrpc/sse` — node | 160.9 KB | 54.5 KB | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` (token strategies) | 4.8 KB | **2.0 KB** | 3.0 KB |

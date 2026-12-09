@@ -79,7 +79,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | Entry | min | min+gzip | budget |
 | --- | ---: | ---: | ---: |
 | `@alexify/wrpc` — browser | 92.7 KB | **31.3 KB** | 33.0 KB |
-| `@alexify/wrpc/sse` — browser | 96.5 KB | **32.6 KB** | 34.0 KB |
+| `@alexify/wrpc/sse` — browser | 96.5 KB | **32.6 KB** | 35.0 KB |
 | `@alexify/wrpc/query` | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` | 4.8 KB | **2.0 KB** | 3.0 KB |
 | `@alexify/wrpc/deflate` | 12.1 KB | **4.8 KB** | 5.0 KB |

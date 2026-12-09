@@ -5,7 +5,7 @@
 // one seam every transport, built-in or not, goes through.
 
 const { WrpcClient, ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus } = require('./core.js');
-const { jsonParse, positiveInteger, normalizeWaterMarks } = require('../utils.js');
+const { jsonParse, positiveInteger, normalizeWaterMarks, WRITE_HIGH_WATER_MARK } = require('../utils.js');
 const { decodeAttachments } = require('../attachments.js');
 const { createWsCompression } = require('./ws-compression.js');
 const { openSocket } = require('./ws-handshake.js');
@@ -44,6 +44,15 @@ const wsMarks = (options = {}) => {
   }
   return { high, low, ceiling: maxHighWaterMark };
 };
+
+// The ping a worker's port paces itself by (ClientEventTransport.write): a
+// port takes whatever it is posted, like a WebSocket, and has not even a
+// `bufferedAmount` to ask — so its far end is asked instead, and the pong
+// is the 'drain'. `pace` tells it from a heartbeat, for a worker that holds
+// the answer back while its own socket is full; an older one, and a server a
+// port is attached to, answer it at once like any ping.
+const PACE_PING = { type: 'ping', pace: true };
+const PACE_PING_TEXT = JSON.stringify(PACE_PING);
 
 const isPongText = (data) => typeof data === 'string' && data.startsWith('{"type":"pong"');
 
@@ -320,9 +329,11 @@ class ClientWsTransport extends ClientTransport {
     this.#unsealed = 0;
   }
 
-  // What this connection took and has not sent yet.
+  // What this connection took and has not sent yet. A WebSocket that
+  // reports no `bufferedAmount` holds nothing as far as anybody can tell:
+  // `undefined` made every comparison below false, and every write a refusal.
   #queued() {
-    return this.#socket.bufferedAmount + this.#sealing;
+    return (this.#socket.bufferedAmount || 0) + this.#sealing;
   }
 
   // The 'drain' a refused write is owed, once the socket is back at the low
@@ -594,6 +605,13 @@ class ClientEventTransport extends ClientTransport {
   // Set by a pong that names a revision at all: a 2.x end, which also
   // understands the goodbye a 1.0 proxy would throw on.
   #modern = false;
+  // The pacing of write(): what was posted since the far end last answered,
+  // whether it was asked again, and whether it answers at all — nothing is
+  // paced before the first pong, by an end that may answer none (a server
+  // under a codec of bytes reads a ping as a chunk).
+  #posted = 0;
+  #asked = false;
+  #answers = false;
 
   // @deprecated Kept as the class-level singleton it always was, for code
   // that still calls it — but connect() no longer does: each connect({
@@ -621,6 +639,9 @@ class ClientEventTransport extends ClientTransport {
     this.revision = 1;
     this.pacing = false;
     this.#modern = false;
+    this.#posted = 0;
+    this.#asked = false;
+    this.#answers = false;
     // What this side reads: 2, or 1 under `attachments: false` / a codec.
     const { codec } = this;
     const mine = this.attachments !== false && !codec ? 2 : 1;
@@ -637,8 +658,16 @@ class ClientEventTransport extends ClientTransport {
           this.#modern = pong.v !== undefined;
           this.revision = pong.v === 2 && mine === 2 ? 2 : 1;
           this.pacing = pong.pace === true;
+          this.#answers = true;
           return;
         }
+      }
+      // The answer to this transport's own ping (write): what was posted
+      // before it has been taken, and its writers may go on.
+      if (this.#asked && readPong(codec, data)?.type === 'pong') {
+        this.#asked = false;
+        this.#posted = 0;
+        return void this.emit('drain');
       }
       this.emit('message', data);
     });
@@ -679,6 +708,7 @@ class ClientEventTransport extends ClientTransport {
     }
     this.#port.close();
     this.#port = null;
+    this.#asked = false;
     this.emit('close');
   }
 
@@ -690,9 +720,22 @@ class ClientEventTransport extends ClientTransport {
     if (this.#worker) this.#worker.postMessage({ type: 'wrpc:offline' });
   }
 
+  // Reports whether the far end has taken what was posted: false once more
+  // than a megabyte went since it last answered — wait for 'drain', which is
+  // its pong. No timer in it, so a hidden tab is paced like one in front;
+  // and it is what stops a writer that never yields (writeAll() over one
+  // buffer), which a message telling it to wait could not reach.
   write(data) {
     if (!this.#port) throw new ClosedError('Not connected');
     this.#port.postMessage(data);
+    if (!this.#answers) return true;
+    this.#posted += data.length ?? data.byteLength ?? 0;
+    if (this.#posted <= WRITE_HIGH_WATER_MARK) return true;
+    if (!this.#asked) {
+      this.#asked = true;
+      this.#port.postMessage(this.codec ? this.codec.encode(PACE_PING) : PACE_PING_TEXT);
+    }
+    return false;
   }
 }
 
