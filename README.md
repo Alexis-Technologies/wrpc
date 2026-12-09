@@ -17,7 +17,7 @@ WebSocket, HTTP and REST, Server-Sent Events, WebTransport and WebRTC — and
 between services over Redis, NATS, RabbitMQ or Kafka. Subscriptions that
 resume, rooms that scale across processes, binary streams with backpressure
 that reaches all the way into TCP, compression and encryption where you want
-them — [under 32 KB min+gzip](#bundle-size) in a browser bundle, a budget CI
+them — [under 34 KB min+gzip](#bundle-size) in a browser bundle, a budget CI
 enforces, and nothing at all in your lockfile.
 
 ```javascript
@@ -133,7 +133,7 @@ then gzipped):
 
 | Entry | min | min+gzip | budget |
 | ----- | ---:| --------:| ------:|
-| `@alexify/wrpc` — browser (client, streams, chunks) | 92.7 KB | **31.3 KB** | 33.0 KB |
+| `@alexify/wrpc` — browser (client, streams, chunks) | 92.7 KB | **31.3 KB** | 34.0 KB |
 | `@alexify/wrpc` — node (client + server) | 325.6 KB | 110.0 KB | — |
 | `@alexify/wrpc/ws` (WebSocket engine) | 37.7 KB | 13.0 KB | — |
 | `@alexify/wrpc/engine` (engine port) | 38.3 KB | 13.2 KB | — |

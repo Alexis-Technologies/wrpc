@@ -153,7 +153,13 @@ const ENTRIES = [
   // whole. The owner's word on bytes: raise the budget as far as the fix
   // needs. Measured 33,362 B against 32,768 (it stood at 32,717 with the ws
   // transport's own pacing, 32,022 before that).
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 33 },
+  // 33 -> 34 for the worker's half of the same: a port that paces what it
+  // posts by its far end's pong (33,565 B), and a proxy that carries a
+  // stream's limit both ways — the server's to the page that announced the
+  // upload, the least of the pages' to the server — and answers 503 to the
+  // writer of an upload it could not forward, whose upload() used to resolve
+  // with nothing sent. Measured 33,871 B against 33,792.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 34 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },

@@ -503,6 +503,16 @@ as one in front; the socket's own marks are the proxy's
 [`ws` option](#options). Nothing is asked before the worker's first answer
 to the port — the moment `connect()` resolves is a few messages earlier.
 
+A stream's [limit](./streams#limit) crosses the worker too. The server's
+word on an upload goes to the page that announced it. A page's word on a
+server stream goes up as the least of what the pages reading that stream
+said — every page is sent the stream, and the slowest reader is the one to
+wait for; a page that has said nothing for a minute no longer counts, so a
+tab that died without closing its port does not hold the page beside it.
+And an upload the worker cannot take further — its connection lost, or
+never made — is answered `503` on the stream's id: its `writable.error`
+says so and `upload()` rejects, where it used to resolve with nothing sent.
+
 This is also how a purely local backend — one fronting `IndexedDB`, say —
 joins a client that otherwise talks to remote services over `ws`/`http`/`wt`;
 see [Multiple backends](./multiple-backends#a-local-backend-behind-a-worker)

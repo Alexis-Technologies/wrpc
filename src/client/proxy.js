@@ -12,6 +12,9 @@ const { chunkDecode } = require('../chunks.js');
 const { MAX_STREAMS } = require('../streams.js');
 const { ConfigError, ArgumentError, ClosedError, ProtocolError } = require('../errors.js');
 
+// How long a page's word on a server stream counts (#say).
+const LIMIT_AGE = 60_000;
+
 // The page's packet: JSON text, or an attachments frame carrying one (a
 // call with bytes in its args). Anything else — bytes that are no frame,
 // text that is no JSON — is null: not a packet.
@@ -50,6 +53,16 @@ class WrpcClientProxy extends Emitter {
   // The server streams whose sender asked to hear when nobody reads them
   // (`cancel` on the announcement): what #drop may answer.
   #askers = new Set();
+  // The pages' uploads whose writer listens for a word on its stream
+  // (`cancel` on ITS announcement): what a lost upstream, or one that could
+  // not be reached, answers — a page of an older release reports such an
+  // answer as a callback nobody waited for.
+  #hearing = new Set();
+  // How far each page that reads a server stream said it may be sent, and
+  // when: download id -> port -> { limit, at }. What goes upstream is the
+  // least of them (#say) — the stream reaches every page that holds it, and
+  // the slowest reader is the one to wait for.
+  #limits = new Map();
   // The connect in progress: pages whose first packets arrive together
   // share it, where each used to open its own upstream socket.
   #opening = null;
@@ -156,12 +169,20 @@ class WrpcClientProxy extends Emitter {
       for (const entry of this.#downloads) {
         this.#to(entry[1], JSON.stringify({ type: 'stream', id: entry[0], status: 'terminate' }));
       }
+      // And an upload will be taken no further: its writer — which may be
+      // held at a limit nobody is left to raise — is told, where it asked.
+      for (const entry of this.#uploads) {
+        const id = entry[0];
+        if (this.#hearing.has(id)) entry[1].postMessage(JSON.stringify({ type: 'callback', id, error }));
+      }
       this.#pending.clear();
       this.#feeds.clear();
       this.#calls.clear();
       this.#uploads.clear();
+      this.#hearing.clear();
       this.#downloads.clear();
       this.#askers.clear();
+      this.#limits.clear();
     });
   }
 
@@ -187,7 +208,18 @@ class WrpcClientProxy extends Emitter {
       else if (feed) connection.send({ type: 'unsubscribe', id });
       else connection.send({ type: 'cancel', id });
     }
-    for (const entry of this.#uploads) if (entry[1] === port) this.#uploads.delete(entry[0]);
+    for (const entry of this.#uploads) {
+      if (entry[1] !== port) continue;
+      this.#uploads.delete(entry[0]);
+      this.#hearing.delete(entry[0]);
+    }
+    // What this page said of a server stream no longer holds it back: the
+    // readers that are left are the ones to wait for.
+    for (const entry of this.#limits) {
+      if (!entry[1].delete(port)) continue;
+      if (entry[1].size === 0) this.#limits.delete(entry[0]);
+      else if (live) this.#say(entry[0], entry[1]);
+    }
     // A server stream this page held: with its last holder gone nobody is
     // left to read it, and the server — which went on sending it to a
     // worker that dropped every chunk — is told to stop.
@@ -201,6 +233,7 @@ class WrpcClientProxy extends Emitter {
   // its reader let go of, from the worker, for the pages that are gone.
   #drop(id) {
     this.#downloads.delete(id);
+    this.#limits.delete(id);
     if (this.#askers.delete(id)) this.#answer(id, 'Stream is no longer read', 499);
   }
 
@@ -259,7 +292,9 @@ class WrpcClientProxy extends Emitter {
       if (packet.pace === true) return this.#ack(port);
       if (packet.v === undefined) return void port.postMessage('{"type":"pong"}');
       if (packet.v === 2) this.#modern.add(port);
-      return void port.postMessage('{"type":"pong","v":2}');
+      // `pace`: a stream's limit is carried both ways from here (#limit,
+      // #proxyStream), so the page may ask for one and say its own.
+      return void port.postMessage('{"type":"pong","v":2,"pace":true}');
     }
     if (packet.type === 'pong') return;
     // A batch — the page's `batch: true` — is its calls in one frame: each
@@ -281,8 +316,16 @@ class WrpcClientProxy extends Emitter {
     // An upload is this page's from its announcement to its end — said
     // before the await, so a chunk posted right behind it finds it.
     if (packet.type === 'stream') {
-      if (!packet.status) this.#uploads.set(packet.id, port);
-      else if (this.#uploads.get(packet.id) === port) this.#uploads.delete(packet.id);
+      // The page's word on a stream of the SERVER's: how far it may be
+      // sent. Not this page's upload, whatever its id — both ends make ids.
+      if (packet.status === 'limit') return this.#limit(packet, port);
+      if (!packet.status) {
+        this.#uploads.set(packet.id, port);
+        if (packet.cancel === true) this.#hearing.add(packet.id);
+      } else if (this.#uploads.get(packet.id) === port) {
+        this.#uploads.delete(packet.id);
+        this.#hearing.delete(packet.id);
+      }
     }
     await this.#upstream();
     this.#track(packet, port);
@@ -365,16 +408,57 @@ class WrpcClientProxy extends Emitter {
   }
 
   // The page's call could not be forwarded: it hears a coded error now
-  // rather than its callTimeout later. Anything without a caller is dropped.
+  // rather than its callTimeout later. So does the writer of an upload whose
+  // announcement could not be — where it listens (`cancel`): the stream is
+  // forgotten here, its chunks dropped, and upload() rejects, where it used
+  // to resolve with nothing sent. Anything without a caller is dropped.
   #refuse(data, port, error) {
     const parsed = parsePacket(data);
     const code = Number.isInteger(error?.code) ? error.code : 503;
     const message = typeof error?.message === 'string' ? error.message : 'Proxy could not forward the call';
     // Every call of a batch is a call that could not be forwarded.
     for (const packet of Array.isArray(parsed) ? parsed : [parsed]) {
-      if (!packet || packet.type !== 'call' || typeof packet.id !== 'string') continue;
-      port.postMessage(JSON.stringify({ type: 'callback', id: packet.id, error: { message, code } }));
+      if (!packet || typeof packet.id !== 'string') continue;
+      const { id, type } = packet;
+      const isUpload = type === 'stream' && !packet.status && this.#uploads.get(id) === port;
+      if (isUpload) this.#uploads.delete(id);
+      if (type !== 'call' && !(isUpload && this.#hearing.delete(id))) continue;
+      port.postMessage(JSON.stringify({ type: 'callback', id, error: { message, code } }));
     }
+  }
+
+  // A page's word on a server stream it reads: how far the stream may be
+  // sent. Remembered per page, and what goes up is the least of what the
+  // pages reading it said (#say). Only of a stream this page holds, and
+  // only a limit: the rest is a page's mistake, and nobody's packet.
+  async #limit({ id, limit }, port) {
+    const holders = this.#downloads.get(id);
+    if (holders === undefined || !holders.has(port) || !Number.isSafeInteger(limit) || limit < 0) return;
+    let said = this.#limits.get(id);
+    if (said === undefined) {
+      said = new Map();
+      this.#limits.set(id, said);
+    }
+    said.set(port, { limit, at: Date.now() });
+    await this.#upstream();
+    // Forgotten meanwhile: the stream ended, or its last reader left.
+    if (this.#limits.get(id) === said) this.#say(id, said);
+  }
+
+  // Says upstream how far a server stream may be sent: the least of what
+  // its readers said. Every word of a page goes up, a repeat too — it is
+  // what tells the server that a reader is slow rather than gone. A page
+  // that said nothing for LIMIT_AGE no longer counts: a tab that died
+  // without closing its port would hold the stream of the page beside it
+  // for good, and a reader that is alive says its limit every ten seconds.
+  #say(id, said) {
+    const stale = Date.now() - LIMIT_AGE;
+    let least = Infinity;
+    for (const entry of said) {
+      if (entry[1].at < stale) said.delete(entry[0]);
+      else if (entry[1].limit < least) least = entry[1].limit;
+    }
+    if (least !== Infinity) this.#connection.send({ type: 'stream', id, status: 'limit', limit: least });
   }
 
   // `packet` is the already-parsed form of `data` (the client parses once —
@@ -416,6 +500,14 @@ class WrpcClientProxy extends Emitter {
   // page there is. Its end goes where the stream went.
   #proxyStream(data, parsed, port) {
     const { id, status } = parsed;
+    // The server's word on an upload: how far its page may send it. To the
+    // page that announced it and no other — and before anything below, which
+    // is about the server's own streams, takes the id for one of those.
+    if (status === 'limit') {
+      const owner = this.#uploads.get(id);
+      if (owner !== undefined) this.#post(owner, data, parsed);
+      return;
+    }
     if (status) {
       // Where the stream went — or, for one this worker saw no announcement
       // of, to the page that waits on the id. One nobody holds and nobody
@@ -424,6 +516,7 @@ class WrpcClientProxy extends Emitter {
       const holders = this.#downloads.get(id) ?? (port ? [port] : null);
       this.#downloads.delete(id);
       this.#askers.delete(id);
+      this.#limits.delete(id);
       if (holders !== null) for (const each of holders) this.#post(each, data, parsed);
       if (port && (status === 'end' || status === 'terminate')) this.#pending.delete(id);
       return;

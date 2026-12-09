@@ -89,6 +89,18 @@ narrower promise — see
   has gone up, and holds the answer while its own socket is full. No timer
   is involved, so a hidden tab is paced like one in front. An older worker
   answers at once, and an older page asks nothing.
+- **A stream's limit crosses a worker.** `WrpcClientProxy` carries the
+  server's limit on an upload to the page that announced it, and says
+  upstream the least of what the pages reading a server stream said —
+  repeats included, and without a page that has said nothing for a minute.
+  Its first `pong` to a port says `pace`, which is what lets a page ask for a
+  limit at all: behind a worker of an older release a page asks for none.
+- **An upload a worker could not forward rejects.** A page's upload whose
+  worker had no connection — never made, or lost meanwhile — was dropped
+  packet by packet, and `upload()` resolved with nothing sent. The writer is
+  answered `503` on the stream's id now, where it listens (`cancel` on its
+  announcement, which every page from 2.1 sets): `writable.error` says why,
+  `writeAll()` resolves `false`, `upload()` rejects.
 - **A WebSocket that reports no `bufferedAmount`** is taken for one that
   holds nothing, instead of refusing every write.
 - **A large upload over a WebSocket no longer sits in the socket's buffer
