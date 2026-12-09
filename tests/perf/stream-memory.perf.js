@@ -72,18 +72,8 @@ const main = async () => {
   const transport = new ServerWsTransport(connection, { remoteAddress: '127.0.0.1' });
   const writable = new WrpcWritable(STREAM_ID, STREAM_NAME, TOTAL_BYTES, transport);
 
-  // Harness adapters for WrpcReadable.finalize's writable contract: the real
-  // WrpcWritable (a utils Emitter) has no waitEvent/removeListener, and no
-  // remote peer exists to acknowledge the final 'end' packet, so end() also
-  // simulates the peer ack by emitting 'close' on the next microtask.
-  writable.waitEvent = (event) => new Promise((resolve) => writable.once(event, resolve));
-  writable.removeListener = (event, listener) => writable.off(event, listener);
-  const sendEnd = writable.end.bind(writable);
-  writable.end = () => {
-    sendEnd();
-    queueMicrotask(() => void writable.emit('close'));
-  };
-
+  // The real WrpcWritable, as it is: finalize() waits on a sink with once()
+  // and off(), and a WrpcWritable is done at its end().
   let drainWaits = 0;
   writable.on('drain', () => drainWaits++);
 

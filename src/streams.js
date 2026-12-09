@@ -64,6 +64,22 @@ const announce = (stream, name) => {
     if (stream.listenerCount('error') > 0) stream.emit('error', error).catch(noop);
   });
 };
+// A sink's `name`, heard once — or its 'close', for a sink that went away
+// while it was waited on and will never say the other. With once() and
+// off(), which a node Writable and a WrpcWritable both have: finalize() used
+// to wait with waitEvent(), which neither has, so a sink that answered false
+// — a file on a slow disk — ended the pipe at its first full buffer with a
+// TypeError, a part of the upload stored and the rest dropped.
+const heard = (sink, name) =>
+  new Promise((resolve) => {
+    const done = () => {
+      sink.off(name, done);
+      sink.off('close', done);
+      resolve();
+    };
+    sink.once(name, done);
+    if (name !== 'close') sink.once('close', done);
+  });
 const awaitClose = (transport, shut) => {
   let hub = closing.get(transport);
   if (hub === undefined) {
@@ -278,16 +294,21 @@ class WrpcReadable extends Emitter {
       // A closed sink accepts nothing and will never emit 'drain'
       if (writable.closed) {
         await this.terminate();
-        return void writable.removeListener('error', onError);
+        return void writable.off('error', onError);
       }
       const needDrain = !writable.write(chunk);
-      if (needDrain && !writable.closed) await writable.waitEvent('drain');
+      if (needDrain && !writable.closed) await heard(writable, 'drain');
     }
     announce(this, 'end');
     writable.end();
-    await writable.waitEvent('close');
+    // A sink is waited to its 'close' — a file to its descriptor. Not one
+    // that closed already, which will not say it again, and not a
+    // WrpcWritable: it is done at its end(), and the 'close' it announces is
+    // its transport's — a relay waited for the connection to go.
+    const isDone = writable.closed || writable.destroyed || writable instanceof WrpcWritable;
+    if (!isDone) await heard(writable, 'close');
     await this.close();
-    writable.removeListener('error', onError);
+    writable.off('error', onError);
   }
 
   // A stream that failed takes its sink with it — the node way; the 'error'

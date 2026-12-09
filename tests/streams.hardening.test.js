@@ -392,14 +392,6 @@ describe('an end that does not match the size ends the reader, with a reason', (
     destroy(error) {
       this.destroyed = error ?? true;
     }
-
-    waitEvent(event) {
-      return new Promise((resolve) => this.once(event, resolve));
-    }
-
-    removeListener(event, listener) {
-      this.off(event, listener);
-    }
   }
 
   describe('WrpcReadable.pipe: a failed stream takes its sink with it, and is nobody’s unhandled error', () => {

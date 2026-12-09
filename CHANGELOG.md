@@ -13,6 +13,18 @@ narrower promise — see
 
 ### Changed (breaking)
 
+### Fixed
+
+- **`readable.pipe()` into a sink that answers `false` stores every byte.**
+  `pipe()` waited for a sink's `'drain'` and `'close'` through a
+  `waitEvent()` method that neither a node `Writable` nor a `WrpcWritable`
+  has. The documented `readable.pipe(fs.createWriteStream(path))` therefore
+  ended at the first write a slow disk pushed back on — a `TypeError` on the
+  readable's `'error'`, one buffer of the upload stored and the rest
+  dropped. It waits with `once()` now, which both have; a sink that closes
+  while its `'drain'` is waited for ends the wait, and a `WrpcWritable` used
+  as the sink — a relay — is done at its `end()`.
+
 ## [3.0.0] - 2026-11-29
 
 ### Changed (breaking)
