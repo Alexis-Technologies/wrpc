@@ -172,7 +172,6 @@ class ClientWsTransport extends ClientTransport {
         // replacement a reconnect has already installed.
         if (this.#socket !== socket) return;
         this.#socket = null;
-        this.#idle();
         // What arrives is the socket's Event or CloseEvent, never an Error:
         // an 'error' listener and a rejected ready() get an Error that
         // carries it as its cause.
@@ -238,13 +237,7 @@ class ClientWsTransport extends ClientTransport {
         // is what rejects the pending open.
         this.#secure = encryption.secure({
           kind: 'ws',
-          write: (bytes) => {
-            socket.send(bytes);
-            // The sealer caught up with what it was handed (#send): from
-            // here its bytes are the socket's to count. Not for a frame of
-            // the handshake, which nothing was counted for.
-            if (this.#unsealed > 0 && --this.#unsealed === 0) this.#sealing = 0;
-          },
+          write: (bytes) => this.#sealed(socket, bytes),
           deliver: (data) => this.#deliver(data),
           fail: (error) => {
             this.log?.warn({ event: 'encryption.failed', err: error });
@@ -309,6 +302,14 @@ class ClientWsTransport extends ClientTransport {
     this.emit('message', data);
   }
 
+  // What the sealer wrote goes to the socket — and once it has caught up
+  // with what it was handed (#send), its bytes are the socket's to count.
+  // Not for a frame of the handshake, which nothing was counted for.
+  #sealed(socket, bytes) {
+    socket.send(bytes);
+    if (this.#unsealed > 0 && --this.#unsealed === 0) this.#sealing = 0;
+  }
+
   // Compress, then seal: ciphertext does not compress.
   #send(data) {
     if (this.#secure === null) return void this.#socket.send(data);
@@ -350,7 +351,8 @@ class ClientWsTransport extends ClientTransport {
 
   // Asks the socket again in `#delay`, for as long as a write is owed its
   // 'drain'. Scoped to the socket it was armed for: a tick that outlived it
-  // has nobody to tell — the close did, and a reconnect starts anew.
+  // — a socket that closed leaves one, at most 64 ms long — has nobody to
+  // tell: the close did, and the next open starts anew (#idle).
   #watch() {
     const socket = this.#socket;
     const delay = this.#delay;

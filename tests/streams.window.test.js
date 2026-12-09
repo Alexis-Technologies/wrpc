@@ -18,8 +18,13 @@ const { ServerTransport } = require('../src/rpc/server-transport.js');
 const { WrpcClient } = require('../src/client.js');
 const { defineRouter, procedure, RpcServer } = require('../index.js');
 const { bootServer, waitFor } = require('./helpers/server.js');
+const { keepAlive } = require('./helpers/wait.js');
 const { recorder } = require('./helpers/recorder.js');
 const { KIB, MIB, bytes, tick, outcome, rawPeer } = require('./helpers/streams.js');
+
+// Its tests await the sweep of a connection over a fake, and that timer is
+// unref'd: see keepAlive.
+keepAlive();
 
 // A transport as a WrpcWritable sees one: what it was handed, and an answer
 // the test sets.
