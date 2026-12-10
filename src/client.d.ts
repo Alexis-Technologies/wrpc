@@ -722,8 +722,12 @@ export interface ReconnectOptions {
 /**
  * App-level heartbeat: `{ type: 'ping' }` out, `{ type: 'pong' }` back.
  * A browser WebSocket exposes no protocol ping, so this is the only way to
- * notice a connection that died without a close frame. WebSocket transport
- * only; `false` disables it.
+ * notice a connection that died without a close frame — and a port to a
+ * worker says nothing when its worker is gone. Every persistent transport
+ * takes one (a page behind a worker pings the worker, which answers
+ * itself); `false` disables it. A deadline that fires a whole `timeout`
+ * late was slept through, and is asked once more before the connection is
+ * given up.
  */
 export interface HeartbeatOptions {
   /** Milliseconds between pings; default 30000. */

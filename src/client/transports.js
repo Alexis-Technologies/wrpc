@@ -49,8 +49,10 @@ const wsMarks = (options = {}) => {
 // port takes whatever it is posted, like a WebSocket, and has not even a
 // `bufferedAmount` to ask — so its far end is asked instead, and the pong
 // is the 'drain'. `pace` tells it from a heartbeat, for a worker that holds
-// the answer back while its own socket is full; an older one, and a server a
-// port is attached to, answer it at once like any ping.
+// the answer back while its own socket is full — and the answer says `pace`
+// too, so that the pong of a heartbeat asked meanwhile is not taken for it.
+// An end older than that answers it at once, like any ping, with a pong
+// like any other.
 const PACE_PING = { type: 'ping', pace: true };
 const PACE_PING_TEXT = JSON.stringify(PACE_PING);
 
@@ -601,6 +603,12 @@ class ClientEventTransport extends ClientTransport {
   // (2.0.1 hands one that crossed the stream's end to every page, each of
   // which had never heard of the stream).
   pacing = false;
+  // A port says nothing when its far end is gone — a worker that was
+  // terminated or crashed, a ServiceWorker its browser stopped: a call
+  // waited out its timeout, and a writer held by write() waited for a pong
+  // that never came, for good. The client's heartbeat is the one thing that
+  // notices; a worker answers its ping itself (WrpcClientProxy), at once.
+  heartbeat = true;
 
   #port = null;
   #worker = null;
@@ -665,11 +673,17 @@ class ClientEventTransport extends ClientTransport {
         }
       }
       // The answer to this transport's own ping (write): what was posted
-      // before it has been taken, and its writers may go on.
-      if (this.#asked && readPong(codec, data)?.type === 'pong') {
-        this.#asked = false;
-        this.#posted = 0;
-        return void this.emit('drain');
+      // before it has been taken, and its writers may go on. It says `pace`
+      // where the far end carries limits (`pacing`) — any other pong then
+      // is the client's, the answer to its heartbeat. An end that never
+      // said `pace` answers every ping at once and alike: any pong does.
+      if (this.#asked) {
+        const pong = readPong(codec, data);
+        if (pong?.type === 'pong' && (pong.pace === true || !this.pacing)) {
+          this.#asked = false;
+          this.#posted = 0;
+          return void this.emit('drain');
+        }
       }
       this.emit('message', data);
     });

@@ -387,8 +387,7 @@ class ClientTransport extends Emitter {
   // cancel, an unsubscribe or a subscription's values.
   persistent = true;
   // Opt-in: only a transport that can silently die needs an app-level
-  // heartbeat. A request/response transport has nothing to keep alive, and
-  // a MessagePort to a worker cannot half-close.
+  // heartbeat. A request/response transport has nothing to keep alive.
   heartbeat = false;
   // The protocol revision this connection speaks (protocol.md#versioning).
   // 2 on the carriers 1.0 never had; a transport a 1.0 peer can be behind
@@ -1319,7 +1318,8 @@ class WrpcClient extends Emitter {
     );
   }
 
-  #sendPing() {
+  // `again`: this ping repeats one whose deadline was slept through (below).
+  #sendPing(again = false) {
     if (!this.active) return;
     try {
       this.send({ type: 'ping' });
@@ -1329,11 +1329,19 @@ class WrpcClient extends Emitter {
     // Only when something is listening: `now()` on an idle client, every
     // heartbeat interval forever, is not a cost telemetry-off should pay.
     this.#pingSentAt = this.#otel.enabled ? now() : 0;
+    const { timeout } = this.#heartbeat;
+    const due = Date.now() + timeout;
     this.#pongTimer = unref(
       setTimeout(() => {
         this.#pongTimer = null;
+        // A deadline that fires a whole timeout late was slept through — a
+        // tab that was frozen, a loop that was blocked — and the pong may be
+        // waiting right behind this timer: the port to a worker, which
+        // answered long ago, would be closed for it. Asked once more
+        // instead; a far end that is gone misses that one too.
+        if (!again && Date.now() - due > timeout) return void this.#sendPing(true);
         this.#onHeartbeatTimeout();
-      }, this.#heartbeat.timeout),
+      }, timeout),
     );
   }
 

@@ -404,8 +404,18 @@ Each transport decides whether it wants one: the persistent ones — the
 WebSocket, [SSE](./sse), [WebTransport](./wt), a [WebRTC](./webrtc) data channel
 and a [broker session](./brokers/rpc) — do; plain HTTP and a stateless broker
 request do not, since a request/response transport has no connection to keep
-alive. Behind a [worker](#workers), the `WrpcClientProxy` keeps the heartbeat
-with the server, not the page.
+alive. Behind a [worker](#workers) there are two: the `WrpcClientProxy` keeps
+one with the server, and each page keeps one with the worker, which answers
+it itself. A port says nothing when its worker is gone — terminated, crashed,
+a Service Worker its browser stopped — so without it a call waited out its
+timeout and an upload the worker was pacing waited for good; with it the page
+closes the port and dials the worker again, which also wakes a Service Worker
+that was stopped. A worker that is gone for good is dialled, found silent and
+dialled again, one `heartbeat-timeout` at a time: a port cannot fail to open.
+
+A deadline that fires a whole `timeout` late was slept through — a tab that
+was frozen, a loop that was blocked — and the pong may be waiting right
+behind it: the client asks once more before it gives the connection up.
 
 ## Events
 

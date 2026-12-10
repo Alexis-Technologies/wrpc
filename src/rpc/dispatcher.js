@@ -858,6 +858,9 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
       // what is behind a port may be a worker that carries neither.
       if (v !== 0) return void client.send({ type: 'pong', v, pace: true });
     }
+    // The ping a port paces what it posts by is answered in kind: its page
+    // tells this pong from the one that answers its heartbeat.
+    if (packet.pace === true) return void client.send({ type: 'pong', pace: true });
     return void client.send({ type: 'pong' });
   } else if (type === 'pong' && client.persistent) {
     return; // answer to a server-initiated ping; liveness is the transport's

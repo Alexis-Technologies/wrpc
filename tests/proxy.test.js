@@ -801,7 +801,8 @@ describe('WrpcClientProxy', () => {
   // taken what the page posted, and not while its socket is full.
   describe('a page paces what it posts by the worker', () => {
     const PACE_PING = JSON.stringify({ type: 'ping', pace: true });
-    const pongsOf = (received) => received.filter((data) => data === '{"type":"pong"}');
+    // The answers to a pacing ping: they say `pace`, as the ping did.
+    const pongsOf = (received) => received.filter((data) => data === '{"type":"pong","pace":true}');
 
     const stage = async () => {
       savedSelf = globalThis.self;
@@ -848,11 +849,14 @@ describe('WrpcClientProxy', () => {
         await until(() => upstream.sentData?.length === 2);
         for (let i = 0; i < 4; i++) await tick();
         assert.deepStrictEqual(pongsOf(received), [], 'a page was told to go on into a socket that is full');
-        // A heartbeat is not a pacing ping: answered at once, as it always was.
+        // A heartbeat is not a pacing ping: answered at once, as it always
+        // was — with a pong that says no `pace`, so the page does not take it
+        // for the one it is held by.
         page.port1.postMessage(JSON.stringify({ type: 'ping' }));
-        await until(() => pongsOf(received).length === 1);
+        await until(() => received.includes('{"type":"pong"}'));
+        assert.deepStrictEqual(pongsOf(received), [], 'the answer to a heartbeat said `pace`');
         upstream.bufferedAmount = 0;
-        await until(() => pongsOf(received).length === 2);
+        await until(() => pongsOf(received).length === 1);
       } finally {
         close();
       }

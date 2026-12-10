@@ -927,6 +927,21 @@ describe('a server over a carrier it cannot pause', () => {
     });
   }
 
+  // What a port's page paces what it posts by: it tells this pong from the
+  // one that answers its heartbeat.
+  it('should answer a pacing ping with a pong that says pace, and a heartbeat with one that does not', async () => {
+    const { router } = storage();
+    const rpc = new RpcServer({ logger: false, router });
+    const transport = new Attached();
+    rpc.attach(transport, { session: {} });
+    transport.say({ type: 'ping', pace: true });
+    transport.say({ type: 'ping' });
+    await waitFor(() => transport.packets().length === 2, 'the pings were not answered');
+    assert.deepStrictEqual(transport.packets(), [{ type: 'pong', pace: true }, { type: 'pong' }]);
+    transport.close();
+    await rpc.close();
+  });
+
   it('should fail an upload whose reader stopped reading with a 408, and tell its sender', async () => {
     const { router } = storage();
     const rpc = new RpcServer({ logger: false, streamIdleTimeout: 30, router });

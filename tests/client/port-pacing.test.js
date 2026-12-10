@@ -111,8 +111,41 @@ describe('ClientEventTransport: write() paces on the far end of the port', () =>
     assert.strictEqual(state.transport.write(new Uint8Array(1)), false);
     await waitFor(() => state.posted.length === 3, 'the ping never arrived');
     assert.strictEqual(state.posted[2], `c:${JSON.stringify(PACE_PING)}`);
-    state.answer('c:{"type":"pong"}');
+    state.answer('c:{"type":"pong","pace":true}');
     await waitFor(() => state.drains === 1, 'a pong in the codec was not the drain');
+  });
+
+  // A page's heartbeat is answered at once, and its pacing ping when the
+  // worker's socket has room: the first pong back was taken for the drain,
+  // whichever it answered — the writers went on into a full socket, and the
+  // heartbeat, robbed of its pong, closed a port that was alive.
+  it('should take only a pong that says pace for its drain, from an end that carries limits', async (t) => {
+    const state = await dial(t);
+    state.answer('{"type":"pong","v":2,"pace":true}');
+    await waitFor(() => state.transport.pacing, 'the first pong never arrived');
+    state.transport.write(new Uint8Array(MIB));
+    assert.strictEqual(state.transport.write(new Uint8Array(1)), false);
+    await waitFor(() => pings(state).length === 1, 'the ping never arrived');
+    // The answer to a heartbeat asked meanwhile: the client's, not a drain.
+    state.answer('{"type":"pong"}');
+    await waitFor(() => state.messages.length === 1, 'a heartbeat pong was swallowed');
+    assert.deepStrictEqual([state.messages[0], state.drains], ['{"type":"pong"}', 0]);
+    assert.strictEqual(state.transport.write(new Uint8Array(1)), false, 'a writer went on behind a heartbeat');
+    state.answer('{"type":"pong","pace":true}');
+    await waitFor(() => state.drains === 1, 'the pacing pong was not the drain');
+    assert.strictEqual(state.messages.length, 1, 'the transport’s own pong was handed to the client');
+  });
+
+  it('should take any pong for its drain from an end that never said pace', async (t) => {
+    const state = await dial(t);
+    // A worker of 3.0: it answers every ping at once, and alike.
+    state.answer('{"type":"pong","v":2}');
+    await waitFor(() => state.transport.revision === 2, 'the first pong never arrived');
+    state.transport.write(new Uint8Array(MIB));
+    assert.strictEqual(state.transport.write(new Uint8Array(1)), false);
+    await waitFor(() => pings(state).length === 1, 'the ping never arrived');
+    state.answer('{"type":"pong"}');
+    await waitFor(() => state.drains === 1, 'a writer waited for a pong an older worker never sends');
   });
 
   it('should start over on a port that is opened again', async (t) => {

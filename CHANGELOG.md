@@ -76,6 +76,19 @@ narrower promise — see
   (`bench/transports.js`): 638 MiB/s where it was 838, and 3.0 ms where it
   was 10.1.
 
+- **A page behind a worker keeps a heartbeat with it**, as it does with a
+  server over a WebSocket: a `ping` every 30 s, answered by the worker
+  itself. A port says nothing when its worker is gone — terminated, crashed,
+  a Service Worker its browser stopped — so a call waited out its timeout,
+  and an upload the worker was pacing waited for a pong that never came:
+  `writeAll()` was still pending after sixty sweeps. A missed pong closes
+  the port now, the upload ends as on any lost connection, and the client
+  dials the worker again — which wakes a Service Worker that was stopped.
+  `heartbeat: false` turns it off, as everywhere. And on every transport a
+  pong deadline that fires a whole `timeout` late — a tab that was frozen —
+  is asked once more before the connection is given up: the pong may be
+  waiting right behind the timer.
+
 ### Fixed
 
 - **`maxStreamBuffer` bounds a stream that is read slowly, whatever the size
@@ -119,11 +132,12 @@ narrower promise — see
   page's upload went into the port, and from there into the worker's socket,
   whole — and a `writeAll()` over one buffer, which never yields, could not
   even be told to wait. The page's port paces itself by the worker now: a
-  megabyte posted, a `ping` carrying `pace`, and the `pong` is the stream's
-  `'drain'`. The worker answers once what the page posted before the ping
-  has gone up, and holds the answer while its own socket is full. No timer
-  is involved, so a hidden tab is paced like one in front. An older worker
-  answers at once, and an older page asks nothing.
+  megabyte posted, a `ping` carrying `pace`, and the `pong` that says `pace`
+  back is the stream's `'drain'`. The worker answers once what the page
+  posted before the ping has gone up, and holds the answer while its own
+  socket is full. No timer is involved, so a hidden tab is paced like one in
+  front. An older worker answers at once, with a pong like any other, and an
+  older page asks nothing.
 - **A stream's limit crosses a worker.** `WrpcClientProxy` carries the
   server's limit on an upload to the page that announced it, and says
   upstream the least of what the pages reading a server stream said —

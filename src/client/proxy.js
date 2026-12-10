@@ -22,6 +22,13 @@ const { ConfigError, ArgumentError, ClosedError, ProtocolError } = require('../e
 const LIMIT_AGE = 30_000;
 const LIMIT_TICK = 10_000;
 
+// The answer to a page's pacing ping (#ack): it says `pace`, as the ping
+// did. A page's heartbeat is answered at once with a pong that does not —
+// and one of those arriving while this one is held back for a full socket
+// was taken for it: the page's writers went on, and its heartbeat, robbed
+// of its pong, closed a port that was alive.
+const PACE_PONG = '{"type":"pong","pace":true}';
+
 // The page's packet: JSON text, or an attachments frame carrying one (a
 // call with bytes in its args). Anything else — bytes that are no frame,
 // text that is no JSON — is null: not a packet.
@@ -403,13 +410,13 @@ class WrpcClientProxy extends Emitter {
       // Nothing to wait for: the page goes on, into packets that are refused.
     }
     if (this.#choked) return void this.#waiting.add(port);
-    port.postMessage('{"type":"pong"}');
+    port.postMessage(PACE_PONG);
   }
 
   // The socket drained, or is gone: every page that waited for it goes on.
   #unchoke() {
     this.#choked = false;
-    for (const port of this.#waiting) port.postMessage('{"type":"pong"}');
+    for (const port of this.#waiting) port.postMessage(PACE_PONG);
     this.#waiting.clear();
   }
 
