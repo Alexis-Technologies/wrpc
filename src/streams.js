@@ -206,6 +206,19 @@ const sweepStreams = (streams) => {
 // (a limit that is no integer is one its sender ignores).
 const windowOf = (cap, count) => Math.max(CHUNK_SIZE, Math.floor(Math.min(MAX_WINDOW, cap / (2 * count))));
 
+// Whether a peer's word is a limit at all: a whole number of bytes. One
+// check for whoever takes one — a writable, a worker routing a page's.
+const isLimit = (value) => Number.isSafeInteger(value) && value >= 0;
+
+// Has `stream` — one of `streams`, the readables of a connection that may
+// hold `cap` bytes of them — tell its sender how far it may send (onPace),
+// through `send`. The one wiring for every feeder of readables over a
+// carrier it cannot pause: a server's dispatcher, a client.
+const paceReader = (streams, stream, cap, send) => {
+  stream.window = () => windowOf(cap, streams.size);
+  stream.onPace = (limit) => void send({ type: 'stream', id: stream.id, status: 'limit', limit });
+};
+
 // Ends what its receiver holds back and says nothing about: a stream this
 // end sends, stopped at its limit for two sweeps with no word (stalled). Its
 // receiver's own sweep answers a reader that stopped reading sooner — one
@@ -781,7 +794,7 @@ class WrpcWritable extends Emitter {
   // behind a worker it may be the lowest of several pages', and no higher
   // than the last. Anything else of a peer's is not a limit.
   pace(limit) {
-    if (this.#closed || this.#ended || !Number.isSafeInteger(limit) || limit < 0) return;
+    if (this.#closed || this.#ended || !isLimit(limit)) return;
     this.#silent = 0;
     if (limit <= this.#limit && this.#limit !== Infinity) return;
     this.#limit = limit;
@@ -877,6 +890,8 @@ module.exports = {
   overCap,
   sweepStreams,
   windowOf,
+  isLimit,
+  paceReader,
   sweepWritables,
   WrpcReadable,
   WrpcWritable,

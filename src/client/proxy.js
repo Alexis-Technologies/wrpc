@@ -9,7 +9,7 @@ const { Emitter, jsonParse } = require('../utils.js');
 const { WrpcClient, CALL_TIMEOUT, normalizeReconnect, viewOf } = require('./core.js');
 const { isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 const { chunkDecode } = require('../chunks.js');
-const { MAX_STREAMS } = require('../streams.js');
+const { MAX_STREAMS, isLimit } = require('../streams.js');
 const { ConfigError, ArgumentError, ClosedError, ProtocolError } = require('../errors.js');
 
 // How long a page's word on a server stream counts (#say).
@@ -433,7 +433,7 @@ class WrpcClientProxy extends Emitter {
   // only a limit: the rest is a page's mistake, and nobody's packet.
   async #limit({ id, limit }, port) {
     const holders = this.#downloads.get(id);
-    if (holders === undefined || !holders.has(port) || !Number.isSafeInteger(limit) || limit < 0) return;
+    if (holders === undefined || !holders.has(port) || !isLimit(limit)) return;
     let said = this.#limits.get(id);
     if (said === undefined) {
       said = new Map();

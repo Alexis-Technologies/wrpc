@@ -176,6 +176,15 @@ const checkLimit = (label, name, value) => {
 
 const positiveInteger = (value) => Number.isInteger(value) && value > 0;
 
+// Adds `id` to a set that remembers `max` of them at most: the oldest goes.
+// For the ids a late answer may still come on — a call this end cancelled, a
+// stream it stopped sending — kept so that answer is nobody's error, and
+// bounded because the peer decides how many there are.
+const remember = (set, id, max) => {
+  set.add(id);
+  if (set.size > max) set.delete(set.values().next().value);
+};
+
 // The two marks of a carrier's outbound flow control, checked: positive
 // integers, the low one no higher than the high one, and a low default that
 // follows a high mark set below it — a low mark above the high one used to
@@ -546,6 +555,7 @@ module.exports = {
   resolveGenerateId,
   checkLimit,
   positiveInteger,
+  remember,
   normalizeWaterMarks,
   Emitter,
   EventStream,

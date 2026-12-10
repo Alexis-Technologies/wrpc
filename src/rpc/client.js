@@ -5,7 +5,7 @@
 // they reach the RpcServer only through the options bag #addClient builds,
 // so the dependency is one-way: core requires this file, never the reverse.
 
-const { Emitter, jsonParse } = require('../utils.js');
+const { Emitter, jsonParse, remember } = require('../utils.js');
 const { STATUS_CODES } = require('../status.js');
 const { generateUUID } = require('../runtime/node.js');
 const {
@@ -692,8 +692,7 @@ class Client extends Emitter {
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
       this.#log.debug({ event: 'stream.stalled', id: clip(id), code: 408 });
-      stopped.add(id);
-      if (stopped.size > MAX_STOPPED) stopped.delete(stopped.values().next().value);
+      remember(stopped, id, MAX_STOPPED);
     }
   }
 

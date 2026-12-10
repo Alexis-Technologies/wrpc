@@ -1,7 +1,7 @@
 'use strict';
 
 const { jsonParse } = require('../utils.js');
-const { WrpcReadable, overCap, shown, windowOf } = require('../streams.js');
+const { WrpcReadable, overCap, shown, paceReader } = require('../streams.js');
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
 const { hasBytes, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
@@ -547,9 +547,7 @@ const tellSender = (client, stream, asked) => (reason) => {
 // (windowOf). Its reader falling behind then stops the sender at the limit,
 // where it used to fail the stream with the 413 of `maxStreamBuffer`.
 const paceSender = (client, readable) => {
-  const { id } = readable;
-  readable.window = () => windowOf(client.maxStreamBuffer, client.streams.size);
-  readable.onPace = (limit) => void client.send({ type: 'stream', id, status: 'limit', limit });
+  paceReader(client.streams, readable, client.maxStreamBuffer, (word) => client.send(word));
 };
 
 // A peer that breaks the stream protocol — a chunk for a stream it never

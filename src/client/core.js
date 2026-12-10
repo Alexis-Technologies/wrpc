@@ -16,6 +16,7 @@ const {
   createEventStream,
   resolveGenerateId,
   checkLimit,
+  remember,
 } = require('../utils.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError, ProtocolError } = require('../errors.js');
 const { generateUUID } = require('../runtime/node.js');
@@ -28,7 +29,7 @@ const {
   overCap,
   sweepStreams,
   sweepWritables,
-  windowOf,
+  paceReader,
   STREAM_IDLE_TIMEOUT,
   MAX_STREAMS,
   MAX_STREAM_BUFFER,
@@ -1995,8 +1996,7 @@ class WrpcClient extends Emitter {
       // limit, where it used to fail the stream with the 413 of
       // `maxStreamBuffer`. Behind a worker only the page that reads says it.
       if (packet.pace === true && this.pacing) {
-        readableStream.window = () => windowOf(this.#maxStreamBuffer, this.#streams.size);
-        readableStream.onPace = (limit) => this.send({ type: 'stream', id, status: 'limit', limit });
+        paceReader(this.#streams, readableStream, this.#maxStreamBuffer, (word) => this.send(word));
       }
       this.#streams.set(id, readableStream);
       return void this.#watchStreams();
@@ -2047,11 +2047,7 @@ class WrpcClient extends Emitter {
       // not an error: remembered as a cancelled call's id is (#unmatched).
       const stopped = sweepWritables(this.#writables);
       if (stopped !== null) {
-        const cancelled = this.#cancelled;
-        for (let i = 0; i < stopped.length; i++) {
-          cancelled.add(stopped[i]);
-          if (cancelled.size > MAX_CANCELLED) cancelled.delete(cancelled.values().next().value);
-        }
+        for (let i = 0; i < stopped.length; i++) remember(this.#cancelled, stopped[i], MAX_CANCELLED);
       }
       if (this.#streams.size > 0 || this.#writables.size > 0) this.#watchStreams();
     }, this.#streamIdleTimeout);
@@ -2552,9 +2548,7 @@ class WrpcClient extends Emitter {
   // side's to say.
   #cancel(id) {
     if (!this.active || this.#transport.persistent === false) return;
-    const cancelled = this.#cancelled;
-    cancelled.add(id);
-    if (cancelled.size > MAX_CANCELLED) cancelled.delete(cancelled.values().next().value);
+    remember(this.#cancelled, id, MAX_CANCELLED);
     try {
       this.send({ type: 'cancel', id });
     } catch {
