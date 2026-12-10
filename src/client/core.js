@@ -545,6 +545,10 @@ class WrpcClient extends Emitter {
   // sends the streams may be a peer nobody vouches for (a WebRTC mesh).
   #maxStreams = MAX_STREAMS;
   #maxStreamBuffer = MAX_STREAM_BUFFER;
+  // And how many streams this client may have open towards its server at
+  // once (createStream): each is held by its receiver for as long as that
+  // likes, with whatever feeds it.
+  #maxOutboundStreams = MAX_STREAMS;
   // Behind a worker proxy this client is one page of several, and a server
   // stream reaches every one of them (see #handleStream).
   #shared = false;
@@ -732,7 +736,10 @@ class WrpcClient extends Emitter {
     this.#log = createLoggerWriter(logger);
     this.#otel = createClientTelemetry(telemetry);
     if (callTimeout) this.#callTimeout = timeoutOf('callTimeout', callTimeout);
-    const { streamIdleTimeout, streamHoldTimeout, maxStreams, maxStreamBuffer } = options;
+    const { streamIdleTimeout, streamHoldTimeout, maxStreams, maxStreamBuffer, maxOutboundStreams } = options;
+    if (maxOutboundStreams !== undefined) {
+      this.#maxOutboundStreams = checkLimit('WrpcClient', 'maxOutboundStreams', maxOutboundStreams);
+    }
     if (streamIdleTimeout !== undefined) {
       this.#streamIdleTimeout = checkLimit('WrpcClient', 'streamIdleTimeout', streamIdleTimeout);
     }
@@ -1657,6 +1664,12 @@ class WrpcClient extends Emitter {
   }
 
   createStream(name, size) {
+    // One stream too many is refused where it is asked for, with the status
+    // a server gives an announcement past its own `maxStreams`.
+    if (this.#writables.size >= this.#maxOutboundStreams) {
+      this.#log.debug({ event: 'stream.capacity', code: 429, max: this.#maxOutboundStreams, direction: 'send' });
+      throw new WrpcError('Too many open streams', { code: 429 });
+    }
     const id = this.#generateId();
     // The binary chunk header stores the id length in one byte, so a custom
     // generator emitting more than 255 UTF-8 bytes would only fail later,
@@ -1979,7 +1992,7 @@ class WrpcClient extends Emitter {
       // that asked to hear is answered as a server answers one (429); what
       // it still sends into the stream it was refused is nobody's.
       if (this.#streams.size >= this.#maxStreams) {
-        this.#log.debug({ event: 'stream.capacity', code: 429, max: this.#maxStreams });
+        this.#log.debug({ event: 'stream.capacity', code: 429, max: this.#maxStreams, direction: 'receive' });
         if (packet.cancel === true) {
           this.send({ type: 'callback', id, error: { message: 'Too many open streams', code: 429 } });
         }

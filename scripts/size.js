@@ -404,7 +404,14 @@ const ENTRIES = [
   // alone was the share of the streams open when it was said, and 120
   // uploads opened one after another held 91 MiB under a cap of 64. Measured
   // 66,644 B against 66,560.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 66 },
+  // 66 -> 67 for three limits a peer host keeps with a server (2026-12-10):
+  // chunks that wait for room in the order they came (they were let in out
+  // of order, in every release from 1.0), a connection's streams counted
+  // together where its socket can be paused (a stream being read was not
+  // counted, backlog and all), and `maxOutboundStreams`, the cap on what a
+  // handler opens. Measured 67,704 B against 67,584: the first two fitted,
+  // the third is 120 B over.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 67 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

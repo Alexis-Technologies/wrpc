@@ -443,6 +443,16 @@ readable — with what was sent into it — until a handler reads it, so the
 number is the peer's to choose and the cap the server's. Past it the
 `stream` packet answers `429` (`stream.capacity` in the log, at debug).
 
+The streams a handler opens are counted too, by
+[`maxOutboundStreams`](./server#rpc-options) (256 as well): a writable, and
+the file or the cursor that feeds it, is held for as long as its receiver
+takes — and a peer that calls a download in a loop decides how many there
+are. Past it `createStream()` **throws** a `WrpcError` of `429`, `Too many
+open streams`, and a handler that lets it through answers its call with
+that; nothing is announced. A stream counts while it is open: until its
+`end()`, its `terminate()`, its receiver's word on it, or the connection's
+close.
+
 What those streams hold is capped too. The high-water mark of the
 [backpressure](#backpressure) above needs a reader — a readable cannot hold
 the socket back for a handler that a later packet on that same socket
@@ -539,13 +549,13 @@ a byte of keeps its handler's producer, and the file or the cursor behind it.
 may stand at one limit; past it the sender stops the stream with `408`, on
 the same sweep. A reader whose limit moves, however slowly, is never cut by
 it — which is also its edge: a receiver that moves its limit a byte at a time
-holds a sender as a slow reader would, and the streams a handler opens are
-not counted by `maxStreams`. Give a handler that streams to strangers its
-own deadline.
+holds a sender as a slow reader would, for each of the `maxOutboundStreams`
+it may have open. Give a handler that streams to strangers its own
+deadline.
 
-**A client has the same three limits for the other direction** — its own
-`maxStreams`, `maxStreamBuffer` and `streamIdleTimeout` options, with the
-same defaults. What sends a client its streams is not always a server it
+**A client has the same limits for the other direction** — its own
+`maxStreams`, `maxOutboundStreams`, `maxStreamBuffer` and
+`streamIdleTimeout` options, with the same defaults. What sends a client its streams is not always a server it
 trusts (a WebRTC peer is a stranger), and nothing in a browser can pause a
 WebSocket: so a client [says how far a server may send](#limit) once a
 download has a reader, and every byte its streams hold for readers that have

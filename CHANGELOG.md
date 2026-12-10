@@ -15,6 +15,19 @@ narrower promise — see
 
 ### Added
 
+- **`maxOutboundStreams`: how many streams one end may have open towards
+  the other.** `maxStreams` counts what a peer announces; what a handler
+  opened with `createStream()` was counted by nothing — a writable, and the
+  file or the cursor feeding it, held for as long as its receiver takes (up
+  to `streamHoldTimeout` at one limit), as many of them as a peer cared to
+  call for. An option of `RpcServer`, `Server` and the adapters, `PeerHost`
+  and `WrpcClient`, 256 by default like `maxStreams`, `Infinity` lifts it,
+  and a field of the server-side `Client`. Past it `createStream()` — and a
+  client's `createBlobUploader()` — throws a `WrpcError` of `429`, `Too many
+  open streams`, before anything is announced; thrown from a handler, that
+  is its call's answer. Said as `stream.capacity` at debug, with a
+  `direction` now (`send` here, `receive` for `maxStreams`), and counted
+  as `send` / `refused` / `429` in `wrpc.server.streams`.
 - **`WrpcReadable.ledger` and `Client.ledger`**: what the streams of one
   connection have queued where its socket can be paused — `readers`,
   `unread`, and the streams with a chunk `waiting` for the connection — the
@@ -76,6 +89,19 @@ narrower promise — see
   says what a host that counts streams is to hear.
 
 ### Changed
+
+- **The 257th stream a handler has open on one connection is refused.**
+  `maxOutboundStreams` (see Added) is 256 unless set: a server whose
+  handlers legitimately keep more downloads open towards one client at once
+  gets a `429` from `createStream()` where it got a stream. **Upgrading:**
+  raise the option — `Infinity` is the old behaviour — or end the streams
+  that are done; a client that calls for more than its server will open is
+  answered `429` on the call and may try again.
+- **A `429` a handler answers is no longer an `error` line with a stack for
+  each.** The first on a server is a `warn`, the ones in the ten seconds
+  behind it `debug` — as for a `403` and a caller's own `408`: it is what a
+  caller that asks for more than it may have gets, a rate limit of your own
+  included, and it is the caller's to drive in a loop.
 
 - **An upload sent ahead of its call is refused sooner on a busy
   connection, and a stream its handler set aside can end with `408` — on

@@ -62,7 +62,13 @@ describe('stream telemetry', () => {
   it('should count in wrpc.server.streams how every stream ended, by direction, outcome and code', async (t) => {
     const { router, downloads } = fixture();
     const { meter, collect } = createMetrics();
-    const { url } = await bootServer(t, { router, telemetry: { meter }, maxStreams: 2, maxStreamBuffer: 256 * KIB });
+    const { url } = await bootServer(t, {
+      router,
+      telemetry: { meter },
+      maxStreams: 2,
+      maxOutboundStreams: 1,
+      maxStreamBuffer: 256 * KIB,
+    });
     const client = await connectClient(t, url);
     client.on('error', () => {});
     await client.load('files');
@@ -101,6 +107,8 @@ describe('stream telemetry', () => {
       8,
     );
     const open = await client.api.files.download({ size: 512 * KIB, sent: 16 * KIB, end: false });
+    // And one more than this end may have open at once: its handler is refused it.
+    await assert.rejects(client.api.files.download({ size: 8, sent: 8, end: true }), { code: 429 });
     await client.getStream(open).terminate();
     await waitFor(() => downloads.get(open).closed, 'the reader let go of the download');
     await client.api.files.ping({});
@@ -114,6 +122,7 @@ describe('stream telemetry', () => {
       'receive refused 429': 1,
       'send closed': 1,
       'send cancelled 499': 1,
+      'send refused 429': 1,
     });
   });
 

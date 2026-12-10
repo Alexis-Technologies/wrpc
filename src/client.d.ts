@@ -743,6 +743,12 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    */
   use(introspection: Record<string, Record<string, WrpcMethodInfo>>): this;
   getStream(id: string): WrpcReadable | WrpcWritable;
+  /**
+   * Opens a stream towards the server and announces it. Throws an
+   * `ArgumentError` for a name or a size that is none, and a `WrpcError` of
+   * `429` (`Too many open streams`) once `maxOutboundStreams` of them are
+   * open; `createBlobUploader()` throws the same.
+   */
   createStream(name: string, size: number): WrpcWritable;
   createBlobUploader(blob: Blob): BlobUploader;
   send(packet: object): void;
@@ -1234,6 +1240,14 @@ export interface WrpcClientOptions {
    * 256, the server's own default for the other direction.
    */
   maxStreams?: number;
+  /**
+   * Streams this client may have open towards its server at once — the ones
+   * `createStream()` and `createBlobUploader()` open, until each is ended,
+   * terminated or refused. Past it they throw a `WrpcError` of `429`, where
+   * a server would have answered the announcement the same. Default 256;
+   * `Infinity` lifts it.
+   */
+  maxOutboundStreams?: number;
   /**
    * Bytes this client may be holding in streams whose reader has not taken
    * them — streams nobody reads yet, and, because nothing here can hold a

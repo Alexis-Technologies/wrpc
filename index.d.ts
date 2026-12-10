@@ -441,10 +441,20 @@ export interface RpcServerOptions {
   /** Binary streams a peer may hold open on one connection; past it a `stream` packet answers 429. Default 256. */
   maxStreams?: number;
   /**
-   * Bytes one connection may have sent into streams no handler reads yet
-   * (a readable holds everything until it has a reader); the stream whose
-   * chunk goes past it fails and is answered 413. Default 64 MiB;
-   * `Infinity` lifts it.
+   * Binary streams this server may have open towards one connection at once
+   * — the ones a handler opens with `createStream()`. Past it
+   * `createStream()` throws a `WrpcError` of `429`, which is what the call
+   * that asked for one stream too many is answered. A stream counts while
+   * it is open: until its `end()`, its `terminate()`, its receiver's word or
+   * the connection's close. Default 256; `Infinity` lifts it.
+   */
+  maxOutboundStreams?: number;
+  /**
+   * Bytes the streams of one connection may hold: what no handler reads yet
+   * (a readable holds everything until it has a reader) and what handlers
+   * that read are behind by. The stream nobody reads whose chunk goes past
+   * it fails and is answered 413; a stream being read is held back instead,
+   * where its carrier can do that. Default 64 MiB; `Infinity` lifts it.
    */
   maxStreamBuffer?: number;
   /**
@@ -644,6 +654,7 @@ export declare class RpcServer extends Emitter {
     maxSubscriptions: number;
     maxCalls: number;
     maxStreams: number;
+    maxOutboundStreams: number;
     maxStreamBuffer: number;
     streamIdleTimeout: number;
     streamHoldTimeout: number;

@@ -859,6 +859,8 @@ export class Client extends Emitter {
   maxCalls: number;
   /** Binary streams the peer may hold open here; past it a `stream` packet answers 429. */
   maxStreams: number;
+  /** Binary streams this end may have open towards the peer; past it `createStream()` throws a 429. */
+  maxOutboundStreams: number;
   /**
    * Bytes the peer's streams may hold on this connection. Past it a stream
    * nobody reads yet fails with 413; a stream being read is held back
@@ -979,6 +981,12 @@ export class Client extends Emitter {
   /** The rooms this client is in — a copy, safe to iterate while leaving. */
   readonly rooms: Set<string>;
   getStream(id: string): WrpcReadable;
+  /**
+   * Opens a stream towards the peer and announces it. Throws an
+   * `ArgumentError` for a name or a size that is none, and a `WrpcError` of
+   * `429` (`Too many open streams`) once `maxOutboundStreams` of them are
+   * open — thrown from a handler, that is its call's answer.
+   */
   createStream(name: string, size: number): WrpcWritable;
   /**
    * Arms the sweep behind `streamIdleTimeout`, while this client holds

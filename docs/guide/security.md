@@ -18,7 +18,7 @@ See [SECURITY.md](https://github.com/Alexis-Technologies/wrpc/blob/main/SECURITY
 | Set `sessions.cookie.secure` / `sameSite` | Defaults suit `http://localhost`, not the public internet. |
 | Replace `MemorySessionStore` | It is a bounded in-process map; sessions vanish on restart and do not span instances. |
 | Decide on `introspection` | `true` publishes your method list to anyone. `'session'` or `false` narrows it. |
-| Lower `maxCalls` / `maxSubscriptions` / `maxBatch` / `maxStreams` / `maxStreamBuffer` / `streamIdleTimeout` / `streamHoldTimeout` if a connection is untrusted | The defaults are generous. |
+| Lower `maxCalls` / `maxSubscriptions` / `maxBatch` / `maxStreams` / `maxOutboundStreams` / `maxStreamBuffer` / `streamIdleTimeout` / `streamHoldTimeout` if a connection is untrusted | The defaults are generous. |
 
 ## The trust boundary
 
@@ -135,6 +135,7 @@ spend on your behalf.
 | `maxSubscriptions` | `256` | Live subscriptions per connection. |
 | `maxBatch` | `128` | Packets in one [batch frame](./client#batching). |
 | `maxStreams` | `256` | Binary [streams](./streams#limits) a connection holds open — each is the peer's to announce. |
+| `maxOutboundStreams` | `256` | Binary streams a server has open **towards** a connection — each a writable and whatever feeds it, held for as long as its receiver likes (see `streamHoldTimeout`), and a peer that calls a download in a loop decides how many. Past it `createStream()` throws, and the call is answered `429`. |
 | `maxStreamBuffer` | 64 MiB | Bytes the streams of a connection may hold — a chunk counted with what it costs to hold, not by its bytes alone; the stream nobody reads yet that goes past it fails with `413`. Where the socket can be paused (the built-in engine, WebTransport) the streams being read are [held to half of it together](./streams#shared), and a connection holds the cap and one chunk per stream being read — so bound the size of a message too (`ws.maxPayload`). On a carrier that cannot pause (uWebSockets.js, a WebRTC channel, a broker session) what a reader is behind by counts too. A sender that asked is [told how far it may send](./streams#limit) there and never gets that far; the cap is for the one that did not ask, or did not wait. |
 | `streamHoldTimeout` | 5 min | How long a stream this end sends may stand at one [limit](./streams#limit) of its receiver's before it is stopped with `408`: a receiver that takes no byte and keeps repeating its limit holds a handler's producer otherwise. |
 | `streamIdleTimeout` | 30 s | How long a stream nobody reads keeps its bytes and its slot before it fails with `408`. Also how long a reader may leave chunks waiting while its sender is held back, and — twice it — how long a peer may hold a stream this server sends and say nothing, before the server stops it: a peer that pauses a download and goes quiet does not pin its handler for the connection's life. |

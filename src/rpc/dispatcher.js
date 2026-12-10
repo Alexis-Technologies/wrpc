@@ -347,7 +347,14 @@ const handleRpc = async (client, packet, router) => {
         // to choose and to miss: not an error-level line with a stack for
         // each. A procedure that outran its own timeout still is.
         const callers = code === 408 && budget > 0 && (proc.timeout === 0 || budget < proc.timeout);
-        return void client.error(code, { id, error, level: callers ? levelFor(client, 'call.deadline') : 'error' });
+        // Nor is a 429: what a handler answers a caller that asked for more
+        // than it may have — one download too many (`maxOutboundStreams`), a
+        // rate limit of the application's own — is that caller's to drive in
+        // a loop, each one a line with a stack.
+        let level = 'error';
+        if (callers) level = levelFor(client, 'call.deadline');
+        else if (code === 429) level = levelFor(client, 'call.limited');
+        return void client.error(code, { id, error, level });
       } finally {
         release(client, id, controller);
         if (enabled) {
@@ -629,7 +636,7 @@ const handleStream = async (client, packet) => {
     // readable until a handler reads it, and the peer decides how many.
     if (client.streams.size >= client.maxStreams) {
       client.otel.recordStream('receive', 'refused', 429);
-      client.log.debug({ event: 'stream.capacity', code: 429, max: client.maxStreams });
+      client.log.debug({ event: 'stream.capacity', code: 429, max: client.maxStreams, direction: 'receive' });
       return void client.error(429, {
         id,
         error: new WrpcError('Too many open streams', { code: 429 }),

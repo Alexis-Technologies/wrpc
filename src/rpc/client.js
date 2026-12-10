@@ -210,6 +210,7 @@ class Client extends Emitter {
       maxSubscriptions = DEFAULT_MAX_SUBSCRIPTIONS,
       maxCalls = DEFAULT_MAX_CALLS,
       maxStreams = DEFAULT_MAX_STREAMS,
+      maxOutboundStreams = DEFAULT_MAX_STREAMS,
       maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
       streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
       streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
@@ -245,6 +246,12 @@ class Client extends Emitter {
     this.maxSubscriptions = maxSubscriptions;
     this.maxCalls = maxCalls;
     this.maxStreams = maxStreams;
+    // And how many streams THIS end may have open towards the peer at once
+    // (createStream): a stream a handler opens is held by its receiver for as
+    // long as that likes — up to `streamHoldTimeout` at one limit — with its
+    // producer behind it, and a peer that calls a download in a loop decides
+    // how many.
+    this.maxOutboundStreams = maxOutboundStreams;
     this.maxStreamBuffer = maxStreamBuffer;
     // How long a stream of the peer's may go without a reader and without a
     // byte before it is failed and forgotten (watchStreams).
@@ -619,6 +626,16 @@ class Client extends Emitter {
     }
     if (!this.binary) {
       throw new WrpcError(`Can't send wrpc streams over a text-only transport`, { code: 400, expose: true });
+    }
+    // Capped like the streams the peer announces (`maxStreams`), and with
+    // the same answer: thrown here, it is what the call that asked for one
+    // stream too many is answered with. Counted by what is OPEN — a writable
+    // leaves `#writables` by itself at its end, its terminate, a cancel, the
+    // transport's close.
+    if (this.#writables.size >= this.maxOutboundStreams) {
+      this.#otel.recordStream('send', 'refused', 429);
+      this.#log.debug({ event: 'stream.capacity', code: 429, max: this.maxOutboundStreams, direction: 'send' });
+      throw new WrpcError('Too many open streams', { code: 429 });
     }
     // The name and the size are the writable's to check (WrpcWritable): one
     // check for this end and for a client's. Zero is a size — an empty file

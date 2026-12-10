@@ -252,6 +252,7 @@ expectError(rpc.attach(inbound, { meta: 'x-tenant: t1' }));
 expectType<number>(rpc.limits.maxBatch);
 expectType<number>(rpc.limits.maxCalls);
 expectType<number>(rpc.limits.maxStreamBuffer);
+expectType<number>(rpc.limits.maxOutboundStreams);
 expectType<boolean>(rpc.limits.attachments);
 expectType<import('../index.js').NormalizedCompression | null>(rpc.limits.compression);
 expectType<ReadonlyArray<string> | undefined>(rpc.limits.compression?.ids);
@@ -415,6 +416,12 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWate
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: 60_000 });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: '5m' });
 expectAssignable<wrpc.RpcServerOptions>({ router, streamHoldTimeout: Infinity });
+// How many streams one end may have open towards the other: its own to cap.
+expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: 16 });
+expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: Infinity });
+expectError<wrpc.RpcServerOptions>({ router, maxOutboundStreams: '16' });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: 8 });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: true });
 expectAssignable<wrpc.WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: '1mb' } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ compression: 'zstd' });
@@ -680,6 +687,8 @@ expectType<boolean>(
 // The peer's word on how far a stream this end sends may go.
 expectType<void>(serverClient.paceStream({ id: 's', limit: 1 << 20 }));
 expectType<number>(serverClient.streamHoldTimeout);
+expectType<number>(serverClient.maxOutboundStreams);
+expectType<wrpc.StreamLedger | null>(serverClient.ledger);
 
 // context.callMeta: the per-call metadata bag, frozen-empty by default
 expectType<Readonly<Record<string, unknown>>>(serverContext.callMeta);
