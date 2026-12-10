@@ -422,8 +422,9 @@ describe('use(): static introspection without wire traffic', () => {
 
 // The client is the transport a WrpcWritable holds, so the transport's
 // flow-control signal has to pass through it — both the write() boolean
-// and the 'drain' that releases the producer. A WebSocket in a browser
-// reports nothing (undefined counts as accepted); an RTCDataChannel does.
+// and the 'drain' that releases the producer. An HTTP transport reports
+// nothing (undefined counts as accepted); a WebSocket, an RTCDataChannel and
+// a worker's port do.
 describe('WrpcClient backpressure passthrough', () => {
   class ThrottledTransport extends FakeTransport {
     accept = true;

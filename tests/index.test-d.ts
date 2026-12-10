@@ -746,9 +746,13 @@ expectType<((error: (Error & { code: number }) | null) => void) | null>(readable
 readable.onCancel = (error) => void error?.code;
 // Who tells the sender how far it may send, and by how much past the reader.
 expectType<((limit: number) => void) | null>(readable.onPace);
-expectType<(() => number) | null>(readable.window);
+expectType<((reach: number) => number) | null>(readable.window);
 readable.onPace = (limit) => void limit.toFixed();
 readable.window = () => 1 << 20;
+readable.window = (reach) => Math.min(reach, 1 << 20);
+expectType<number>(readable.promised);
+expectType<boolean>(readable.behind());
+expectType<boolean>(readable.behind(65536, 0));
 expectType<Promise<void>>(readable.terminate());
 expectType<Promise<void>>(readable.terminate('Larger than your plan allows', 413));
 declare const writable: WrpcWritable;

@@ -228,6 +228,13 @@ narrower promise — see
   writable had already put itself in the client's registry and on its
   `'close'`, where it stayed for as long as the client lived.
 
+- **WebTransport checks its marks.** `wt.highWaterMark` and
+  `wt.lowWaterMark` — and the server's, at `attachSession()` and
+  `acceptSessions()` — go through the check the WebSocket and the WebRTC
+  marks already did: a value that is no positive integer, or a low mark above
+  the high one, is a `ConfigError`, where `'1mb'` used to compare false with
+  everything and `write()` never answered `false`; and a low default follows
+  a high mark set below it.
 - **The published 3.0.0 is run against the tree** (`tests/interop/v3.test.js`,
   devDependency alias `wrpc-v3`): a client and a server each way — a stream
   up and down with no limit said, and a sender told that its reader let go,

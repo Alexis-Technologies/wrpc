@@ -789,6 +789,16 @@ announcement, and says a limit of its own, only where the far end of the
 port answered `"pace": true` — what is behind a port may be a worker of an
 older release, which routes a limit to no page at all.
 
+A worker speaks for the connection it holds. Where several pages read one
+of the server's streams it says upstream the **least** of their limits, and
+lets go of the page that holds the stream once that page has said nothing
+for half a minute; a page's word that its own copy of such a stream is over
+stays with the worker while another page reads it. And an upload it can take
+no further — its connection was lost, or it could not reach the server at
+all — is answered to the page that announced it, on the upload's id:
+`{ "type": "callback", "id": …, "error": { "code": 503, … } }`, where that
+announcement carried `cancel`.
+
 ### Binary chunks
 
 Each binary frame is one chunk of one stream — unless its first byte is

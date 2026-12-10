@@ -133,8 +133,9 @@ while the socket holds more than `ws.highWaterMark` unsent (1 MiB of
 `bufferedAmount`), and asks the socket on a timer until it is back at
 `ws.lowWaterMark` (256 KiB). A 64 MiB upload used to sit in the socket's
 buffer whole; it holds a megabyte. The marks are [options of
-`connect()`](./client#options). A worker's port has nothing to report and
-always counts as accepted.
+`connect()`](./client#options). A worker's port has no buffer to ask about,
+so it [asks the worker](./client#workers): `false` a megabyte past the
+worker's last answer, and `'drain'` at the next.
 
 ::: warning A hidden tab
 A browser grants a hidden tab one timer a second, and after five minutes one

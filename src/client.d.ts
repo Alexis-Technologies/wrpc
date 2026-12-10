@@ -184,10 +184,28 @@ export class WrpcReadable extends Emitter {
   readonly label: string;
   /**
    * Whether nothing happened to it since this was last asked — no reader
-   * came, no byte arrived. What the sweep behind `streamIdleTimeout` asks of
-   * a stream; asking moves its mark, so it is the feeder's to call.
+   * came, no byte arrived; or, for a stream whose sender is held to a limit
+   * (`onPace`), its reader took nothing of what waited for it. What the
+   * sweep behind `streamIdleTimeout` asks of a stream; asking moves its
+   * mark, so it is the feeder's to call.
    */
   idle(): boolean;
+  /**
+   * Whether its reader is behind by more than the mark: more chunks wait for
+   * it than `highWaterMark`, or more bytes than two megabytes — with
+   * `coming` bytes of a chunk on its way in, less the `counted` ones
+   * `bytesReceived` already has. What a feeder asks before it lets a chunk
+   * past: `push()` makes the chunk wait, a host sums what its connection
+   * holds against `maxStreamBuffer`.
+   */
+  behind(coming?: number, counted?: number): boolean;
+  /**
+   * What its sender was told it may send and its reader has not taken, in
+   * bytes — no more than its `size`, and 0 for a stream no limit was said
+   * for or one that is over. What a host takes off half its
+   * `maxStreamBuffer` before it says another stream's limit.
+   */
+  readonly promised: number;
   /** False once the stream is over — closed, terminated or failed. Nothing pushed after that is kept. */
   streaming: boolean;
   /** `'active'`, `'closed'` (every announced byte was read) or `'terminated'` (cut short — see `error`). */
@@ -204,7 +222,11 @@ export class WrpcReadable extends Emitter {
    * with it.
    */
   error: (Error & { code: number }) | null;
-  /** True once anybody read from it: from then on its high-water mark holds the sender back. */
+  /**
+   * True once anybody read from it: from then on its mark holds the sender
+   * back where the carrier can be paused — a chunk past it waits in
+   * `push()` — and its limit does where it cannot (`onPace`).
+   */
   readonly consuming: boolean;
   /**
    * Who hears that the stream is over on this side before its sender ended
@@ -221,11 +243,18 @@ export class WrpcReadable extends Emitter {
    * whoever feeds the stream over a carrier it cannot pause, for a sender
    * whose announcement carried `pace`, and dropped with the stream. Called
    * once a reader is there, then each time half a window more was read, and
-   * again after ten seconds for a reader that is slower than that.
+   * again after ten seconds for a reader that is slower than that. The
+   * feeder's to set: a client and a server-side `Client` do, for the streams
+   * they hand out.
    */
   onPace: ((limit: number) => void) | null;
-  /** With `onPace`: how many bytes past what was read the sender may go. */
-  window: (() => number) | null;
+  /**
+   * With `onPace`: how many bytes past what was read the sender may go —
+   * asked when a limit is due, with how far the stream's own reader has
+   * taken its window (`reach`: two megabytes, doubled while it keeps up).
+   * The feeder's to set.
+   */
+  window: ((reach: number) => number) | null;
   highWaterMark: number;
   constructor(id: string, name: string, size: number, options?: ReadableOptions);
   /**
@@ -360,7 +389,8 @@ export class WrpcWritable extends Emitter {
    * but the transport holds the stream back. The limit only moves forward;
    * what is no non-negative integer is ignored. What a client and a
    * server-side `Client` call when a `stream` packet of status `limit`
-   * arrives on the stream's id.
+   * arrives on the stream's id: the transport owner's to call, not the
+   * writer's.
    */
   pace(limit: number): void;
   /**
@@ -1156,10 +1186,14 @@ export interface WrpcClientOptions {
   /**
    * Bytes this client may be holding in streams whose reader has not taken
    * them — streams nobody reads yet, and, because nothing here can hold a
-   * server back, what a reader that is behind is behind by. The stream that
-   * goes past it fails with `413`: its reader is thrown the error, and a
-   * server that asked is told and stops. A chunk counts as its bytes plus
-   * 256. Default 64 MiB; `Infinity` lifts it.
+   * server back, what a reader that is behind is behind by, past its mark
+   * of 32 chunks or two megabytes. The stream that goes past it fails with
+   * `413`: its reader is thrown the error, and a server that asked is told
+   * and stops. A chunk counts as its bytes plus 256. It is also what the
+   * window a download is held to is a share of: half of it, among the
+   * streams open, less what the others were told — a server that waits on
+   * `write()`'s answer never gets as far as the `413`. Default 64 MiB;
+   * `Infinity` lifts it.
    */
   maxStreamBuffer?: number;
   /**
