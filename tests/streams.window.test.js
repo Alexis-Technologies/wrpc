@@ -885,7 +885,7 @@ describe('a server over a carrier it cannot pause', () => {
         throw new Error('summed');
       },
     };
-    const unread = { streaming: true, consuming: false, behind: () => true };
+    const unread = { streaming: true, consuming: false, behind: () => true, ledger: null };
     assert.strictEqual(overCap(streams, unread, 1, Infinity, false), null);
     assert.throws(() => overCap(streams, unread, 1, 2 ** 40, false), /summed/);
   });

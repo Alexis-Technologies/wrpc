@@ -162,6 +162,22 @@ export interface ReadableOptions {
 }
 
 /**
+ * What the streams of one connection have in their queues, where its carrier
+ * can pause: kept in step by the streams it is handed to (`WrpcReadable`'s
+ * `ledger`). Bytes, each queued chunk with what it costs to hold.
+ */
+export interface StreamLedger {
+  /** Whose connection it is: its `maxStreamBuffer` is read each time it is asked. */
+  owner: { maxStreamBuffer: number };
+  /** What the streams somebody reads have queued. */
+  readers: number;
+  /** What the streams nobody reads yet have queued. */
+  unread: number;
+  /** The streams with a chunk that waits for the connection to have room. */
+  waiting: Set<WrpcReadable>;
+}
+
+/**
  * Events: `'close'` — the stream is over, once, however that came about:
  * `status` and `error` say how. `'end'` and `'error'` are `pipe()`'s.
  */
@@ -184,10 +200,11 @@ export class WrpcReadable extends Emitter {
   readonly label: string;
   /**
    * Whether nothing happened to it since this was last asked — no reader
-   * came, no byte arrived; or, for a stream whose sender is held to a limit
-   * (`onPace`), its reader took nothing of what waited for it. What the
-   * sweep behind `streamIdleTimeout` asks of a stream; asking moves its
-   * mark, so it is the feeder's to call.
+   * came, no byte arrived; or, for a stream whose sender is held — to a
+   * limit (`onPace`), or by a socket paused while a chunk waits for its
+   * connection to have room (`ledger`) — its reader took nothing of what
+   * waited for it. What the sweep behind `streamIdleTimeout` asks of a
+   * stream; asking moves its mark, so it is the feeder's to call.
    */
   idle(): boolean;
   /**
@@ -255,6 +272,17 @@ export class WrpcReadable extends Emitter {
    * The feeder's to set.
    */
   window: ((reach: number) => number) | null;
+  /**
+   * What its connection's streams have queued, or null: set by whoever
+   * feeds the stream over a carrier it CAN pause (a server over the built-in
+   * WebSocket engine or WebTransport), one for all the streams of a
+   * connection, and kept in step by the stream. A chunk then waits not only
+   * for its own queue but for the connection — while this stream's reader
+   * has something to take and the streams being read hold more than half of
+   * `maxStreamBuffer`, or all of them more than the whole — and is let in
+   * when any of them makes room.
+   */
+  ledger: StreamLedger | null;
   /**
    * How many chunks the queue takes before the next one waits for room (32,
    * or the `highWaterMark` option) — where a chunk waits at all

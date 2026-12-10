@@ -7,7 +7,12 @@
  * reader is on every chunk it takes (`#pace`) — a subtraction, a comparison
  * and the clock — and says a limit only each half window.
  *
- * Both are per chunk, and a chunk on the wire is 64 KiB that was encoded,
+ * And the connection: where its carrier can pause, a readable counts what
+ * it queues and hands over in the ledger its connection's streams share
+ * (`ledgerOf`), and asks it before a chunk is let in — two additions and a
+ * comparison of two numbers with a cap, whatever the number of open streams.
+ *
+ * All are per chunk, and a chunk on the wire is 64 KiB that was encoded,
  * sent and copied: the rows are here to show that the window is not what a
  * stream costs. They push a kilobyte at a time, so that the copy does not
  * hide what is measured, into a transport that is a no-op: the ceiling of
@@ -23,7 +28,7 @@
 
 const { bench } = require('./support/harness.js');
 const { isolate, isLeader } = require('./support/isolate.js');
-const { WrpcReadable, WrpcWritable } = require('../src/streams.js');
+const { WrpcReadable, WrpcWritable, ledgerOf } = require('../src/streams.js');
 
 const CHUNK = new Uint8Array(1024);
 const SIZE = Number.MAX_SAFE_INTEGER;
@@ -57,6 +62,19 @@ const main = async () => {
     await stream.push(CHUNK);
     await stream.read();
     await bench('push + read — a stream paced by its carrier', async () => {
+      await stream.push(CHUNK);
+      sink += (await stream.read()).length;
+    });
+  }
+  {
+    // As a server hands one out over a socket it can pause: no count ends
+    // the wait, and what the stream queues is its connection's to count.
+    const stream = new WrpcReadable('down', 'bench', SIZE);
+    stream.maxWaiting = Infinity;
+    stream.ledger = ledgerOf({ maxStreamBuffer: 64 * 1024 * 1024 });
+    await stream.push(CHUNK);
+    await stream.read();
+    await bench('push + read — a stream paced by its carrier, counted with its connection', async () => {
       await stream.push(CHUNK);
       sink += (await stream.read()).length;
     });

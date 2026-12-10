@@ -145,28 +145,67 @@ const forgetEvent = (transport, name, hub, waiter) => {
 
 // What a set of readables holds for readers that have not taken it: the
 // bytes sent into them and not read yet, and what each queued chunk costs
-// to keep (CHUNK_COST).
-//
-// `paced` says that the carrier can hold its peer back — a socket that is
-// paused while a chunk waits for room. A stream that has a reader is then
-// bounded by its high-water mark and is not counted: it is paced, not held.
-// Where the carrier cannot (uWebSockets.js, a WebRTC channel, a broker
-// session, a browser's WebSocket) whatever the peer sends arrives, reader or
-// not, so what a stream's reader is behind by counts like an unread
-// stream's — it used to be bounded by nothing but a thousand chunks.
+// to keep (CHUNK_COST) — whether a stream has a reader or not. Whatever the
+// peer sends arrives, so what a stream's reader is behind by counts like an
+// unread stream's.
 //
 // Summed when asked, over a connection's open streams (`maxStreams` of them
-// at most) — a count kept in step would need every readable to report its
-// reads and its end back, for a sum that is one addition per open stream.
-// One function for whoever feeds readables and caps what they hold: the
-// server's dispatcher, a client.
-const heldBytes = (streams, paced) => {
+// at most): one addition per open stream, taken only for a chunk of a stream
+// nobody reads or one whose reader is behind (overCap). For whoever feeds
+// readables over a carrier it cannot pause — a server over uWebSockets.js or
+// `attach`, a client; where the carrier can, the count is kept in step
+// (ledgerOf).
+const heldBytes = (streams) => {
   let bytes = 0;
   for (const stream of streams.values()) {
-    if (!stream.streaming || (paced && stream.consuming)) continue;
+    if (!stream.streaming) continue;
     bytes += stream.bytesReceived - stream.bytesRead + stream.queued * CHUNK_COST;
   }
   return bytes;
+};
+
+// What the streams of ONE connection have in their queues, where its carrier
+// can pause — kept in step by the readables themselves (their `ledger`):
+// `readers` for the streams somebody reads, `unread` for the rest, each
+// chunk with what it costs to hold (CHUNK_COST), and `waiting` — the
+// streams with a chunk that waits for the CONNECTION to have room.
+//
+// A stream that had a reader used not to be counted at all there — "paced,
+// not held" — and it took its backlog out of the count with it: eight
+// uploads of 900 KiB, each sent ahead of a call that took one chunk of it,
+// were 6.25 MiB on a connection whose cap was one, and nothing was refused.
+// What a connection could hold was `maxStreams` times its cap.
+//
+// A count, not a sum: it is asked for every chunk of a stream being read,
+// where the sum was an addition per open stream — and a reader that takes a
+// chunk has to say so anyway, to whoever waits for the room it made. A
+// chunk pushed and read costs the same with it or without, 5.0 M a second
+// against 4.4 (bench/stream-window.js), and a chunk of a stream nobody reads
+// is admitted at 47 M a second with 256 streams open, where the sum was 1.7
+// (bench/stream-buffer.js).
+//
+// `owner` is whose connection it is: its `maxStreamBuffer` is read each
+// time, since it is the owner's to change.
+const ledgerOf = (owner) => ({ owner, readers: 0, unread: 0, waiting: new Set() });
+
+// Whether the connection holds more than it may take another chunk on top
+// of, for a stream being read: its readers more than half of what it may
+// hold — the half a window shares out where the carrier cannot pause
+// (roomOf), so that what is read slowly leaves room for what is sent ahead of
+// its reader — or all of its streams more than the whole.
+const crowded = (ledger) => {
+  const cap = ledger.owner.maxStreamBuffer;
+  return ledger.readers > cap / 2 || ledger.readers + ledger.unread > cap;
+};
+
+// Room was made — a reader took a chunk, a stream ended — so the chunks that
+// wait for the connection look again: whichever stream's reader it was.
+const relieve = (ledger) => {
+  const { waiting } = ledger;
+  if (waiting.size === 0 || crowded(ledger)) return;
+  // A copy: each of them leaves the set as it is let in.
+  const woken = Array.from(waiting);
+  for (let i = 0; i < woken.length; i++) woken[i].emit(PULL_EVENT);
 };
 
 // Why `stream` may not take one more chunk of `length` bytes under `cap` —
@@ -183,19 +222,28 @@ const heldBytes = (streams, paced) => {
 // open. The sum is an addition per open stream: 48 million a second for a
 // chunk of the one stream nobody reads, 1.6 million with 256 of them
 // (bench/stream-buffer.js) — the cost of a peer that opened every stream it
-// may and read none, and not worth a count kept in step on every chunk of
-// every stream.
+// may and read none. Where the carrier CAN pause there is no sum: a chunk
+// of a stream being read waits for the connection there (ledgerOf), which
+// is asked of every chunk, so the count is kept in step and read here.
 //
-// The mark is not counted against the cap on purpose: a sender that asked
-// for a limit is told one only once its stream has a reader, and what it
-// sent meanwhile — a megabyte of its transport's own buffer, a round trip of
-// its link — is here before the word reaches it. So a connection may hold
-// its cap and, of each stream being read, what is under the mark: two
-// megabytes.
+// The mark is not counted against the cap on purpose, where the carrier
+// cannot pause: a sender that asked for a limit is told one only once its
+// stream has a reader, and what it sent meanwhile — a megabyte of its
+// transport's own buffer, a round trip of its link — is here before the word
+// reaches it. So such a connection may hold its cap and, of each stream
+// being read, what is under the mark: two megabytes. Where it can pause, a
+// connection holds its cap and a chunk for each stream being read: the one
+// a reader with nothing queued is let have (WrpcReadable's #crowded).
 const overCap = (streams, stream, length, cap, paced) => {
   const isUnread = !stream.consuming;
   if (!stream.streaming || cap === Infinity || !(isUnread || (!paced && stream.behind(length)))) return null;
-  if (heldBytes(streams, paced) + length + CHUNK_COST <= cap) return null;
+  // Where the carrier can pause, what the connection's streams have queued
+  // is counted as it comes and goes (ledgerOf) — every stream, read or not:
+  // a stream nobody reads yet is refused once all of them, with this chunk,
+  // pass the cap.
+  const { ledger } = stream;
+  const held = ledger ? ledger.readers + ledger.unread : heldBytes(streams);
+  if (held + length + CHUNK_COST <= cap) return null;
   if (isUnread) return 'Too many bytes in streams nobody reads yet';
   return `Stream ${stream.label} is too far ahead of its reader`;
 };
@@ -365,6 +413,11 @@ class WrpcReadable extends Emitter {
   // past what was read the sender may go (windowOf).
   onPace = null;
   window = null;
+  // What its connection's streams have queued (ledgerOf): set by whoever
+  // feeds the stream over a carrier it CAN pause, and kept in step here —
+  // by what this stream queues, hands its reader and lets go of. A chunk
+  // then waits for the connection as well as for its own queue (#crowded).
+  ledger = null;
   highWaterMark = DEFAULT_HIGH_WATER_MARK;
   // How many chunks may wait for room at once (push): set by whoever feeds
   // the stream, by what a wait is worth there. Zero where nothing waits for
@@ -417,7 +470,15 @@ class WrpcReadable extends Emitter {
   // gets there.
   idle() {
     if (this.#consuming) {
-      const behind = this.onPace !== null && this.queued > 0 && this.bytesReceived < this.size;
+      // Its sender is held: to a limit it was told, or by a socket that
+      // stays paused while a chunk — any stream's — waits for the connection
+      // to have room. Not by this stream's own mark alone: a reader that is
+      // slow under what its connection may hold is nobody's to end.
+      const { ledger } = this;
+      const held = this.onPace !== null || (ledger !== null && ledger.waiting.size > 0);
+      // Not all here yet — and a chunk that waits is counted as received.
+      const partial = this.#waiting > 0 || this.bytesReceived < this.size;
+      const behind = held && this.queued > 0 && partial;
       if (behind && this.#read === this.bytesRead) return true;
       this.#read = behind ? this.bytesRead : -1;
       return false;
@@ -445,6 +506,18 @@ class WrpcReadable extends Emitter {
   // queue their reader had emptied, each counting the other two.
   #full() {
     return this.queued > this.highWaterMark || this.#bytes > MAX_WINDOW;
+  }
+
+  // Whether a chunk waits for the CONNECTION: it holds more than it may
+  // (crowded), and this stream's reader has something to take meanwhile. A
+  // stream whose queue is empty takes its chunk whatever the connection
+  // holds — its reader is waiting for exactly that chunk, and may be the
+  // one who reads the others next: a wait for "any reader" stopped a
+  // handler that took one chunk of a backlog of forty megabytes and went on
+  // to read a second upload first.
+  #crowded() {
+    const { ledger } = this;
+    return ledger !== null && this.queued > 0 && crowded(ledger);
   }
 
   // How many chunks wait for room (push).
@@ -503,15 +576,31 @@ class WrpcReadable extends Emitter {
     //
     // And a chunk never passes one that waits (`#tail`): it came later.
     const waits = this.maxWaiting > 0 && this.onPace === null && this.#consuming;
-    if (waits && (this.#tail !== null || this.#full())) return this.#wait(data);
+    if (waits && (this.#tail !== null || this.#full() || this.#crowded())) return this.#wait(data);
     return this.#take(data);
   }
 
   #take(data) {
     this.#chunks.push(data);
     this.#bytes += data.length;
+    const { ledger } = this;
+    if (ledger !== null) {
+      if (this.#consuming) ledger.readers += data.length + CHUNK_COST;
+      else ledger.unread += data.length + CHUNK_COST;
+    }
     if (this.queued === 1) this.emit(PUSH_EVENT);
     return data;
+  }
+
+  // The first reader: from here on what the stream has queued is its
+  // readers' — and is counted as theirs (ledgerOf).
+  #attach() {
+    this.#consuming = true;
+    const { ledger } = this;
+    if (ledger === null || !this.streaming) return;
+    const held = this.#bytes + this.queued * CHUNK_COST;
+    ledger.unread -= held;
+    ledger.readers += held;
   }
 
   // The wait for room, in the order the chunks came: each behind the one
@@ -529,7 +618,19 @@ class WrpcReadable extends Emitter {
     this.#tail = mine;
     this.#waiting++;
     if (before !== null) await before;
-    while (this.streaming && this.#full()) await this.waitEvent(PULL_EVENT);
+    const { ledger } = this;
+    while (this.streaming) {
+      // What it waits for says who may end the wait: its own reader alone,
+      // or whoever makes room in the connection (relieve) — and the sweep,
+      // which gives only that second wait a deadline (idle).
+      const marked = this.#full();
+      const pressed = !marked && this.#crowded();
+      if (pressed) ledger.waiting.add(this);
+      else if (ledger !== null) ledger.waiting.delete(this);
+      if (!marked && !pressed) break;
+      await this.waitEvent(PULL_EVENT);
+    }
+    if (ledger !== null) ledger.waiting.delete(this);
     if (this.#tail === mine) this.#tail = null;
     this.#waiting--;
     // In the queue BEFORE the chunk behind it is let go: that one is held to
@@ -650,6 +751,13 @@ class WrpcReadable extends Emitter {
     if (!this.streaming) return;
     this.streaming = false;
     this.status = status;
+    const { ledger } = this;
+    if (ledger !== null) {
+      // What it had queued is let go of: room for whoever waits (relieve).
+      const held = this.#bytes + this.queued * CHUNK_COST;
+      if (this.#consuming) ledger.readers -= held;
+      else ledger.unread -= held;
+    }
     this.#chunks.length = 0;
     this.#head = 0;
     this.#bytes = 0;
@@ -659,6 +767,7 @@ class WrpcReadable extends Emitter {
     if (onCancel && status !== 'closed') onCancel(this.error ?? reason);
     this.emit(PUSH_EVENT, null);
     this.emit(PULL_EVENT);
+    if (ledger !== null) relieve(ledger);
     // For whoever counts streams: it is over, `status` and `error` say how.
     announce(this, 'close');
   }
@@ -668,7 +777,7 @@ class WrpcReadable extends Emitter {
     // A reader with nothing to read is a reader all the same, and a close()
     // may be waiting for one: an empty stream's, a failed stream's.
     if (!this.#consuming) {
-      this.#consuming = true;
+      this.#attach();
       this.emit(PULL_EVENT);
       this.#pace();
     }
@@ -685,7 +794,7 @@ class WrpcReadable extends Emitter {
   // a long one, so a queue that never runs dry does not grow by what was
   // read.
   pull() {
-    this.#consuming = true;
+    if (!this.#consuming) this.#attach();
     const chunks = this.#chunks;
     /* c8 ignore next -- read()/waitEvent(PUSH_EVENT) callers already guard against an empty queue */
     if (this.#head === chunks.length) return undefined;
@@ -702,6 +811,11 @@ class WrpcReadable extends Emitter {
     this.bytesRead += data.length;
     this.#bytes -= data.length;
     this.emit(PULL_EVENT);
+    const { ledger } = this;
+    if (ledger !== null) {
+      ledger.readers -= data.length + CHUNK_COST;
+      relieve(ledger);
+    }
     this.#pace();
     return data;
   }
@@ -1087,6 +1201,7 @@ module.exports = {
   MAX_STREAM_BUFFER,
   shown,
   heldBytes,
+  ledgerOf,
   overCap,
   sweepStreams,
   windowOf,

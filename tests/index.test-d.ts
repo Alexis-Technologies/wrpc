@@ -753,6 +753,12 @@ readable.window = (reach) => Math.min(reach, 1 << 20);
 expectType<number>(readable.promised);
 expectType<boolean>(readable.behind());
 expectType<boolean>(readable.behind(65536));
+// What its connection's streams have queued, where the carrier can pause.
+expectType<wrpc.StreamLedger | null>(readable.ledger);
+if (readable.ledger) {
+  expectType<number>(readable.ledger.readers + readable.ledger.unread);
+  expectType<Set<wrpc.WrpcReadable>>(readable.ledger.waiting);
+}
 // The wait for room: how many chunks are in it, and how many may be.
 expectType<number>(readable.waiting);
 expectType<number>(readable.maxWaiting);

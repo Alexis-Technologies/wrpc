@@ -15,6 +15,12 @@ narrower promise — see
 
 ### Added
 
+- **`WrpcReadable.ledger` and `Client.ledger`**: what the streams of one
+  connection have queued where its socket can be paused — `readers`,
+  `unread`, and the streams with a chunk `waiting` for the connection — the
+  count behind `maxStreamBuffer` there, kept in step by the streams
+  themselves. Null on a carrier that cannot pause, and until a peer announces
+  its first stream.
 - **`WrpcReadable.maxWaiting` and `waiting`**: how many chunks may wait in
   `push()` for room in the queue, and how many do. Whoever feeds a readable
   sets the first by what a wait is worth there — `0` where nothing waits for
@@ -70,6 +76,26 @@ narrower promise — see
   says what a host that counts streams is to hear.
 
 ### Changed
+
+- **An upload sent ahead of its call is refused sooner on a busy
+  connection, and a stream its handler set aside can end with `408` — on
+  the built-in engine and WebTransport.** Both follow from counting the
+  streams being read (see Fixed). A stream nobody reads yet used to have
+  the whole of `maxStreamBuffer` whatever the connection's readers were
+  behind by; it has what they left of it now, and is answered `413` past
+  that. And one socket carries every stream of a connection, so a chunk that
+  waits for the connection holds all of them: a handler that looks at
+  several uploads and then reads them one after another, while their sender
+  writes them in turn, can wait for bytes that lie behind a chunk of a stream
+  it has set aside. That wait has a deadline — while a chunk waits for the
+  connection, a stream being read whose reader had chunks queued and took
+  none for a whole `streamIdleTimeout` fails with `408` (`Stream … was left
+  unread by its reader`), its sender is told, and the connection goes on.
+  Nothing changes for a connection under half its cap, for a reader that is
+  slow and takes its chunks, or for one held by its own stream's mark alone.
+  **Upgrading:** read streams as they arrive or to their end, or raise
+  `maxStreamBuffer` for a connection that legitimately holds more — it is a
+  field of the server-side `Client`, read for every chunk.
 
 - **A `WrpcReadable` no longer raises its own `highWaterMark`**, and
   `checkStreamLimits()` fails a stream by how many chunks wait for room
@@ -165,6 +191,22 @@ narrower promise — see
   under a cap of sixty-four. And no count ends a stream whose socket is
   paused. It is the READING end that is fixed: a release before this one
   that reads slowly reorders what it is sent as it always did. Since 1.0.
+- **`maxStreamBuffer` bounds what the streams of a connection hold — also
+  the ones being read (security).** Where a socket can be paused — the
+  built-in WebSocket engine, WebTransport — a stream that had a reader was
+  not counted against the cap at all: "paced, not held". It took its backlog
+  out of the count with it, so every upload sent ahead of the call that then
+  read it slowly was a cap's worth of its own: eight uploads of 900 KiB held
+  6.25 MiB on a connection whose cap was one megabyte, and nothing was
+  refused. What a connection could hold was `maxStreams` times its cap —
+  16 GiB with the defaults. The connection's streams are counted together
+  now, read or not, by what they have queued: the streams being read share
+  half of the cap, and past it the next chunk of a stream whose reader still
+  has something to take waits — the socket stays paused — until any of them
+  makes room; a stream nobody reads yet is refused with `413` once all of
+  them, with its chunk, pass the cap. A connection holds its cap and a chunk
+  for each stream being read. See
+  [What a connection holds](./docs/guide/streams.md#shared). Since 2.1.
 - **`maxStreamBuffer` bounds a stream that is read slowly, whatever the size
   of its chunks.** The mark of a stream that has a reader counted chunks —
   32 of them — and the size of a chunk is its sender's. On the built-in
@@ -175,8 +217,8 @@ narrower promise — see
   `writeAll()` are: past it a chunk waits and the socket is paused, and
   where nothing can be paused (uWebSockets.js, what `attach` binds, a
   client) the connection's streams are summed against the cap and the
-  stream fails with `413`. A connection holds its cap and what is under the
-  mark of each stream being read. Since 2.1.
+  stream fails with `413`. Such a connection holds its cap and what is
+  under the mark of each stream being read. Since 2.1.
 - **An upload into slow storage arrives whole on uWebSockets.js, over
   WebRTC and over a broker session — and a slow reader of a download in a
   browser.** None of those carriers can be paused from the receiving side,

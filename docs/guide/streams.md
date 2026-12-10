@@ -448,14 +448,15 @@ What those streams hold is capped too. The high-water mark of the
 the socket back for a handler that a later packet on that same socket
 starts — so until one attaches every chunk is kept, and the announced size
 bounds nothing: it is the peer's word. [`maxStreamBuffer`](./server#rpc-options)
-(64 MiB by default) is the most one connection may have sent into streams
-nobody reads yet. The stream whose chunk goes past it fails — its bytes let
-go of, its sender answered `413` (`stream.buffer` in the log, at debug), its
+(64 MiB by default) is the most the streams of one connection may hold. The
+stream nobody reads yet whose chunk goes past it fails — its bytes let go of,
+its sender answered `413` (`stream.buffer` in the log, at debug), its
 reader, if one comes, thrown the same — and the connection's other streams
-keep what they had. A stream being read is not counted, however large: it is
-paced, not held — **where the carrier can hold the sender back**. The built-in
+keep what they had. A stream being read is never refused for it: it is
+paced, **where the carrier can hold the sender back**. The built-in
 WebSocket engine and WebTransport pause the socket while a chunk waits for
-room. uWebSockets.js has no such pause, and neither has a WebRTC data channel
+room — for room in its own stream, and for room in the [connection](#shared).
+uWebSockets.js has no such pause, and neither has a WebRTC data channel
 or a broker session: there the receiver [says how far the sender may
 go](#limit), a share of this same option, and a sender that keeps to it —
 every wRPC writer from 3.1 that waits on `write()`'s answer — never runs
@@ -472,6 +473,45 @@ carriers: whatever the peer sends ahead of a slow reader is kept.
 A chunk counts as its bytes plus 256: holding one costs a view and a slot
 whatever it carries, and the size of a chunk is the peer's choice.
 
+#### What a connection holds, where its socket can be paused {#shared}
+
+Every stream is under its own mark, and a connection has 256 of them. So
+the streams of a connection are counted **together**, read or not, by what
+they have queued:
+
+- The streams being read share **half** of `maxStreamBuffer`. Once they hold
+  more, the next chunk of a stream whose reader still has something to take
+  waits — the socket stays paused — until room is made: by its own reader, or
+  by **any other** stream's, or by a stream that ends.
+- A stream whose queue is empty takes its chunk whatever the connection
+  holds. Its reader is waiting for exactly that chunk, and may be the one
+  that reads the others next.
+- A stream nobody reads yet never waits — the call that reads it may be
+  behind it on the same socket — and is refused with `413` once **all** the
+  connection's streams, with its chunk, pass the cap. What a slow reader has
+  not taken yet counts here: an upload sent whole ahead of its call still
+  holds its bytes when the handler has taken the first of them.
+
+A connection therefore holds `maxStreamBuffer` and a chunk for each stream
+being read — plus what its engine had read when the socket was paused: one
+read of the socket, or what waits to be inflated under
+[`perMessageDeflate`](./compression). Until 3.1 a stream that had a reader was not
+counted at all, so an upload sent ahead of its call was a cap's worth of its
+own once its handler came: eight of them held six megabytes under a cap of
+one.
+
+One socket carries all of them, so a chunk that waits holds every stream
+behind it. A handler that looks at several uploads and then reads them **one
+after another**, while their sender writes them in turn, can wait for bytes
+of the first that lie behind a chunk of the second — which waits for room
+only that handler can make. That wait has a deadline: while a chunk waits for
+the connection, a stream being read whose reader had chunks queued and took
+none for a whole [`streamIdleTimeout`](./server#rpc-options) fails with `408`
+(`Stream … was left unread by its reader`), its sender is told, and the
+connection goes on. Read streams as they arrive, or to their end; a reader
+that is slow and takes its chunks is never ended by this, and neither is one
+held only by its own stream's mark.
+
 And a stream **nobody comes to read** is not kept for the life of the
 connection. An upload whose call was refused before its handler looked at the
 stream — a `403`, a validation error, a quota — is on its way all the same;
@@ -487,9 +527,10 @@ arrived whole; a reader that comes late, while the sender is still at it, is
 thrown the `408`. The sweep runs on a timer of that period, so a stream goes
 between one and two of them; one that is being read, however slowly, or still
 receiving bytes, is not idle. The same sweep ends a stream whose reader has
-chunks waiting and takes none while its sender is [held back](#limit), and a
-stream this end sends to a receiver that holds it and went silent. `Infinity`
-turns all of it off.
+chunks waiting and takes none while its sender is held back — [to a
+limit](#limit), or by a socket that stays paused for the
+[connection](#shared) — and a stream this end sends to a receiver that holds
+it and went silent. `Infinity` turns all of it off.
 
 A receiver that says its limit again is alive, and one that says the **same**
 limit again holds its sender for as long as it likes: a download nobody takes

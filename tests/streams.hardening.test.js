@@ -293,7 +293,10 @@ describe('the announced size is a promise, and what nobody reads is bounded', ()
     assert.strictEqual(peer.answer('s').error.code, 413);
   });
 
-  it('should not count a stream being read against maxStreamBuffer on the server', async (t) => {
+  // A stream being read is paced, never refused: what it has queued counts —
+  // against a stream nobody reads yet, and against its own next chunk, which
+  // waits for its reader where it used to be let in.
+  it('should take a stream being read through a cap it is far larger than, and refuse it nothing', async (t) => {
     const { router } = fixture();
     const { url } = await bootServer(t, { router, maxStreamBuffer: 64 * KIB });
     const client = await connectClient(t, url);
@@ -468,6 +471,256 @@ describe('chunks that wait for room wait in the order they came, for as long as 
     await waitFor(() => peer.answer('c'), { message: 'the upload was never stored', timeout: 20_000 });
     assert.deepStrictEqual(peer.answer('c').error, undefined);
     assert.strictEqual(peer.answer('c').result, size);
+  });
+});
+
+describe('what the streams of a connection hold is bounded where its socket can be paused', () => {
+  // One connection, its streams kept by the test: what each handler was
+  // handed, and the connection's own count of what they have queued.
+  const world = () => {
+    const seen = new Map();
+    const state = { ledger: null, peak: 0 };
+    let open = null;
+    const gate = new Promise((resolve) => {
+      open = resolve;
+    });
+    const take = (context, id) => {
+      const stream = context.client.getStream(id);
+      seen.set(id, stream);
+      state.ledger = context.client.ledger;
+      return stream;
+    };
+    const measure = () => {
+      const { ledger } = state;
+      if (ledger !== null) state.peak = Math.max(state.peak, ledger.readers + ledger.unread);
+    };
+    const router = defineRouter({
+      files: {
+        ping: procedure({ access: 'public', handler: async () => 'pong' }),
+        // Takes one chunk and stalls until the gate opens, then the rest.
+        sip: procedure({
+          access: 'public',
+          handler: async (context, { id }) => {
+            const stream = take(context, id);
+            let stored = 0;
+            for await (const chunk of stream) {
+              stored += chunk.length;
+              measure();
+              if (stored === chunk.length) await gate;
+            }
+            return stored;
+          },
+        }),
+        // A chunk every `every` ms: slow, and alive.
+        drip: procedure({
+          access: 'public',
+          handler: async (context, { id, every }) => {
+            let stored = 0;
+            for await (const chunk of take(context, id)) {
+              stored += chunk.length;
+              measure();
+              await timers.setTimeout(every);
+            }
+            return stored;
+          },
+        }),
+        // One chunk of `first`, then all of `second`, then the rest of `first`.
+        aside: procedure({
+          access: 'public',
+          handler: async (context, { first, second }) => {
+            const [backlog, other] = [take(context, first), take(context, second)];
+            await backlog.read();
+            const stored = await drain(other);
+            return [stored, await drain(backlog)];
+          },
+        }),
+        // A look at each stream, then one after another to its end.
+        inTurn: procedure({
+          access: 'public',
+          handler: async (context, { ids }) => {
+            const streams = ids.map((id) => take(context, id));
+            for (const stream of streams) await stream.read();
+            const stored = [];
+            for (const stream of streams) stored.push(await drain(stream));
+            return stored;
+          },
+        }),
+      },
+    });
+    return { seen, state, router, open, measure };
+  };
+
+  // A stream that had a reader was not counted at all — "paced, not held" —
+  // and took its backlog out of the count with it. Each upload sent ahead of
+  // a call that then read it slowly was a cap's worth of its own: eight of
+  // 900 KiB were 6.25 MiB on a connection whose cap was one megabyte.
+  it('should refuse an upload sent ahead once what the streams being read still hold fills the cap', async (t) => {
+    const { seen, state, router, open } = world();
+    const { url } = await bootServer(t, { router, maxStreamBuffer: MIB });
+    const peer = await rawPeer(t, url);
+    const send = (id) => {
+      peer.announce(id, 900 * KIB);
+      for (let i = 0; i < 9; i++) peer.chunk(id, bytes(100 * KIB));
+      peer.end(id);
+    };
+    send('a');
+    peer.call('ca', 'files/sip', { id: 'a' });
+    await waitFor(() => seen.get('a')?.bytesRead === 100 * KIB, 'the first upload was never read');
+    // Eight hundred kilobytes wait for a reader that is there: counted.
+    assert.deepStrictEqual([state.ledger.readers, state.ledger.unread], [800 * KIB + 8 * CHUNK_COST, 0]);
+    for (const id of ['b', 'c', 'd']) send(id);
+    await peer.settle();
+    for (const id of ['b', 'c', 'd']) {
+      assert.strictEqual(peer.answer(id)?.error.code, 413, `upload ${id} was taken on top of a megabyte`);
+    }
+    assert.ok(state.ledger.readers + state.ledger.unread <= MIB, 'the connection holds more than its cap');
+    open();
+    await waitFor(() => peer.answer('ca'), 'the first upload was never stored');
+    assert.strictEqual(peer.answer('ca').result, 900 * KIB);
+    assert.deepStrictEqual([state.ledger.readers, state.ledger.unread], [0, 0]);
+  });
+
+  // Where the socket is paused while a chunk waits, every stream of the
+  // connection is behind it. So a chunk waits for the connection only while
+  // its own reader has something to take: a handler that took one chunk of a
+  // backlog and read a second upload first must not wait for itself.
+  it('should let a stream with nothing queued take its chunks while a backlog holds the connection over its half', async (t) => {
+    const { seen, state, router } = world();
+    const { url } = await bootServer(t, { router, maxStreamBuffer: MIB });
+    const peer = await rawPeer(t, url);
+    peer.announce('backlog', 900 * KIB);
+    for (let i = 0; i < 9; i++) peer.chunk('backlog', bytes(100 * KIB));
+    peer.end('backlog');
+    peer.announce('other', 400 * KIB);
+    await peer.settle();
+    peer.call('call', 'files/aside', { first: 'backlog', second: 'other' });
+    await waitFor(() => seen.get('other')?.consuming, 'the handler never came for the second upload');
+    assert.strictEqual(seen.get('backlog').bytesRead, 100 * KIB);
+    assert.ok(state.ledger.readers > MIB / 2);
+    for (let i = 0; i < 4; i++) peer.chunk('other', bytes(100 * KIB));
+    peer.end('other');
+    await waitFor(() => peer.answer('call'), 'a handler waited for room only it could make');
+    assert.deepStrictEqual(peer.answer('call').result, [400 * KIB, 800 * KIB]);
+  });
+
+  // Eight megabytes into eight handlers that stall: each stream is under its
+  // own mark of two, and together they used to sit in memory whole — on a
+  // connection whose cap was four.
+  it('should hold the streams being read to half of maxStreamBuffer and a chunk each, and store every byte', async (t) => {
+    const { seen, state, router, open } = world();
+    const cap = 4 * MIB;
+    const { url } = await bootServer(t, { router, maxStreamBuffer: cap });
+    const peer = await rawPeer(t, url);
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    for (const id of ids) {
+      peer.announce(id, MIB);
+      peer.call(`c-${id}`, 'files/sip', { id });
+    }
+    await waitFor(() => ids.every((id) => seen.get(id)?.consuming), 'the handlers never came for their streams');
+    for (const id of ids) {
+      for (let i = 0; i < 16; i++) peer.chunk(id, bytes(64 * KIB));
+      peer.end(id);
+    }
+    await waitFor(() => state.ledger.waiting.size > 0, 'nothing waited for the connection');
+    // Nothing more arrives: the socket is paused behind the chunk that waits.
+    await timers.setTimeout(100);
+    const held = state.ledger.readers + state.ledger.unread;
+    const chunk = 64 * KIB + CHUNK_COST;
+    assert.ok(held <= cap / 2 + chunk, `${held} bytes are queued under a cap of ${cap}`);
+    let inMemory = 0;
+    for (const stream of seen.values()) inMemory += stream.bytesReceived - stream.bytesRead;
+    // ... and what waits beside it is what one read of the socket held.
+    assert.ok(inMemory <= cap / 2 + 3 * chunk, `${inMemory} bytes are in memory`);
+    for (const stream of seen.values()) assert.strictEqual(stream.error, null);
+    open();
+    await waitFor(() => ids.every((id) => peer.answer(`c-${id}`)), 'the uploads were never stored');
+    for (const id of ids) assert.strictEqual(peer.answer(`c-${id}`).result, MIB);
+    assert.deepStrictEqual([state.ledger.readers, state.ledger.unread, state.ledger.waiting.size], [0, 0, 0]);
+  });
+
+  // A reader that is slow and takes its chunks is not the sweep's to end,
+  // however long the connection stands over its half.
+  it('should leave readers that are slow and take their chunks alone, sweep after sweep', async (t) => {
+    const { seen, state, router } = world();
+    const { url } = await bootServer(t, { router, maxStreamBuffer: MIB, streamIdleTimeout: 60 });
+    const peer = await rawPeer(t, url);
+    const ids = ['a', 'b', 'c', 'd'];
+    for (const id of ids) {
+      peer.announce(id, 480 * KIB);
+      peer.call(`c-${id}`, 'files/drip', { id, every: 10 });
+    }
+    await waitFor(() => ids.every((id) => seen.get(id)?.consuming), 'the handlers never came for their streams');
+    for (let i = 0; i < 12; i++) for (const id of ids) peer.chunk(id, bytes(40 * KIB));
+    for (const id of ids) peer.end(id);
+    await waitFor(() => ids.every((id) => peer.answer(`c-${id}`)), {
+      message: 'the uploads were never stored',
+      timeout: 20_000,
+    });
+    for (const id of ids) assert.strictEqual(peer.answer(`c-${id}`).result, 480 * KIB);
+    const chunk = 40 * KIB + CHUNK_COST;
+    assert.ok(state.peak <= MIB / 2 + ids.length * chunk, `${state.peak} bytes were queued at once`);
+  });
+
+  // The new wait has a deadline of its own, because it is every stream's:
+  // a handler that looked at each of its uploads and then read them one
+  // after another, while they came in turn, waited for the first one's
+  // bytes behind a chunk of the second — which waited for the room only that
+  // handler could make. Its streams end with 408 instead, the connection
+  // goes on, and the call is answered.
+  it('should end with 408 the streams a handler set aside while a chunk waits for the connection, and keep the connection', async (t) => {
+    const { seen, state, router } = world();
+    const { url } = await bootServer(t, { router, maxStreamBuffer: MIB, streamIdleTimeout: 80 });
+    const peer = await rawPeer(t, url);
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+    for (const id of ids) peer.announce(id, 300 * KIB);
+    peer.call('call', 'files/inTurn', { ids });
+    for (const id of ids) peer.chunk(id, bytes(20 * KIB));
+    await waitFor(
+      () => ids.every((id) => seen.get(id)?.bytesRead === 20 * KIB),
+      'the handler never looked at its streams',
+    );
+    // In turn, a chunk of each: the readers' half is full long before the first is whole.
+    for (let i = 1; i < 15; i++) for (const id of ids) peer.chunk(id, bytes(20 * KIB));
+    for (const id of ids) peer.end(id);
+    await waitFor(() => peer.answer('call'), {
+      message: 'the handler was left waiting behind its own streams',
+      timeout: 20_000,
+    });
+    assert.strictEqual(peer.answer('call').error.code, 408);
+    assert.match(peer.answer('call').error.message, /left unread by its reader/);
+    // The one it was reading arrived whole; the ones it had set aside were ended, and their sender told.
+    assert.deepStrictEqual([seen.get('a').bytesRead, seen.get('a').error], [300 * KIB, null]);
+    const ended = ids.filter((id) => seen.get(id).error?.code === 408);
+    assert.deepStrictEqual(ended, ['b', 'c', 'd', 'e', 'f']);
+    for (const id of ended) assert.strictEqual(peer.answer(id)?.error.code, 408);
+    // The connection is there, and holds nothing.
+    await peer.settle();
+    await waitFor(
+      () => state.ledger.readers + state.ledger.unread === 0,
+      'the connection kept bytes of streams that were ended',
+    );
+    assert.strictEqual(state.ledger.waiting.size, 0);
+  });
+
+  it('should hold nothing back for the connection under maxStreamBuffer: Infinity', async (t) => {
+    const { seen, state, router, open } = world();
+    const { url } = await bootServer(t, { router, maxStreamBuffer: Infinity });
+    const peer = await rawPeer(t, url);
+    const ids = ['a', 'b', 'c', 'd'];
+    for (const id of ids) {
+      peer.announce(id, MIB);
+      peer.call(`c-${id}`, 'files/sip', { id });
+    }
+    await waitFor(() => ids.every((id) => seen.get(id)?.consuming), 'the handlers never came for their streams');
+    for (const id of ids) {
+      for (let i = 0; i < 16; i++) peer.chunk(id, bytes(64 * KIB));
+      peer.end(id);
+    }
+    // Every stream is under its own mark, and nothing else holds a chunk.
+    await waitFor(() => ids.every((id) => seen.get(id).bytesReceived === MIB), 'an upload was held back');
+    assert.strictEqual(state.ledger.waiting.size, 0);
+    open();
+    await waitFor(() => ids.every((id) => peer.answer(`c-${id}`)), 'the uploads were never stored');
   });
 });
 

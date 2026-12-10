@@ -6,7 +6,16 @@
 // the client. It has no runtime file of its own: the names below ship through
 // the main barrel and, for a browser peer, through @alexify/wrpc/webrtc.
 import type { EncryptionInfo } from './encryption/browser.js';
-import { Emitter, WrpcError, WrpcReadable, WrpcWritable, WrpcLogWriter, WrpcLogger, WrpcCodec } from './client.js';
+import {
+  Emitter,
+  WrpcError,
+  WrpcReadable,
+  WrpcWritable,
+  WrpcLogWriter,
+  WrpcLogger,
+  WrpcCodec,
+  StreamLedger,
+} from './client.js';
 
 // ---------------------------------------------------------------------------
 // Router / procedures
@@ -850,7 +859,13 @@ export class Client extends Emitter {
   maxCalls: number;
   /** Binary streams the peer may hold open here; past it a `stream` packet answers 429. */
   maxStreams: number;
-  /** Bytes the peer may have sent into streams nobody reads yet; past it the stream fails with 413. */
+  /**
+   * Bytes the peer's streams may hold on this connection. Past it a stream
+   * nobody reads yet fails with 413; a stream being read is held back
+   * instead — its socket paused, or its sender told a limit — and fails only
+   * where neither can be done (`paced`). Yours to change, per connection: it
+   * is read for every chunk.
+   */
   maxStreamBuffer: number;
   /** Milliseconds a stream of the peer's may go without a reader and without a byte before it fails with 408. */
   streamIdleTimeout: number;
@@ -864,6 +879,12 @@ export class Client extends Emitter {
    * counts against `maxStreamBuffer` like an unread stream's.
    */
   paced: boolean;
+  /**
+   * Where `paced`: what the peer's streams have queued on this connection,
+   * counted as it comes and goes — null until the peer announces a stream,
+   * and on a carrier that cannot pause.
+   */
+  ledger: StreamLedger | null;
   /** True once this peer has broken the stream protocol on this connection: the first time is logged as a warning. */
   violated: boolean;
   /** True when the session store could not be asked for this client's token: a session procedure answers 503, not 403. */

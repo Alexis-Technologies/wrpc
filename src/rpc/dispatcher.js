@@ -1,7 +1,7 @@
 'use strict';
 
 const { jsonParse } = require('../utils.js');
-const { WrpcReadable, overCap, shown, paceReader } = require('../streams.js');
+const { WrpcReadable, overCap, shown, paceReader, ledgerOf } = require('../streams.js');
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
 const { hasBytes, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
@@ -640,8 +640,17 @@ const handleStream = async (client, packet) => {
       const readable = new WrpcReadable(id, name, size);
       // A chunk waits for room only where its wait pauses the socket; where
       // nothing does, it is queued as it comes and `maxStreamBuffer` is the
-      // bound (handleBinary).
-      readable.maxWaiting = client.paced ? Infinity : 0;
+      // bound (handleBinary). And where it pauses, room is the connection's
+      // as well as the stream's: what all of its streams have queued is
+      // counted (ledgerOf), so that the socket stays paused while they hold
+      // more than `maxStreamBuffer` allows — whichever reader is behind.
+      if (client.paced) {
+        readable.maxWaiting = Infinity;
+        client.ledger ??= ledgerOf(client);
+        readable.ledger = client.ledger;
+      } else {
+        readable.maxWaiting = 0;
+      }
       readable.onCancel = tellSender(client, readable, packet.cancel === true);
       if (packet.pace === true && !client.paced) paceSender(client, readable);
       // Counted when it is over, however that comes about: read to its end
@@ -691,9 +700,13 @@ const handleBinary = async (client, data, router = null, options = EMPTY_OPTIONS
     // (tellSender), its reader — if one ever comes — told why.
     //
     // A stream that HAS a reader is held back by it where the carrier can
-    // pause (`client.paced`). Where it cannot, a reader that is behind is
-    // held to the same cap — the alternative was a queue a thousand chunks
-    // long, of chunks as large as the peer liked.
+    // pause (`client.paced`): its chunk waits, and is never refused — but
+    // what it has queued counts against the cap of the stream nobody reads
+    // yet, which it did not: a backlog left the count with its first reader,
+    // and a connection held its cap once for every upload sent ahead of a
+    // call. Where the carrier cannot pause, a reader that is behind is held
+    // to the same cap — the alternative was a queue a thousand chunks long,
+    // of chunks as large as the peer liked.
     // The rule itself is overCap's (streams.js), one for both ends.
     const refusal = overCap(client.streams, upstream, payload.length, client.maxStreamBuffer, client.paced);
     if (refusal !== null) {

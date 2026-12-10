@@ -257,6 +257,11 @@ class Client extends Emitter {
     // transport. Where it cannot, what a reader is behind by counts against
     // `maxStreamBuffer` (heldBytes in streams.js).
     this.paced = false;
+    // Where it can: what the peer's streams have queued on this connection,
+    // kept in step by the streams themselves (ledgerOf in streams.js) —
+    // made with the first stream the peer announces, since most connections
+    // carry none.
+    this.ledger = null;
     // Whether this peer has broken the stream protocol on this connection:
     // the first time is a warning, the rest are not (the dispatcher's
     // `violation`).

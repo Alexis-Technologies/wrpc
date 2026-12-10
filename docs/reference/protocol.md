@@ -674,9 +674,12 @@ zero is a stream with no chunks — and it is **binding**:
   the sender's own `end` or `terminate`, which it does not answer again. A
   client reports the failure locally, and answers a chunk past the size the
   same way where the server's announcement carried `cancel`.
-- A receiver MAY cap the bytes it holds in streams nothing reads yet (a
-  wRPC server's `maxStreamBuffer`, 64 MiB per connection by default) and
-  fail the stream whose chunk goes past it the same way, with `413`.
+- A receiver MAY cap the bytes it holds in streams (a wRPC server's
+  `maxStreamBuffer`, 64 MiB per connection by default) and fail the stream
+  nothing reads yet whose chunk goes past it the same way, with `413`. What
+  a slow reader has not taken yet counts towards it; a stream that is being
+  read is held back instead — by its carrier where that can pause, by a
+  `limit` where it cannot (below).
 - A sender answered on a stream's id — the failures above, an announcement
   refused with `429`, a reader that let go — SHOULD stop: it sends nothing
   more into that stream but one `terminate`, which is what lets the

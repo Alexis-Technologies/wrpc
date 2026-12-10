@@ -548,4 +548,63 @@ describe('wt attach', () => {
       `the queue peaked at ${initial.peak} against a mark of ${initial.mark}`,
     );
   });
+
+  it('should hold the uploads being read to half of maxStreamBuffer across side streams, and store every byte', async (t) => {
+    // Each upload is a side stream of its own, and each is under its own
+    // mark: four megabytes into four handlers that stall used to be held
+    // whole on a session whose cap was two. The session's streams are
+    // counted together, and the pause that holds them is the session's.
+    const seen = new Map();
+    let ledger = null;
+    let open = null;
+    const gate = new Promise((resolve) => {
+      open = resolve;
+    });
+    const slow = defineRouter({
+      files: {
+        sip: procedure({
+          access: 'public',
+          handler: async (ctx, { stream }) => {
+            const readable = ctx.client.getStream(stream);
+            seen.set(stream, readable);
+            ledger = ctx.client.ledger;
+            let bytes = 0;
+            for await (const chunk of readable) {
+              bytes += chunk.length;
+              if (bytes === chunk.length) await gate;
+            }
+            return bytes;
+          },
+        }),
+      },
+    });
+    const cap = 2 * 1024 * 1024;
+    const { server, url } = await bootServer(t, { router: slow, maxStreamBuffer: cap });
+    const world = attachAll(t, server);
+    const client = await wtClient(t, world, url);
+    await client.load('files');
+    const chunk = 64 * 1024;
+    const count = 16;
+    const uploads = [];
+    for (let i = 0; i < 4; i++) {
+      const upload = client.createStream(`data-${i}`, chunk * count);
+      const stored = client.api.files.sip({ stream: upload.id });
+      const writing = upload.writeAll(new Uint8Array(chunk * count), chunk).then((whole) => {
+        if (whole) upload.end();
+        return whole;
+      });
+      uploads.push({ stored, writing });
+    }
+    await waitFor(() => ledger !== null && ledger.waiting.size > 0, 'nothing waited for the session');
+    await timers.setTimeout(100);
+    const held = ledger.readers + ledger.unread;
+    assert.ok(held <= cap / 2 + chunk + 256, `${held} bytes are queued under a cap of ${cap}`);
+    for (const readable of seen.values()) assert.strictEqual(readable.error, null);
+    open();
+    for (const { stored, writing } of uploads) {
+      assert.strictEqual(await writing, true);
+      assert.strictEqual(await stored, chunk * count);
+    }
+    assert.deepStrictEqual([ledger.readers, ledger.unread, ledger.waiting.size], [0, 0, 0]);
+  });
 });
