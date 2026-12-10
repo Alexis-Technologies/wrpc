@@ -154,12 +154,17 @@ away, or the [receiver ended the stream](#ended-by-the-receiver) — and no
 `'drain'` will ever follow: check `stream.closed`, or listen for `'close'`.
 
 On the receiving side, `WrpcReadable` applies its own high-water mark
-(`highWaterMark`, 32 chunks by default) once a consumer has attached, and the
-server pauses socket reads while chunks are being consumed. So a slow consumer
-pushes back through the queue, through the socket, and into TCP — the producer
-on the other end sees `write()` return `false`. Nothing between them buffers
+(`highWaterMark`, 32 chunks by default — or two megabytes, whichever its
+queue reaches first) once a consumer has attached, and the server pauses
+socket reads while a chunk waits for room. So a slow consumer pushes back
+through the queue, through the socket, and into TCP — the producer on the
+other end sees `write()` return `false`. Nothing between them buffers
 without bound — and what arrives before there is a consumer is bounded by
 [`maxStreamBuffer`](#limits).
+
+A pause stops the socket, not what it had read already: those chunks wait
+too, one behind another, and are let in **in the order they came** as the
+consumer makes room — however many of them one read of the socket held.
 
 ```mermaid
 flowchart LR
@@ -456,9 +461,13 @@ go](#limit), a share of this same option, and a sender that keeps to it —
 every wRPC writer from 3.1 that waits on `write()`'s answer — never runs
 ahead. What a stream's reader is behind by still counts against
 `maxStreamBuffer` on those carriers, for the sender that does not: one that
-asked for no limit (an older client), or wrote on past `false`. The stream
-that goes past the cap fails with `413` (`Stream … is too far ahead of its
-reader`) — on both ends, instead of being read with a hole in it.
+asked for no limit (an older client), or wrote on past `false`. Nothing
+makes such a chunk wait — a wait there holds nobody back — so it is queued
+as it comes, in order, and the cap is the bound: under it a burst is taken
+whole, and the stream that goes past it fails with `413` (`Stream … is too
+far ahead of its reader`) — on both ends, instead of being read with a hole
+in it. `maxStreamBuffer: Infinity` therefore means what it says on those
+carriers: whatever the peer sends ahead of a slow reader is kept.
 
 A chunk counts as its bytes plus 256: holding one costs a view and a slot
 whatever it carries, and the size of a chunk is the peer's choice.

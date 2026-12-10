@@ -11,7 +11,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { next, last, boot, connect } = require('./peers.js');
+const { next, last, boot, connect, sip } = require('./peers.js');
 const { waitFor } = require('../helpers/wait.js');
 
 const skip = last ? false : 'wrpc-v3 (the published 3.0.0) is not installed';
@@ -101,6 +101,25 @@ describe('interop with the published 3.0.0', () => {
     });
   }
 
+  // A release that asks for no limit sends a download in one burst, and
+  // nothing on a client holds it back. This tree made every chunk past the
+  // mark wait for room all the same — a wait that held nobody — and failed
+  // the stream at the thousandth: 8 MiB read a chunk a turn ended in a 413
+  // at its second megabyte. And 3.0.0 itself, like every release before
+  // this one, let the chunk behind the eleventh waiting one in ahead of
+  // them: the same download "arrived", its chunks out of order.
+  it('should read a download of the published 3.0.0 to its end and in order, a chunk a turn', { skip }, async (t) => {
+    const { ws } = await boot(t, last);
+    const client = await connect(t, next, ws);
+    const escalated = [];
+    client.on('error', (error) => escalated.push(error));
+    const inOrder = (pieces) => Array.from({ length: pieces }, (_, i) => i + 1);
+    // Chunks of 64 KiB run past the mark in bytes, chunks of 4 KiB in count.
+    assert.deepStrictEqual(await sip(client, 8 * MIB, 128), inOrder(128));
+    assert.deepStrictEqual(await sip(client, 800 * 1024, 200), inOrder(200));
+    assert.deepStrictEqual(escalated, []);
+  });
+
   // A worker shared by tabs that loaded their bundle a release apart: the one
   // place two releases of this package meet inside one deployment.
   describe('a page and a worker a release apart', () => {
@@ -120,6 +139,21 @@ describe('interop with the published 3.0.0', () => {
       await roundTrip(page, 4 * MIB);
       assert.deepStrictEqual(await page.api.echo.say({ at: 9 }), { at: 9 });
       assert.deepStrictEqual([paced.mock.callCount(), timeouts, page.active], [0, 0, true]);
+      assert.deepStrictEqual(escalated, []);
+    });
+
+    // Behind such a worker the page asks for no limit, so the server keeps
+    // to none: the same burst, into the same reader.
+    it('should read a download in order behind a worker of 3.0.0, a chunk a turn', { skip }, async (t) => {
+      const { ws } = await boot(t, next);
+      const worker = workerOf(t, last, ws);
+      const page = await connect(t, next, 'ws://page.test', { worker });
+      const escalated = [];
+      page.on('error', (error) => escalated.push(error));
+      assert.deepStrictEqual(
+        await sip(page, 8 * MIB, 128),
+        Array.from({ length: 128 }, (_, i) => i + 1),
+      );
       assert.deepStrictEqual(escalated, []);
     });
 

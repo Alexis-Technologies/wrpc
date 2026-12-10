@@ -752,7 +752,12 @@ readable.window = () => 1 << 20;
 readable.window = (reach) => Math.min(reach, 1 << 20);
 expectType<number>(readable.promised);
 expectType<boolean>(readable.behind());
-expectType<boolean>(readable.behind(65536, 0));
+expectType<boolean>(readable.behind(65536));
+// The wait for room: how many chunks are in it, and how many may be.
+expectType<number>(readable.waiting);
+expectType<number>(readable.maxWaiting);
+readable.maxWaiting = 0;
+readable.maxWaiting = Infinity;
 expectType<Promise<void>>(readable.terminate());
 expectType<Promise<void>>(readable.terminate('Larger than your plan allows', 413));
 declare const writable: WrpcWritable;

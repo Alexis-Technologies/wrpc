@@ -230,8 +230,9 @@ describe('the queue of a readable', () => {
   // connection lived. On uWebSockets.js a 100 MiB upload into a sink that
   // stalled once was read to 75.2 MiB and never answered.
   it('should fail the stream when a reader falls too far behind; nothing is dropped in silence', async (t) => {
-    // Every other chunk raises the high-water mark by one and waits, the one
-    // behind it is queued: some two thousand of them reach the limit.
+    // Thirty-three are queued, a thousand wait behind them, and the chunk
+    // after those fails the stream: the default of a readable whose feeder
+    // set no limit on the wait (maxWaiting).
     const chunks = 2600;
     const readable = new WrpcReadable('s', 'behind', chunks);
     const first = Uint8Array.of(1);
@@ -269,7 +270,11 @@ describe('the queue of a readable', () => {
     );
   });
 
-  it('should answer a stalled handler on a carrier with no socket to pause, not leave it waiting', async () => {
+  // A chunk used to wait for room here too, where nothing waits for its
+  // push: sixteen hundred of them behind a sink that stalled once ran the
+  // count to a thousand and failed an upload of 1.6 MiB under a cap of 64 —
+  // what a 3.0.0 client, which keeps to no limit, sends in one burst.
+  it('should store what ran ahead of a handler that stalled once, on a carrier with no socket to pause', async () => {
     let release;
     const stalled = new Promise((resolve) => {
       release = resolve;
@@ -303,12 +308,11 @@ describe('the queue of a readable', () => {
     }
     transport.emit('packet', JSON.stringify({ type: 'stream', id: 'up', status: 'end' }));
     release();
-    await waitFor(() => transport.answer('c'), 'the handler of a stream that lost chunks was never answered');
-    assert.strictEqual(transport.answer('c').error.code, 413);
-    // The sender heard once, on the stream's id — not once per dropped chunk.
+    await waitFor(() => transport.answer('c'), 'the handler of a stream that ran ahead of it was never answered');
+    assert.deepStrictEqual(transport.answer('c').result, chunks * KIB);
+    // Nothing was said on the stream's id: it arrived, and was read.
     const told = transport.sent.filter((data) => typeof data === 'string' && JSON.parse(data).id === 'up');
-    assert.strictEqual(told.length, 1);
-    assert.strictEqual(JSON.parse(told[0]).error.code, 413);
+    assert.deepStrictEqual(told, []);
     transport.close();
     await rpc.close();
   });

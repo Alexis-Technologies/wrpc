@@ -500,10 +500,10 @@ describe('wt attach', () => {
     // 64 chunks of 64 KiB on a stream of their own, into a handler that
     // takes its time: the core pauses the socket while the readable is over
     // its high-water mark, and the side stream must stop too. It used to
-    // keep flowing around the pause, and the readable's mark had to grow
-    // (checkStreamLimits) to hold what arrived — an overflow in the making.
+    // keep flowing around the pause, and the chunks that arrived waited for
+    // room by the dozen — an overflow in the making.
     let watched = null;
-    const initial = { mark: 0, peak: 0 };
+    const initial = { mark: 0, peak: 0, waiting: 0 };
     const slow = defineRouter({
       files: {
         sink: procedure({
@@ -515,6 +515,7 @@ describe('wt attach', () => {
             let bytes = 0;
             for await (const chunk of readable) {
               initial.peak = Math.max(initial.peak, readable.queue.length);
+              initial.waiting = Math.max(initial.waiting, readable.waiting);
               await timers.setTimeout(2);
               bytes += chunk.length;
             }
@@ -539,7 +540,9 @@ describe('wt attach', () => {
     upload.end();
     assert.strictEqual(await result, chunk * count);
     assert.ok(watched !== null);
-    assert.strictEqual(watched.highWaterMark, initial.mark, 'the mark never had to grow');
+    assert.strictEqual(watched.highWaterMark, initial.mark);
+    // One read of the side stream past the pause, no more.
+    assert.ok(initial.waiting <= 2, `${initial.waiting} chunks waited for room behind a paused session`);
     assert.ok(
       initial.peak <= initial.mark + 2,
       `the queue peaked at ${initial.peak} against a mark of ${initial.mark}`,

@@ -1986,6 +1986,9 @@ class WrpcClient extends Emitter {
         return;
       }
       const readableStream = new WrpcReadable(id, name, size);
+      // Nothing waits for a push here (#handleBinary), so no chunk waits for
+      // room: it is queued as it comes, under `maxStreamBuffer`.
+      readableStream.maxWaiting = 0;
       // A server that asked to hear (`cancel` on its announcement) is told,
       // once, when the stream is over here before it arrived whole: its
       // reader let go of it (499), or it failed (its error). On the

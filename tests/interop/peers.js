@@ -52,6 +52,9 @@ if (!last && process.env.WRPC_INTEGRATION_STRICT) {
   );
 }
 
+// The downloads a connection opened and has not written yet (`hold`).
+const held = new WeakMap();
+
 // One router, defined with the library that serves it: `echo/say` answers
 // its arguments, `echo/nudge` sends them back as an event first.
 const routerOf = (lib) =>
@@ -94,6 +97,28 @@ const routerOf = (lib) =>
             stream.end();
           });
           return stream.id;
+        },
+      }),
+      // A download announced and held until its caller says that it reads —
+      // then written in ONE burst, as a release that keeps to no limit
+      // writes: `download` above is all sent before its id is answered, so
+      // it reaches a stream nobody reads yet and never a reader.
+      hold: lib.procedure({
+        access: 'public',
+        handler: async (context, { size }) => {
+          const stream = context.client.createStream('held', size);
+          if (!held.has(context.client)) held.set(context.client, new Map());
+          held.get(context.client).set(stream.id, stream);
+          return stream.id;
+        },
+      }),
+      flood: lib.procedure({
+        access: 'public',
+        handler: async (context, { id, size, pieces }) => {
+          const stream = held.get(context.client).get(id);
+          for (let i = 0; i < pieces; i++) stream.write(new Uint8Array(size / pieces).fill(i + 1));
+          stream.end();
+          return true;
         },
       }),
       // A reader that lets go of an upload, and a download written a piece
@@ -162,6 +187,28 @@ const connect = async (t, lib, url, options = {}) => {
   return client;
 };
 
+/**
+ * A download of `size` bytes written in ONE burst of `pieces` chunks once
+ * its reader is there — what a release that keeps to no limit does — read a
+ * chunk a turn, by a reader slower than its sender. Answers the first byte
+ * of each chunk in the order they came out: chunk `i` is filled with `i + 1`.
+ */
+const sip = async (client, size, pieces) => {
+  const id = await client.api.echo.hold({ size });
+  const readable = client.getStream(id);
+  const marks = [];
+  // Reading before the first byte is sent: the loop asks for a chunk at once.
+  const reading = (async () => {
+    for await (const chunk of readable) {
+      marks.push(chunk[0]);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  })();
+  await client.api.echo.flood({ id, size, pieces });
+  await reading;
+  return marks;
+};
+
 // The BROWSER build of this tree's client, bundled the way an application's
 // bundler does it (the `browser` field map swaps the platform halves in) and
 // evaluated here: Node has the WebSocket, btoa and TextEncoder it needs. It
@@ -187,4 +234,4 @@ const browserBuild = () => {
   return bundled;
 };
 
-module.exports = { next, legacy, previous, last, boot, connect, routerOf, browserBuild };
+module.exports = { next, legacy, previous, last, boot, connect, routerOf, browserBuild, sip };

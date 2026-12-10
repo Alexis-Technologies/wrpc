@@ -7,8 +7,10 @@ const { ArgumentError, WrpcError } = require('./errors.js');
 const PUSH_EVENT = Symbol('push');
 const PULL_EVENT = Symbol('pull');
 const DEFAULT_HIGH_WATER_MARK = 32;
-const MAX_LISTENERS = 10;
-const MAX_HIGH_WATER_MARK = 1000;
+// How many chunks may wait for room in a readable nobody said otherwise of
+// (maxWaiting): what a stream whose feeder does not wait for push() comes to
+// before it fails — a thousand chunks behind its reader.
+const MAX_WAITING = 1000;
 // What writeAll() writes at a time: what a browser's blob.stream() hands the
 // Blob uploader, and under every carrier's message limit.
 const CHUNK_SIZE = 64 * 1024;
@@ -320,6 +322,14 @@ class WrpcReadable extends Emitter {
   // against 36 million at 65,536 queued (bench/stream-queue.js).
   #chunks = [];
   #head = 0;
+  // The bytes of the chunks in the queue: what a chunk that waits for room
+  // is held to (#full) — not `bytesReceived - bytesRead`, which counts the
+  // chunks that wait as well.
+  #bytes = 0;
+  // The chunks that wait for room, one behind another (#wait): the last of
+  // them, as a promise settled once it is past its wait, and how many.
+  #tail = null;
+  #waiting = 0;
   // What `bytesReceived` read when idle() was last asked — and, for a
   // stream whose reader was behind then, what `bytesRead` did.
   #mark = -1;
@@ -356,11 +366,20 @@ class WrpcReadable extends Emitter {
   onPace = null;
   window = null;
   highWaterMark = DEFAULT_HIGH_WATER_MARK;
+  // How many chunks may wait for room at once (push): set by whoever feeds
+  // the stream, by what a wait is worth there. Zero where nothing waits for
+  // push() — a carrier that cannot pause, every client: the chunk is here
+  // either way, so it is queued at once and what the stream holds is its
+  // feeder's to cap (overCap). Infinity where the wait holds the sender
+  // back — a socket paused while a chunk waits — and what can wait is what
+  // the engine had read already. A readable nobody said anything of fails
+  // past MAX_WAITING (checkStreamLimits).
+  maxWaiting = MAX_WAITING;
 
   constructor(id, name, size, options = {}) {
-    // Its waiters are chunks waiting for room, bounded by checkStreamLimits:
-    // the Emitter's leak warning would be a console line per waiting chunk —
-    // a thousand of them for one slow reader, and a peer's to print.
+    // Whoever waits on it — a close(), an end(), the one chunk at the head
+    // of those that wait for room — is the stream's own: the Emitter's leak
+    // warning would be a peer's to print.
     super({ maxListeners: Infinity });
     this.id = id;
     this.name = name;
@@ -410,13 +429,27 @@ class WrpcReadable extends Emitter {
 
   // Whether its reader is behind by more than the mark: more chunks wait for
   // it than the high-water mark, or more bytes than MAX_WINDOW — the mark's
-  // own 32 chunks, at the size writeAll() sends them. With `coming` bytes of
-  // a chunk on its way in, less the `counted` ones `bytesReceived` already
-  // has. What whoever feeds the stream asks before a chunk is let past it:
-  // push() to make the chunk wait, overCap to sum what the connection holds.
-  behind(coming = 0, counted = 0) {
-    const bytes = this.bytesReceived - counted - this.bytesRead + coming;
-    return this.queued > this.highWaterMark || bytes > MAX_WINDOW;
+  // own 32 chunks, at the size writeAll() sends them — with `coming` bytes
+  // of a chunk on its way in. What overCap asks before it sums what the
+  // connection holds; a chunk that waits for room is held to what is QUEUED
+  // (#full).
+  behind(coming = 0) {
+    return this.queued > this.highWaterMark || this.bytesReceived - this.bytesRead + coming > MAX_WINDOW;
+  }
+
+  // Whether the queue is past the mark, so that a chunk waits for room. By
+  // what the queue holds and nothing else: a rule that counted the chunk
+  // itself, or the ones waiting beside it, gave every waiting chunk an
+  // answer of its own — a chunk of 8 KiB was let in ahead of the 100 bytes
+  // sent before it, and three chunks of 1.5 MiB each waited for good on a
+  // queue their reader had emptied, each counting the other two.
+  #full() {
+    return this.queued > this.highWaterMark || this.#bytes > MAX_WINDOW;
+  }
+
+  // How many chunks wait for room (push).
+  get waiting() {
+    return this.#waiting;
   }
 
   // The name, as a message may carry it (shown).
@@ -457,23 +490,54 @@ class WrpcReadable extends Emitter {
       throw this.fail(`Stream ${this.label} exceeds its announced size of ${this.size} bytes`);
     }
     // A chunk waits for room only where the wait holds its sender back — a
-    // socket paused while it waits. A sender told how far it may send
-    // (onPace) is held by that word: the chunk is here already, and parked
-    // it would be a listener, and one more towards a failure by count.
+    // socket paused while it waits (maxWaiting). A sender told how far it
+    // may send (onPace) is held by that word, and where nothing waits for
+    // this push the chunk is here already: parked, it was one more towards
+    // a failure by count — a download of 8 MiB from a 3.0.0 server, read a
+    // chunk a turn, failed at its second megabyte.
     //
-    // Room is chunks AND bytes (behind): the mark counts chunks, and how
+    // Room is chunks AND bytes (#full): the mark counts chunks, and how
     // large one is is the sender's choice — 32 of them at 16 MiB were half a
     // gigabyte a stream before the socket was paused once, and four slow
     // readers held 1024 MiB on a connection whose cap was 64.
-    while (this.onPace === null && this.#consuming && this.behind(0, data.length)) {
-      this.checkStreamLimits();
-      await this.waitEvent(PULL_EVENT);
-    }
-    // Ended while this chunk waited for room.
-    if (!this.streaming) return;
+    //
+    // And a chunk never passes one that waits (`#tail`): it came later.
+    const waits = this.maxWaiting > 0 && this.onPace === null && this.#consuming;
+    if (waits && (this.#tail !== null || this.#full())) return this.#wait(data);
+    return this.#take(data);
+  }
+
+  #take(data) {
     this.#chunks.push(data);
+    this.#bytes += data.length;
     if (this.queued === 1) this.emit(PUSH_EVENT);
     return data;
+  }
+
+  // The wait for room, in the order the chunks came: each behind the one
+  // before it, and only the first of them listening for the reader. They
+  // used to wait side by side, each on a listener of its own and — past ten
+  // of them — each raising the mark for whoever came next: the chunk behind
+  // the eleventh was queued at once, ahead of the eleven. A download read
+  // slower than it was sent arrived whole and out of order (2.0.1, 3.0.0:
+  // 4 MiB in chunks of 16 KiB, a turn a chunk — chunk 47 at position 36).
+  async #wait(data) {
+    this.checkStreamLimits();
+    const before = this.#tail;
+    let pass = null;
+    const mine = new Promise((resolve) => void (pass = resolve));
+    this.#tail = mine;
+    this.#waiting++;
+    if (before !== null) await before;
+    while (this.streaming && this.#full()) await this.waitEvent(PULL_EVENT);
+    if (this.#tail === mine) this.#tail = null;
+    this.#waiting--;
+    // In the queue BEFORE the chunk behind it is let go: that one is held to
+    // what this one left of the room. A stream that ended meanwhile takes
+    // nothing, and lets every chunk behind this one find that out in turn.
+    const taken = this.streaming ? this.#take(data) : undefined;
+    pass();
+    return taken;
   }
 
   async finalize(writable) {
@@ -588,6 +652,7 @@ class WrpcReadable extends Emitter {
     this.status = status;
     this.#chunks.length = 0;
     this.#head = 0;
+    this.#bytes = 0;
     const { onCancel } = this;
     this.onCancel = null;
     this.onPace = null;
@@ -635,6 +700,7 @@ class WrpcReadable extends Emitter {
       this.#head = 0;
     }
     this.bytesRead += data.length;
+    this.#bytes -= data.length;
     this.emit(PULL_EVENT);
     this.#pace();
     return data;
@@ -686,19 +752,19 @@ class WrpcReadable extends Emitter {
     }
   }
 
-  // A reader that has ten chunks waiting for room behind it is given a
-  // longer queue rather than more waiters — and one that falls a thousand
-  // chunks behind FAILS the stream: on a carrier that cannot hold its peer
-  // back (uWebSockets.js, a WebRTC channel, a broker session, a browser's
-  // WebSocket) a slow reader gets here in a second or two. It used to throw
-  // a plain error for the chunk alone — which push() had already counted, so
-  // the `end` behind it found every announced byte "received" and the reader
-  // waited for the dropped ones for as long as the connection lived.
+  // A stream as many chunks wait for as may (maxWaiting) FAILS, for the
+  // chunk that would be one more: once — it throws for that chunk, and the
+  // ones that wait wake to a stream that is over and are dropped, where
+  // each used to throw an error of its own (87 answers to one upload). It
+  // used to throw a plain error for the chunk alone — which push() had
+  // already counted, so the `end` behind it found every announced byte
+  // "received" and the reader waited for the dropped ones for as long as
+  // the connection lived. Nothing of it where no limit was set on the wait
+  // — a socket that is paused while a chunk waits: 20,000 chunks of a byte
+  // each, 1,500 of them in one read of the socket, failed an upload whose
+  // reader was a hundred bytes in.
   checkStreamLimits() {
-    if (this.listenerCount(PULL_EVENT) >= MAX_LISTENERS) {
-      ++this.highWaterMark;
-    }
-    if (this.highWaterMark > MAX_HIGH_WATER_MARK) {
+    if (this.#waiting > 0 && this.#waiting >= this.maxWaiting) {
       throw this.fail(`Stream ${this.label} is too far ahead of its reader`, 413);
     }
   }

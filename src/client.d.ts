@@ -193,12 +193,12 @@ export class WrpcReadable extends Emitter {
   /**
    * Whether its reader is behind by more than the mark: more chunks wait for
    * it than `highWaterMark`, or more bytes than two megabytes — with
-   * `coming` bytes of a chunk on its way in, less the `counted` ones
-   * `bytesReceived` already has. What a feeder asks before it lets a chunk
-   * past: `push()` makes the chunk wait, a host sums what its connection
-   * holds against `maxStreamBuffer`.
+   * `coming` bytes of a chunk on its way in. What a host asks before it
+   * sums what its connection holds against `maxStreamBuffer`.
    */
-  behind(coming?: number, counted?: number): boolean;
+  behind(coming?: number): boolean;
+  /** How many chunks wait in `push()` for room in the queue. */
+  readonly waiting: number;
   /**
    * What its sender was told it may send and its reader has not taken, in
    * bytes — no more than its `size`, and 0 for a stream no limit was said
@@ -255,12 +255,30 @@ export class WrpcReadable extends Emitter {
    * The feeder's to set.
    */
   window: ((reach: number) => number) | null;
+  /**
+   * How many chunks the queue takes before the next one waits for room (32,
+   * or the `highWaterMark` option) — where a chunk waits at all
+   * (`maxWaiting`). Two megabytes in the queue are the mark as well,
+   * however few chunks they are. Nothing raises it: until 3.0 ten waiting
+   * chunks did, one each.
+   */
   highWaterMark: number;
+  /**
+   * How many chunks may wait for room at once — in the order they came, the
+   * chunk after them failing the stream with `413`. Set by whoever feeds
+   * the stream: `0` where nothing waits for `push()`, so a chunk is queued
+   * as it comes and the feeder caps what the stream holds (a carrier that
+   * cannot pause, every client); `Infinity` where the wait pauses the
+   * sender's socket (a server over an engine that can); `1000` unless said.
+   */
+  maxWaiting: number;
   constructor(id: string, name: string, size: number, options?: ReadableOptions);
   /**
    * The feeding side. A chunk for a stream that is over is dropped
    * (`undefined`); the chunk that takes it past the announced `size` fails
-   * the stream and rejects.
+   * the stream and rejects. Past the mark of a stream that has a reader it
+   * resolves once there is room (`maxWaiting`), behind every chunk that
+   * waited before it.
    */
   push(data: ArrayBufferView): Promise<ArrayBufferView | undefined>;
   finalize(writable: WritableLike): Promise<void>;
@@ -305,6 +323,11 @@ export class WrpcReadable extends Emitter {
   /** The next chunk, or null once the stream is over. */
   read(): Promise<ArrayBufferView | null>;
   pull(): ArrayBufferView | undefined;
+  /**
+   * Fails the stream (`413`) and throws once as many chunks wait for room
+   * as may (`maxWaiting`); nothing otherwise. `push()` asks it for a chunk
+   * that is about to wait.
+   */
   checkStreamLimits(): void;
   waitEvent(event: PropertyKey): Promise<unknown>;
   [Symbol.asyncIterator](): AsyncIterableIterator<ArrayBufferView>;

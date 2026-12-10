@@ -124,6 +124,18 @@ const router = defineRouter({
         return { name: stream.name, size: stream.size, data: Buffer.concat(chunks).toString('utf8') };
       },
     }),
+    // A sink slower than its sender: a turn of the loop a chunk.
+    slowUpload: procedure({
+      access: 'public',
+      handler: async (context, { id }) => {
+        let stored = 0;
+        for await (const chunk of context.client.getStream(id)) {
+          stored += chunk.length;
+          await timers.setImmediate();
+        }
+        return { stored };
+      },
+    }),
     // A sink that stalls after its first chunk, until `test/releaseSink` —
     // called over another connection: this one may be paused.
     stalledUpload: procedure({
@@ -739,7 +751,32 @@ const runAdapterSpec = (entry) => {
       );
       await waitFor(() => peer.answer('up'), 'the sender was not told');
       assert.strictEqual(peer.answer('up').error.code, 413);
+      // Once: every chunk that had been waiting for room used to throw an
+      // error of its own, and each was answered — 87 of them for one upload.
+      await peer.settle();
+      assert.strictEqual(peer.answers.filter((packet) => packet.id === 'up').length, 1);
     }
+  });
+
+  // ... and UNDER the cap such a sender is taken whole, whatever the engine.
+  // Where nothing pauses the socket a chunk past the stream's mark waited
+  // for room all the same — a wait that held nobody back — and the
+  // thousandth waiting chunk failed the stream: over uWebSockets.js an
+  // upload of 8 MiB from a 3.0.0 client, into a sink a turn a chunk behind
+  // it, was answered 413 under a cap of 64 MiB.
+  it('should store whole what a sender that asks for no limit sends ahead of a slow sink', caseOptions, async (t) => {
+    if (!entry.streams) return;
+    const peer = await rawPeer(t, `ws://127.0.0.1:${main.port}/api`, { ping: 'test/paced' });
+    const size = 8 * MIB;
+    peer.announce('slow', size, 'slow');
+    peer.call('c', 'test/slowUpload', { id: 'slow' });
+    // The handler reads before a byte is sent.
+    await peer.settle();
+    for (let i = 0; i < 128; i++) peer.chunk('slow', new Uint8Array(64 * KIB));
+    peer.end('slow');
+    await waitFor(() => peer.answer('c'), 'the handler was never answered');
+    assert.deepStrictEqual(peer.answer('c').result, { stored: size });
+    assert.strictEqual(peer.answer('slow'), undefined, 'the sender was told something of an upload that was stored');
   });
 
   it(

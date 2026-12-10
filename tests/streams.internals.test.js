@@ -242,36 +242,174 @@ describe('WrpcReadable internals', () => {
     assert.strictEqual(readable.streaming, false);
   });
 
-  it('should grow the high water mark in checkStreamLimits under listener pressure', async () => {
-    const readable = new WrpcReadable('id', 'name', 100, { highWaterMark: 1 });
-    await readable.push(Buffer.from('0'));
-    assert.strictEqual((await readable.read()).toString(), '0'); // attach a consumer
-    await readable.push(Buffer.from('a'));
-    await readable.push(Buffer.from('b'));
+  // The wait for room. Chunks used to wait side by side, each on a listener
+  // of its own and each with an answer of its own to "is there room": the
+  // tests below are the ways that went wrong.
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const tagged = (length, tag) => {
+    const chunk = new Uint8Array(length);
+    chunk[0] = tag;
+    return chunk;
+  };
+  // A readable with a reader that has taken one byte and stopped.
+  const behind = async (size, options) => {
+    const readable = new WrpcReadable('id', 'name', size, options);
+    await readable.push(tagged(1, 255));
+    readable.pull();
+    return readable;
+  };
 
-    // 10 concurrent stalled pushes fill PULL_EVENT's listener count to the
-    // MAX_LISTENERS(10) threshold that checkStreamLimits watches for.
-    const stalled = [];
-    for (let i = 0; i < 10; i++) {
-      stalled.push(readable.push(Buffer.from(String(i))));
+  // Each waiting chunk was held to what the others had sent, its own length
+  // taken off: a chunk of 64 KiB behind one of 1 KiB saw less in its way than
+  // the one in front of it, and was let in first.
+  it('should let chunks that wait in, in the order they came', async () => {
+    const readable = await behind(64 * 1024 * 1024);
+    for (let i = 0; i < 31; i++) await readable.push(tagged(64 * 1024, 0));
+    await readable.push(tagged(65 * 1024, 0)); // 2 MiB and a kilobyte queued
+    const pushes = [readable.push(tagged(1024, 1)), readable.push(tagged(64 * 1024, 2))];
+    await turn();
+    assert.strictEqual(readable.waiting, 2);
+    const order = [];
+    while (order.length < 2) {
+      const chunk = readable.pull();
+      if (chunk[0] !== 0) order.push(chunk[0]);
+      await turn();
     }
-    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepStrictEqual(order, [1, 2]);
+    await Promise.all(pushes);
+    assert.strictEqual(readable.waiting, 0);
+  });
 
-    // An 11th waiter trips checkStreamLimits' threshold (raising highWaterMark)
-    // and stalls like the others. It prints nothing: a chunk waiting for room
-    // is bounded by the readable itself, and the Emitter's leak warning was a
-    // console line per waiting chunk — a peer's to print.
-    const warnings = [];
-    const originalWarn = globalThis.console.warn;
-    globalThis.console.warn = (message) => warnings.push(message);
-    const eleventh = readable.push(Buffer.from('x'));
-    await new Promise((resolve) => setImmediate(resolve));
-    globalThis.console.warn = originalWarn;
+  // Past ten waiting chunks each one more raised the mark, and the chunk
+  // behind it found the queue under the mark and went straight in — ahead of
+  // the eleven that waited. 2.0.1 and 3.0.0 gave a download read slower than
+  // it was sent back whole and out of order.
+  it('should keep the order of a burst nobody awaits, however far its reader is behind', async () => {
+    const total = 600;
+    const readable = await behind(total);
+    const pushes = [];
+    for (let i = 0; i < total - 1; i++) pushes.push(readable.push(Uint8Array.of(i % 251)));
+    await turn();
+    assert.strictEqual(readable.waiting, total - 1 - 33);
+    const got = [];
+    while (got.length < total - 1) {
+      if (readable.queued > 0) got.push(readable.pull()[0]);
+      else await turn();
+    }
+    assert.deepStrictEqual(
+      got,
+      Array.from({ length: total - 1 }, (_, i) => i % 251),
+    );
+    await Promise.all(pushes);
+    assert.strictEqual(readable.highWaterMark, 32, "the mark is the reader's to set, and nothing raises it");
+  });
 
-    assert.strictEqual(readable.highWaterMark, 2);
-    assert.deepStrictEqual(warnings, []);
+  // Each of three waiting chunks of 1.5 MiB counted the other two — three
+  // megabytes, past the mark — so none was let in on a queue its reader had
+  // emptied: they waited for good, and the socket was paused under them.
+  it('should let the head in once the queue is empty, however many wait', async () => {
+    const mib = 1024 * 1024;
+    const readable = await behind(64 * mib);
+    await readable.push(new Uint8Array(mib));
+    await readable.push(new Uint8Array(mib));
+    await readable.push(new Uint8Array(1)); // a byte past the mark
+    const pushes = [];
+    for (let i = 0; i < 3; i++) pushes.push(readable.push(new Uint8Array(1.5 * mib)));
+    await turn();
+    assert.strictEqual(readable.waiting, 3);
+    let read = 0;
+    await waitFor(() => {
+      while (readable.queued > 0) read += readable.pull().length;
+      return readable.waiting === 0 && readable.queued === 0;
+    }, 'chunks waited on a queue their reader had emptied');
+    await Promise.all(pushes);
+    assert.strictEqual(read, 2 * mib + 1 + 4.5 * mib);
+  });
 
-    for (let i = 0; i < 13; i++) await readable.read();
-    await Promise.all([...stalled, eleventh]);
+  // A chunk waiting for room is the stream's own: the Emitter's leak warning
+  // was a console line per waiting chunk — a peer's to print.
+  it('should print nothing however many chunks wait, and hand them over in order', async (t) => {
+    const warned = [];
+    t.mock.method(console, 'warn', (...args) => warned.push(args));
+    const readable = await behind(100, { highWaterMark: 1 });
+    const pushes = [];
+    for (let i = 0; i < 40; i++) pushes.push(readable.push(Uint8Array.of(i)));
+    await turn();
+    assert.strictEqual(readable.waiting, 38);
+    for (let i = 0; i < 40; i++) {
+      assert.strictEqual((await readable.read())[0], i);
+    }
+    await Promise.all(pushes);
+    assert.deepStrictEqual(warned, []);
+  });
+
+  // The chunk past the limit throws, once; the ones that waited wake to a
+  // stream that is over. Each used to throw an error of its own, and a
+  // server answered every one of them.
+  it('should fail once, for the chunk past maxWaiting', async () => {
+    const readable = await behind(5000, { highWaterMark: 1 });
+    readable.maxWaiting = 100;
+    const outcomes = [];
+    for (let i = 0; i < 400; i++) {
+      outcomes.push(
+        readable.push(Uint8Array.of(1)).then(
+          (taken) => (taken === undefined ? 'dropped' : 'taken'),
+          (error) => error,
+        ),
+      );
+    }
+    const settled = await Promise.all(outcomes);
+    const failures = settled.filter((outcome) => typeof outcome !== 'string');
+    assert.strictEqual(failures.length, 1);
+    assert.strictEqual(failures[0], readable.error);
+    assert.strictEqual(readable.error.code, 413);
+    assert.strictEqual(settled.filter((outcome) => outcome === 'taken').length, 2, 'what was queued before the wait');
+    assert.deepStrictEqual([readable.streaming, readable.queued, readable.waiting], [false, 0, 0]);
+  });
+
+  it('should fail for no count where no limit was set on the wait', async () => {
+    const readable = await behind(3000, { highWaterMark: 1 });
+    readable.maxWaiting = Infinity;
+    const pushes = [];
+    for (let i = 0; i < 2500; i++) pushes.push(readable.push(Uint8Array.of(1)));
+    await turn();
+    assert.strictEqual(readable.waiting, 2498);
+    assert.strictEqual(readable.error, null);
+    let read = 0;
+    while (read < 2500) read += (await readable.read()).length;
+    await Promise.all(pushes);
+  });
+
+  // Where nothing waits for push() a parked chunk held nobody back: it was a
+  // listener, and one more towards the count that failed the stream.
+  it('should queue at once where the carrier cannot pause', async () => {
+    const mib = 1024 * 1024;
+    const readable = await behind(64 * mib);
+    readable.maxWaiting = 0;
+    for (let i = 0; i < 2000; i++) void readable.push(tagged(4096, i % 251));
+    assert.deepStrictEqual([readable.queued, readable.waiting], [2000, 0]);
+    for (let i = 0; i < 2000; i++) assert.strictEqual(readable.pull()[0], i % 251);
+    assert.strictEqual(readable.error, null);
+  });
+
+  it('should drop the chunks that waited when the stream ends under them', async () => {
+    const readable = await behind(100, { highWaterMark: 1 });
+    const pushes = [];
+    for (let i = 0; i < 10; i++) pushes.push(readable.push(Uint8Array.of(i)));
+    await turn();
+    assert.strictEqual(readable.waiting, 8);
+    await readable.terminate();
+    assert.deepStrictEqual(
+      (await Promise.all(pushes)).map((taken) => taken !== undefined),
+      [true, true, false, false, false, false, false, false, false, false],
+    );
+    assert.deepStrictEqual([readable.queued, readable.waiting], [0, 0]);
+  });
+
+  it('should leave a stream alone when checkStreamLimits is asked with nothing waiting', () => {
+    const readable = new WrpcReadable('id', 'name', 10);
+    readable.maxWaiting = 0;
+    readable.checkStreamLimits();
+    assert.strictEqual(readable.streaming, true);
   });
 });

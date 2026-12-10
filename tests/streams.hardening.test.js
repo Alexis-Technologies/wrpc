@@ -374,6 +374,103 @@ describe('a stream being read is held back by bytes, not by a count of chunks', 
   });
 });
 
+describe('chunks that wait for room wait in the order they came, for as long as it takes', () => {
+  // pause() stops the socket, not the frames it had read already: the rest of
+  // that read is handed over, and waits beside the chunk that paused it.
+  // Each waiting chunk used to be held to what the OTHERS had sent — its own
+  // length taken off — so a chunk of 8 KiB behind one of 100 bytes saw less
+  // in its way and was let in first: an upload stored with its bytes swapped.
+  it('should keep the order of two chunks that arrive behind a reader, the larger one last', async (t) => {
+    const seen = new Map();
+    let release = null;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const router = defineRouter({
+      files: {
+        ping: procedure({ access: 'public', handler: async () => 'pong' }),
+        // Takes a first chunk, stalls, then says in which order the marked
+        // chunks came out.
+        order: procedure({
+          access: 'public',
+          handler: async (context, { id }) => {
+            const stream = context.client.getStream(id);
+            seen.set(id, stream);
+            await stream.read();
+            await gate;
+            const marks = [];
+            for await (const chunk of stream) {
+              if (chunk[0] >= 100) marks.push(chunk[0]);
+              await tick();
+            }
+            return marks;
+          },
+        }),
+      },
+    });
+    const { url } = await bootServer(t, { router });
+    const peer = await rawPeer(t, url);
+    // 2 MiB and a byte for the reader to be behind by, its first chunk small
+    // enough that taking it leaves room for the 100 bytes and not the 8 KiB.
+    const fill = [bytes(4 * KIB)];
+    for (let i = 0; i < 15; i++) fill.push(bytes(128 * KIB));
+    fill.push(bytes(124 * KIB + 1));
+    const size = 1 + 2 * MIB + 1 + 100 + 8 * KIB;
+    peer.announce('a', size);
+    peer.call('c', 'files/order', { id: 'a' });
+    peer.chunk('a', bytes(1));
+    await waitFor(() => seen.get('a')?.bytesRead === 1, 'the handler never took its first chunk');
+    const stream = seen.get('a');
+    for (const piece of fill) peer.chunk('a', piece);
+    await waitFor(() => stream.queued === fill.length, 'the upload never arrived');
+    assert.strictEqual(stream.waiting, 0);
+    // Written back to back: one read of the socket.
+    peer.chunk('a', bytes(100, 100));
+    peer.chunk('a', bytes(8 * KIB, 200));
+    peer.end('a');
+    await waitFor(() => stream.waiting > 0, 'no chunk waited for room');
+    await timers.setTimeout(50);
+    release();
+    await waitFor(() => peer.answer('c'), 'the upload was never read');
+    assert.deepStrictEqual(peer.answer('c').result, [100, 200]);
+  });
+
+  // One read of a socket holds fifteen hundred frames of a byte each, and
+  // every one of them is handed over through the pause. A thousand of them
+  // waiting failed the stream — `Stream … is too far ahead of its reader`,
+  // for a reader a hundred bytes into an upload of twenty kilobytes (3.0.0).
+  it('should store an upload of one-byte chunks into a slow handler', async (t) => {
+    const router = defineRouter({
+      files: {
+        ping: procedure({ access: 'public', handler: async () => 'pong' }),
+        sip: procedure({
+          access: 'public',
+          handler: async (context, { id }) => {
+            let stored = 0;
+            for await (const chunk of context.client.getStream(id)) {
+              stored += chunk.length;
+              if (stored % 50 === 0) await timers.setTimeout(1);
+            }
+            return stored;
+          },
+        }),
+      },
+    });
+    const { url } = await bootServer(t, { router });
+    const peer = await rawPeer(t, url);
+    const size = 20_000;
+    peer.announce('a', size);
+    peer.call('c', 'files/sip', { id: 'a' });
+    await peer.settle();
+    const one = bytes(1);
+    for (let i = 0; i < size; i++) peer.chunk('a', one);
+    peer.end('a');
+    await waitFor(() => peer.answer('c'), { message: 'the upload was never stored', timeout: 20_000 });
+    assert.deepStrictEqual(peer.answer('c').error, undefined);
+    assert.strictEqual(peer.answer('c').result, size);
+  });
+});
+
 describe('an end that does not match the size ends the reader, with a reason', () => {
   describe('WrpcReadable: an end short of the announced size fails the reader instead of hanging it', () => {
     it('should fail a reader waiting for the rest', async () => {

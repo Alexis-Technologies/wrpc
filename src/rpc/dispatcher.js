@@ -638,6 +638,10 @@ const handleStream = async (client, packet) => {
     }
     {
       const readable = new WrpcReadable(id, name, size);
+      // A chunk waits for room only where its wait pauses the socket; where
+      // nothing does, it is queued as it comes and `maxStreamBuffer` is the
+      // bound (handleBinary).
+      readable.maxWaiting = client.paced ? Infinity : 0;
       readable.onCancel = tellSender(client, readable, packet.cancel === true);
       if (packet.pace === true && !client.paced) paceSender(client, readable);
       // Counted when it is over, however that comes about: read to its end

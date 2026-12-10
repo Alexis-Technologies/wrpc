@@ -10,7 +10,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { next, previous, boot, connect } = require('./peers.js');
+const { next, previous, boot, connect, sip } = require('./peers.js');
 const { waitFor } = require('../helpers/wait.js');
 
 const skip = previous ? false : 'wrpc-v2 (the published 2.0.1) is not installed';
@@ -21,6 +21,8 @@ const PAIRS = previous
       { name: 'this client → 2.0.1 server', server: previous, client: next },
     ]
   : [];
+
+const MIB = 1024 * 1024;
 
 const errorsOf = (client) => {
   const escalated = [];
@@ -154,6 +156,25 @@ describe('interop with the published 2.0.1', () => {
   // stops its writable — and the `terminate` it then sends is, to a 2.0.1
   // server, the end of a stream it does not hold: answered 400, where this
   // tree's server says nothing.
+  // A release that asks for no limit sends a download in one burst, and
+  // nothing on a client holds it back. This tree made every chunk past the
+  // mark wait for room all the same — a wait that held nobody — and failed
+  // the stream at the thousandth: 8 MiB read a chunk a turn ended in a 413
+  // at its second megabyte. And 2.0.1 itself, like every release before
+  // this one, let the chunk behind the eleventh waiting one in ahead of
+  // them: the same download "arrived", its chunks out of order.
+  it('should read a download of the published 2.0.1 to its end and in order, a chunk a turn', { skip }, async (t) => {
+    const { ws } = await boot(t, previous);
+    const client = await connect(t, next, ws);
+    const escalated = [];
+    client.on('error', (error) => escalated.push(error));
+    const inOrder = (pieces) => Array.from({ length: pieces }, (_, i) => i + 1);
+    // Chunks of 64 KiB run past the mark in bytes, chunks of 4 KiB in count.
+    assert.deepStrictEqual(await sip(client, 8 * MIB, 128), inOrder(128));
+    assert.deepStrictEqual(await sip(client, 800 * 1024, 200), inOrder(200));
+    assert.deepStrictEqual(escalated, []);
+  });
+
   it('should settle a refused stream — this client → 2.0.1 server', { skip }, async (t) => {
     const { ws } = await boot(t, previous, { maxStreams: 1 });
     const client = await connect(t, next, ws);

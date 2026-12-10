@@ -15,6 +15,11 @@ narrower promise — see
 
 ### Added
 
+- **`WrpcReadable.maxWaiting` and `waiting`**: how many chunks may wait in
+  `push()` for room in the queue, and how many do. Whoever feeds a readable
+  sets the first by what a wait is worth there — `0` where nothing waits for
+  `push()`, `Infinity` where the wait pauses a socket; a server and a client
+  set it for the streams they hand out.
 - **`ws` on `connect()`: the marks the WebSocket transport paces its writers
   by** — `highWaterMark` (1 MiB), `lowWaterMark` (256 KiB) and
   `maxHighWaterMark` (16 MiB), in bytes the socket holds unsent. A value that
@@ -65,6 +70,17 @@ narrower promise — see
   says what a host that counts streams is to hear.
 
 ### Changed
+
+- **A `WrpcReadable` no longer raises its own `highWaterMark`**, and
+  `checkStreamLimits()` fails a stream by how many chunks wait for room
+  (`maxWaiting`, 1000 unless its feeder says otherwise), not by a mark that
+  ten waiting chunks had pushed past 1000. A readable you feed yourself
+  without waiting for `push()` holds 33 chunks and lets a thousand wait
+  where it used to grow its queue to a thousand; one whose `push()` you
+  await is as it was. Under `maxStreamBuffer: Infinity` a carrier that
+  cannot pause holds whatever its peer sends ahead of a slow reader — the
+  count that used to end such a stream at a thousand chunks was no bound in
+  bytes, and is gone.
 
 - **A stream's `write()` over a WebSocket answers `false`, and `writeAll()`
   and `upload()` wait.** They resolve once the socket has taken the bytes,
@@ -127,6 +143,28 @@ narrower promise — see
 
 ### Fixed
 
+- **A stream read slower than it is sent arrives in the order it was sent —
+  and arrives.** The chunks past a stream's mark waited for room side by
+  side, each on a listener of its own, and past ten of them each one more
+  raised the mark for whoever came next: the chunk behind the eleventh found
+  room and was queued at once, ahead of the eleven that waited. Where nothing
+  holds a sender back — every client, uWebSockets.js, what `attach` binds —
+  a reader slower than its sender has chunks waiting all the time: a download
+  of 4 MiB in chunks of 16 KiB, read a turn a chunk, came out whole and out
+  of order, chunk 47 where chunk 36 belonged, in every release from 1.0 to
+  3.0.0. And a thousand chunks waiting failed the stream — `413`, `Stream …
+  is too far ahead of its reader` — on any engine: an upload of 20,000 chunks
+  of a byte each, of which one read of a socket holds 1,500 and hands every
+  one over through its pause, ended a hundred bytes into its handler.
+  Chunks wait one behind another now, the first of them alone listening for
+  the reader, and each is held to what the queue holds. They wait only where
+  the wait pauses the sender's socket; elsewhere a chunk is queued as it
+  comes and `maxStreamBuffer` is the bound, in bytes — which is also what
+  lets a sender that keeps to no limit (a 3.0.0 client over uWebSockets.js,
+  a 3.0.0 server into a browser) send eight megabytes ahead of a slow reader
+  under a cap of sixty-four. And no count ends a stream whose socket is
+  paused. It is the READING end that is fixed: a release before this one
+  that reads slowly reorders what it is sent as it always did. Since 1.0.
 - **`maxStreamBuffer` bounds a stream that is read slowly, whatever the size
   of its chunks.** The mark of a stream that has a reader counted chunks —
   32 of them — and the size of a chunk is its sender's. On the built-in
