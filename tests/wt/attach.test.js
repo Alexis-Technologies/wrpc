@@ -269,6 +269,10 @@ describe('wt attach', () => {
     // after it: a bad one used to be accepted here and fail every session.
     for (const bad of [
       { maxBackpressure: -5 },
+      // What is no mark compared false with everything, and write() never
+      // answered false: the one check every carrier's pair goes through.
+      { highWaterMark: '1mb' },
+      { highWaterMark: 1024, lowWaterMark: 4096 },
       { acceptTimeout: 0 },
       { closeTimeout: -1 },
       { idleTimeout: 1.5 },

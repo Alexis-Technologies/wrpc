@@ -20,6 +20,7 @@ const { fromQuico } = require('./quico.js');
 const { ServerWtTransport } = require('./transport.js');
 const framing = require('./framing.js');
 const { ConfigError, TransportError } = require('../errors.js');
+const { normalizeWaterMarks } = require('../utils.js');
 
 // How long a session may sit without opening its control stream before it
 // is refused: a client that connected and never spoke.
@@ -124,6 +125,7 @@ const checkSessionOptions = (options, label) => {
     throw new ConfigError(`${label}: acceptTimeout must be a positive integer (ms)`);
   }
   normalizeBackpressure(maxBackpressure, label);
+  normalizeWaterMarks(options.highWaterMark, options.lowWaterMark, label);
   checkNonNegative(closeTimeout, 'closeTimeout', label);
   checkNonNegative(idleTimeout, 'idleTimeout', label);
   checkPositive(options.maxHeldStreams, 'maxHeldStreams', label);

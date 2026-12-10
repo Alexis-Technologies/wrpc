@@ -47,8 +47,7 @@
 // Kafka it is a vector of partition offsets, which is why the resume token
 // yielded to the feed is the ADVANCED CURSOR, not the entry's own position.
 
-const { backoffDelay } = require('../utils.js');
-const { positiveInteger } = require('./retry.js');
+const { backoffDelay, positiveInteger } = require('../utils.js');
 const { Deque } = require('../deque.js');
 const { sleep } = require('./adapter.js');
 const { ConfigError, WrpcError } = require('../errors.js');

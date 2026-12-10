@@ -28,7 +28,7 @@
 const { createLoggerWriter } = require('../../logging.js');
 const { TopicTails } = require('../tail.js');
 const { toText, toBytes, toHeaders, reasonText, tokenEncoder } = require('../ids.js');
-const { positiveInteger } = require('../retry.js');
+const { positiveInteger } = require('../../utils.js');
 const { withHealth } = require('../port.js');
 const {
   ATTEMPT_HEADER,

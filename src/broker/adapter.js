@@ -19,8 +19,8 @@
 const { addAbortListener } = require('node:events');
 
 const { generateUUID } = require('../runtime/node.js');
-const { resolveGenerateId } = require('../utils.js');
-const { crashDelay, positiveInteger } = require('./retry.js');
+const { resolveGenerateId, positiveInteger } = require('../utils.js');
+const { crashDelay } = require('./retry.js');
 const { lineLevels } = require('../rpc/errors.js');
 const { ArgumentError } = require('../errors.js');
 

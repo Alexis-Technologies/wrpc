@@ -57,6 +57,7 @@ const {
 const { StreamMux } = require('./streams.js');
 const { negotiate, Sequencer, INFLIGHT_LIMIT } = require('../compression/index.js');
 const { ConfigError, TransportError } = require('../errors.js');
+const { normalizeWaterMarks } = require('../utils.js');
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -166,8 +167,13 @@ class WtChannel {
     } = options;
     const { highWaterMark, lowWaterMark, maxBackpressure, maxMessage, closeTimeout } = options;
     this.#session = session;
-    this.#highWater = highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
-    this.#lowWater = lowWaterMark ?? DEFAULT_LOW_WATER_MARK;
+    // The one check every carrier's pair of marks goes through (utils.js):
+    // a low default that follows a high mark set below it, and a ConfigError
+    // for what is no mark — `'1mb'` used to compare false with everything,
+    // and write() never answered false.
+    const marks = normalizeWaterMarks(highWaterMark, lowWaterMark, 'WebTransport: options');
+    this.#highWater = marks.high;
+    this.#lowWater = marks.low;
     this.#maxBackpressure = normalizeBackpressure(maxBackpressure, 'WebTransport: options');
     this.#maxMessage = maxMessage ?? DEFAULT_MAX_MESSAGE;
     this.#closeTimeout = closeTimeout ?? DEFAULT_CLOSE_TIMEOUT;

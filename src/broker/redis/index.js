@@ -29,10 +29,9 @@ const { createRedisAdapter } = require('../../scaling/redis.js');
 const { createLoggerWriter } = require('../../logging.js');
 const { TopicTails } = require('../tail.js');
 const { toText, toBytes, toHeaders, reasonText, tokenEncoder } = require('../ids.js');
-const { positiveInteger } = require('../retry.js');
 const { withHealth } = require('../port.js');
 const { Deque } = require('../../deque.js');
-const { jsonParse } = require('../../utils.js');
+const { jsonParse, positiveInteger } = require('../../utils.js');
 const {
   ATTEMPT_HEADER,
   REDELIVERED_HEADER,
