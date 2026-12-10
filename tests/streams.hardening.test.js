@@ -20,7 +20,7 @@ const { WrpcClient } = require('../src/client.js');
 const { defineRouter, procedure, WrpcError } = require('../index.js');
 const { bootServer, connectClient, waitFor } = require('./helpers/server.js');
 const { recorder } = require('./helpers/recorder.js');
-const { KIB, bytes, tick, outcome, drain, rawPeer } = require('./helpers/streams.js');
+const { KIB, MIB, bytes, tick, outcome, drain, rawPeer } = require('./helpers/streams.js');
 const { suiteScope } = require('./helpers/scope.js');
 
 // The streams a handler was handed, kept by the test: a stream is forgotten
@@ -320,6 +320,59 @@ class BareTransport extends Emitter {
   online() {}
   offline() {}
 }
+
+describe('a stream being read is held back by bytes, not by a count of chunks', () => {
+  // The high-water mark counted chunks, and the size of a chunk is its
+  // sender's: 32 of them at 16 MiB were half a gigabyte before the socket
+  // was paused once — four slow readers held 1024 MiB under a cap of 64.
+  it('should pause its socket by bytes for a reader that is behind, and store every byte once it reads on', async (t) => {
+    const seen = new Map();
+    let release = null;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const router = defineRouter({
+      files: {
+        ping: procedure({ access: 'public', handler: async () => 'pong' }),
+        // A sink that stalls after its first chunk, then catches up.
+        sip: procedure({
+          access: 'public',
+          handler: async (context, { id }) => {
+            const stream = context.client.getStream(id);
+            seen.set(id, stream);
+            let stored = 0;
+            for await (const chunk of stream) {
+              stored += chunk.length;
+              if (stored === chunk.length) await gate;
+            }
+            return stored;
+          },
+        }),
+      },
+    });
+    const { url } = await bootServer(t, { router });
+    const peer = await rawPeer(t, url);
+    const size = 24 * MIB;
+    peer.announce('a', size);
+    peer.call('c', 'files/sip', { id: 'a' });
+    await peer.settle();
+    for (let i = 0; i < 24; i++) peer.chunk('a', bytes(MIB));
+    peer.end('a');
+    const stream = seen.get('a');
+    await waitFor(() => stream.bytesReceived >= 3 * MIB, 'the upload never arrived');
+    // Nothing more arrives: the socket is paused behind the chunk that waits.
+    await timers.setTimeout(100);
+    // Two megabytes under the mark, the chunk that passed it and the one that waits.
+    assert.ok(
+      stream.bytesReceived - stream.bytesRead <= 4 * MIB,
+      `${stream.bytesReceived - stream.bytesRead} bytes held`,
+    );
+    assert.strictEqual(stream.error, null);
+    release();
+    await waitFor(() => peer.answer('c'), 'the upload was never stored');
+    assert.strictEqual(peer.answer('c').result, size);
+  });
+});
 
 describe('an end that does not match the size ends the reader, with a reason', () => {
   describe('WrpcReadable: an end short of the announced size fails the reader instead of hanging it', () => {

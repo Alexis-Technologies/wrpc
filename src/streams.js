@@ -132,11 +132,10 @@ const forgetEvent = (transport, name, hub, waiter) => {
 // stream's — it used to be bounded by nothing but a thousand chunks.
 //
 // Summed when asked, over a connection's open streams (`maxStreams` of them
-// at most) and only for a chunk of a stream whose reader is not keeping up —
-// a count kept in step would need every readable to report its reads and
-// its end back, for a sum that is one addition per open stream. One function
-// for whoever feeds readables and caps what they hold: the server's
-// dispatcher, a client.
+// at most) — a count kept in step would need every readable to report its
+// reads and its end back, for a sum that is one addition per open stream.
+// One function for whoever feeds readables and caps what they hold: the
+// server's dispatcher, a client.
 const heldBytes = (streams, paced) => {
   let bytes = 0;
   for (const stream of streams.values()) {
@@ -151,17 +150,27 @@ const heldBytes = (streams, paced) => {
 // every feeder of readables: a server's dispatcher, a client.
 //
 // Asked for a chunk of a stream nobody reads (every one of them is kept),
-// and, where the carrier cannot pause, of one whose reader is behind by more
-// than a high-water mark of chunks. A reader that keeps up costs nothing
-// here: the sum is not taken — 53 million a second whether 1 or 256 streams
-// are open. The sum is an addition per open stream: 48 million a second for
-// a chunk of the one stream nobody reads, 1.6 million with 256 of them
+// and, where the carrier cannot pause, of one whose reader is behind by
+// more than its mark — in chunks OR in bytes (behind). The mark used to
+// count chunks alone, and the size of a chunk is the peer's: eight streams
+// with slow readers held 2048 MiB under a cap of 64, in 33 chunks of 8 MiB
+// each, and nothing was refused. A reader that keeps up costs nothing here:
+// the sum is not taken — 53 million a second whether 1 or 256 streams are
+// open. The sum is an addition per open stream: 48 million a second for a
+// chunk of the one stream nobody reads, 1.6 million with 256 of them
 // (bench/stream-buffer.js) — the cost of a peer that opened every stream it
 // may and read none, and not worth a count kept in step on every chunk of
 // every stream.
+//
+// The mark is not counted against the cap on purpose: a sender that asked
+// for a limit is told one only once its stream has a reader, and what it
+// sent meanwhile — a megabyte of its transport's own buffer, a round trip of
+// its link — is here before the word reaches it. So a connection may hold
+// its cap and, of each stream being read, what is under the mark: two
+// megabytes.
 const overCap = (streams, stream, length, cap, paced) => {
   const isUnread = !stream.consuming;
-  if (!stream.streaming || !(isUnread || (!paced && stream.queued > DEFAULT_HIGH_WATER_MARK))) return null;
+  if (!stream.streaming || cap === Infinity || !(isUnread || (!paced && stream.behind(length)))) return null;
   if (heldBytes(streams, paced) + length + CHUNK_COST <= cap) return null;
   if (isUnread) return 'Too many bytes in streams nobody reads yet';
   return `Stream ${stream.label} is too far ahead of its reader`;
@@ -365,6 +374,17 @@ class WrpcReadable extends Emitter {
     return false;
   }
 
+  // Whether its reader is behind by more than the mark: more chunks wait for
+  // it than the high-water mark, or more bytes than MAX_WINDOW — the mark's
+  // own 32 chunks, at the size writeAll() sends them. With `coming` bytes of
+  // a chunk on its way in, less the `counted` ones `bytesReceived` already
+  // has. What whoever feeds the stream asks before a chunk is let past it:
+  // push() to make the chunk wait, overCap to sum what the connection holds.
+  behind(coming = 0, counted = 0) {
+    const bytes = this.bytesReceived - counted - this.bytesRead + coming;
+    return this.queued > this.highWaterMark || bytes > MAX_WINDOW;
+  }
+
   // The name, as a message may carry it (shown).
   get label() {
     return shown(this.name);
@@ -406,7 +426,12 @@ class WrpcReadable extends Emitter {
     // socket paused while it waits. A sender told how far it may send
     // (onPace) is held by that word: the chunk is here already, and parked
     // it would be a listener, and one more towards a failure by count.
-    while (this.onPace === null && this.#consuming && this.queued > this.highWaterMark) {
+    //
+    // Room is chunks AND bytes (behind): the mark counts chunks, and how
+    // large one is is the sender's choice — 32 of them at 16 MiB were half a
+    // gigabyte a stream before the socket was paused once, and four slow
+    // readers held 1024 MiB on a connection whose cap was 64.
+    while (this.onPace === null && this.#consuming && this.behind(0, data.length)) {
       this.checkStreamLimits();
       await this.waitEvent(PULL_EVENT);
     }
@@ -593,7 +618,7 @@ class WrpcReadable extends Emitter {
   // failed for that: its stream ends with the connection.
   //
   // Asked on every chunk a reader takes — a subtraction, a comparison and
-  // the clock: 4.1 M chunks a second pushed and read with it, 4.6 M without
+  // the clock: 4.3 M chunks a second pushed and read with it, 4.7 M without
   // (bench/stream-window.js). Whether a word is due is told from the window
   // the last one was said with: the window itself is asked only then, since
   // whoever answers it sums over the connection's streams (roomOf).

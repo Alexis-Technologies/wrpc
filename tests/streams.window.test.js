@@ -18,6 +18,7 @@ const {
   windowOf,
   roomOf,
   heldBytes,
+  overCap,
   sweepWritables,
   sweepStreams,
 } = require('../src/streams.js');
@@ -640,6 +641,73 @@ describe('a server over a carrier it cannot pause', () => {
     await rpc.close();
   });
 
+  // The mark of a stream being read counted chunks, and the size of a chunk
+  // is its sender's: eight streams with slow readers held 2048 MiB under a
+  // cap of 64, in 33 chunks of 8 MiB each, and nothing was refused.
+  it('should refuse by bytes a chunk for a stream whose reader is behind, however few chunks wait', async () => {
+    const { router } = storage();
+    const rpc = new RpcServer({ logger: false, maxStreamBuffer: 4 * MIB, router });
+    const transport = new Attached();
+    const peer = rpc.attach(transport, { session: {} });
+    transport.say({ type: 'stream', id: 'up', name: 'big', size: 64 * MIB, cancel: true });
+    transport.say({ type: 'call', id: 'c', method: 'files/stall', args: { id: 'up' } });
+    await waitFor(() => peer.streams.get('up')?.consuming, 'the reader never came');
+    // The reader takes the first; three megabytes more fit under four.
+    transport.emit('chunk', chunkEncode('up', new Uint8Array(MIB)));
+    await waitFor(() => peer.streams.get('up').bytesRead === MIB, 'the reader never took its chunk');
+    for (let i = 0; i < 3; i++) transport.emit('chunk', chunkEncode('up', new Uint8Array(MIB)));
+    for (let i = 0; i < 4; i++) await tick();
+    assert.strictEqual(transport.answer('up'), undefined, 'three megabytes were refused under a cap of four');
+    assert.strictEqual(peer.streams.get('up').queued, 3);
+    transport.emit('chunk', chunkEncode('up', new Uint8Array(MIB)));
+    await waitFor(() => transport.answer('up'), 'a fifth megabyte was kept under a cap of four');
+    assert.strictEqual(transport.answer('up').error.code, 413);
+    assert.match(transport.answer('up').error.message, /too far ahead of its reader/);
+    transport.close();
+    await rpc.close();
+  });
+
+  it('should hold its cap and a mark a stream at most across slow readers, whatever the size of a chunk', async () => {
+    const { router } = storage();
+    const cap = 16 * MIB;
+    const rpc = new RpcServer({ logger: false, maxStreamBuffer: cap, router });
+    const transport = new Attached();
+    const peer = rpc.attach(transport, { session: {} });
+    const count = 4;
+    const piece = 3 * MIB;
+    for (let k = 0; k < count; k++) {
+      transport.say({ type: 'stream', id: `up${k}`, name: 'big', size: 1024 * MIB, cancel: true });
+      transport.say({ type: 'call', id: `c${k}`, method: 'files/stall', args: { id: `up${k}` } });
+    }
+    await waitFor(() => peer.streams.get(`up${count - 1}`)?.consuming, 'the readers never came');
+    let most = 0;
+    // Twelve chunks each, 144 MiB offered: the readers take one apiece.
+    for (let i = 0; i < 12; i++) {
+      for (let k = 0; k < count; k++) {
+        transport.emit('chunk', chunkEncode(`up${k}`, new Uint8Array(piece)));
+        await tick();
+        most = Math.max(most, heldBytes(peer.streams, false));
+      }
+    }
+    // The cap, and what is under the mark of each stream: two megabytes.
+    assert.ok(most <= cap + count * 2 * MIB, `${most} bytes were held`);
+    const refused = transport.packets().filter((packet) => packet.type === 'callback' && packet.error?.code === 413);
+    assert.ok(refused.length > 0, 'nothing was refused');
+    transport.close();
+    await rpc.close();
+  });
+
+  it('should take no sum for a cap of Infinity', () => {
+    const streams = {
+      values() {
+        throw new Error('summed');
+      },
+    };
+    const unread = { streaming: true, consuming: false, behind: () => true };
+    assert.strictEqual(overCap(streams, unread, 1, Infinity, false), null);
+    assert.throws(() => overCap(streams, unread, 1, 2 ** 40, false), /summed/);
+  });
+
   // A share is the share of the streams open when it is said, and a limit
   // never moves back: uploads opened one after another were told two
   // megabytes each, then a sixteenth, a seventeenth — and the 44th, which
@@ -915,6 +983,22 @@ describe('a client: the limit it keeps, and the one it says', () => {
     void client.getStream('second').read();
     // Its share of two would be a quarter; a chunk is what is left.
     assert.strictEqual(limitOf('second'), 64 * KIB);
+  });
+
+  it('should fail a download past maxStreamBuffer by bytes, a few chunks behind', async (t) => {
+    const { client, wire } = await dial(t, { maxStreamBuffer: 4 * MIB });
+    wire.say({ type: 'stream', id: 'down', name: 'big', size: 64 * MIB, cancel: true });
+    await tick();
+    const readable = client.getStream('down');
+    const first = readable.read();
+    wire.emit('message', chunkEncode('down', new Uint8Array(MIB)));
+    assert.strictEqual((await first).length, MIB);
+    for (let i = 0; i < 3; i++) wire.emit('message', chunkEncode('down', new Uint8Array(MIB)));
+    for (let i = 0; i < 4; i++) await tick();
+    assert.strictEqual(readable.error, null, 'three megabytes were refused under a cap of four');
+    wire.emit('message', chunkEncode('down', new Uint8Array(MIB)));
+    await waitFor(() => readable.error !== null, 'a fifth megabyte was kept under a cap of four');
+    assert.strictEqual(readable.error.code, 413);
   });
 
   it('should say no limit to a server that did not ask, and none through a transport that carries none', async (t) => {

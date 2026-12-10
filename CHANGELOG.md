@@ -61,6 +61,18 @@ narrower promise — see
 
 ### Fixed
 
+- **`maxStreamBuffer` bounds a stream that is read slowly, whatever the size
+  of its chunks.** The mark of a stream that has a reader counted chunks —
+  32 of them — and the size of a chunk is its sender's. On the built-in
+  engine four slow readers held 1024 MiB on a connection whose cap was the
+  default 64 MiB, in 32 chunks of 8 MiB each, before the socket was paused
+  once; on a carrier that cannot pause, eight held 2048 MiB and nothing was
+  refused. The mark is bytes as well now — two megabytes, what 32 chunks of
+  `writeAll()` are: past it a chunk waits and the socket is paused, and
+  where nothing can be paused (uWebSockets.js, what `attach` binds, a
+  client) the connection's streams are summed against the cap and the
+  stream fails with `413`. A connection holds its cap and what is under the
+  mark of each stream being read. Since 2.1.
 - **An upload into slow storage arrives whole on uWebSockets.js, over
   WebRTC and over a broker session — and a slow reader of a download in a
   browser.** None of those carriers can be paused from the receiving side,
