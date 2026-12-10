@@ -17,6 +17,7 @@ const {
   WrpcWritable,
   windowOf,
   roomOf,
+  paceReader,
   heldBytes,
   overCap,
   sweepWritables,
@@ -265,6 +266,115 @@ const reader = (size, window = 4 * KIB) => {
   readable.onPace = (limit) => said.push(limit);
   return { readable, said };
 };
+
+// A readable wired as a feeder wires one (paceReader), alone on a connection
+// of `cap` bytes but for what `others` were promised: how far its window
+// reached at each word in `reaches`, and the window it said in `windows`.
+const wired = (size, cap, others = []) => {
+  const streams = new Map(others.map((promised, index) => [`other${index}`, { promised }]));
+  const readable = new WrpcReadable('down', 'file', size);
+  streams.set('down', readable);
+  const reaches = [];
+  const windows = [];
+  paceReader(streams, readable, cap, ({ limit }) => windows.push(limit - readable.bytesRead));
+  const { window } = readable;
+  readable.window = (reach) => {
+    reaches.push(reach);
+    return window(reach);
+  };
+  return { readable, reaches, windows };
+};
+
+// A reader that keeps up with its sender: it waits for every chunk, and a
+// chunk takes `ms` to come.
+const keepUp = async (t, readable, chunks, ms, piece = 256 * KIB) => {
+  for (let i = 0; i < chunks; i++) {
+    const reading = readable.read();
+    t.mock.timers.setTime(Date.now() + ms);
+    await readable.push(bytes(piece));
+    await reading;
+  }
+};
+
+// A window is a round trip's worth at most: two megabytes a round trip were
+// 20 MiB/s over a link of 100 ms that carried 200 (bench/stream-rtt.js).
+describe('WrpcReadable: a window that follows its reader', () => {
+  it('should double its window while half of it is read in under a second, up to what the connection has left', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const { readable, reaches, windows } = wired(128 * MIB, 64 * MIB);
+    // 31 MiB, ten milliseconds a chunk: five words past the first.
+    await keepUp(t, readable, 124, 10);
+    assert.deepStrictEqual(
+      reaches.map((reach) => reach / MIB),
+      [2, 4, 8, 16, 32, 64],
+    );
+    // No further than half the cap, the share of the one stream there is.
+    assert.deepStrictEqual(
+      windows.map((window) => window / MIB),
+      [2, 4, 8, 16, 32, 32],
+    );
+  });
+
+  it('should leave the window of a slow link alone, however dry its queue', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const { readable, reaches, windows } = wired(128 * MIB, 64 * MIB);
+    // A megabyte — half a window — every 1.2 seconds: the link is the limit.
+    await keepUp(t, readable, 12, 300);
+    assert.deepStrictEqual(
+      reaches.map((reach) => reach / MIB),
+      [2, 2, 2, 2],
+    );
+    assert.deepStrictEqual(
+      windows.map((window) => window / MIB),
+      [2, 2, 2, 2],
+    );
+  });
+
+  it('should not widen for a reader that had chunks waiting, however fast it reads them', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const { readable, reaches } = wired(128 * MIB, 64 * MIB);
+    // It waited for its first chunk: the word after that one widens.
+    await keepUp(t, readable, 4, 10);
+    assert.deepStrictEqual(
+      reaches.map((reach) => reach / MIB),
+      [2, 4],
+    );
+    // From here its sender is ahead: sixteen chunks wait, taken at once —
+    // two words more, and neither widens.
+    for (let i = 0; i < 16; i++) await readable.push(bytes(256 * KIB));
+    for (let i = 0; i < 16; i++) await readable.read();
+    assert.deepStrictEqual(
+      reaches.map((reach) => reach / MIB),
+      [2, 4, 4, 4],
+    );
+  });
+
+  it('should come back to two megabytes when half a window takes long', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const { readable, reaches } = wired(128 * MIB, 64 * MIB);
+    await keepUp(t, readable, 12, 10);
+    assert.strictEqual(reaches.at(-1), 8 * MIB);
+    // The same reader behind a sender that slowed down: 0.6 s a chunk.
+    await keepUp(t, readable, 40, 600);
+    assert.strictEqual(reaches.at(-1), 2 * MIB);
+    assert.ok(Math.min(...reaches) >= 2 * MIB, 'a window came back to less than it started with');
+  });
+
+  it('should never promise more than half the cap however far it grew', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const alone = wired(128 * MIB, 8 * MIB);
+    await keepUp(t, alone.readable, 30, 10);
+    assert.deepStrictEqual(
+      alone.windows.map((window) => window / MIB),
+      [2, 4, 4, 4, 4],
+    );
+    assert.ok(alone.readable.promised <= 4 * MIB);
+    // Beside a stream that was promised three megabytes of the four.
+    const squeezed = wired(128 * MIB, 8 * MIB, [3 * MIB]);
+    await keepUp(t, squeezed.readable, 30, 10);
+    assert.ok(Math.max(...squeezed.windows) <= MIB, `${Math.max(...squeezed.windows)} bytes were promised`);
+  });
+});
 
 describe('WrpcReadable: the limit it says', () => {
   it('should say nothing before a reader, and a window past what was read once one comes', async () => {

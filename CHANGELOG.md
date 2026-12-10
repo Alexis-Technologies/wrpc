@@ -28,7 +28,11 @@ narrower promise — see
   far the stream may be sent, `{ type: 'stream', id, status: 'limit', limit }`,
   and the sender's `write()` answers `false` there until the next one. The
   window is an equal share of half of `maxStreamBuffer` among the
-  connection's open streams, 2 MiB at most and 64 KiB at least, and no more
+  connection's open streams, 2 MiB to start with and 64 KiB at least — it
+  follows a reader that keeps up, doubled while half of it is read in under
+  a second, since a window is a round trip's worth at most: two megabytes a
+  round trip were 20 MiB/s over a link of 100 ms that carries 200, and are
+  168 (`bench/stream-rtt.js`) — and no more
   than is left of that half once what the other streams were told is taken
   off — what a connection is promised stays under its cap however its
   streams opened, where a share alone let 120 uploads opened one after

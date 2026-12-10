@@ -35,8 +35,24 @@ const STREAM_IDLE_TIMEOUT = 30_000;
 const MAX_STREAMS = 256;
 const MAX_STREAM_BUFFER = 64 * 1024 * 1024;
 // How far past what its reader has taken a stream may be sent, where its
-// receiver says so (windowOf): this at most.
+// receiver says so (windowOf): this to start with, and for as long as its
+// reader does not ask for more by how it reads (PACE_FAST).
 const MAX_WINDOW = 2 * 1024 * 1024;
+// A window is a round trip's worth at most: a stream told two megabytes
+// moves two megabytes for every answer it waits for — 20 MiB/s over a link
+// of 100 ms that carried 200, its reader idle between words. So a window
+// follows its reader: doubled at a word that comes within PACE_FAST of the
+// last one from a reader that had run dry — half a window in under a second
+// is a reader waiting for its sender — up to MAX_REACH and to what the
+// connection has left (roomOf); halved, down to MAX_WINDOW, at one that took
+// longer than PACE_SLOW. A window is then a second or two of what the
+// stream carries, and a slow link stays where it started: a dry queue
+// alone says nothing there — it is always dry. 168 MiB/s over that link
+// with it, 110 at a round trip of 200 ms where it was 12
+// (bench/stream-rtt.js).
+const PACE_FAST = 1000;
+const PACE_SLOW = 4000;
+const MAX_REACH = 2 ** 30;
 // How long a receiver whose reader is taking chunks may go without saying
 // its limit again: what keeps a sender's deadline (stalled) from firing on a
 // reader that is slow and alive.
@@ -234,11 +250,14 @@ const windowOf = (cap, count) => Math.max(CHUNK_SIZE, Math.floor(Math.min(MAX_WI
 //
 // The sum is an addition per open stream, taken when a limit is said —
 // every half window — and not on every chunk (WrpcReadable's #pace).
-const roomOf = (streams, stream, cap) => {
+//
+// `reach` is how far the stream's own reader has taken its window
+// (WrpcReadable's #pace): MAX_WINDOW unless it reads faster than that.
+const roomOf = (streams, stream, cap, reach = MAX_WINDOW) => {
   let others = 0;
   for (const each of streams.values()) if (each !== stream) others += each.promised;
-  const left = Math.floor(cap / 2 - others);
-  return Math.max(CHUNK_SIZE, Math.min(windowOf(cap, Math.max(1, streams.size)), left));
+  const share = cap / (2 * Math.max(1, streams.size));
+  return Math.max(CHUNK_SIZE, Math.floor(Math.min(reach, share, cap / 2 - others)));
 };
 
 // Whether a peer's word is a limit at all: a whole number of bytes. One
@@ -250,7 +269,7 @@ const isLimit = (value) => Number.isSafeInteger(value) && value >= 0;
 // through `send`. The one wiring for every feeder of readables over a
 // carrier it cannot pause: a server's dispatcher, a client.
 const paceReader = (streams, stream, cap, send) => {
-  stream.window = () => roomOf(streams, stream, cap);
+  stream.window = (reach) => roomOf(streams, stream, cap, reach);
   stream.onPace = (limit) => void send({ type: 'stream', id: stream.id, status: 'limit', limit });
 };
 
@@ -299,6 +318,10 @@ class WrpcReadable extends Emitter {
   #granted = 0;
   #saidAt = 0;
   #window = 0;
+  // How far its window may reach (PACE_FAST), and whether its reader found
+  // nothing waiting since the last word.
+  #reach = MAX_WINDOW;
+  #dry = false;
   streaming = true;
   status = 'active';
   bytesRead = 0;
@@ -574,6 +597,7 @@ class WrpcReadable extends Emitter {
       this.#pace();
     }
     if (!this.streaming) return null;
+    this.#dry = true;
     const finisher = await this.waitEvent(PUSH_EVENT);
     if (finisher === null) return null;
     return this.pull();
@@ -618,7 +642,7 @@ class WrpcReadable extends Emitter {
   // failed for that: its stream ends with the connection.
   //
   // Asked on every chunk a reader takes — a subtraction, a comparison and
-  // the clock: 4.3 M chunks a second pushed and read with it, 4.7 M without
+  // the clock: 4.7 M chunks a second pushed and read, with it or without
   // (bench/stream-window.js). Whether a word is due is told from the window
   // the last one was said with: the window itself is asked only then, since
   // whoever answers it sums over the connection's streams (roomOf).
@@ -629,7 +653,13 @@ class WrpcReadable extends Emitter {
     const left = this.#granted - this.bytesRead;
     const isRepeat = now - this.#saidAt >= PACE_REPEAT;
     if (this.#granted !== 0 && left * 2 > this.#window && !isRepeat) return;
-    const window = this.window();
+    if (this.#granted !== 0) {
+      const took = now - this.#saidAt;
+      if (took < PACE_FAST && this.#dry) this.#reach = Math.min(this.#reach * 2, MAX_REACH);
+      else if (took > PACE_SLOW) this.#reach = Math.max(MAX_WINDOW, this.#reach / 2);
+    }
+    this.#dry = false;
+    const window = this.window(this.#reach);
     const limit = Math.max(this.bytesRead + window, this.#granted);
     // Kept even where the limit does not move — a window that shrank under
     // what was said: the stream is asked again once it has read down to

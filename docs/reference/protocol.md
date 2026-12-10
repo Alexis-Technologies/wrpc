@@ -752,9 +752,12 @@ the sender may go:
   stream is bounded by what a receiver holds unread (`413`, above). Once a
   reader is there it says a limit a window past what was read — a wRPC end:
   an equal share of half its `maxStreamBuffer` among the connection's open
-  streams, 2 MiB at most and 64 KiB at least, and no more than is left of
-  that half once what it told its other streams is taken off — and says a
-  new one each time half a window more was read.
+  streams, 2 MiB to start with and 64 KiB at least, and no more than is left
+  of that half once what it told its other streams is taken off — and says a
+  new one each time half a window more was read. A window is a round trip's
+  worth at most, so a wRPC end widens it for a reader that keeps up: doubled
+  at a limit said within a second of the last by a reader that had run dry,
+  halved back when half a window takes more than four.
 - Until the first `limit` arrives, the sender is held by its carrier alone.
   From then on it SHOULD send no byte past the limit — a wRPC writable's
   `write()` answers `false` there and `'drain'` follows the next limit. A
