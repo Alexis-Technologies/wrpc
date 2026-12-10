@@ -178,7 +178,7 @@ are compared below.
 | Codegen | TypeScript `.d.ts` and OpenAPI from a running server (`wrpc types`) | gRPC: 13 languages; Connect: Go, TS/JS, Swift, Kotlin, Python, Dart | `wit-bindgen-wrpc` for Rust and Go | Go, TS, JS (client and server); Kotlin, Dart, Swift (clients); OpenAPI |
 | Wire encoding | JSON packets + binary frames; a pluggable codec | binary protobuf (JSON on Connect) | component-model value encoding | JSON |
 | Transports | WebSocket, HTTP + REST, SSE, WebTransport, WebRTC, worker port, message broker | gRPC: HTTP/2 (gRPC-Web through a proxy); Connect: HTTP/1.1, HTTP/2, HTTP/3 | TCP, Unix sockets, QUIC, WebTransport (release 0.17); WebSocket and HTTP on `main` | HTTP POST |
-| In the browser | official client, under 34 KB min+gzip | gRPC-Web, Connect-Web: unary and server-streaming | `@bytecodealliance/wrpc` 0.0.0 on npm, types written by hand | generated TS/JS client over `fetch` |
+| In the browser | official client, under 35 KB min+gzip | gRPC-Web, Connect-Web: unary and server-streaming | `@bytecodealliance/wrpc` 0.0.0 on npm, types written by hand | generated TS/JS client over `fetch` |
 | Streaming | subscriptions, events both ways, binary streams both ways | all four kinds; server-streaming only from a browser | `stream<T>` / `future<T>`, both directions | server-streaming (NDJSON), since v0.17 |
 | Server push beyond streams | events, rooms, acks, resume after reconnect | — | — | — |
 | Peer to peer | WebRTC data channels | — | — | — |
