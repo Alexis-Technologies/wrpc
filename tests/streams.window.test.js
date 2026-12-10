@@ -12,7 +12,15 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { Emitter } = require('../src/utils.js');
-const { WrpcReadable, WrpcWritable, windowOf, sweepWritables, sweepStreams } = require('../src/streams.js');
+const {
+  WrpcReadable,
+  WrpcWritable,
+  windowOf,
+  roomOf,
+  heldBytes,
+  sweepWritables,
+  sweepStreams,
+} = require('../src/streams.js');
 const { chunkEncode } = require('../src/chunks.js');
 const { ServerTransport } = require('../src/rpc/server-transport.js');
 const { WrpcClient } = require('../src/client.js');
@@ -220,6 +228,34 @@ describe('windowOf: how far past its reader a stream may be sent', () => {
   });
 });
 
+// What roomOf reads of a connection's streams: what each was promised.
+const promises = (...promised) => new Map(promised.map((value, index) => [`s${index}`, { promised: value }]));
+
+describe('roomOf: what is left of half the cap for one more word', () => {
+  it('should be the share of a stream while the others were promised less than is left', () => {
+    const streams = promises(0, 2 * MIB, 2 * MIB);
+    assert.strictEqual(roomOf(streams, streams.get('s0'), 64 * MIB), 2 * MIB);
+    assert.strictEqual(roomOf(streams, streams.get('s0'), Infinity), 2 * MIB);
+  });
+
+  it('should give a squeezed stream a chunk of room, and more once the others read', () => {
+    // Sixteen streams told two megabytes each, none read: half the cap.
+    const streams = promises(0, ...Array.from({ length: 16 }, () => 2 * MIB));
+    const late = streams.get('s0');
+    assert.strictEqual(roomOf(streams, late, 64 * MIB), 64 * KIB, 'a stream was squeezed to nothing, for good');
+    for (const stream of streams.values()) if (stream !== late) stream.promised = MIB;
+    // Sixteen megabytes are left of thirty-two, and its share of seventeen streams is less.
+    assert.strictEqual(roomOf(streams, late, 64 * MIB), windowOf(64 * MIB, 17));
+    streams.get('s1').promised = 16 * MIB + 100 * KIB;
+    assert.strictEqual(roomOf(streams, late, 64 * MIB), 924 * KIB, 'what was left was not what it was told');
+  });
+
+  it('should not count what a stream promised itself', () => {
+    const streams = promises(31 * MIB);
+    assert.strictEqual(roomOf(streams, streams.get('s0'), 64 * MIB), 2 * MIB);
+  });
+});
+
 // A readable told how far its sender may go, the limits it said in `said`.
 const reader = (size, window = 4 * KIB) => {
   const readable = new WrpcReadable('down', 'file', size);
@@ -274,6 +310,53 @@ describe('WrpcReadable: the limit it says', () => {
     readable.window = () => KIB; // more streams opened: a smaller share
     for (let i = 0; i < 3; i++) await readable.read();
     assert.deepStrictEqual(said, [5 * KIB]);
+  });
+
+  it('should ask its window once per word, not per chunk', async () => {
+    const { readable, said } = reader(100 * KIB, 8 * KIB);
+    let asked = 0;
+    readable.window = () => {
+      asked++;
+      return 8 * KIB;
+    };
+    for (let i = 0; i < 20; i++) await readable.push(bytes(KIB));
+    for (let i = 0; i < 20; i++) await readable.read();
+    // The first read, then every four kilobytes — half a window — more.
+    assert.deepStrictEqual(
+      said,
+      [9, 13, 17, 21, 25].map((limit) => limit * KIB),
+    );
+    assert.strictEqual(asked, said.length, 'the connection was summed for a chunk that said nothing');
+  });
+
+  it('should ask a window that shrank under what it said once, then wait for half of the new one', async () => {
+    const { readable, said } = reader(100 * KIB, 8 * KIB);
+    let asked = 0;
+    for (let i = 0; i < 12; i++) await readable.push(bytes(KIB));
+    await readable.read();
+    readable.window = () => {
+      asked++;
+      return 2 * KIB;
+    };
+    for (let i = 0; i < 9; i++) await readable.read();
+    // Told nine kilobytes; read ten: asked at five read (half the old window
+    // left), then at eight (a kilobyte left of nine), which moves the limit.
+    assert.deepStrictEqual(said, [9 * KIB, 10 * KIB, 11 * KIB, 12 * KIB]);
+    assert.strictEqual(asked, 4);
+  });
+
+  it('should count as promised what it was told and its reader has not taken, no more than its size', async () => {
+    const { readable } = reader(6 * KIB, 4 * KIB);
+    assert.strictEqual(readable.promised, 0, 'a stream nobody was told a limit for promised something');
+    for (let i = 0; i < 2; i++) await readable.push(bytes(KIB));
+    await readable.read();
+    assert.strictEqual(readable.promised, 4 * KIB, 'told five kilobytes, one read');
+    for (let i = 0; i < 3; i++) await readable.push(bytes(KIB));
+    for (let i = 0; i < 3; i++) await readable.read();
+    // Told seven by now, and it is six long: two are left to read.
+    assert.strictEqual(readable.promised, 2 * KIB);
+    await readable.terminate();
+    assert.strictEqual(readable.promised, 0, 'a stream that is over still held room');
   });
 
   it('should say nothing once every byte is here, and nothing of a stream that is over', async () => {
@@ -557,6 +640,43 @@ describe('a server over a carrier it cannot pause', () => {
     await rpc.close();
   });
 
+  // A share is the share of the streams open when it is said, and a limit
+  // never moves back: uploads opened one after another were told two
+  // megabytes each, then a sixteenth, a seventeenth — and the 44th, which
+  // had kept to its limit, was refused for the room the first had been given.
+  for (const piece of [16 * KIB, 64 * KIB]) {
+    it(`should keep what it promised under half the cap for uploads opened one after another, ${piece / KIB} KiB a chunk`, async () => {
+      const { router, release } = storage();
+      const cap = 64 * MIB;
+      const rpc = new RpcServer({ logger: false, router });
+      const transport = new Attached();
+      const peer = rpc.attach(transport, { session: {} });
+      assert.strictEqual(peer.maxStreamBuffer, cap);
+      const count = 120;
+      for (let i = 0; i < count; i++) {
+        const id = `up${i}`;
+        transport.say({ type: 'stream', id, name: 'part', size: 4 * MIB, cancel: true, pace: true });
+        transport.say({ type: 'call', id: `c${i}`, method: 'files/store', args: { id } });
+        await waitFor(() => transport.limits(id).length > 0, `upload ${i} was never told a limit`);
+        const limit = transport.limits(id).at(-1);
+        // Everything it may send, at once: a sender as fast as its limit.
+        for (let sent = 0; sent < limit; sent += piece) transport.emit('chunk', chunkEncode(id, new Uint8Array(piece)));
+        await tick();
+        assert.strictEqual(transport.answer(id), undefined, `upload ${i} kept to its limit and was refused`);
+      }
+      let promised = 0;
+      for (const stream of peer.streams.values()) promised += stream.promised;
+      assert.ok(promised <= cap / 2 + count * 64 * KIB, `${promised} bytes were promised`);
+      assert.ok(heldBytes(peer.streams, false) <= cap, `${heldBytes(peer.streams, false)} bytes are held`);
+      // The first were told two megabytes; the last, a chunk at a time.
+      assert.strictEqual(transport.limits('up0')[0], 2 * MIB);
+      assert.strictEqual(transport.limits(`up${count - 1}`)[0], 64 * KIB);
+      release();
+      transport.close();
+      await rpc.close();
+    });
+  }
+
   it('should fail an upload whose reader stopped reading with a 408, and tell its sender', async () => {
     const { router } = storage();
     const rpc = new RpcServer({ logger: false, streamIdleTimeout: 30, router });
@@ -780,6 +900,21 @@ describe('a client: the limit it keeps, and the one it says', () => {
     assert.deepStrictEqual(limits(), [{ type: 'stream', id: 'down', status: 'limit', limit: 512 * KIB }]);
     wire.emit('message', chunkEncode('down', new Uint8Array(64 * KIB)));
     assert.strictEqual((await reading).length, 64 * KIB);
+  });
+
+  it('should share half of maxStreamBuffer between its downloads by what is left of it', async (t) => {
+    const { client, wire } = await dial(t, { maxStreamBuffer: MIB });
+    const limitOf = (id) => wire.packets().find((packet) => packet.status === 'limit' && packet.id === id)?.limit;
+    wire.say({ type: 'stream', id: 'first', name: 'file', size: 4 * MIB, cancel: true, pace: true });
+    await tick();
+    void client.getStream('first').read();
+    // Alone, it is told half the megabyte — and nothing of it is read.
+    assert.strictEqual(limitOf('first'), 512 * KIB);
+    wire.say({ type: 'stream', id: 'second', name: 'file', size: 4 * MIB, cancel: true, pace: true });
+    await tick();
+    void client.getStream('second').read();
+    // Its share of two would be a quarter; a chunk is what is left.
+    assert.strictEqual(limitOf('second'), 64 * KIB);
   });
 
   it('should say no limit to a server that did not ask, and none through a transport that carries none', async (t) => {

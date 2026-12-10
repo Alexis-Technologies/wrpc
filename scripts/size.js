@@ -387,7 +387,13 @@ const ENTRIES = [
   // once(), and a writable that takes itself out of the registry when its
   // announcement throws. Measured 65,660 B against 65,536 (it stood at
   // 65,503, 33 B under).
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 65 },
+  // 65 -> 66 for a window that fits what is left of the cap (2026-12-10): a
+  // limit is said out of half of `maxStreamBuffer` less what the
+  // connection's other streams were promised (roomOf, `promised`) — a share
+  // alone was the share of the streams open when it was said, and 120
+  // uploads opened one after another held 91 MiB under a cap of 64. Measured
+  // 66,644 B against 66,560.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 66 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

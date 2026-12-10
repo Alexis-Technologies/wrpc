@@ -199,12 +199,38 @@ const sweepStreams = (streams) => {
 };
 
 // How far past what its reader has taken one of `count` open streams of a
-// connection may be sent: an equal share of half of what the connection may
-// hold in streams (`cap`), so that every one of them held to it stays under
-// the cap together — forty slow uploads at two megabytes each were eighty —
-// and MAX_WINDOW at most, one piece of writeAll() at least, in whole bytes
-// (a limit that is no integer is one its sender ignores).
+// connection may be sent at most: an equal share of half of what the
+// connection may hold in streams (`cap`) — forty slow uploads at two
+// megabytes each were eighty — and MAX_WINDOW at most, one piece of
+// writeAll() at least, in whole bytes (a limit that is no integer is one its
+// sender ignores).
 const windowOf = (cap, count) => Math.max(CHUNK_SIZE, Math.floor(Math.min(MAX_WINDOW, cap / (2 * count))));
+
+// How far past what its reader has taken `stream` may be sent now: its
+// share (windowOf), and no more than is left of half the cap once what the
+// connection's other streams were promised is taken off it. A share alone is
+// the share of the streams open WHEN it is said, and a limit never moves
+// back: streams opened one after another were told two megabytes each, then
+// a sixteenth, a seventeenth — 120 of them held 91 MiB under a cap of 64, and
+// with chunks of 16 KiB the 44th sender, which had kept to its limit, was
+// refused for the room the first sixteen had been given.
+//
+// A chunk at least, whatever is left: a limit that does not move is never
+// said again by anything but its own reader, so a stream squeezed to nothing
+// would stay there. What the connection may come to hold is therefore half
+// the cap and a chunk for each of its streams — under the cap while it is
+// `2 * count * CHUNK_SIZE` or more (32 MiB for 256 streams). And a stream
+// that opens beside readers that stalled is given a chunk at a time until
+// the sweep ends them (sweepStreams).
+//
+// The sum is an addition per open stream, taken when a limit is said —
+// every half window — and not on every chunk (WrpcReadable's #pace).
+const roomOf = (streams, stream, cap) => {
+  let others = 0;
+  for (const each of streams.values()) if (each !== stream) others += each.promised;
+  const left = Math.floor(cap / 2 - others);
+  return Math.max(CHUNK_SIZE, Math.min(windowOf(cap, Math.max(1, streams.size)), left));
+};
 
 // Whether a peer's word is a limit at all: a whole number of bytes. One
 // check for whoever takes one — a writable, a worker routing a page's.
@@ -215,7 +241,7 @@ const isLimit = (value) => Number.isSafeInteger(value) && value >= 0;
 // through `send`. The one wiring for every feeder of readables over a
 // carrier it cannot pause: a server's dispatcher, a client.
 const paceReader = (streams, stream, cap, send) => {
-  stream.window = () => windowOf(cap, streams.size);
+  stream.window = () => roomOf(streams, stream, cap);
   stream.onPace = (limit) => void send({ type: 'stream', id: stream.id, status: 'limit', limit });
 };
 
@@ -259,9 +285,11 @@ class WrpcReadable extends Emitter {
   // stream whose reader was behind then, what `bytesRead` did.
   #mark = -1;
   #read = -1;
-  // The limit its sender was last told (onPace), and when.
+  // The limit its sender was last told (onPace), when, and the window it was
+  // told with — what says when the next word is due.
   #granted = 0;
   #saidAt = 0;
+  #window = 0;
   streaming = true;
   status = 'active';
   bytesRead = 0;
@@ -303,6 +331,15 @@ class WrpcReadable extends Emitter {
   // `maxStreamBuffer`).
   get consuming() {
     return this.#consuming;
+  }
+
+  // What its sender was told it may send and its reader has not taken: what
+  // the stream may come to hold, arrived or not. No more than its size —
+  // a stream of a kilobyte told two megabytes holds a kilobyte — and nothing
+  // for a stream that is over, or one no limit was said for (roomOf).
+  get promised() {
+    if (!this.streaming || this.#granted === 0) return 0;
+    return Math.max(0, Math.min(this.#granted, this.size) - this.bytesRead);
   }
 
   // Whether nothing happened to it since this was last asked: no reader
@@ -557,19 +594,27 @@ class WrpcReadable extends Emitter {
   //
   // Asked on every chunk a reader takes — a subtraction, a comparison and
   // the clock: 4.1 M chunks a second pushed and read with it, 4.6 M without
-  // (bench/stream-window.js).
+  // (bench/stream-window.js). Whether a word is due is told from the window
+  // the last one was said with: the window itself is asked only then, since
+  // whoever answers it sums over the connection's streams (roomOf).
   #pace() {
     const { onPace } = this;
     if (onPace === null || !this.streaming || this.bytesReceived === this.size) return;
+    const now = Date.now();
+    const left = this.#granted - this.bytesRead;
+    const isRepeat = now - this.#saidAt >= PACE_REPEAT;
+    if (this.#granted !== 0 && left * 2 > this.#window && !isRepeat) return;
     const window = this.window();
     const limit = Math.max(this.bytesRead + window, this.#granted);
-    const now = Date.now();
-    const isDue = this.#granted === 0 || (limit - this.#granted) * 2 >= window || now - this.#saidAt >= PACE_REPEAT;
-    if (!isDue) return;
+    // Kept even where the limit does not move — a window that shrank under
+    // what was said: the stream is asked again once it has read down to
+    // half of the new one, and says nothing meanwhile but its repeat.
+    this.#window = window;
+    if (limit === this.#granted && !isRepeat) return;
     this.#granted = limit;
     this.#saidAt = now;
     try {
-      onPace(limit);
+      onPace(this.#granted);
     } catch {
       // Nobody to tell: the connection that closed ends the stream.
     }
@@ -890,6 +935,7 @@ module.exports = {
   overCap,
   sweepStreams,
   windowOf,
+  roomOf,
   isLimit,
   paceReader,
   sweepWritables,

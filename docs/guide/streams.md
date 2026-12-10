@@ -203,8 +203,14 @@ sequenceDiagram
 
 - The **window** is how far past its reader a stream may be sent: an equal
   share of half the connection's [`maxStreamBuffer`](#limits) among its open
-  streams — 2 MiB at most, 64 KiB at least. One upload under the default
-  64 MiB runs two megabytes ahead of its sink; forty at once, 800 KiB each.
+  streams — 2 MiB at most, 64 KiB at least — and no more than is left of that
+  half once what its other streams were told is taken off. One upload under
+  the default 64 MiB runs two megabytes ahead of its sink; forty at once,
+  800 KiB each. So what a connection was promised is half the cap and a chunk
+  for each stream, however its streams opened: under the cap while that is
+  `2 × streams × 64 KiB` or more — 32 MiB for 256 of them. A stream that
+  opens beside readers that stalled is told a chunk at a time until
+  [the sweep](#limits) ends them.
 - Nothing is said **before the stream has a reader**. The call that brings
   the reader may be sent after the upload, and a sender held meanwhile would
   wait for a reader its own wait kept away. An upload sent ahead of its call

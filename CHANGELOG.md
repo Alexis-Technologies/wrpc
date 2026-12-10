@@ -28,7 +28,11 @@ narrower promise — see
   far the stream may be sent, `{ type: 'stream', id, status: 'limit', limit }`,
   and the sender's `write()` answers `false` there until the next one. The
   window is an equal share of half of `maxStreamBuffer` among the
-  connection's open streams, 2 MiB at most and 64 KiB at least; nothing is
+  connection's open streams, 2 MiB at most and 64 KiB at least, and no more
+  than is left of that half once what the other streams were told is taken
+  off — what a connection is promised stays under its cap however its
+  streams opened, where a share alone let 120 uploads opened one after
+  another hold 91 MiB under a cap of 64; nothing is
   said before the stream has a reader, so an upload sent ahead of its call is
   bounded as before. Opt-in per stream, like `cancel`: every wRPC writer
   asks from this release, an older peer neither asks nor answers, and what an
