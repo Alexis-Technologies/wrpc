@@ -55,6 +55,7 @@ const {
   DEFAULT_MAX_STREAMS,
   DEFAULT_MAX_STREAM_BUFFER,
   DEFAULT_STREAM_IDLE_TIMEOUT,
+  DEFAULT_STREAM_HOLD_TIMEOUT,
   buildMeta,
 } = require('./client.js');
 const { DEFAULT_META_MAX, declaredData } = require('./meta.js');
@@ -106,6 +107,7 @@ const RPC_OPTION_KEYS = [
   'maxStreams',
   'maxStreamBuffer',
   'streamIdleTimeout',
+  'streamHoldTimeout',
   'sse',
   'http',
   'compression',
@@ -269,6 +271,7 @@ class RpcServer extends Emitter {
       maxStreams = DEFAULT_MAX_STREAMS,
       maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
       streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
+      streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
       sse = {},
       http = {},
       compression = null,
@@ -395,6 +398,7 @@ class RpcServer extends Emitter {
       maxStreams: checkLimit('RpcServer', 'maxStreams', maxStreams),
       maxStreamBuffer: checkLimit('RpcServer', 'maxStreamBuffer', maxStreamBuffer),
       streamIdleTimeout: checkLimit('RpcServer', 'streamIdleTimeout', streamIdleTimeout),
+      streamHoldTimeout: checkLimit('RpcServer', 'streamHoldTimeout', streamHoldTimeout),
       compression: normalizeSyncCompression(compression, 'RpcServer: options'),
       attachments: this.#attachments,
     };
@@ -893,6 +897,7 @@ class RpcServer extends Emitter {
       maxStreams: this.#limits.maxStreams,
       maxStreamBuffer: this.#limits.maxStreamBuffer,
       streamIdleTimeout: this.#limits.streamIdleTimeout,
+      streamHoldTimeout: this.#limits.streamHoldTimeout,
       generateId: this.#generateId,
       meta,
       metaMax: this.#metaMax,

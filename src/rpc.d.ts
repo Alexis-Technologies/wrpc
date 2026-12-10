@@ -854,6 +854,8 @@ export class Client extends Emitter {
   maxStreamBuffer: number;
   /** Milliseconds a stream of the peer's may go without a reader and without a byte before it fails with 408. */
   streamIdleTimeout: number;
+  /** Milliseconds a stream this end sends may stand at one limit of its receiver's before it is stopped with 408. */
+  streamHoldTimeout: number;
   /**
    * True when the carrier can hold the peer back while a stream's reader is
    * behind — a socket that is paused (the built-in WebSocket engine,

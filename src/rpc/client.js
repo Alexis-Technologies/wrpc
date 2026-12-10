@@ -13,6 +13,7 @@ const {
   sweepStreams,
   sweepWritables,
   STREAM_IDLE_TIMEOUT: DEFAULT_STREAM_IDLE_TIMEOUT,
+  STREAM_HOLD_TIMEOUT: DEFAULT_STREAM_HOLD_TIMEOUT,
   MAX_STREAMS: DEFAULT_MAX_STREAMS,
   MAX_STREAM_BUFFER: DEFAULT_MAX_STREAM_BUFFER,
 } = require('../streams.js');
@@ -211,6 +212,7 @@ class Client extends Emitter {
       maxStreams = DEFAULT_MAX_STREAMS,
       maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
       streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
+      streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
       generateId,
       codec = null,
       meta = null,
@@ -247,6 +249,9 @@ class Client extends Emitter {
     // How long a stream of the peer's may go without a reader and without a
     // byte before it is failed and forgotten (watchStreams).
     this.streamIdleTimeout = streamIdleTimeout;
+    // How long a stream this end sends may stand at one limit of its
+    // receiver's before the same sweep stops it (sweepWritables).
+    this.streamHoldTimeout = streamHoldTimeout;
     // Whether this client's carrier can hold the peer back while a stream's
     // reader is behind (a socket with pause()): set by whoever attaches the
     // transport. Where it cannot, what a reader is behind by counts against
@@ -646,7 +651,7 @@ class Client extends Emitter {
     this.#sweeper = setTimeout(() => {
       this.#sweeper = null;
       sweepStreams(this.streams);
-      const stopped = sweepWritables(this.#writables);
+      const stopped = sweepWritables(this.#writables, this.streamHoldTimeout);
       if (stopped !== null) this.#stop(stopped);
       if (this.streams.size > 0 || this.#writables.size > 0) this.watchStreams();
     }, this.streamIdleTimeout);
@@ -819,6 +824,7 @@ module.exports = {
   DEFAULT_MAX_STREAMS,
   DEFAULT_MAX_STREAM_BUFFER,
   DEFAULT_STREAM_IDLE_TIMEOUT,
+  DEFAULT_STREAM_HOLD_TIMEOUT,
   DEFAULT_MAX_SUBSCRIPTIONS,
   DEFAULT_MAX_CALLS,
   FROZEN_EMPTY,

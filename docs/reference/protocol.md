@@ -766,7 +766,11 @@ the sender may go:
   every ten seconds**, so that a sender can tell a reader that is slow from
   a receiver that is gone. A sender MAY stop a stream it is held on when it
   has heard nothing for a time of its choosing — it sends `terminate`; a
-  wRPC end does after two sweeps of its `streamIdleTimeout` (`408`). A
+  wRPC end does after two whole sweeps of its `streamIdleTimeout`, on the
+  third (`408`). A repeat says a reader is there, not that it reads: a
+  sender MAY also stop a stream that stands at one limit for a time of its
+  choosing — a wRPC end does after its `streamHoldTimeout`, five minutes
+  (`408`). A
   receiver MAY fail a stream whose reader has taken nothing of what waited
   for it — a wRPC end does after one sweep, with the `408` a stream nobody
   read gets — and answers its sender as for any failed stream.

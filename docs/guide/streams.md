@@ -231,7 +231,10 @@ sequenceDiagram
   receiver for two of them — a page that left behind a worker, a peer whose
   program hangs — stops the stream itself: its `writable.error` is a `408`,
   and its receiver is sent a `terminate`. A reader that is slow and alive
-  keeps the sender informed, so it is never cut for being slow.
+  keeps the sender informed, so it is never cut for being slow — while its
+  limit moves: a stream that stands at **one** limit for
+  [`streamHoldTimeout`](#limits) (five minutes) is stopped the same way,
+  whatever its receiver kept saying.
 
 It is opt-in per stream on the wire ([`pace`](../reference/protocol#stream-flow-control)),
 and every wRPC end from 3.1 asks for it and answers it. Facing an older
@@ -278,6 +281,7 @@ dropped on arrival:
 | holds more unread than [`maxStreamBuffer`](#limits) allows (a server) | `413` |
 | has a reader that stopped taking what waits for it ([`streamIdleTimeout`](#limits)) | `408` |
 | [holds the stream back](#limit) and went silent — said by this end's own sweep, not by the receiver | `408`, `Stream … was held back by a receiver that went silent` |
+| [holds the stream](#limit) at one limit past `streamHoldTimeout` — this end's own sweep again | `408`, `Stream … was held at one limit by its receiver` |
 | has too many streams open ([`maxStreams`](#limits), a server): the announcement itself is refused | `429` |
 
 The word reaches the `WrpcWritable` the stream belongs to, on either end:
@@ -463,6 +467,17 @@ receiving bytes, is not idle. The same sweep ends a stream whose reader has
 chunks waiting and takes none while its sender is [held back](#limit), and a
 stream this end sends to a receiver that holds it and went silent. `Infinity`
 turns all of it off.
+
+A receiver that says its limit again is alive, and one that says the **same**
+limit again holds its sender for as long as it likes: a download nobody takes
+a byte of keeps its handler's producer, and the file or the cursor behind it.
+`streamHoldTimeout` (five minutes by default, both ends) is how long a stream
+may stand at one limit; past it the sender stops the stream with `408`, on
+the same sweep. A reader whose limit moves, however slowly, is never cut by
+it — which is also its edge: a receiver that moves its limit a byte at a time
+holds a sender as a slow reader would, and the streams a handler opens are
+not counted by `maxStreams`. Give a handler that streams to strangers its
+own deadline.
 
 **A client has the same three limits for the other direction** — its own
 `maxStreams`, `maxStreamBuffer` and `streamIdleTimeout` options, with the

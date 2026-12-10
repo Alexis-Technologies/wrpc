@@ -400,7 +400,7 @@ const createServerTelemetry = (telemetry) => {
     },
 
     // How a stream ended. `outcome` is a closed set — closed, terminated,
-    // failed, cancelled, refused, lost — and `code` the status that went
+    // failed, cancelled, stalled, refused, lost — and `code` the status that went
     // with it, when one did: a 413 or a 429 is said at debug in the log,
     // because any peer can drive it, and was in no metric at all.
     recordStream(direction, outcome, code) {

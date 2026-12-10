@@ -37,6 +37,7 @@ const {
   DEFAULT_MAX_STREAMS,
   DEFAULT_MAX_STREAM_BUFFER,
   DEFAULT_STREAM_IDLE_TIMEOUT,
+  DEFAULT_STREAM_HOLD_TIMEOUT,
   buildMeta,
 } = require('../rpc/client.js');
 const { dispatchMessage, dispatchBinary } = require('../rpc/dispatcher.js');
@@ -75,6 +76,7 @@ class PeerHost extends Emitter {
     maxStreams = DEFAULT_MAX_STREAMS,
     maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
     streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
+    streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
     metaMaxBytes = DEFAULT_META_MAX,
     trust = 'link',
     instanceId = null,
@@ -112,6 +114,7 @@ class PeerHost extends Emitter {
       maxStreams: checkLimit('PeerHost', 'maxStreams', maxStreams),
       maxStreamBuffer: checkLimit('PeerHost', 'maxStreamBuffer', maxStreamBuffer),
       streamIdleTimeout: checkLimit('PeerHost', 'streamIdleTimeout', streamIdleTimeout),
+      streamHoldTimeout: checkLimit('PeerHost', 'streamHoldTimeout', streamHoldTimeout),
       attachments: this.#attachments,
     };
     this.#trust = trust;
@@ -213,6 +216,7 @@ class PeerHost extends Emitter {
       maxStreams: this.#limits.maxStreams,
       maxStreamBuffer: this.#limits.maxStreamBuffer,
       streamIdleTimeout: this.#limits.streamIdleTimeout,
+      streamHoldTimeout: this.#limits.streamHoldTimeout,
       generateId: this.#generateId,
       meta: buildMeta({ data: about, remoteAddress: peer }),
       metaMax: this.#metaMax,

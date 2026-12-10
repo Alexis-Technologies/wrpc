@@ -453,9 +453,20 @@ export interface RpcServerOptions {
    * whose call was refused before its handler read it gives its bytes and
    * its slot back, instead of holding them for the life of the connection.
    * Swept on a timer of that period, so a stream goes between one and two
-   * of them. Default 30000; `Infinity` turns it off.
+   * of them. Default 30000; `Infinity` turns it off. The same sweep ends a
+   * stream whose reader takes nothing of what waits for it while its sender
+   * is held back, and — after two whole periods of silence — a stream this
+   * server sends to a receiver that holds it back, both with `408`.
    */
   streamIdleTimeout?: number;
+  /**
+   * Milliseconds a stream this server sends may stand at ONE limit of its
+   * receiver's before it is stopped with `408`: a receiver that repeats its
+   * limit is alive, and one that repeats the same limit holds a handler's
+   * producer for as long as it likes. Looked at on the sweeps of
+   * `streamIdleTimeout`. Default 300000; `Infinity` turns it off.
+   */
+  streamHoldTimeout?: number;
   /** SSE channel options, or `false` to remove the events endpoint. */
   sse?: import('./src/sse/index.js').SseOptions | false;
   /**
@@ -635,6 +646,7 @@ export declare class RpcServer extends Emitter {
     maxStreams: number;
     maxStreamBuffer: number;
     streamIdleTimeout: number;
+    streamHoldTimeout: number;
     compression: NormalizedCompression | null;
     attachments: boolean;
   }>;

@@ -112,7 +112,7 @@ The first table is the request path and the engines; the ones after it are
 | `stream.capacity` | debug | `maxStreams` reached on one connection: a `stream` packet answered `429` |
 | `stream.buffer` | debug | `maxStreamBuffer` reached on one connection (`max`): the stream whose chunk went past it failed, answered `413`. A peer sending into streams no handler reads — an upload that never had a reader, or one far ahead of the call that reads it |
 | `stream.cancelled` | debug | The peer ended a stream this end was sending to it (`id`, `code`): its reader let go of it (`499`), or it failed there. The writable closed with that reason |
-| `stream.stalled` | debug | This end stopped a stream it was sending (`id`, `code` 408): its receiver held it at a [limit](./streams#backpressure) and said nothing for two sweeps of `streamIdleTimeout` — a page that left behind a worker, a peer whose program hangs. The writable closed with that reason, and the receiver was sent a `terminate` |
+| `stream.stalled` | debug | This end stopped a stream it was sending (`id`, `code` 408): its receiver held it at a [limit](./streams#limit) and said nothing for two whole sweeps of `streamIdleTimeout` — a page that left behind a worker, a peer whose program hangs — or held it at one limit past `streamHoldTimeout`. The writable closed with that reason, and the receiver was sent a `terminate` |
 | `call.draining` | info | Refused because the server is shutting down |
 | `packet.malformed` | warn, then debug | A frame that would not parse — one line per frame, whatever it was; [the first is a warning](#what-a-peer-can-do-in-a-loop) |
 | `packet.unknown` | warn, then debug | Valid JSON that is not a packet — version skew, or somebody else's client; [the first is a warning](#what-a-peer-can-do-in-a-loop) |
@@ -338,6 +338,7 @@ An error the client has no caller to hand to is **escalated**: logged at
 | `reconnect.open`, `fallback.open`, `online.open` | An `open()` nobody awaits was rejected: a reconnect attempt, the next transport of the list, the re-open when the browser came back online |
 | `reconnect.restore`, `reconnect.afterOpen` | What runs after a reconnect — the re-`load()` and re-subscribe, the `authenticate` hook — failed |
 | `stream.failed` | A stream from the server ended short of the size it announced; its reader is thrown the same error |
+| `stream.stalled` | Not an `'error'`: the client's own debug line (`id`, `code` 408) when its sweep stops an upload — the server [held it back](./streams#limit) and went silent, or held it at one limit past `streamHoldTimeout`. The writable's `error` says which |
 | `stream.capacity`, `stream.buffer` | Not an `'error'`: the client's own debug lines when it refuses a stream its server announced past `maxStreams` (`429`), or fails one past `maxStreamBuffer` (`413`) — the server's rows of the same names, for the other direction |
 | `subscription.error` | A subscription ended with an error and had no `onError` to tell |
 | `subscription.listener` | A subscription's own `onEnd`/release callback threw |

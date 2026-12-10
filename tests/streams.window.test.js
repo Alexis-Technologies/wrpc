@@ -183,6 +183,78 @@ describe('WrpcWritable: a receiver that holds it and went silent', () => {
     assert.deepStrictEqual([stream.stalled(), stream.stalled(), stream.stalled()], [false, false, true]);
   });
 
+  // A word that repeats a limit says a reader is there, not that it reads:
+  // twenty downloads stood for good behind a receiver that took no byte and
+  // said `limit: 0` again each time it was due.
+  it('should say stalled once it stood at one limit past the hold, whatever was repeated', (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const stream = writer(10 * KIB);
+    stream.pace(KIB);
+    stream.write(bytes(KIB));
+    for (let i = 0; i < 9; i++) {
+      t.mock.timers.setTime(Date.now() + 100);
+      stream.pace(KIB); // the same limit, again: never silent
+      assert.strictEqual(stream.stalled(1000), false, `after ${(i + 1) * 100} ms`);
+    }
+    t.mock.timers.setTime(Date.now() + 101);
+    stream.pace(KIB);
+    assert.strictEqual(stream.stuck, 1001);
+    assert.strictEqual(stream.stalled(1000), true);
+  });
+
+  it('should start over when its limit moves by a byte, and not count the time nothing held it', (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const stream = writer(10 * KIB);
+    stream.pace(KIB);
+    for (let i = 0; i < 4; i++) stream.write(bytes(KIB)); // written past its limit: sent all the same
+    t.mock.timers.setTime(Date.now() + 900);
+    stream.pace(KIB + 1); // moved, and four kilobytes went: held still
+    t.mock.timers.setTime(Date.now() + 900);
+    assert.deepStrictEqual([stream.stuck, stream.stalled(1000)], [900, false]);
+    stream.pace(8 * KIB); // room: nothing holds it
+    t.mock.timers.setTime(Date.now() + 5000);
+    assert.deepStrictEqual([stream.stuck, stream.stalled(1000)], [0, false]);
+    for (let i = 0; i < 4; i++) stream.write(bytes(KIB)); // at eight of eight: held from here
+    t.mock.timers.setTime(Date.now() + 1000);
+    assert.strictEqual(stream.stalled(1000), false, 'the time nothing held it was counted');
+    t.mock.timers.setTime(Date.now() + 1);
+    assert.strictEqual(stream.stalled(1000), true);
+  });
+
+  it('should hold at one limit for good under a hold of Infinity, for a receiver that keeps saying it', (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const stream = writer(10 * KIB);
+    stream.pace(KIB);
+    stream.write(bytes(KIB));
+    for (let i = 0; i < 5; i++) {
+      t.mock.timers.setTime(Date.now() + 86_400_000);
+      stream.pace(KIB);
+      assert.strictEqual(stream.stalled(), false);
+    }
+  });
+
+  it('should stop what stood at one limit with a 408 of its own, and count it as stalled', (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    const registry = new Map();
+    const carrier = new Carrier();
+    const counted = [];
+    const otel = { recordStream: (...args) => counted.push(args), recordStreamBytes() {} };
+    const held = new WrpcWritable('held', 'file', 10 * KIB, carrier, otel, registry);
+    held.pace(KIB);
+    held.write(bytes(KIB));
+    t.mock.timers.setTime(Date.now() + 500);
+    held.pace(KIB);
+    assert.strictEqual(sweepWritables(registry, 1000), null);
+    t.mock.timers.setTime(Date.now() + 501);
+    held.pace(KIB);
+    assert.deepStrictEqual(sweepWritables(registry, 1000), ['held']);
+    assert.deepStrictEqual([held.closed, held.error.code], [true, 408]);
+    assert.match(held.error.message, /^Stream file was held at one limit by its receiver$/);
+    assert.deepStrictEqual(carrier.sent.at(-1), { type: 'stream', id: 'held', status: 'terminate' });
+    // Not 'cancelled': that is a receiver's word, and this end stopped it.
+    assert.deepStrictEqual(counted, [['send', 'stalled', 408]]);
+  });
+
   it('should stop what stalled with a 408, tell its receiver, and answer which', () => {
     const registry = new Map();
     const carrier = new Carrier();
@@ -925,6 +997,30 @@ describe('a server over a carrier it cannot pause', () => {
     await rpc.close();
   });
 
+  it('should stop a download whose receiver repeats one limit past streamHoldTimeout', async () => {
+    const { router, downloads } = storage();
+    const log = recorder();
+    const rpc = new RpcServer({ logger: log.writer, streamIdleTimeout: 20, streamHoldTimeout: 120, router });
+    const transport = new Attached();
+    const peer = rpc.attach(transport, { session: {} });
+    assert.strictEqual(peer.streamHoldTimeout, 120);
+    transport.say({ type: 'call', id: 'c', method: 'files/download', args: { size: 10 * KIB } });
+    await waitFor(() => transport.answer('c'), 'no download');
+    const id = transport.answer('c').result;
+    const stream = downloads.get(id);
+    transport.say({ type: 'stream', id, status: 'limit', limit: 0 });
+    const written = stream.writeAll(bytes(4 * KIB), KIB);
+    // A receiver that takes no byte and is never silent.
+    const repeat = setInterval(() => transport.say({ type: 'stream', id, status: 'limit', limit: 0 }), 10);
+    assert.strictEqual(await written, false, 'a writer held for good at a limit that never moved');
+    clearInterval(repeat);
+    assert.deepStrictEqual([stream.closed, stream.error.code], [true, 408]);
+    assert.match(stream.error.message, /held at one limit by its receiver/);
+    assert.strictEqual(log.find('stream.stalled').code, 408);
+    transport.close();
+    await rpc.close();
+  });
+
   it('should keep a download alive for a receiver that says its limit again', async () => {
     const { router, downloads } = storage();
     const rpc = new RpcServer({ logger: false, streamIdleTimeout: 20, router });
@@ -1126,6 +1222,25 @@ describe('a client: the limit it keeps, and the one it says', () => {
     );
     const upload = client.createStream('up.bin', KIB);
     assert.strictEqual(wire.packets().find((packet) => packet.id === upload.id).pace, undefined);
+  });
+
+  it('should stop an upload its server holds at one limit past streamHoldTimeout, and say so at debug', async (t) => {
+    const log = recorder();
+    const { client, wire } = await dial(t, { streamIdleTimeout: 20, streamHoldTimeout: 120, logger: log.writer });
+    const upload = client.createStream('up.bin', 10 * KIB);
+    const again = () => wire.say({ type: 'stream', id: upload.id, status: 'limit', limit: KIB });
+    again();
+    await tick();
+    const written = upload.writeAll(bytes(4 * KIB), KIB);
+    const repeat = setInterval(again, 10);
+    assert.strictEqual(await written, false);
+    clearInterval(repeat);
+    assert.match(upload.error.message, /held at one limit by its receiver/);
+    const line = log.find('stream.stalled');
+    assert.deepStrictEqual([line.level, line.id, line.code], ['debug', upload.id, 408]);
+    assert.throws(() => new WrpcClient('fake://x', new Wire('fake://x'), { streamHoldTimeout: -1 }), {
+      code: 'ALX_ERR_CONFIG',
+    });
   });
 
   it('should stop an upload its server holds and went silent on, and take a late word for it in silence', async (t) => {

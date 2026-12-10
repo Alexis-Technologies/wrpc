@@ -348,8 +348,10 @@ export class WrpcWritable extends Emitter {
    * released, and the `terminate` that lets the receiver forget the stream
    * goes out. What a client and a server-side `Client` call when an answer
    * arrives on the stream's id; a no-op on a stream that is already over.
+   * `outcome` is what a host that counts streams hears of it: `'cancelled'`
+   * for a receiver's word, `'stalled'` for a stream this end stopped itself.
    */
-  cancel(error: Error & { code: number }): void;
+  cancel(error: Error & { code: number }, outcome?: 'cancelled' | 'stalled'): void;
   /**
    * The receiver's word on how far the stream may be sent: up to byte
    * `limit`. From there `write()` answers `false` — the chunk is sent all
@@ -363,10 +365,19 @@ export class WrpcWritable extends Emitter {
   pace(limit: number): void;
   /**
    * Whether its receiver holds the stream back and has said nothing for two
-   * asks in a row: what a connection's sweep asks of every stream it sends,
-   * and stops with a `408` when the answer is yes.
+   * whole intervals — true at the third ask in a row — or has held it at one
+   * limit for longer than `hold` ms, whatever it said meanwhile. What a
+   * connection's sweep asks of every stream it sends, and stops with a `408`
+   * when the answer is yes. Asking moves its count: it is the transport
+   * owner's to call.
    */
-  stalled(): boolean;
+  stalled(hold?: number): boolean;
+  /**
+   * Milliseconds the stream has stood at the limit that holds it — since it
+   * got there, or since that limit last moved and left it held; 0 while
+   * nothing holds it.
+   */
+  readonly stuck: number;
 }
 
 export interface BlobUploader {
@@ -1117,9 +1128,19 @@ export interface WrpcClientOptions {
    * without a byte before it is failed with `408` and forgotten — a
    * download nobody asked for is not kept for the life of the connection.
    * Swept on a timer of that period, so a stream goes between one and two
-   * of them. Default 30000; `Infinity` turns it off.
+   * of them. Default 30000; `Infinity` turns it off. The same sweep ends a
+   * download whose reader takes nothing of what waits for it while the
+   * server is held back, and — after two whole periods of silence — an
+   * upload the server holds back, both with `408`.
    */
   streamIdleTimeout?: number;
+  /**
+   * Milliseconds an upload may stand at ONE limit of the server's before
+   * this client stops it with `408` — a server that keeps repeating a limit
+   * and never moves it. Looked at on the sweeps of `streamIdleTimeout`.
+   * Default 300000; `Infinity` turns it off.
+   */
+  streamHoldTimeout?: number;
   /**
    * Streams the server may have open on this client at once — announced and
    * not yet ended. Past it an announcement is refused: answered `429` on the

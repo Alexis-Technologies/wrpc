@@ -390,6 +390,8 @@ export interface PeerHostOptions {
   maxStreamBuffer?: number;
   /** Milliseconds a peer's stream may go without a reader and without a byte before it fails with 408. Default 30000. */
   streamIdleTimeout?: number;
+  /** Milliseconds a stream this host sends may stand at one limit of its receiver's before it is stopped with 408. Default 300000. */
+  streamHoldTimeout?: number;
   metaMaxBytes?: number;
   /**
    * 'link' (default): every attached Client gets a frozen pseudo-session

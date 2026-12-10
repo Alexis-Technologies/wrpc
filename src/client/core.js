@@ -31,6 +31,7 @@ const {
   sweepWritables,
   paceReader,
   STREAM_IDLE_TIMEOUT,
+  STREAM_HOLD_TIMEOUT,
   MAX_STREAMS,
   MAX_STREAM_BUFFER,
 } = require('../streams.js');
@@ -535,6 +536,9 @@ class WrpcClient extends Emitter {
   // byte before it is failed and forgotten, and the timer of the next sweep
   // (#watchStreams).
   #streamIdleTimeout = STREAM_IDLE_TIMEOUT;
+  // And how long an upload may stand at one limit of the server's before
+  // the same sweep stops it (sweepWritables).
+  #streamHoldTimeout = STREAM_HOLD_TIMEOUT;
   #sweeper = null;
   // What this client lets its server hold here: how many streams at once,
   // and the bytes of them no reader has taken (see #handleStream and
@@ -729,9 +733,12 @@ class WrpcClient extends Emitter {
     this.#log = createLoggerWriter(logger);
     this.#otel = createClientTelemetry(telemetry);
     if (callTimeout) this.#callTimeout = timeoutOf('callTimeout', callTimeout);
-    const { streamIdleTimeout, maxStreams, maxStreamBuffer } = options;
+    const { streamIdleTimeout, streamHoldTimeout, maxStreams, maxStreamBuffer } = options;
     if (streamIdleTimeout !== undefined) {
       this.#streamIdleTimeout = checkLimit('WrpcClient', 'streamIdleTimeout', streamIdleTimeout);
+    }
+    if (streamHoldTimeout !== undefined) {
+      this.#streamHoldTimeout = checkLimit('WrpcClient', 'streamHoldTimeout', streamHoldTimeout);
     }
     if (maxStreams !== undefined) this.#maxStreams = checkLimit('WrpcClient', 'maxStreams', maxStreams);
     if (maxStreamBuffer !== undefined) {
@@ -2045,9 +2052,12 @@ class WrpcClient extends Emitter {
       sweepStreams(this.#streams);
       // What the server still says of a stream this client stopped is late,
       // not an error: remembered as a cancelled call's id is (#unmatched).
-      const stopped = sweepWritables(this.#writables);
+      const stopped = sweepWritables(this.#writables, this.#streamHoldTimeout);
       if (stopped !== null) {
-        for (let i = 0; i < stopped.length; i++) remember(this.#cancelled, stopped[i], MAX_CANCELLED);
+        for (let i = 0; i < stopped.length; i++) {
+          this.#log.debug({ event: 'stream.stalled', id: stopped[i], code: 408 });
+          remember(this.#cancelled, stopped[i], MAX_CANCELLED);
+        }
       }
       if (this.#streams.size > 0 || this.#writables.size > 0) this.#watchStreams();
     }, this.#streamIdleTimeout);

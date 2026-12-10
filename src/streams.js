@@ -25,6 +25,12 @@ const CHUNK_COST = 256;
 // failed and forgotten (sweepStreams), on both ends, unless an option says
 // otherwise.
 const STREAM_IDLE_TIMEOUT = 30_000;
+// How long a stream this end sends may stand at ONE limit of its receiver's
+// before it is stopped (sweepWritables), on both ends, unless an option says
+// otherwise: a receiver that repeats a limit is alive (stalled), and one
+// that repeats the same limit for good holds its sender — a producer, and
+// whatever it keeps open — for as long as it likes.
+const STREAM_HOLD_TIMEOUT = 300_000;
 // What a receiver lets one connection hold of its peer's streams, on both
 // ends, unless an option says otherwise: how many are open at once — each
 // holds a readable, and what was sent into it, until somebody reads it, and
@@ -281,16 +287,21 @@ const paceReader = (streams, stream, cap, send) => {
 // peer whose program hangs. Contained: the terminate goes out through a
 // transport, and a tick has nobody to throw to.
 //
+// And what its receiver holds at ONE limit for longer than `hold`
+// (`streamHoldTimeout`): a word that repeats a limit says a reader is there,
+// not that it reads — twenty downloads stood for good behind a receiver
+// that took no byte and said `limit: 0` again each time it was due.
+//
 // Answers the ids of the streams it stopped, or null: their receiver's own
 // word on one may still be on its way, and whoever routes it is to know.
-const sweepWritables = (writables) => {
+const sweepWritables = (writables, hold = Infinity) => {
   let stopped = null;
   for (const stream of writables.values()) {
-    if (!stream.stalled()) continue;
-    const message = `Stream ${shown(stream.name)} was held back by a receiver that went silent`;
+    if (!stream.stalled(hold)) continue;
+    const why = stream.stuck > hold ? 'held at one limit by its receiver' : 'held back by a receiver that went silent';
     (stopped ??= []).push(stream.id);
     try {
-      stream.cancel(new WrpcError(message, { code: 408 }));
+      stream.cancel(new WrpcError(`Stream ${shown(stream.name)} was ${why}`, { code: 408 }), 'stalled');
     } catch {
       // The transport is gone: its close ends the stream.
     }
@@ -718,8 +729,10 @@ class WrpcWritable extends Emitter {
   #limit = Infinity;
   #sent = 0;
   #held = false;
-  // How many times stalled() found it held with no word from its receiver.
+  // How many times stalled() found it held with no word from its receiver,
+  // and since when it stands at the limit that holds it (stuck).
   #silent = 0;
+  #stuckAt = 0;
   #closed = false;
   #ended = false;
   #onClose = null;
@@ -878,8 +891,10 @@ class WrpcWritable extends Emitter {
     // As far as its receiver said it may go. Not a stream whose every byte
     // went: nothing is left to hold back, and its writer is waiting to end
     // it — on a 'drain' no reader that let go of a whole stream would bring.
-    this.#held = this.#sent >= this.#limit && this.#sent < this.size;
-    if (accepted && !this.#held) return true;
+    const isHeld = this.#sent >= this.#limit && this.#sent < this.size;
+    if (isHeld && !this.#held) this.#stuckAt = Date.now();
+    this.#held = isHeld;
+    if (accepted && !isHeld) return true;
     this.#owed = this.#congested || this.#held;
     return false;
   }
@@ -898,18 +913,30 @@ class WrpcWritable extends Emitter {
     this.#silent = 0;
     if (limit <= this.#limit && this.#limit !== Infinity) return;
     this.#limit = limit;
+    this.#stuckAt = Date.now();
     if (!this.#held || this.#sent >= limit) return;
     this.#held = false;
     this.#release();
   }
 
-  // Whether its receiver holds it back and has said nothing for two asks in
-  // a row — what a sweep asks of every stream it sends (sweepWritables), so
-  // a receiver has two whole intervals at least to say its limit again.
-  stalled() {
-    if (!this.#held) this.#silent = 0;
-    else this.#silent++;
-    return this.#silent > 2;
+  // Whether its receiver holds it back and has said nothing for two whole
+  // intervals — true at the third ask in a row — or has held it at one limit
+  // for longer than `hold` ms, whatever it said meanwhile (stuck). What a
+  // sweep asks of every stream it sends (sweepWritables).
+  stalled(hold = Infinity) {
+    if (!this.#held) {
+      this.#silent = 0;
+      return false;
+    }
+    this.#silent++;
+    return this.#silent > 2 || this.stuck > hold;
+  }
+
+  // How long it has stood at the limit that holds it, in ms: since it got
+  // there, or since that limit last moved and left it held. Nothing while
+  // nothing holds it.
+  get stuck() {
+    return this.#held ? Date.now() - this.#stuckAt : 0;
   }
 
   // Every byte of `data`, in pieces of `chunkSize`, each handed over when
@@ -972,10 +999,14 @@ class WrpcWritable extends Emitter {
   // the receiver forget the stream: it keeps a stream that is over until
   // its sender ends it, to drop what was still on its way. A stream its
   // writer already ended has nothing left to stop.
-  cancel(error) {
+  //
+  // `outcome` is what a host that counts streams hears of it: 'cancelled'
+  // for a receiver's word, 'stalled' for a stream this end stopped itself
+  // (sweepWritables) — the same call, and not the same event.
+  cancel(error, outcome = 'cancelled') {
     if (this.#closed || this.#ended) return;
     this.error = error;
-    this.#finish('terminate', 'cancelled', error.code);
+    this.#finish('terminate', outcome, error.code);
     this.#shut();
   }
 }
@@ -983,6 +1014,7 @@ class WrpcWritable extends Emitter {
 module.exports = {
   CHUNK_COST,
   STREAM_IDLE_TIMEOUT,
+  STREAM_HOLD_TIMEOUT,
   MAX_STREAMS,
   MAX_STREAM_BUFFER,
   shown,

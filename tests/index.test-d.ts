@@ -412,6 +412,9 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { maxBackp
 // worker proxy, which owns the socket there.
 expectAssignable<wrpc.WsTransportOptions>({ highWaterMark: 1 << 20, lowWaterMark: 1 << 18, maxHighWaterMark: 1 << 24 });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: 65536 } });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: 60_000 });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: '5m' });
+expectAssignable<wrpc.RpcServerOptions>({ router, streamHoldTimeout: Infinity });
 expectAssignable<wrpc.WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: '1mb' } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ compression: 'zstd' });
@@ -676,6 +679,7 @@ expectType<boolean>(
 );
 // The peer's word on how far a stream this end sends may go.
 expectType<void>(serverClient.paceStream({ id: 's', limit: 1 << 20 }));
+expectType<number>(serverClient.streamHoldTimeout);
 
 // context.callMeta: the per-call metadata bag, frozen-empty by default
 expectType<Readonly<Record<string, unknown>>>(serverContext.callMeta);
@@ -756,6 +760,10 @@ expectType<(Error & { code: number }) | null>(writable.error);
 expectType<void>(writable.cancel(Object.assign(new Error('refused'), { code: 413 })));
 expectType<void>(writable.pace(1 << 20));
 expectType<boolean>(writable.stalled());
+expectType<boolean>(writable.stalled(300_000));
+expectType<number>(writable.stuck);
+expectType<void>(writable.cancel(Object.assign(new Error('held'), { code: 408 }), 'stalled'));
+expectError(writable.cancel(Object.assign(new Error('held'), { code: 408 }), 'gone'));
 expectType<WrpcWritable>(
   new wrpc.WrpcWritable('id', 'blob', 1, writable.transport, null, new Map<string, WrpcWritable>()),
 );

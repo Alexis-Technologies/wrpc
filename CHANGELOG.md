@@ -47,6 +47,19 @@ narrower promise — see
   `pacing` on `WrpcClient` and on a client transport. A worker's port says
   `pace` in its first `pong` once it carries the limit.
 
+- **`streamHoldTimeout`: how long a stream may stand at one limit.** A
+  receiver that repeats its limit is alive — and one that repeats the SAME
+  limit held its sender for as long as it liked: twenty downloads stood for
+  good behind a receiver that took no byte and said `limit: 0` again each
+  time it was due, each with its handler's producer and whatever that kept
+  open. A stream held at one limit for five minutes — the default on a
+  server, a `PeerHost` and a client; `Infinity` turns it off — is stopped by
+  the sweep of `streamIdleTimeout` with `408`, `Stream … was held at one
+  limit by its receiver`. A limit that moves, however slowly, starts the
+  time over. On the classes: `WrpcWritable.stalled(hold)` takes the time,
+  `stuck` reads how long the stream has stood, and `cancel(error, outcome)`
+  says what a host that counts streams is to hear.
+
 ### Changed
 
 - **A stream's `write()` over a WebSocket answers `false`, and `writeAll()`
@@ -93,9 +106,11 @@ narrower promise — see
   its sender is held to a limit, fails the stream with `408` and its sender
   is told — the `413` that used to end such a wait is gone for a sender
   that keeps to its limit. And a sender held by a receiver that says nothing
-  for two sweeps of its own `streamIdleTimeout` stops the stream itself:
-  its `writable.error` is a `408`, its receiver is sent a `terminate`, and
-  a server says `stream.stalled` at debug. A receiver whose reader is taking
+  for two whole sweeps of its own `streamIdleTimeout` stops the stream
+  itself, on the third: its `writable.error` is a `408`, its receiver is
+  sent a `terminate`, both ends say `stream.stalled` at debug, and a server
+  counts it as `send` / `stalled` in `wrpc.server.streams` — not as
+  `cancelled`, which is a receiver's word. A receiver whose reader is taking
   chunks repeats its limit every ten seconds, so a reader that is slow and
   alive is not cut for it.
 - **An upload from a page behind a worker no longer sits in the worker.** A
