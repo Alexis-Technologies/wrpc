@@ -324,6 +324,48 @@ describe('http compression', () => {
     assert.throws(() => of([oneShot], { streaming: true }), /x-mine encoding has no createStream\(\)/);
   });
 
+  // The same seam the other way round: a zlib that HAS zstd, on whatever
+  // Node runs the test. The engines floor (22.0.0) has none, so there the
+  // coding's own three functions ran in no test at all — what it hands
+  // zlib is the level it was given and the size of the body, pledged.
+  it('should hand zstd the level it was given and the size of the body, sync, async and as a stream', () => {
+    const calls = [];
+    const constants = { ...zlib.constants, ZSTD_c_compressionLevel: 100, ZSTD_e_flush: 1 };
+    const zstd = {
+      ...zlib,
+      constants,
+      zstdDecompressSync: (body) => body,
+      zstdCompressSync: (body, options) => {
+        calls.push(['sync', body.length, options]);
+        return Buffer.from('z');
+      },
+      zstdCompress: (body, options, callback) => {
+        calls.push(['async', body.length, options]);
+        callback(null, Buffer.from('z'));
+      },
+      createZstdCompress: (options) => {
+        calls.push(['stream', options]);
+        return 'a stream';
+      },
+    };
+    const [coding] = normalizeCompression({ encodings: [{ encoding: 'zstd', level: 7 }] }, 'x', {
+      zlib: zstd,
+    }).encoders;
+    assert.strictEqual(coding.token, 'zstd');
+    const body = Buffer.alloc(300);
+    assert.strictEqual(coding.encode(body).toString(), 'z');
+    let answered = null;
+    coding.encodeAsync(body, (error, bytes) => void (answered = [error, bytes.toString()]));
+    assert.deepStrictEqual(answered, [null, 'z']);
+    assert.strictEqual(coding.createStream(), 'a stream');
+    const params = { 100: 7 };
+    assert.deepStrictEqual(calls, [
+      ['sync', 300, { params, pledgedSrcSize: 300 }],
+      ['async', 300, { params, pledgedSrcSize: 300 }],
+      ['stream', { params, flush: 1 }],
+    ]);
+  });
+
   const GZIP = normalizeCompression(true, 'x').encoders;
   const acceptsGzip = (header) => pickEncoding(header, GZIP) !== null;
 
