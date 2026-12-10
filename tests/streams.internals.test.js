@@ -68,6 +68,54 @@ describe('WrpcReadable internals', () => {
   // Writable has no waitEvent(), which is what finalize() waited with — so
   // the first write a slow sink answered false to ended the pipe with a
   // TypeError, one buffer of the upload stored and the rest dropped.
+  // A sink that goes away while its 'drain' is waited for will never say
+  // it: the wait ends at its 'close', and the stream is let go of.
+  it('should stop waiting for the drain of a sink that closed instead, and let go of the stream', async () => {
+    const readable = new WrpcReadable('id', 'file', 4096);
+    const errors = [];
+    readable.on('error', (error) => errors.push(error));
+    const sink = new Writable({
+      highWaterMark: 1,
+      write() {}, // never calls back: it answers false and never drains
+    });
+    sink.on('error', () => {});
+    readable.pipe(sink);
+    await readable.push(new Uint8Array(1024));
+    await waitFor(() => sink.writableNeedDrain, 'the sink never pushed back');
+    sink.destroy();
+    await waitFor(() => sink.closed, 'the sink was never closed');
+    await readable.push(new Uint8Array(1024));
+    await waitFor(() => readable.status === 'terminated', 'a pipe waited for the drain of a sink that was gone');
+    assert.deepStrictEqual(errors, []);
+  });
+
+  // 'close' is said once: a sink that is closed by the time its end() is
+  // through was waited on for good.
+  it('should not wait for the close of a sink that closed at its end()', async () => {
+    const readable = new WrpcReadable('id', 'file', 1024);
+    let stored = 0;
+    const sink = new Writable({
+      write(chunk, encoding, callback) {
+        stored += chunk.length;
+        callback();
+      },
+    });
+    const end = sink.end.bind(sink);
+    // Closed before end() returns: nothing is left to announce it.
+    sink.end = () => {
+      end();
+      sink.destroy();
+      Object.defineProperty(sink, 'closed', { value: true });
+      sink.removeAllListeners('close');
+    };
+    sink.on('error', () => {});
+    readable.pipe(sink);
+    await readable.push(new Uint8Array(1024));
+    await readable.end();
+    await waitFor(() => readable.status === 'closed', 'a pipe waited for a close that was already said');
+    assert.strictEqual(stored, 1024);
+  });
+
   it('should pipe every byte into a node Writable that answers false, and wait for its close', async () => {
     const size = 8 * 1024;
     const readable = new WrpcReadable('id', 'file', size);

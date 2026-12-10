@@ -644,6 +644,39 @@ describe('WrpcClientProxy', () => {
     }
     assert.deepStrictEqual(unhandled, []);
   });
+  // The proxy rebuilds its options bag for the connection it owns: what it
+  // does not hand over by name is lost there, silently.
+  it('should hand the connection it owns what it was given, the marks of its socket among it', async () => {
+    savedSelf = globalThis.self;
+    globalThis.self = createSwEnv();
+    const originalConnect = WrpcClient.connect;
+    let seen = null;
+    WrpcClient.connect = async (url, options) => {
+      seen = { url, options };
+      throw Object.assign(new Error('no upstream in this test'), { code: 503 });
+    };
+    const ws = { highWaterMark: 4096, lowWaterMark: 1024, maxHighWaterMark: 8192 };
+    const proxy = new WrpcClientProxy({
+      url: 'ws://up.test/api',
+      ws,
+      heartbeat: false,
+      callTimeout: 1234,
+      logger: false,
+    });
+    try {
+      await assert.rejects(proxy.open(), /no upstream in this test/);
+      assert.strictEqual(seen.url, 'ws://up.test/api');
+      assert.deepStrictEqual(seen.options.ws, ws);
+      assert.deepStrictEqual(
+        [seen.options.heartbeat, seen.options.callTimeout, seen.options.logger],
+        [false, 1234, false],
+      );
+    } finally {
+      WrpcClient.connect = originalConnect;
+      proxy.close();
+    }
+  });
+
   it('should give pages whose first calls arrive together one upstream, and tell them of its loss at once', async () => {
     savedSelf = globalThis.self;
     globalThis.self = createSwEnv();

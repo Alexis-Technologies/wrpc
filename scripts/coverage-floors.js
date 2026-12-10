@@ -39,7 +39,13 @@ const { spawnSync } = require('node:child_process');
 //   rpc           92.6 / 87.8 / 84.6   (subscriptions.js, client.js)
 //   websocket     98.2 / 86.4 / 92.9   (connection.js, prepared.js, deflate-context.js)
 //   adapters      96.3 / 78.6 / 90.5   (fastify.js, express.js)
+//
+// Measured 2026-12-10, the files of src/ itself — streams.js, utils.js and
+// the server shell had no floor of their own, and the stream classes are
+// where a release's work was:
+//   src/*.js      96.9 / 87.9 / 93.0   (transport.js, server.js)
 const FLOORS = [
+  { include: 'src/*.js', lines: 96, branches: 87, functions: 92 },
   { include: 'src/sse/**', lines: 94, branches: 88, functions: 95 },
   { include: 'src/client/**', lines: 96, branches: 88, functions: 94 },
   { include: 'src/rpc/**', lines: 92, branches: 87, functions: 84 },
