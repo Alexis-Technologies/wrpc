@@ -311,6 +311,7 @@
     "vitepress-plugin-mermaid": "^2.0.17",
     "wrpc-v1": "npm:@alexify/wrpc@1.0.0",
     "wrpc-v2": "npm:@alexify/wrpc@2.0.1",
+    "wrpc-v3": "npm:@alexify/wrpc@3.0.0",
     "ws": "^8.21.3"
   },
   "engines": {

@@ -228,6 +228,14 @@ narrower promise — see
   writable had already put itself in the client's registry and on its
   `'close'`, where it stayed for as long as the client lived.
 
+- **The published 3.0.0 is run against the tree** (`tests/interop/v3.test.js`,
+  devDependency alias `wrpc-v3`): a client and a server each way — a stream
+  up and down with no limit said, and a sender told that its reader let go,
+  which 2.0.1 does not listen for — and the one place two releases meet
+  inside a deployment: a page of this tree behind a worker of 3.0.0, with
+  its pacing ping and its heartbeat answered by pongs that look alike, and a
+  page of 3.0.0 behind a worker of this tree.
+
 ### Documentation
 
 - **What the mark of a ws client buys.** `ws.highWaterMark` is one trade —

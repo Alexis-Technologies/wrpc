@@ -1,9 +1,13 @@
 'use strict';
 
 // The packages a mixed deployment runs side by side: this tree, the
-// PUBLISHED 1.0 (the `wrpc-v1` devDependency alias — `npm:@alexify/wrpc@1.0.0`)
-// and the PUBLISHED 2.0.1 (`wrpc-v2` — `npm:@alexify/wrpc@2.0.1`), test-only
-// like every other devDependency. 2.0.1 is here because the revision cannot
+// PUBLISHED 1.0 (the `wrpc-v1` devDependency alias — `npm:@alexify/wrpc@1.0.0`),
+// the PUBLISHED 2.0.1 (`wrpc-v2` — `npm:@alexify/wrpc@2.0.1`) and the
+// PUBLISHED 3.0.0 (`wrpc-v3` — `npm:@alexify/wrpc@3.0.0`), test-only like
+// every other devDependency. 3.0.0 is here for the peer 2.0.1 is not: one
+// that knows `cancel` and not `pace` — and for the one place two releases of
+// this package talk to each other inside ONE deployment, a worker shared by
+// tabs that loaded their bundle a release apart. 2.0.1 is here because the revision cannot
 // tell it from this tree — both speak `wrpc.v2` — so what was added after
 // it is asked for by a field it does not know (`cancel` on a stream's
 // announcement), and "an older 2.x peer is spoken to as before" is a claim
@@ -28,6 +32,7 @@ const optional = (name) => {
 const legacy = optional('wrpc-v1');
 if (legacy) optional('wrpc-v1/sse');
 const previous = optional('wrpc-v2');
+const last = optional('wrpc-v3');
 // A skip is a broken environment where the alias IS expected — CI installs
 // every devDependency — and used to pass green with every case skipped, the
 // guard of the alias included (tests/broker/support.js has the same rule).
@@ -39,6 +44,11 @@ if (!legacy && process.env.WRPC_INTEGRATION_STRICT) {
 if (!previous && process.env.WRPC_INTEGRATION_STRICT) {
   throw new Error(
     'wrpc-v2 (the published 2.0.1) is not installed — WRPC_INTEGRATION_STRICT is set: a skip would hide a broken environment',
+  );
+}
+if (!last && process.env.WRPC_INTEGRATION_STRICT) {
+  throw new Error(
+    'wrpc-v3 (the published 3.0.0) is not installed — WRPC_INTEGRATION_STRICT is set: a skip would hide a broken environment',
   );
 }
 
@@ -177,4 +187,4 @@ const browserBuild = () => {
   return bundled;
 };
 
-module.exports = { next, legacy, previous, boot, connect, routerOf, browserBuild };
+module.exports = { next, legacy, previous, last, boot, connect, routerOf, browserBuild };
