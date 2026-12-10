@@ -261,8 +261,8 @@ narrower promise — see
   weakness on a network that loses nothing. The passages that quoted the old
   figures (the WebTransport and WebRTC guides, "Why wRPC") say the new ones.
 - **The size tables** in the README and the browser guide are the figures
-  of this tree: the main browser entry is 33.1 KB min+gzip under a 34 KB
-  budget, SSE 34.4 under 35, WebRTC 64.9 under 65.
+  of this tree: the main browser entry is 34.1 KB min+gzip under a 35 KB
+  budget, SSE 35.4 under 36, WebRTC 65.5 under 66.
 
 ## [3.0.0] - 2026-11-29
 

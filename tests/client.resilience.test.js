@@ -403,10 +403,13 @@ describe('heartbeat', () => {
       }
     };
     t.after(() => fake.teardown());
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    // The clock alone is the test's: the timers are real, and short. (Node
+    // 22.0.0's mocked clearTimeout throws on a timer that is null, which is
+    // what a client clears on its first open.)
+    t.mock.timers.enable({ apis: ['Date'] });
     const client = await WrpcClient.connect('ws://x/api', {
       transport: 'fake-sleeper',
-      heartbeat: { interval: 1000, timeout: 500 },
+      heartbeat: { interval: 20, timeout: 40 },
       reconnect: false,
       logger: false,
     });
@@ -414,19 +417,19 @@ describe('heartbeat', () => {
     let timeouts = 0;
     client.on('heartbeat-timeout', () => timeouts++);
     const pings = () => sent.filter((packet) => packet.type === 'ping').length;
-    t.mock.timers.tick(1000);
-    assert.strictEqual(pings(), 1);
-    // Five seconds asleep: the deadline fires that late.
+    // A wait of its own: the suite's waitFor reads the clock this test moves.
+    const until = async (predicate, message) => {
+      for (let i = 0; i < 400 && !predicate(); i++) await timers.setTimeout(5);
+      assert.ok(predicate(), message);
+    };
+    await until(() => pings() === 1, 'the first ping never left');
+    // Five seconds asleep, as the clock tells it: the deadline fires that late.
     t.mock.timers.setTime(Date.now() + 5000);
-    t.mock.timers.tick(1);
-    assert.deepStrictEqual(
-      [pings(), timeouts, client.active],
-      [2, 0, true],
-      'a port was closed for a deadline it slept through',
-    );
+    await until(() => pings() === 2, 'a port was closed for a deadline it slept through');
+    assert.deepStrictEqual([timeouts, client.active], [0, true]);
     // The second one is answered by nobody, on time: the far end is gone.
-    t.mock.timers.tick(500);
-    assert.deepStrictEqual([timeouts, client.active], [1, false]);
+    await until(() => timeouts === 1, 'a far end that is gone was asked for good');
+    assert.strictEqual(client.active, false);
   });
 
   // A port to a worker dies silently too: a worker that was terminated, a

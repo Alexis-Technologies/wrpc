@@ -79,13 +79,13 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | Entry | min | min+gzip | budget |
 | --- | ---: | ---: | ---: |
 | `@alexify/wrpc` — browser | 101.1 KB | **34.1 KB** | 35.0 KB |
-| `@alexify/wrpc/sse` — browser | 104.5 KB | **35.2 KB** | 36.0 KB |
+| `@alexify/wrpc/sse` — browser | 104.9 KB | **35.4 KB** | 36.0 KB |
 | `@alexify/wrpc/query` | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` | 4.8 KB | **2.0 KB** | 3.0 KB |
 | `@alexify/wrpc/deflate` | 12.1 KB | **4.8 KB** | 5.0 KB |
 | `@alexify/wrpc/encryption` — browser | 33.9 KB | **12.2 KB** | 13.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 198.0 KB | **65.1 KB** | 66.0 KB |
-| `@alexify/wrpc` — node | 331.8 KB | 112.1 KB | — |
+| `@alexify/wrpc/webrtc` — browser | 199.1 KB | **65.5 KB** | 66.0 KB |
+| `@alexify/wrpc` — node | 334.8 KB | 113.1 KB | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping
 cost; they are measured so a regression is *visible*, not gated.
