@@ -79,7 +79,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | Entry | min | min+gzip | budget |
 | --- | ---: | ---: | ---: |
 | `@alexify/wrpc` — browser | 98.3 KB | **33.1 KB** | 34.0 KB |
-| `@alexify/wrpc/sse` — browser | 102.1 KB | **34.4 KB** | 35.0 KB |
+| `@alexify/wrpc/sse` — browser | 104.5 KB | **35.2 KB** | 36.0 KB |
 | `@alexify/wrpc/query` | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` | 4.8 KB | **2.0 KB** | 3.0 KB |
 | `@alexify/wrpc/deflate` | 12.1 KB | **4.8 KB** | 5.0 KB |
@@ -186,6 +186,18 @@ go by itself: after [`streamIdleTimeout`](./streams#limits), or at its
 goes on. A tab that opens later is sent none of a stream it never heard
 announced. And once **no** tab that held the stream is left, the worker tells
 the server to stop sending it, as a tab's own reader would.
+
+When more than one tab **reads** such a stream, the server is held to the
+slowest of them: each tab says [how far it may be sent](./streams#limit), and
+the worker passes on the least. A tab that froze says nothing more, and the
+tab held behind it has nothing to read, so the worker keeps the time itself:
+the tab whose limit holds the stream is let go of after half a minute of
+silence (`proxy.limit.aged` at debug), and the others go on. That is under
+the two sweeps a server gives a receiver that went silent — with the default
+`streamIdleTimeout`; a server whose sweep is shorter than twenty seconds
+stops the stream first. And a reading tab whose own copy ends — it failed
+there, or its reader let go — is taken out of the stream alone, while
+another tab reads it.
 
 Pick the worker by what you need from it: a **Service Worker** also serves the
 page offline and outlives a reload, at the price of registration and a

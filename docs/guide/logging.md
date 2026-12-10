@@ -338,6 +338,8 @@ An error the client has no caller to hand to is **escalated**: logged at
 | `reconnect.open`, `fallback.open`, `online.open` | An `open()` nobody awaits was rejected: a reconnect attempt, the next transport of the list, the re-open when the browser came back online |
 | `reconnect.restore`, `reconnect.afterOpen` | What runs after a reconnect — the re-`load()` and re-subscribe, the `authenticate` hook — failed |
 | `stream.failed` | A stream from the server ended short of the size it announced; its reader is thrown the same error |
+| `proxy.choked` | Not an `'error'`: a [worker proxy](./browser)'s debug line when the socket it writes to answered `false` — it is full, and the pages are held until it drains (`pages`: how many are connected). Once per time it fills |
+| `proxy.limit.aged` | Not an `'error'`: a worker proxy's debug line when the page whose [limit](./streams#limit) held a server stream back said nothing for half a minute and was let go of (`id`, the `limit` it had said): a tab that froze, or died with its port open. The pages beside it go on |
 | `stream.stalled` | Not an `'error'`: the client's own debug line (`id`, `code` 408) when its sweep stops an upload — the server [held it back](./streams#limit) and went silent, or held it at one limit past `streamHoldTimeout`. The writable's `error` says which |
 | `stream.capacity`, `stream.buffer` | Not an `'error'`: the client's own debug lines when it refuses a stream its server announced past `maxStreams` (`429`), or fails one past `maxStreamBuffer` (`413`) — the server's rows of the same names, for the other direction |
 | `subscription.error` | A subscription ended with an error and had no `onError` to tell |

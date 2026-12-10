@@ -127,9 +127,22 @@ narrower promise — see
 - **A stream's limit crosses a worker.** `WrpcClientProxy` carries the
   server's limit on an upload to the page that announced it, and says
   upstream the least of what the pages reading a server stream said —
-  repeats included, and without a page that has said nothing for a minute.
+  repeats included. The page whose limit holds the stream is let go of once
+  it has said nothing for half a minute, by the worker's own clock: a tab
+  that froze is silent, and so is the page held behind it, which has
+  nothing to read — with nobody speaking, nothing asked how old that limit
+  was, and the stream stood until its server stopped it for every page. And
+  a page's word that its own copy is over — it failed there, or its reader
+  let go — stays that page's while another page reads the stream: sent up
+  as it was, it ended the stream for the reader beside it.
   Its first `pong` to a port says `pace`, which is what lets a page ask for a
   limit at all: behind a worker of an older release a page asks for none.
+- **`WrpcClientProxy` has lines of its own**, to the `logger` it already
+  took for its connection (`logger: false` silences them, its listener
+  warning too): `proxy.choked` when the socket it writes to is full and the
+  pages are held, `proxy.limit.aged` when a page that held a stream is let go
+  of — both at debug. What happens between the pages and the socket was seen
+  by no page and by no server.
 - **An upload a worker could not forward rejects.** A page's upload whose
   worker had no connection — never made, or lost meanwhile — was dropped
   packet by packet, and `upload()` resolved with nothing sent. The writer is

@@ -235,7 +235,13 @@ const ENTRIES = [
   // behind a worker used to sit in the worker's socket whole. +221 B.
   // Measured 34,928 B against 34,816; the main entry stands at 33,565 B of
   // its 33,792.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 35 },
+  // 35 -> 36 for what review №6 found in that window and that worker
+  // (2026-12-10): a limit said out of what is left of half the cap (roomOf),
+  // a mark of a stream being read that counts bytes, a window that follows
+  // a reader that keeps up, `streamHoldTimeout`, and a worker proxy that
+  // keeps the time of the page whose limit holds a stream — with lines of
+  // its own for it. Measured 36,093 B against 35,840.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 36 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

@@ -51,6 +51,7 @@ const { WrpcClient, WrpcClientProxy } = require('../src/client.js');
 const { encodeAttachments, decodeAttachments } = require('../src/attachments.js');
 const { chunkEncode, chunkDecode } = require('../src/chunks.js');
 const { waitFor } = require('./helpers/wait.js');
+const { recorder } = require('./helpers/recorder.js');
 
 const { emitWarning } = process;
 process.emitWarning = (warning, type, ...args) => {
@@ -973,11 +974,20 @@ describe('WrpcClientProxy', () => {
       return limits;
     };
 
+    // What a page hears on its port, as packets: the text of it.
+    const packetsOf = (inbox) => inbox.filter((data) => typeof data === 'string').map((data) => JSON.parse(data));
+
+    // A wait on the loop, not on a timer: for a test whose timers are mocked.
+    const settle = async (predicate, message) => {
+      for (let i = 0; i < 500 && !predicate(); i++) await tick();
+      assert.ok(predicate(), message);
+    };
+
     // `count` pages on one worker, what each received in `received[i]`.
-    const stage = async (count) => {
+    const stage = async (count, options = {}) => {
       savedSelf = globalThis.self;
       globalThis.self = createSwEnv();
-      const proxy = new WrpcClientProxy();
+      const proxy = new WrpcClientProxy(options);
       const pages = [];
       const received = [];
       for (let i = 0; i < count; i++) {
@@ -1077,7 +1087,124 @@ describe('WrpcClientProxy', () => {
       }
     });
 
-    it('should stop waiting for a page that has said nothing for a minute', async (t) => {
+    // A page says its limit as it reads. Held to the limit of a page that
+    // froze, the page beside it has nothing to read and says nothing either:
+    // the age of the frozen page's word was asked only at a word that never
+    // came, and the stream stood until its server stopped it for both.
+    it('should let go of the page that holds a stream once it said nothing for half a minute, with no page speaking', async (t) => {
+      const log = recorder();
+      const { pages, upstream, close } = await stage(2, { heartbeat: false, logger: log.writer });
+      try {
+        t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+        const announced = { type: 'stream', id: 'd-6', name: 'big.bin', size: 1 << 20, pace: true };
+        upstream.dispatchMessage(JSON.stringify(announced));
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-6', 500));
+        await settle(() => limitsSent(upstream, 'd-6').length === 1, 'the first limit never went up');
+        pages[1].port1.postMessage(limitOf('d-6', 9000));
+        await settle(() => limitsSent(upstream, 'd-6').length === 2, 'the second word never went up');
+        for (let i = 0; i < 3; i++) {
+          t.mock.timers.tick(10_000);
+          await tick();
+        }
+        assert.deepStrictEqual(limitsSent(upstream, 'd-6'), [500, 500], 'thirty seconds are not half a minute past');
+        t.mock.timers.tick(10_000);
+        await settle(() => limitsSent(upstream, 'd-6').length === 3, 'a frozen page was waited for for good');
+        // The page beside it said nothing for as long, and is the one waited for now.
+        assert.deepStrictEqual(limitsSent(upstream, 'd-6'), [500, 500, 9000]);
+        const line = log.find('proxy.limit.aged');
+        assert.deepStrictEqual([line.level, line.id, line.limit], ['debug', 'd-6', 500]);
+        for (let i = 0; i < 6; i++) {
+          t.mock.timers.tick(10_000);
+          await tick();
+        }
+        assert.deepStrictEqual(limitsSent(upstream, 'd-6'), [500, 500, 9000], 'the worker spoke for a page by itself');
+        assert.strictEqual(log.all('proxy.limit.aged').length, 1);
+      } finally {
+        t.mock.timers.reset();
+        close();
+      }
+    });
+
+    it('should say nothing by itself for a stream one page reads, however long that page is quiet', async (t) => {
+      const log = recorder();
+      const { pages, upstream, close } = await stage(2, { heartbeat: false, logger: log.writer });
+      try {
+        t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+        upstream.dispatchMessage(
+          JSON.stringify({ type: 'stream', id: 'd-4', name: 'big.bin', size: 1 << 20, pace: true }),
+        );
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-4', 500));
+        await settle(() => limitsSent(upstream, 'd-4').length === 1, 'the limit never went up');
+        for (let i = 0; i < 12; i++) {
+          t.mock.timers.tick(10_000);
+          await tick();
+        }
+        // Its server is the one to find it silent: nobody is held behind it here.
+        assert.deepStrictEqual(limitsSent(upstream, 'd-4'), [500]);
+        assert.strictEqual(log.find('proxy.limit.aged'), undefined);
+        pages[0].port1.postMessage(limitOf('d-4', 600));
+        await settle(() => limitsSent(upstream, 'd-4').length === 2, 'a page that spoke again was not heard');
+      } finally {
+        t.mock.timers.reset();
+        close();
+      }
+    });
+
+    // Sent up as it was, one page's word that its copy was over ended the
+    // stream for the page that was reading it.
+    it('should keep a server stream going for the pages still reading it when one fails its copy', async () => {
+      const { pages, received, upstream, close } = await stage(2, { heartbeat: false });
+      try {
+        const announced = { type: 'stream', id: 'd-5', name: 'feed.bin', size: 1 << 20, cancel: true, pace: true };
+        upstream.dispatchMessage(JSON.stringify(announced));
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-5', 500));
+        await until(() => limitsSent(upstream, 'd-5').length === 1);
+        pages[1].port1.postMessage(limitOf('d-5', 9000));
+        await until(() => limitsSent(upstream, 'd-5').length === 2);
+        const failed = { message: 'Stream feed.bin was left unread by its reader', code: 408 };
+        pages[0].port1.postMessage(JSON.stringify({ type: 'callback', id: 'd-5', error: failed }));
+        // The reader that is left is the one to wait for; the server hears no more than that.
+        await until(() => limitsSent(upstream, 'd-5').length === 3);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-5'), [500, 500, 9000]);
+        const answers = upstream.sentData.filter((data) => typeof data === 'string' && data.includes('"callback"'));
+        assert.deepStrictEqual(answers, [], 'a page that failed its copy ended the stream for the page reading it');
+        // The page that spoke is told its stream is over, and is sent none of what follows.
+        await until(() => packetsOf(received[0]).some((packet) => packet.status === 'terminate'));
+        const before = received[0].length;
+        upstream.dispatchMessage(chunkEncode('d-5', new Uint8Array([1, 2, 3])).buffer);
+        await until(() => received[1].some((data) => typeof data !== 'string'));
+        assert.strictEqual(received[0].length, before, 'a page that let go of the stream was sent more of it');
+      } finally {
+        close();
+      }
+    });
+
+    it('should send up the word of a page that lets go of a stream nobody else is known to read', async () => {
+      const { pages, upstream, close } = await stage(2, { heartbeat: false });
+      try {
+        const announced = { type: 'stream', id: 'd-3', name: 'feed.bin', size: 1 << 20, cancel: true, pace: true };
+        upstream.dispatchMessage(JSON.stringify(announced));
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-3', 500));
+        await until(() => limitsSent(upstream, 'd-3').length === 1);
+        const gone = {
+          type: 'callback',
+          id: 'd-3',
+          error: { message: 'Stream feed.bin is no longer read', code: 499 },
+        };
+        pages[0].port1.postMessage(JSON.stringify(gone));
+        // The other page holds a copy it never read: the stream is the server's to stop.
+        await until(() => upstream.sentData.some((data) => typeof data === 'string' && data.includes('"callback"')));
+        assert.deepStrictEqual(JSON.parse(upstream.sentData.at(-1)), gone);
+      } finally {
+        close();
+      }
+    });
+
+    it('should stop waiting for a page that has said nothing for half a minute, at the next word', async (t) => {
       const { pages, upstream, close } = await stage(2);
       try {
         t.mock.timers.enable({ apis: ['Date'] });
@@ -1091,7 +1218,7 @@ describe('WrpcClientProxy', () => {
         await until(() => limitsSent(upstream, 'd-8').length === 2);
         // A tab that died without closing its port: a reader that is alive
         // says its limit every ten seconds.
-        t.mock.timers.setTime(Date.now() + 61_000);
+        t.mock.timers.setTime(Date.now() + 31_000);
         pages[1].port1.postMessage(limitOf('d-8', 9500));
         await until(() => limitsSent(upstream, 'd-8').length === 3);
         assert.deepStrictEqual(limitsSent(upstream, 'd-8'), [500, 500, 9500]);
