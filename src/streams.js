@@ -153,9 +153,9 @@ const heldBytes = (streams, paced) => {
 // Asked for a chunk of a stream nobody reads (every one of them is kept),
 // and, where the carrier cannot pause, of one whose reader is behind by more
 // than a high-water mark of chunks. A reader that keeps up costs nothing
-// here: the sum is not taken — 15 million a second whether 1 or 256 streams
-// are open. The sum is an addition per open stream: 14 million a second for
-// a chunk of the one stream nobody reads, 1.1 million with 256 of them
+// here: the sum is not taken — 53 million a second whether 1 or 256 streams
+// are open. The sum is an addition per open stream: 48 million a second for
+// a chunk of the one stream nobody reads, 1.6 million with 256 of them
 // (bench/stream-buffer.js) — the cost of a peer that opened every stream it
 // may and read none, and not worth a count kept in step on every chunk of
 // every stream.
@@ -543,7 +543,7 @@ class WrpcReadable extends Emitter {
   // failed for that: its stream ends with the connection.
   //
   // Asked on every chunk a reader takes — a subtraction, a comparison and
-  // the clock: 4.2 M chunks a second pushed and read with it, 4.3 M without
+  // the clock: 4.1 M chunks a second pushed and read with it, 4.6 M without
   // (bench/stream-window.js).
   #pace() {
     const { onPace } = this;

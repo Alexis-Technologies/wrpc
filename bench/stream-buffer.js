@@ -15,12 +15,16 @@
  * save the rows at the bottom of this table — which are the rows of a peer
  * that opened 256 streams and read none.
  *
+ * One case per process (bench/support/isolate.js): `overCap` in
+ * src/streams.js cites these rows.
+ *
  * Run with `node bench/stream-buffer.js` or `pnpm bench`.
  */
 
 'use strict';
 
 const { bench } = require('./support/harness.js');
+const { isolate, isLeader } = require('./support/isolate.js');
 const { WrpcReadable, overCap, heldBytes } = require('../src/streams.js');
 
 const CAP = 64 * 1024 * 1024;
@@ -43,7 +47,7 @@ const connection = async (count, read) => {
 let sink = 0;
 
 const main = async () => {
-  console.log(`Stream buffer benchmark — Node ${process.version}\n`);
+  if (isLeader) console.log(`Stream buffer benchmark — Node ${process.version}\n`);
   {
     const { streams, stream } = await connection(1, true);
     await bench('overCap — a stream being read, 1 open (paced)', () => {
@@ -74,7 +78,10 @@ const main = async () => {
   if (sink < 0) console.log(sink);
 };
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+const run = () =>
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+
+if (!isolate(__filename)) void run();

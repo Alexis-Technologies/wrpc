@@ -7,10 +7,14 @@
  * reader is on every chunk it takes (`#pace`) — a subtraction, a comparison
  * and the clock — and says a limit only each half window.
  *
- * Both are per chunk, and a chunk is 64 KiB that was encoded, sent and
- * copied: the rows are here to show that the window is not what a stream
- * costs. The transport is a no-op, so they are the ceiling of the classes
- * alone.
+ * Both are per chunk, and a chunk on the wire is 64 KiB that was encoded,
+ * sent and copied: the rows are here to show that the window is not what a
+ * stream costs. They push a kilobyte at a time, so that the copy does not
+ * hide what is measured, into a transport that is a no-op: the ceiling of
+ * the classes alone.
+ *
+ * One case per process (bench/support/isolate.js): `#pace` in src/streams.js
+ * cites these rows.
  *
  * Run with `node bench/stream-window.js` or `pnpm bench`.
  */
@@ -18,6 +22,7 @@
 'use strict';
 
 const { bench } = require('./support/harness.js');
+const { isolate, isLeader } = require('./support/isolate.js');
 const { WrpcReadable, WrpcWritable } = require('../src/streams.js');
 
 const CHUNK = new Uint8Array(1024);
@@ -33,7 +38,7 @@ const transport = {
 let sink = 0;
 
 const main = async () => {
-  console.log(`Stream window benchmark — Node ${process.version}\n`);
+  if (isLeader) console.log(`Stream window benchmark — Node ${process.version}\n`);
   {
     const stream = new WrpcWritable('up', 'bench', SIZE, transport, null, new Map());
     await bench('write — no limit said', () => {
@@ -72,7 +77,10 @@ const main = async () => {
   if (sink < 0) console.log(sink);
 };
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+const run = () =>
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+
+if (!isolate(__filename)) void run();
