@@ -13,6 +13,8 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [3.1.0] - 2026-12-10
+
 ### Added
 
 - **`worker` takes a function**, asked on every open — the first, and each
@@ -80,7 +82,6 @@ narrower promise — see
   `WrpcReadable.onPace` and `window`, a server-side `Client.paceStream()`,
   `pacing` on `WrpcClient` and on a client transport. A worker's port says
   `pace` in its first `pong` once it carries the limit.
-
 - **`streamHoldTimeout`: how long a stream may stand at one limit.** A
   receiver that repeats its limit is alive — and one that repeats the SAME
   limit held its sender for as long as it liked: twenty downloads stood for
@@ -108,7 +109,6 @@ narrower promise — see
   behind it `debug` — as for a `403` and a caller's own `408`: it is what a
   caller that asks for more than it may have gets, a rate limit of your own
   included, and it is the caller's to drive in a loop.
-
 - **An upload sent ahead of its call is refused sooner on a busy
   connection, and a stream its handler set aside can end with `408` — on
   the built-in engine and WebTransport.** Both follow from counting the
@@ -128,7 +128,6 @@ narrower promise — see
   **Upgrading:** read streams as they arrive or to their end, or raise
   `maxStreamBuffer` for a connection that legitimately holds more — it is a
   field of the server-side `Client`, read for every chunk.
-
 - **A `WrpcReadable` no longer raises its own `highWaterMark`**, and
   `checkStreamLimits()` fails a stream by how many chunks wait for room
   (`maxWaiting`, 1000 unless its feeder says otherwise), not by a mark that
@@ -139,7 +138,6 @@ narrower promise — see
   cannot pause holds whatever its peer sends ahead of a slow reader — the
   count that used to end such a stream at a thousand chunks was no bound in
   bytes, and is gone.
-
 - **A stream's `write()` over a WebSocket answers `false`, and `writeAll()`
   and `upload()` wait.** They resolve once the socket has taken the bytes,
   where they used to resolve as soon as the bytes were handed to it — against
@@ -153,7 +151,6 @@ narrower promise — see
   behind an upload the socket had already been handed. From a Node client
   (`bench/transports.js`): 638 MiB/s where it was 838, and 3.0 ms where it
   was 10.1.
-
 - **A reader that stops reading fails its stream with `408` — also where
   nothing used to end it.** A stream whose sender is held to a limit and
   whose reader takes nothing of what waits for it for a whole
@@ -353,7 +350,6 @@ narrower promise — see
   `createStream()` on a client between two connections throws — and the
   writable had already put itself in the client's registry and on its
   `'close'`, where it stayed for as long as the client lived.
-
 - **WebTransport checks its marks.** `wt.highWaterMark` and
   `wt.lowWaterMark` — and the server's, at `attachSession()` and
   `acceptSessions()` — go through the check the WebSocket and the WebRTC
@@ -361,13 +357,6 @@ narrower promise — see
   the high one, is a `ConfigError`, where `'1mb'` used to compare false with
   everything and `write()` never answered `false`; and a low default follows
   a high mark set below it.
-- **The published 3.0.0 is run against the tree** (`tests/interop/v3.test.js`,
-  devDependency alias `wrpc-v3`): a client and a server each way — a stream
-  up and down with no limit said, and a sender told that its reader let go,
-  which 2.0.1 does not listen for — and the one place two releases meet
-  inside a deployment: a page of this tree behind a worker of 3.0.0, with
-  its pacing ping and its heartbeat answered by pongs that look alike, and a
-  page of 3.0.0 behind a worker of this tree.
 
 ### Documentation
 
@@ -387,8 +376,22 @@ narrower promise — see
   weakness on a network that loses nothing. The passages that quoted the old
   figures (the WebTransport and WebRTC guides, "Why wRPC") say the new ones.
 - **The size tables** in the README and the browser guide are the figures
-  of this tree: the main browser entry is 34.1 KB min+gzip under a 35 KB
-  budget, SSE 35.4 under 36, WebRTC 65.5 under 66.
+  of this release: the main browser entry is 34.8 KB min+gzip under a 35 KB
+  budget, SSE 36.2 under 37, WebRTC 66.1 under 67.
+
+### Tooling
+
+- **The published 3.0.0 is run against the tree** (`tests/interop/v3.test.js`,
+  devDependency alias `wrpc-v3`): a client and a server each way — a stream
+  up and down with no limit said, and a sender told that its reader let go,
+  which 2.0.1 does not listen for — and the one place two releases meet
+  inside a deployment: a page of this tree behind a worker of 3.0.0, with
+  its pacing ping and its heartbeat answered by pongs that look alike, and a
+  page of 3.0.0 behind a worker of this tree.
+- **The files of `src/` itself have a coverage floor**:
+  `pnpm test:coverage:floors` holds `src/*.js` — `streams.js`,
+  `transport.js`, the server shell — at 96 / 87 / 92 (lines, branches,
+  functions), where only the directories under it had one.
 
 ## [3.0.0] - 2026-11-29
 
@@ -5912,7 +5915,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.0.1...v2.1.0
