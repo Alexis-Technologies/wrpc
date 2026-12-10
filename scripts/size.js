@@ -246,7 +246,13 @@ const ENTRIES = [
   // a reader that keeps up, `streamHoldTimeout`, and a worker proxy that
   // keeps the time of the page whose limit holds a stream — with lines of
   // its own for it. Measured 36,093 B against 35,840.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 36 },
+  // 36 -> 37 for what the plan behind that review left to fix (2026-12-10):
+  // chunks that wait for room in the order they came, a connection's streams
+  // counted together where its socket can be paused, `maxOutboundStreams`,
+  // and a page that follows a ServiceWorker that was replaced — it dialled
+  // the dead worker at every reconnect, for good. Measured 37,038 B against
+  // 36,864; the main entry stands at 35,666 B of its 35,840.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 37 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

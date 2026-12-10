@@ -42,6 +42,14 @@ expectAssignable<WrpcClientOptions>({ worker: {} as SharedWorker });
 expectAssignable<WrpcClientOptions>({ worker: {} as Worker });
 expectAssignable<WrpcClientOptions>({ worker: {} as MessagePort });
 expectError<WrpcClientOptions>({ worker: 'sw.js' });
+// Or a function asked on every open: the worker of the last one may be gone.
+declare const container: ServiceWorkerContainer;
+expectAssignable<WrpcClientOptions>({ worker: () => container.controller });
+expectAssignable<WrpcClientOptions>({ worker: async () => (await container.ready).active });
+expectAssignable<WrpcClientOptions>({ worker: () => undefined });
+expectAssignable<wrpc.WorkerSource>({} as SharedWorker);
+expectAssignable<wrpc.WorkerTarget>({} as Worker);
+expectError<WrpcClientOptions>({ worker: () => 'sw.js' });
 expectType<WrpcClientProxy>(new wrpc.WrpcClientProxy({ url: 'wss://api.example.com', callTimeout: 7000 }));
 expectType<typeof WrpcError>(wrpc.WrpcError);
 expectType<typeof Server>(wrpc.Server);

@@ -132,7 +132,7 @@ await WrpcClient.connect(url, {
 | `batch` | off | `true` takes the defaults. |
 | `retry` | off | Opt-in per-call retry: `{ attempts, on: [503], minDelay, maxDelay, factor, jitter }`, `true` for the defaults. Coded failures re-issue with a fresh packet id after a jittered backoff — never a silent offline buffer. |
 | `transport` | from the URL | `'ws'`, `'http'`, `'sse'`, `'wt'`, `'webrtc'`, `'broker'` or anything registered — or an ordered fallback list such as `['wt', 'ws']`. See [Transports](#transports). |
-| `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — see [Workers](#workers). |
+| `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
 | `authenticate` | — | Presents the connection's credential; awaited before the reconnect restore — see [Authenticating](#authenticating). |
 | `refresh` | — | Single-flight credential refresh with a one-shot retry — see [Refreshing a credential](#refreshing-a-credential). |
 | `headers` | — | Connection-phase headers, re-evaluated per open; validated by `schema.headers` — see [Metadata](./metadata). |
@@ -413,6 +413,8 @@ timeout and an upload the worker was pacing waited for good; with it the page
 closes the port and dials the worker again, which also wakes a Service Worker
 that was stopped. A worker that is gone for good is dialled, found silent and
 dialled again, one `heartbeat-timeout` at a time: a port cannot fail to open.
+A Service Worker that was **replaced** is not waited for like that — it says
+so, and the page [dials the one that took over](#a-worker-that-is-replaced).
 
 A deadline that fires a whole `timeout` late was slept through — a tab that
 was frozen, a loop that was blocked — and the pong may be waiting right
@@ -496,6 +498,41 @@ every client option plus `url`, the server it connects to; without it the URL
 is derived from the worker's own `location` — right for a Service Worker on
 the site it serves, and what a SharedWorker proxying to another origin
 overrides.
+
+### A worker that is replaced {#a-worker-that-is-replaced}
+
+A page outlives its Service Worker: a new version installs, takes over, and
+the old one is `redundant` for good — whatever is posted to it goes nowhere.
+The client follows by itself. It listens to the worker it dialled, closes the
+port the moment that worker turns `redundant` (no heartbeat is waited for),
+and the reconnect that follows dials `navigator.serviceWorker.controller`:
+the worker that took over. Calls and streams in flight fail as on any
+reconnect (`503`); subscriptions, loaded units and `authenticate` are
+restored. A browser calls the old worker redundant a moment **before** it
+moves the page to the new one, so until the page has a controller that is
+another worker and alive, an open fails (`Worker not available`) and the
+reconnect cycle keeps asking — in Chrome the page is back within some tens
+of milliseconds, whether the new worker calls `clients.claim()` or only
+`skipWaiting()`. A worker that waits (no `skipWaiting()`) replaces nothing
+while the page is open, and neither does `unregister()`: the page keeps its
+worker, and its connection, until it unloads.
+
+`worker` also takes a **function**, asked on every open — for a worker that
+is not the page's controller, or one you want to choose yourself:
+
+```js
+const client = await WrpcClient.connect(url, {
+  // the registration's active worker, whichever version that is by now
+  worker: async () => (await navigator.serviceWorker.ready).active,
+});
+```
+
+It may be async and is held to `connectTimeout`; answering `null` fails that
+open and is asked again at the next. On the **first** `connect()` a failed
+open is a rejection, so wait for the worker there, as above. Until 3.1 the
+client dialled the object it was handed for as long as it lived: after an
+update, every reconnect "opened" a port to the dead worker and timed out on
+its heartbeat, for good.
 
 The packets are identical on both hops, so nothing above the transport
 changes. Each `connect()` gets its own `MessageChannel` to the worker — two

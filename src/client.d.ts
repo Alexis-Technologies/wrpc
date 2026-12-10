@@ -161,6 +161,17 @@ export interface ReadableOptions {
   highWaterMark?: number;
 }
 
+/** What the `event` transport dials: the worker that holds the connection, or a port to it. */
+export type WorkerTarget = ServiceWorker | SharedWorker | Worker | MessagePort;
+
+/**
+ * The `worker` option: the worker itself, or a function asked for it on
+ * every open — sync or async, and `null` when there is none to dial yet.
+ */
+export type WorkerSource =
+  | WorkerTarget
+  | (() => WorkerTarget | null | undefined | Promise<WorkerTarget | null | undefined>);
+
 /**
  * What the streams of one connection have in their queues, where its carrier
  * can pause: kept in step by the streams it is handed to (`WrpcReadable`'s
@@ -1442,8 +1453,21 @@ export interface WrpcClientOptions {
    * (`navigator.serviceWorker.controller`), a `SharedWorker` (reached
    * through its `port`), a dedicated `Worker`, or a raw `MessagePort` — the
    * worker side runs a `WrpcClientProxy`.
+   *
+   * Or a function that answers one, asked on **every** open — the first, and
+   * each reconnect: the worker of the last open may be gone. One that
+   * answers nothing (`null`, `undefined`) fails that open with a
+   * `ClosedError`, and the reconnect cycle asks again; a first `connect()`
+   * rejects with it, so wait for the worker there
+   * (`async () => (await navigator.serviceWorker.ready).active`). It is held
+   * to `connectTimeout`.
+   *
+   * A `ServiceWorker` that is replaced under the page is followed without a
+   * function: the port closes as soon as it turns `redundant`, and the next
+   * open dials `navigator.serviceWorker.controller` — the worker that took
+   * over — once the page has one.
    */
-  worker?: ServiceWorker | SharedWorker | Worker | MessagePort;
+  worker?: WorkerSource;
   /** The RtcLink a `transport: 'webrtc'` client speaks over (`@alexify/wrpc/webrtc`). */
   link?: import('./webrtc/browser.js').RtcLink;
   /**

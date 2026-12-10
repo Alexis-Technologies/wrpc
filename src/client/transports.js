@@ -76,6 +76,20 @@ const decodeQuietly = (codec, data) => {
   }
 };
 
+// The worker to dial in place of `worker`: itself, unless it is a
+// ServiceWorker that was replaced. Such a one is `redundant` for good and
+// what is posted to it goes nowhere — a page that held on to it dialled it
+// again at every heartbeat it missed, and "opened", since a port cannot fail
+// to. The worker that took over is the page's controller: taken only when it
+// is another one and alive, because a browser calls the old worker redundant
+// before it has moved the page to the new one — until then there is nobody
+// to dial, and the open says so (the reconnect cycle asks again).
+const successorOf = (worker) => {
+  if (!worker || worker.state !== 'redundant') return worker;
+  const controller = globalThis.navigator?.serviceWorker?.controller;
+  return controller && controller !== worker && controller.state !== 'redundant' ? controller : null;
+};
+
 // The answer to the first ping, or null for a message that is none.
 const readPong = (codec, data) => {
   if (codec) return decodeQuietly(codec, data);
@@ -641,7 +655,18 @@ class ClientEventTransport extends ClientTransport {
   heartbeat = true;
 
   #port = null;
+  // What `worker` was given as, kept as given — a function is asked again
+  // on every open — and what this open dialled: the worker, or the port of
+  // a SharedWorker.
+  #source = null;
   #worker = null;
+  // The ServiceWorker this open dialled, listened to for its end
+  // (#watch), and the listener.
+  #watched = null;
+  #onState = null;
+  // Counts the opens that asked a function and every close: the answer of
+  // one that was given up meanwhile is nobody's (open).
+  #attempt = 0;
   // Set by a pong that names a revision at all: a 2.x end, which also
   // understands the goodbye a 1.0 proxy would throw on.
   #modern = false;
@@ -668,12 +693,30 @@ class ClientEventTransport extends ClientTransport {
 
   async open(options = {}) {
     if (this.active) return;
-    const worker = options.worker ?? this.#worker;
-    if (!worker) throw new ConfigError('Worker not provided');
+    const source = options.worker ?? this.#source;
+    if (!source) throw new ConfigError('Worker not provided');
+    this.#source = source;
+    // A function is asked for the worker on EVERY open, like the channel of
+    // a WebRTC transport: the worker of the last open may be gone — a
+    // ServiceWorker is replaced under a page that stays. The answer of an
+    // open that was given up meanwhile (the connect deadline terminates the
+    // transport) opens nothing: it used to post a connect on top of the
+    // attempt that followed. A worker handed over as it is takes no turn of
+    // the loop to dial.
+    let worker = source;
+    if (typeof source === 'function') {
+      const attempt = ++this.#attempt;
+      worker = await source();
+      if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
+    }
+    worker = successorOf(worker);
+    // Nobody to dial yet: not a mistake in a program, and asked again.
+    if (!worker) throw new ClosedError('Worker not available');
     // A SharedWorker is reached through its `port`; a ServiceWorker, a
-    // dedicated Worker or a raw MessagePort posts directly. Resolved once,
-    // so online()/offline() and every reopen address the same target.
+    // dedicated Worker or a raw MessagePort posts directly. Resolved for
+    // this open: online() and offline() address what it dialled.
     this.#worker = worker.port ?? worker;
+    this.#watch(worker);
     const { port1, port2 } = new MessageChannel();
     this.#port = port1;
     this.revision = 1;
@@ -737,12 +780,39 @@ class ClientEventTransport extends ClientTransport {
     this.emit('open');
   }
 
+  // A ServiceWorker says when it is over: `redundant`, once another took
+  // its place or it was unregistered. Waiting for a heartbeat to miss it was
+  // forty seconds of calls into a port nobody reads — so the port is closed
+  // at once, and the open that follows dials the worker that took over
+  // (successorOf). Only a ServiceWorker has a `state`: a dedicated Worker, a
+  // SharedWorker and a MessagePort are left alone.
+  #watch(worker) {
+    this.#unwatch();
+    if (worker.state === undefined || typeof worker.addEventListener !== 'function') return;
+    const onState = () => {
+      if (worker.state === 'redundant') this.terminate();
+    };
+    worker.addEventListener('statechange', onState);
+    this.#watched = worker;
+    this.#onState = onState;
+  }
+
+  #unwatch() {
+    if (this.#watched === null) return;
+    this.#watched.removeEventListener?.('statechange', this.#onState);
+    this.#watched = null;
+    this.#onState = null;
+  }
+
   close() {
+    // Whatever open is asking a function for its worker is given up.
+    this.#attempt++;
     // A second close (terminate() after close(), or #openOrClose cleaning up
     // an open() that threw before a port existed) has nothing to close —
     // and must not replace the original error with a TypeError.
     if (!this.active) return;
     this.active = false;
+    this.#unwatch();
     // A goodbye first: the worker releases what this page was waiting for
     // on it, where a MessagePort's own close event may never fire. Only to
     // an end that named a revision: a 1.0 proxy reads every message as a
@@ -759,11 +829,22 @@ class ClientEventTransport extends ClientTransport {
   }
 
   online() {
-    if (this.#worker) this.#worker.postMessage({ type: 'wrpc:online' });
+    this.#tell('wrpc:online');
   }
 
   offline() {
-    if (this.#worker) this.#worker.postMessage({ type: 'wrpc:offline' });
+    this.#tell('wrpc:offline');
+  }
+
+  // To the worker the last open dialled. One that is gone may throw — and
+  // WrpcClient.online() tells every connection in one loop, the ones behind
+  // this one included: the open that follows finds another worker.
+  #tell(type) {
+    try {
+      this.#worker?.postMessage({ type });
+    } catch {
+      // Nobody to tell.
+    }
   }
 
   // Reports whether the far end has taken what was posted: false once more

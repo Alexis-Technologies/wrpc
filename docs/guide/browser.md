@@ -79,7 +79,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | Entry | min | min+gzip | budget |
 | --- | ---: | ---: | ---: |
 | `@alexify/wrpc` — browser | 101.1 KB | **34.1 KB** | 35.0 KB |
-| `@alexify/wrpc/sse` — browser | 104.9 KB | **35.4 KB** | 36.0 KB |
+| `@alexify/wrpc/sse` — browser | 104.9 KB | **35.4 KB** | 37.0 KB |
 | `@alexify/wrpc/query` | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` | 4.8 KB | **2.0 KB** | 3.0 KB |
 | `@alexify/wrpc/deflate` | 12.1 KB | **4.8 KB** | 5.0 KB |
@@ -198,6 +198,12 @@ the two sweeps a server gives a receiver that went silent — with the default
 stops the stream first. And a reading tab whose own copy ends — it failed
 there, or its reader let go — is taken out of the stream alone, while
 another tab reads it.
+
+A Service Worker is replaced under a page that stays open — an update
+installs and takes over. The client [follows it](./client#a-worker-that-is-replaced):
+it closes the port as soon as the worker it dialled turns `redundant` and
+dials the page's new controller; `worker` also takes a function, asked on
+every open, when the worker to dial is yours to choose.
 
 Pick the worker by what you need from it: a **Service Worker** also serves the
 page offline and outlives a reload, at the price of registration and a

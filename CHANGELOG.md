@@ -15,6 +15,12 @@ narrower promise — see
 
 ### Added
 
+- **`worker` takes a function**, asked on every open — the first, and each
+  reconnect: `connect(url, { worker: async () => (await
+  navigator.serviceWorker.ready).active })`. The worker of the last open may
+  be gone; a function that answers `null` fails that open (`ClosedError`,
+  `Worker not available`) and is asked again at the next. Sync or async, and
+  held to `connectTimeout`. `WorkerSource` and `WorkerTarget` are its types.
 - **`maxOutboundStreams`: how many streams one end may have open towards
   the other.** `maxStreams` counts what a peer announces; what a handler
   opened with `createStream()` was counted by nothing — a writable, and the
@@ -195,6 +201,20 @@ narrower promise — see
 
 ### Fixed
 
+- **A page follows a Service Worker that was replaced.** The client dialled
+  the worker object it was handed for as long as it lived. After an update —
+  a new version installs and takes over, the old one is `redundant` for good
+  — every reconnect posted its connect to the dead worker: a port cannot
+  fail to open, so each attempt "connected", missed its heartbeat forty
+  seconds later and dialled the same object again, for as long as the page
+  stayed open. The transport listens to the ServiceWorker it dialled now,
+  closes the port the moment it turns `redundant`, and the reconnect that
+  follows dials `navigator.serviceWorker.controller` — the worker that took
+  over — once the page has one that is alive. The documented
+  `worker: navigator.serviceWorker.controller` needs no change. `online()`
+  and `offline()` reach the worker of the last open, and a worker that
+  throws on them no longer stops the word for the connections behind it.
+  Since 1.0.
 - **A stream read slower than it is sent arrives in the order it was sent —
   and arrives.** The chunks past a stream's mark waited for room side by
   side, each on a listener of its own, and past ten of them each one more
