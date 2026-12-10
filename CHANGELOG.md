@@ -80,6 +80,38 @@ narrower promise — see
   (`bench/transports.js`): 638 MiB/s where it was 838, and 3.0 ms where it
   was 10.1.
 
+- **A reader that stops reading fails its stream with `408` — also where
+  nothing used to end it.** A stream whose sender is held to a limit and
+  whose reader takes nothing of what waits for it for a whole
+  `streamIdleTimeout` fails, and its sender is told. Before, such a reader
+  ended in the `413` of a sender that ran ahead of it — or in nothing at
+  all, while the upload fitted under `maxStreamBuffer`: a handler over
+  uWebSockets.js or `attach` that reads a chunk, works for a minute and
+  reads on stored an 8 MiB upload from a 3.0 client whole, and is answered
+  `408` (`Stream … was left unread by its reader`) with a client of this
+  release, which asks for a limit. Raise `streamIdleTimeout` for a handler
+  that pauses that long between reads; over the built-in engine, where the
+  socket is paused instead, nothing changes.
+- **A sender stops a stream its receiver went silent on.** Held by a
+  receiver that says nothing for two whole sweeps of its own
+  `streamIdleTimeout`, a sender stops the stream itself, on the third: its
+  `writable.error` is a `408`, its receiver is sent a `terminate`, both
+  ends say `stream.stalled` at debug, and a server counts it as `send` /
+  `stalled` in `wrpc.server.streams` — not as `cancelled`, which is a
+  receiver's word. A receiver whose reader is taking chunks repeats its
+  limit every ten seconds, so a reader that is slow and alive is not cut
+  for it. `streamIdleTimeout: Infinity` turns both of these off.
+- **`readable.pipe()` into a `WrpcWritable` is done at its `end()`.** A
+  relay — one stream piped into another — used to wait for the `'close'`
+  its sink announces, which is its transport's: the connection going.
+- **A client transport of your own is asked for limits.** `pacing` is true
+  on `ClientTransport`: a stream sent through any transport that does not
+  say `pacing = false` is announced with `pace: true`, and a download
+  through it says its limit. A far end that reads neither ignores both.
+- **`Client.watchStreams()` and `WrpcReadable.idle()` look at more.** The
+  sweep is armed by `createStream()` too and covers the streams this end
+  sends; `idle()` answers true for a stream whose reader stopped taking
+  what waits while its sender is held, not only for one nobody reads.
 - **A page behind a worker keeps a heartbeat with it**, as it does with a
   server over a WebSocket: a `ping` every 30 s, answered by the worker
   itself. A port says nothing when its worker is gone — terminated, crashed,
@@ -118,18 +150,6 @@ narrower promise — see
   256 MiB into a sink that stalls is stored whole over uWebSockets.js, with a
   megabyte in the client's socket. The `413` stays for a sender that asked
   for no limit, or wrote past it.
-- **Nobody waits for good on a stream that is held back.** A reader that
-  takes nothing of what waits for it for a whole `streamIdleTimeout`, while
-  its sender is held to a limit, fails the stream with `408` and its sender
-  is told — the `413` that used to end such a wait is gone for a sender
-  that keeps to its limit. And a sender held by a receiver that says nothing
-  for two whole sweeps of its own `streamIdleTimeout` stops the stream
-  itself, on the third: its `writable.error` is a `408`, its receiver is
-  sent a `terminate`, both ends say `stream.stalled` at debug, and a server
-  counts it as `send` / `stalled` in `wrpc.server.streams` — not as
-  `cancelled`, which is a receiver's word. A receiver whose reader is taking
-  chunks repeats its limit every ten seconds, so a reader that is slow and
-  alive is not cut for it.
 - **An upload from a page behind a worker no longer sits in the worker.** A
   `MessagePort` takes whatever it is posted and has no `bufferedAmount`, and
   `WrpcClientProxy` looked at no answer of the socket it forwards to: a

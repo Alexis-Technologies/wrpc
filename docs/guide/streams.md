@@ -238,6 +238,17 @@ sequenceDiagram
   [`streamHoldTimeout`](#limits) (five minutes) is stopped the same way,
   whatever its receiver kept saying.
 
+::: tip Coming from 3.0
+A handler over uWebSockets.js, `attach` or a WebRTC peer that **pauses between
+reads** — takes a chunk, works, reads on — used to be let be while the upload
+fitted under `maxStreamBuffer`: the rest of it waited in memory. With a
+client of 3.1 the sender is held to a limit instead, so a reader that takes
+nothing for a whole `streamIdleTimeout` (30 seconds, swept between one and
+two of them) fails the stream with `408`. Raise `streamIdleTimeout` on a
+server whose handlers pause that long. Over the built-in engine nothing
+changes: there the socket is paused.
+:::
+
 It is opt-in per stream on the wire ([`pace`](../reference/protocol#stream-flow-control)),
 and every wRPC end from 3.1 asks for it and answers it. Facing an older
 peer, a stream is paced by its carrier alone — and on a carrier that cannot
