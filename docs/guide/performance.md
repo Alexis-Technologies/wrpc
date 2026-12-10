@@ -376,6 +376,28 @@ Read it honestly:
   asked on a timer, a timer is slower than loopback, and the same machine
   moved 838 MiB/s without the pacing.
 
+### The mark is the trade
+
+A call made while an upload runs waits behind what the socket holds, and an
+upload moves faster the fuller the socket is kept: `ws.highWaterMark` is that
+one trade, and nothing else moves it. A 256 MiB upload over loopback, and
+small calls for as long as one more runs (`bench/ws-marks.js`, Node 24):
+
+| `ws.highWaterMark` | upload | a call under it, p50 / p99 |
+| --- | ---: | ---: |
+| 1 MiB (the default) | 414 MiB/s | 3.2 / 5.4 ms |
+| 4 MiB | 542 MiB/s | 6.5 / 7.6 ms |
+| none an upload reaches (before 3.1) | 599 MiB/s | 137 ms |
+
+Asking the socket sooner is the same trade by another name: a first look a
+turn of the loop after a refused write was 21% more stream throughput in
+Node for 20% more of a call's median under load, and the same idea in Chrome
+32% for twice the median — so the client asks on its timer, and the mark is
+the knob. Raise it for a client whose connection carries bulk and little
+else — a batch upload from another server; leave it where a page's calls
+share the socket with its uploads. Over a real network the link is slower
+than any of these rows, and the mark costs no throughput at all.
+
 ### In Chrome
 
 `pnpm bench:browser transports` — Chrome 158 against the same Node `Server`

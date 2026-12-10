@@ -210,6 +210,13 @@ narrower promise — see
 
 ### Documentation
 
+- **What the mark of a ws client buys.** `ws.highWaterMark` is one trade —
+  megabytes a second against milliseconds in front of a call made while an
+  upload runs — and the performance guide has the table (`bench/ws-marks.js`:
+  414 MiB/s and 3.2 ms at the default megabyte, 542 and 6.5 at four, 599 and
+  137 with no mark an upload reaches). Asking the socket sooner than its
+  timer was measured too, in Node and in Chrome, and is the same trade: it
+  did not land.
 - **[Across transports](./docs/guide/performance.md#across-transports) is
   measured again**, one run each of `bench/transports.js` and
   `pnpm bench:browser transports` (Chrome 158) on the tree with the pacing
