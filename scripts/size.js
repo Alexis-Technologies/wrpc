@@ -159,7 +159,12 @@ const ENTRIES = [
   // upload, the least of the pages' to the server — and answers 503 to the
   // writer of an upload it could not forward, whose upload() used to resolve
   // with nothing sent. Measured 33,871 B against 33,792.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 34 },
+  // 34 -> 35 for what review №6 found in all of that (2026-12-10; the sse
+  // entry's 35 -> 36 lists the first half): a page's heartbeat with its
+  // worker, a pacing pong that says so, and a ws mark that comes back once
+  // the page's timers are on time, each move said at debug. Measured
+  // 34,890 B against 34,816.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 35 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },

@@ -31,6 +31,14 @@ const MAX_HIGH_WATER_MARK = 16 * 1024 * 1024;
 const POLL_MIN = 1;
 const POLL_MAX = 64;
 const POLL_LATE = 500;
+// And how the mark comes back: halved once this many ticks in a row came on
+// time and found the socket dry. One late tick — a long task, a pause of the
+// collector, a laptop lid — used to raise it for the life of the connection,
+// and with it what a call waits behind (the reason a writer is paced at
+// all). Not at the first tick on time: on a page whose timers are throttled
+// to a second, a tick armed behind a drain a message announced lands
+// anywhere in that second, and every other one of them is "on time".
+const POLL_CALM = 8;
 
 // The `ws` option, checked: the two marks (normalizeWaterMarks) and the
 // ceiling the high one may grow to — at least the mark itself, which is
@@ -110,6 +118,10 @@ class ClientWsTransport extends ClientTransport {
   #mark = 0;
   #lowWater = 0;
   #ceiling = 0;
+  // What the mark comes back to (`ws.highWaterMark`), and how many ticks in
+  // a row found the socket dry on time (POLL_CALM).
+  #high = 0;
+  #calm = 0;
   // A write was answered false and no 'drain' followed yet: #poll is armed.
   #blocked = false;
   #poll = null;
@@ -138,6 +150,7 @@ class ClientWsTransport extends ClientTransport {
     const { high, low, ceiling } = wsMarks(options.ws);
     this.#idle();
     this.#mark = high;
+    this.#high = high;
     this.#lowWater = low;
     this.#ceiling = ceiling;
     const opening = new Promise((resolve, reject) => {
@@ -328,6 +341,7 @@ class ClientWsTransport extends ClientTransport {
     if (this.#poll !== null) clearTimeout(this.#poll);
     this.#poll = null;
     this.#blocked = false;
+    this.#calm = 0;
     this.#sealing = 0;
     this.#unsealed = 0;
   }
@@ -368,11 +382,27 @@ class ClientWsTransport extends ClientTransport {
         return void this.#watch();
       }
       // The socket ran dry behind a tick that came late: what the mark let
-      // through was all this page could send until its next one.
-      if (late) this.#mark = Math.min(this.#mark * 2, this.#ceiling);
+      // through was all this page could send until its next one. And behind
+      // POLL_CALM of them on time: the page is in front again.
+      if (late) {
+        this.#calm = 0;
+        return void this.#move(Math.min(this.#mark * 2, this.#ceiling));
+      }
+      if (this.#mark === this.#high || ++this.#calm < POLL_CALM) return;
+      this.#calm = 0;
+      this.#move(Math.max(this.#high, this.#mark / 2));
     }, delay);
     // Node: not a reason to keep a process alive. A browser's timer has none.
     this.#poll.unref?.();
+  }
+
+  // The mark, moved — said at debug: a page that sends sixteen megabytes
+  // before it answers false is one whose timers are held back, and nothing
+  // else tells which connection that is.
+  #move(mark) {
+    if (mark === this.#mark) return;
+    this.#mark = mark;
+    this.log?.debug({ event: 'ws.mark', mark, ceiling: this.#ceiling });
   }
 
   // Reports whether the socket is under its high-water mark: false means

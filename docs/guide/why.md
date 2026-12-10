@@ -150,7 +150,7 @@ are compared below.
 | | **wRPC** (`@alexify/wrpc`) | **tRPC** v11 | **Socket.IO** v4 |
 | --- | --- | --- | --- |
 | Transports | WebSocket, HTTP + REST, SSE (full duplex, resume), WebTransport, WebRTC, worker port, message broker | HTTP (batching, JSONL streaming), SSE (subscriptions), WebSocket | WebSocket, HTTP long-polling; WebTransport since 4.7, opt-in |
-| In the browser | official client, under 34 KB min+gzip (a CI budget) | official client | official client, 14.7 KB min+gzip (published) |
+| In the browser | official client, under 35 KB min+gzip (a CI budget) | official client | official client, 14.7 KB min+gzip (published) |
 | Peer to peer | WebRTC data channels: symmetric peers, mesh, signaling | — | — (`socket.io-p2p`, last released 2016) |
 | Types | contract-first + codegen, no build step; typed server→client events | inferred from the server's router | hand-written event-map generics |
 | Realtime | subscriptions with resume, events both ways, rooms, acks | subscriptions with resume (`tracked()`); no rooms, no acks | events, rooms, broadcast, acks; no subscription primitive |

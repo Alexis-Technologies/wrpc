@@ -127,7 +127,7 @@ await WrpcClient.connect(url, {
 | `maxStreamBuffer` | 64 MiB | Bytes this client holds in streams for readers that have not taken them — nothing in a browser can pause a WebSocket, so a reader that is behind counts too, past its mark of 32 chunks or two megabytes. The stream past it fails with `413`. It is also what [the window](./streams#limit) a download is held to is a share of: a server that waits on `write()`'s answer never gets that far. |
 | `streamIdleTimeout` | `30000` | Milliseconds a stream from the server may go without a reader and without a byte — or with a reader that takes nothing of what waits — before it fails with `408` and is forgotten; and, twice that, how long an upload the server [holds back](./streams#limit) may hear nothing before this client stops it with a `408`. `Infinity` turns all of it off. |
 | `streamHoldTimeout` | `300000` | Milliseconds an upload may stand at **one** [limit](./streams#limit) of the server's before this client stops it with a `408` — a server that keeps repeating a limit and never moves it. Looked at on the sweeps of `streamIdleTimeout`; `Infinity` turns it off. |
-| `ws` | `{ highWaterMark: 1 MiB, lowWaterMark: 256 KiB, maxHighWaterMark: 16 MiB }` | The marks the `ws` transport [paces its writers](./streams#backpressure) by, in bytes the socket holds unsent: a stream's `write()` answers `false` above `highWaterMark`, and `'drain'` follows at `lowWaterMark`. `maxHighWaterMark` is how far the mark may grow in a tab whose timers are throttled; equal to `highWaterMark`, it never grows. A value that is no positive integer, a low mark above the high one or a ceiling below it is a `ConfigError` from `connect()`. |
+| `ws` | `{ highWaterMark: 1 MiB, lowWaterMark: 256 KiB, maxHighWaterMark: 16 MiB }` | The marks the `ws` transport [paces its writers](./streams#backpressure) by, in bytes the socket holds unsent: a stream's `write()` answers `false` above `highWaterMark`, and `'drain'` follows at `lowWaterMark`. `maxHighWaterMark` is how far the mark may grow in a tab whose timers are throttled — it comes back once they are not; equal to `highWaterMark`, it never grows. A value that is no positive integer, a low mark above the high one or a ceiling below it is a `ConfigError` from `connect()`. |
 | `batch` | off | `true` takes the defaults. |
 | `retry` | off | Opt-in per-call retry: `{ attempts, on: [503], minDelay, maxDelay, factor, jitter }`, `true` for the defaults. Coded failures re-issue with a fresh packet id after a jittered backoff — never a silent offline buffer. |
 | `transport` | from the URL | `'ws'`, `'http'`, `'sse'`, `'wt'`, `'webrtc'`, `'broker'` or anything registered — or an ordered fallback list such as `['wt', 'ws']`. See [Transports](#transports). |
@@ -539,6 +539,6 @@ Vite, esbuild with `platform: 'browser'`, Rollup (with
 `@rollup/plugin-node-resolve` and `browser: true`), Parcel, Bun. It contains the client, the streams and the
 chunk helpers, and **no Node builtins** — the server half is not in it.
 
-The main entry is ~33 KB min+gzip in that build; `scripts/size.js` enforces a
+The main entry is ~34 KB min+gzip in that build; `scripts/size.js` enforces a
 budget on it in CI. See [Browser & bundling](./browser) for the full table, the
 `browser` field map, and what is deliberately missing from that entry.

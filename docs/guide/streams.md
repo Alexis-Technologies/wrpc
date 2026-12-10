@@ -140,7 +140,9 @@ always counts as accepted.
 A browser grants a hidden tab one timer a second, and after five minutes one
 a minute, so there the socket is asked that seldom. The mark grows to make
 up for it — it doubles each time the socket ran dry behind a late tick, up
-to `ws.maxHighWaterMark` (16 MiB) — but an upload in a tab nobody looks at is
+to `ws.maxHighWaterMark` (16 MiB), and halves back once eight ticks in a row
+came on time, so a tab that was hidden once is not left with sixteen megabytes
+in front of every call — but an upload in a tab nobody looks at is
 slower than one in front. Raise `ws.maxHighWaterMark` for more per tick, or
 keep the connection in a [worker](./client#workers), whose timers are not
 throttled the same way.

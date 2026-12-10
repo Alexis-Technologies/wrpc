@@ -20,7 +20,11 @@ narrower promise — see
   `maxHighWaterMark` (16 MiB), in bytes the socket holds unsent. A value that
   is no positive integer, a low mark above the high one or a ceiling below
   it is a `ConfigError`. `WrpcClientProxy` takes the same option for the
-  socket it owns.
+  socket it owns. The mark doubles behind a poll tick that came late — a
+  hidden tab — and halves back once eight in a row came on time, so one
+  long task does not leave a connection with sixteen megabytes in front of
+  every call for the rest of its life; each move is said at debug,
+  `ws.mark`.
 - **A stream's window: `pace` on its announcement, and the `limit` its
   receiver says.** Where a carrier cannot hold a sender back — a
   uWebSockets.js socket has no pause, nor has a WebRTC data channel, a broker

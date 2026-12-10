@@ -501,8 +501,9 @@ export interface WsTransportOptions {
    * event, so the socket is asked on a timer — and a hidden tab is granted
    * one timer a second, then one a minute: the mark doubles each time the
    * socket ran dry behind a late tick, so such a page sends more per tick,
-   * and is back at `highWaterMark` on the next connection. Equal to
-   * `highWaterMark`, the mark never grows.
+   * and halves back, down to `highWaterMark`, once eight ticks in a row came
+   * on time — the page is in front again. Said at debug as `ws.mark`. Equal
+   * to `highWaterMark`, the mark never grows.
    */
   maxHighWaterMark?: number;
 }

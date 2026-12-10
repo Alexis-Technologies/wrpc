@@ -245,6 +245,60 @@ describe('ClientWsTransport: the mark grows behind a late tick, up to ws.maxHigh
     assert.strictEqual(state.transport.write({ length: 33 * MIB }), false, 'the mark grew past its own ceiling');
   });
 
+  // The marks a transport said it moved to (`ws.mark`), in order.
+  const moves = (state) => {
+    const said = [];
+    state.transport.log = { debug: (entry) => said.push(entry.mark), warn() {} };
+    return said;
+  };
+
+  // One late tick — a long task, a laptop lid, a tab hidden once — raised
+  // the mark for the life of the connection: 16 MiB a day later, and ten
+  // thousand drains on time in between.
+  it('should halve the mark back towards ws.highWaterMark once its ticks come on time again', async (t) => {
+    const state = await opened(t, marks);
+    const said = moves(state);
+    cycle(t, state, 150, true);
+    cycle(t, state, 250, true);
+    assert.deepStrictEqual(said, [200, 400]);
+    for (let i = 0; i < 7; i++) cycle(t, state, 450, false);
+    assert.deepStrictEqual(said, [200, 400], 'seven ticks on time are not eight');
+    cycle(t, state, 450, false);
+    assert.deepStrictEqual(said, [200, 400, 200]);
+    for (let i = 0; i < 8; i++) cycle(t, state, 450, false);
+    assert.deepStrictEqual(said, [200, 400, 200, 100]);
+    // At the mark it was opened with: no further.
+    for (let i = 0; i < 24; i++) cycle(t, state, 450, false);
+    assert.deepStrictEqual(said, [200, 400, 200, 100]);
+    assert.strictEqual(state.transport.write(new Uint8Array(101)), false);
+  });
+
+  it('should not come back on ticks on time between late ones', async (t) => {
+    const state = await opened(t, marks);
+    const said = moves(state);
+    cycle(t, state, 150, true);
+    for (let round = 0; round < 4; round++) {
+      for (let i = 0; i < 7; i++) cycle(t, state, 450, false);
+      cycle(t, state, 450, true);
+    }
+    // A page whose timers are held back: every late tick starts the count over.
+    assert.deepStrictEqual(said, [200, 400]);
+  });
+
+  it('should leave the mark alone on a drain a message announced', async (t) => {
+    const state = await opened(t, marks);
+    const said = moves(state);
+    state.transport.on('message', () => {});
+    cycle(t, state, 150, true);
+    for (let i = 0; i < 20; i++) {
+      assert.strictEqual(state.transport.write(new Uint8Array(250)), false);
+      state.socket.buffered = 0;
+      state.socket.emit('message', { data: '{"type":"pong"}' });
+    }
+    assert.strictEqual(state.drains, 21);
+    assert.deepStrictEqual(said, [200]);
+  });
+
   it('should start the next connection from ws.highWaterMark again', async (t) => {
     const state = await opened(t, marks);
     cycle(t, state, 150, true);
