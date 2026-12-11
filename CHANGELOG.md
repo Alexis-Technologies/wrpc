@@ -13,7 +13,7 @@ narrower promise — see
 
 ### Changed (breaking)
 
-## [3.1.0] - 2026-12-10
+## [3.1.0] - 2026-12-11
 
 ### Added
 
