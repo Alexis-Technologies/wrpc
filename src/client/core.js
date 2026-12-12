@@ -16,6 +16,7 @@ const {
   createEventStream,
   resolveGenerateId,
   checkLimit,
+  remember,
 } = require('../utils.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError, ProtocolError } = require('../errors.js');
 const { generateUUID } = require('../runtime/node.js');
@@ -27,7 +28,10 @@ const {
   shown,
   overCap,
   sweepStreams,
+  sweepWritables,
+  paceReader,
   STREAM_IDLE_TIMEOUT,
+  STREAM_HOLD_TIMEOUT,
   MAX_STREAMS,
   MAX_STREAM_BUFFER,
 } = require('../streams.js');
@@ -383,8 +387,7 @@ class ClientTransport extends Emitter {
   // cancel, an unsubscribe or a subscription's values.
   persistent = true;
   // Opt-in: only a transport that can silently die needs an app-level
-  // heartbeat. A request/response transport has nothing to keep alive, and
-  // a MessagePort to a worker cannot half-close.
+  // heartbeat. A request/response transport has nothing to keep alive.
   heartbeat = false;
   // The protocol revision this connection speaks (protocol.md#versioning).
   // 2 on the carriers 1.0 never had; a transport a 1.0 peer can be behind
@@ -396,6 +399,12 @@ class ClientTransport extends Emitter {
   // birth, read on every send and message.
   codec = null;
   attachments = true;
+  // Whether the far end carries a stream's limit (protocol.md, `pace`): a
+  // stream this client sends asks to be told one, and one it receives is
+  // told one, only where this is true. Every carrier that reaches a wRPC
+  // end directly does — one that reads neither ignores the field and says
+  // nothing. A worker's port finds out from its first pong.
+  pacing = true;
 
   constructor(url) {
     super();
@@ -526,6 +535,9 @@ class WrpcClient extends Emitter {
   // byte before it is failed and forgotten, and the timer of the next sweep
   // (#watchStreams).
   #streamIdleTimeout = STREAM_IDLE_TIMEOUT;
+  // And how long an upload may stand at one limit of the server's before
+  // the same sweep stops it (sweepWritables).
+  #streamHoldTimeout = STREAM_HOLD_TIMEOUT;
   #sweeper = null;
   // What this client lets its server hold here: how many streams at once,
   // and the bytes of them no reader has taken (see #handleStream and
@@ -533,6 +545,10 @@ class WrpcClient extends Emitter {
   // sends the streams may be a peer nobody vouches for (a WebRTC mesh).
   #maxStreams = MAX_STREAMS;
   #maxStreamBuffer = MAX_STREAM_BUFFER;
+  // And how many streams this client may have open towards its server at
+  // once (createStream): each is held by its receiver for as long as that
+  // likes, with whatever feeds it.
+  #maxOutboundStreams = MAX_STREAMS;
   // Behind a worker proxy this client is one page of several, and a server
   // stream reaches every one of them (see #handleStream).
   #shared = false;
@@ -720,9 +736,15 @@ class WrpcClient extends Emitter {
     this.#log = createLoggerWriter(logger);
     this.#otel = createClientTelemetry(telemetry);
     if (callTimeout) this.#callTimeout = timeoutOf('callTimeout', callTimeout);
-    const { streamIdleTimeout, maxStreams, maxStreamBuffer } = options;
+    const { streamIdleTimeout, streamHoldTimeout, maxStreams, maxStreamBuffer, maxOutboundStreams } = options;
+    if (maxOutboundStreams !== undefined) {
+      this.#maxOutboundStreams = checkLimit('WrpcClient', 'maxOutboundStreams', maxOutboundStreams);
+    }
     if (streamIdleTimeout !== undefined) {
       this.#streamIdleTimeout = checkLimit('WrpcClient', 'streamIdleTimeout', streamIdleTimeout);
+    }
+    if (streamHoldTimeout !== undefined) {
+      this.#streamHoldTimeout = checkLimit('WrpcClient', 'streamHoldTimeout', streamHoldTimeout);
     }
     if (maxStreams !== undefined) this.#maxStreams = checkLimit('WrpcClient', 'maxStreams', maxStreams);
     if (maxStreamBuffer !== undefined) {
@@ -1303,7 +1325,8 @@ class WrpcClient extends Emitter {
     );
   }
 
-  #sendPing() {
+  // `again`: this ping repeats one whose deadline was slept through (below).
+  #sendPing(again = false) {
     if (!this.active) return;
     try {
       this.send({ type: 'ping' });
@@ -1313,11 +1336,19 @@ class WrpcClient extends Emitter {
     // Only when something is listening: `now()` on an idle client, every
     // heartbeat interval forever, is not a cost telemetry-off should pay.
     this.#pingSentAt = this.#otel.enabled ? now() : 0;
+    const { timeout } = this.#heartbeat;
+    const due = Date.now() + timeout;
     this.#pongTimer = unref(
       setTimeout(() => {
         this.#pongTimer = null;
+        // A deadline that fires a whole timeout late was slept through — a
+        // tab that was frozen, a loop that was blocked — and the pong may be
+        // waiting right behind this timer: the port to a worker, which
+        // answered long ago, would be closed for it. Asked once more
+        // instead; a far end that is gone misses that one too.
+        if (!again && Date.now() - due > timeout) return void this.#sendPing(true);
         this.#onHeartbeatTimeout();
-      }, this.#heartbeat.timeout),
+      }, timeout),
     );
   }
 
@@ -1512,6 +1543,11 @@ class WrpcClient extends Emitter {
     return this.#transport.write(data);
   }
 
+  /** Whether the connection carries a stream's limit (ClientTransport.pacing). */
+  get pacing() {
+    return this.#transport.pacing !== false;
+  }
+
   send(data) {
     // Only calls batch: everything else is a control packet whose value is
     // that it leaves now.
@@ -1628,6 +1664,12 @@ class WrpcClient extends Emitter {
   }
 
   createStream(name, size) {
+    // One stream too many is refused where it is asked for, with the status
+    // a server gives an announcement past its own `maxStreams`.
+    if (this.#writables.size >= this.#maxOutboundStreams) {
+      this.#log.debug({ event: 'stream.capacity', code: 429, max: this.#maxOutboundStreams, direction: 'send' });
+      throw new WrpcError('Too many open streams', { code: 429 });
+    }
     const id = this.#generateId();
     // The binary chunk header stores the id length in one byte, so a custom
     // generator emitting more than 255 UTF-8 bytes would only fail later,
@@ -1635,7 +1677,11 @@ class WrpcClient extends Emitter {
     if (typeof id !== 'string' || id.length === 0 || id.length > 255) {
       throw new ConfigError('createStream: generateId must return a string of at most 255 characters');
     }
-    return new WrpcWritable(id, name, size, this, null, this.#writables);
+    const stream = new WrpcWritable(id, name, size, this, null, this.#writables);
+    // What its receiver holds back and says nothing about is not sent for
+    // the connection's life.
+    this.#watchStreams();
+    return stream;
   }
 
   createBlobUploader(blob) {
@@ -1929,6 +1975,11 @@ class WrpcClient extends Emitter {
 
   async #handleStream(packet) {
     const { id, name, size, status } = packet;
+    // The server's word on a stream this client SENDS: how far it may go
+    // (WrpcWritable.pace). Told apart by its status, never by which map
+    // holds the id — both ends make ids, and one of each may be the same.
+    // One for a stream that is over crossed its end on the wire.
+    if (status === 'limit') return void this.#writables.get(id)?.pace(packet.limit);
     const stream = this.#streams.get(id);
     if (status === undefined) {
       if (stream) {
@@ -1941,13 +1992,16 @@ class WrpcClient extends Emitter {
       // that asked to hear is answered as a server answers one (429); what
       // it still sends into the stream it was refused is nobody's.
       if (this.#streams.size >= this.#maxStreams) {
-        this.#log.debug({ event: 'stream.capacity', code: 429, max: this.#maxStreams });
+        this.#log.debug({ event: 'stream.capacity', code: 429, max: this.#maxStreams, direction: 'receive' });
         if (packet.cancel === true) {
           this.send({ type: 'callback', id, error: { message: 'Too many open streams', code: 429 } });
         }
         return;
       }
       const readableStream = new WrpcReadable(id, name, size);
+      // Nothing waits for a push here (#handleBinary), so no chunk waits for
+      // room: it is queued as it comes, under `maxStreamBuffer`.
+      readableStream.maxWaiting = 0;
       // A server that asked to hear (`cancel` on its announcement) is told,
       // once, when the stream is over here before it arrived whole: its
       // reader let go of it (499), or it failed (its error). On the
@@ -1965,6 +2019,15 @@ class WrpcClient extends Emitter {
           const message = error ? error.message : `Stream ${readableStream.label} is no longer read`;
           this.send({ type: 'callback', id, error: { message, code: error ? error.code : 499 } });
         };
+      }
+      // Nothing in a browser pauses a WebSocket, so a server that asked
+      // (`pace`) is told how far it may send instead: a window past what
+      // this stream's reader has taken, a share of what the client may hold
+      // (windowOf). A reader that falls behind then stops the server at the
+      // limit, where it used to fail the stream with the 413 of
+      // `maxStreamBuffer`. Behind a worker only the page that reads says it.
+      if (packet.pace === true && this.pacing) {
+        paceReader(this.#streams, readableStream, this.#maxStreamBuffer, (word) => this.send(word));
       }
       this.#streams.set(id, readableStream);
       return void this.#watchStreams();
@@ -1998,17 +2061,29 @@ class WrpcClient extends Emitter {
     if (this.#streams.get(id) === stream) this.#streams.delete(id);
   }
 
-  // Armed while this client holds streams of the server's: each tick ends
-  // what has had no reader and no byte since the tick before (sweepStreams)
-  // and arms the next while any are left. A download nobody asked for —
-  // behind a worker every page is sent every stream — used to be kept, whole,
-  // for as long as the connection lived.
+  // Armed while this client holds streams of either direction: each tick
+  // ends what the server sent and has had no reader and no byte since the
+  // tick before, or a reader that took nothing of what waited for it
+  // (sweepStreams), and what this client sends to a server that holds it
+  // back and went silent (sweepWritables) — and arms the next while any are
+  // left. A download nobody asked for — behind a worker every page is sent
+  // every stream — used to be kept, whole, for as long as the connection
+  // lived; an upload held to a limit nobody raised would wait as long.
   #watchStreams() {
     if (this.#sweeper !== null || !(this.#streamIdleTimeout <= 2 ** 31 - 1)) return;
     this.#sweeper = setTimeout(() => {
       this.#sweeper = null;
       sweepStreams(this.#streams);
-      if (this.#streams.size > 0) this.#watchStreams();
+      // What the server still says of a stream this client stopped is late,
+      // not an error: remembered as a cancelled call's id is (#unmatched).
+      const stopped = sweepWritables(this.#writables, this.#streamHoldTimeout);
+      if (stopped !== null) {
+        for (let i = 0; i < stopped.length; i++) {
+          this.#log.debug({ event: 'stream.stalled', id: stopped[i], code: 408 });
+          remember(this.#cancelled, stopped[i], MAX_CANCELLED);
+        }
+      }
+      if (this.#streams.size > 0 || this.#writables.size > 0) this.#watchStreams();
     }, this.#streamIdleTimeout);
     // Node: not a reason to keep a process alive. A browser's timer has none.
     this.#sweeper.unref?.();
@@ -2507,9 +2582,7 @@ class WrpcClient extends Emitter {
   // side's to say.
   #cancel(id) {
     if (!this.active || this.#transport.persistent === false) return;
-    const cancelled = this.#cancelled;
-    cancelled.add(id);
-    if (cancelled.size > MAX_CANCELLED) cancelled.delete(cancelled.values().next().value);
+    remember(this.#cancelled, id, MAX_CANCELLED);
     try {
       this.send({ type: 'cancel', id });
     } catch {

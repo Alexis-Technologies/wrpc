@@ -143,7 +143,28 @@ const ENTRIES = [
   // close, a ws error that is an Error, and refusals that are a ConfigError
   // or an ArgumentError with a code. Measured 31,765 B against 31,744 (it
   // stood at 31,555); the operational codes that come next need the rest.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 32 },
+  // 32 -> 33 for a stream's window (2026-12-09): where a carrier cannot hold
+  // a sender back — uWebSockets.js, a WebRTC channel, a broker session, a
+  // browser's WebSocket — the receiver says how far the stream may be sent
+  // (`pace` on the announcement, `status: 'limit'` back) and the sender's
+  // write() answers false there; a reader that leaves chunks waiting and a
+  // receiver that goes silent both end in a 408 instead of a wait. An
+  // upload into slow storage over uWebSockets.js was a 413; 256 MiB arrives
+  // whole. The owner's word on bytes: raise the budget as far as the fix
+  // needs. Measured 33,362 B against 32,768 (it stood at 32,717 with the ws
+  // transport's own pacing, 32,022 before that).
+  // 33 -> 34 for the worker's half of the same: a port that paces what it
+  // posts by its far end's pong (33,565 B), and a proxy that carries a
+  // stream's limit both ways — the server's to the page that announced the
+  // upload, the least of the pages' to the server — and answers 503 to the
+  // writer of an upload it could not forward, whose upload() used to resolve
+  // with nothing sent. Measured 33,871 B against 33,792.
+  // 34 -> 35 for what review №6 found in all of that (2026-12-10; the sse
+  // entry's 35 -> 36 lists the first half): a page's heartbeat with its
+  // worker, a pacing pong that says so, and a ws mark that comes back once
+  // the page's timers are on time, each move said at debug. Measured
+  // 34,890 B against 34,816.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 35 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -204,7 +225,34 @@ const ENTRIES = [
   // 2.x codes — the classes live in src/errors.js, which every entry loads.
   // Measured 32,802 B against 32,768; the main entry grew by the same 119 B
   // and stays under its 31 KB.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 33 },
+  // 33 -> 34 for a ws transport that paces its writers (2026-12-09): write()
+  // answers false above `ws.highWaterMark` and 'drain' follows at the low
+  // mark, asked of the socket on one timer — a WebSocket has no event for it
+  // — with the mark growing behind a late tick and the bytes an encrypted
+  // connection is still sealing counted too. A 64 MiB upload held 63.5 MiB
+  // in `bufferedAmount`; it holds 1 MiB. +541 B, of which the `ws` option's
+  // check is 150. Measured 34,071 B against 33,792; the main entry grew by
+  // the same and stands at 32,717 B of its 32,768.
+  // 34 -> 35 with the main entry's 32 -> 33 for a stream's window (see
+  // there: 34,707 B, 109 under), and for a worker's port that paces what it
+  // posts — a megabyte, a ping, and the pong is its 'drain' — with a proxy
+  // that holds that pong while its own socket is full: the upload of a page
+  // behind a worker used to sit in the worker's socket whole. +221 B.
+  // Measured 34,928 B against 34,816; the main entry stands at 33,565 B of
+  // its 33,792.
+  // 35 -> 36 for what review №6 found in that window and that worker
+  // (2026-12-10): a limit said out of what is left of half the cap (roomOf),
+  // a mark of a stream being read that counts bytes, a window that follows
+  // a reader that keeps up, `streamHoldTimeout`, and a worker proxy that
+  // keeps the time of the page whose limit holds a stream — with lines of
+  // its own for it. Measured 36,093 B against 35,840.
+  // 36 -> 37 for what the plan behind that review left to fix (2026-12-10):
+  // chunks that wait for room in the order they came, a connection's streams
+  // counted together where its socket can be paused, `maxOutboundStreams`,
+  // and a page that follows a ServiceWorker that was replaced — it dialled
+  // the dead worker at every reconnect, for good. Measured 37,038 B against
+  // 36,864; the main entry stands at 35,666 B of its 35,840.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 37 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -348,7 +396,28 @@ const ENTRIES = [
   // wire status in place of a hand-coded Error, TransportError, and the
   // ALX_ERR_ codes of the framing and the trust assertions — the longer
   // strings are most of it. Measured 64,813 B against 64,512.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 64 },
+  // 64 -> 65 for the stream's drain bookkeeping (2026-12-09): one 'drain'
+  // listener per transport for every stream it holds back, as 'close' has
+  // had since 2.1 — twelve uploads held back were twelve listeners and a
+  // MaxListenersExceededWarning — one release over "the transport is
+  // congested" and "a drain is owed", a pipe() that waits for its sink with
+  // once(), and a writable that takes itself out of the registry when its
+  // announcement throws. Measured 65,660 B against 65,536 (it stood at
+  // 65,503, 33 B under).
+  // 65 -> 66 for a window that fits what is left of the cap (2026-12-10): a
+  // limit is said out of half of `maxStreamBuffer` less what the
+  // connection's other streams were promised (roomOf, `promised`) — a share
+  // alone was the share of the streams open when it was said, and 120
+  // uploads opened one after another held 91 MiB under a cap of 64. Measured
+  // 66,644 B against 66,560.
+  // 66 -> 67 for three limits a peer host keeps with a server (2026-12-10):
+  // chunks that wait for room in the order they came (they were let in out
+  // of order, in every release from 1.0), a connection's streams counted
+  // together where its socket can be paused (a stream being read was not
+  // counted, backlog and all), and `maxOutboundStreams`, the cap on what a
+  // handler opens. Measured 67,704 B against 67,584: the first two fitted,
+  // the third is 120 B over.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 67 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

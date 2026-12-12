@@ -106,6 +106,86 @@ describe('stream lifecycle', () => {
     });
   });
 
+  // Each stream a transport held back parked its own once('drain') on it. On
+  // a server transport that has no cap; a WrpcClient is an Emitter of ten —
+  // the eleventh upload held back printed the warning, and a listener a
+  // stream left behind outlived its close.
+  describe("WrpcWritable: one 'drain' listener on the transport for every stream it holds back", () => {
+    const held = (transport, count) => {
+      const streams = [];
+      for (let i = 0; i < count; i++) {
+        const stream = new WrpcWritable(`s${i}`, 'blob', 4, transport);
+        stream.drains = 0;
+        stream.on('drain', () => stream.drains++);
+        assert.strictEqual(stream.write(new Uint8Array([i])), false);
+        streams.push(stream);
+      }
+      return streams;
+    };
+
+    it('should park every held stream behind one listener, and tell each of the drain once', (sub) => {
+      const warnings = leakWarnings(sub);
+      const transport = new FakeTransport();
+      transport.accept = false;
+      const streams = held(transport, ROUNDS);
+      assert.strictEqual(transport.listenerCount('drain'), 1);
+      assert.deepStrictEqual(warnings(), []);
+      void transport.emit('drain');
+      assert.deepStrictEqual(
+        streams.map((stream) => stream.drains),
+        new Array(ROUNDS).fill(1),
+      );
+      assert.strictEqual(transport.listenerCount('drain'), 0, 'nothing waits, so nothing listens');
+    });
+
+    it("should owe one 'drain' for however many writes were refused", () => {
+      const transport = new FakeTransport();
+      transport.accept = false;
+      const [stream] = held(transport, 1);
+      assert.strictEqual(stream.write(new Uint8Array([2])), false);
+      assert.strictEqual(stream.write(new Uint8Array([3])), false);
+      void transport.emit('drain');
+      void transport.emit('drain');
+      assert.strictEqual(stream.drains, 1);
+    });
+
+    it('should let a stream that is told of a drain be held back again in the same turn', () => {
+      const transport = new FakeTransport();
+      transport.accept = false;
+      const [stream] = held(transport, 1);
+      stream.once('drain', () => assert.strictEqual(stream.write(new Uint8Array([2])), false));
+      void transport.emit('drain');
+      assert.strictEqual(transport.listenerCount('drain'), 1, 'it waits again, in a hub of its own');
+      void transport.emit('drain');
+      assert.strictEqual(stream.drains, 2);
+      assert.strictEqual(transport.listenerCount('drain'), 0);
+    });
+
+    it('should leave no drain listener behind when the transport closes under held streams', () => {
+      const transport = new FakeTransport();
+      transport.accept = false;
+      const streams = held(transport, ROUNDS);
+      void transport.emit('close');
+      assert.ok(streams.every((stream) => stream.closed && stream.drains === 1));
+      assert.strictEqual(transport.listenerCount('drain'), 0);
+      assert.strictEqual(transport.listenerCount('close'), 0);
+    });
+
+    // A client between two connections throws from send(). The stream had
+    // put itself in the registry and on the transport's close before it
+    // announced itself — and stayed in both for as long as the client lived.
+    it('should keep nothing of a stream its transport refused to announce', () => {
+      const transport = new FakeTransport();
+      transport.send = () => {
+        throw new Error('Not connected');
+      };
+      const registry = new Map();
+      assert.throws(() => new WrpcWritable('s', 'blob', 1, transport, null, registry), /Not connected/);
+      assert.strictEqual(registry.size, 0);
+      assert.strictEqual(transport.listenerCount('close'), 0);
+    });
+  });
+
   it('should leave neither a listener nor a streams entry for finished downloads of server Client.createStream', (t) => {
     const warnings = leakWarnings(t);
     const transport = new FakeTransport();

@@ -73,6 +73,17 @@ const routerOf = (name, seen = []) => {
           return { total, sum };
         },
       }),
+      // A sink slower than its sender: a turn of the loop for every chunk.
+      slowUpload: procedure({
+        handler: async (ctx, { id }) => {
+          let total = 0;
+          for await (const chunk of ctx.client.getStream(id)) {
+            total += chunk.length;
+            await new Promise((resolve) => setTimeout(resolve, 1));
+          }
+          return total;
+        },
+      }),
       download: procedure({
         handler: async (ctx, { size }) => {
           const stream = ctx.client.createStream('blob', size);
@@ -345,6 +356,26 @@ describe('peer', () => {
     let got = 0;
     for await (const chunk of readable) got += chunk.length;
     assert.strictEqual(got, 100 * 1024);
+  });
+
+  // A data channel has no pause: what a peer sends arrives, whatever the
+  // reader does, so a sink slower than its sender ended in the 413 of the
+  // host's `maxStreamBuffer` — eight megabytes into a quarter of one. The host
+  // says how far the peer may send instead, and the peer keeps to it.
+  it('should hold an upload to the limit a slow host says, and store every byte', async (t) => {
+    const { peer } = world(t, { fake: { maxMessageSize: 16 * 1024 } });
+    const a = peer('a');
+    peer('b', { host: { maxStreamBuffer: 256 * 1024 } });
+    const ab = await within(a.connect('b'), 'open');
+    await ab.load('calc');
+    const size = 8 * 1024 * 1024;
+    const stream = ab.remote.createStream('blob', size);
+    const storing = ab.api.calc.slowUpload({ id: stream.id });
+    assert.strictEqual(await within(stream.writeAll(new Uint8Array(size)), 'upload written', 20000), true);
+    stream.end();
+    assert.strictEqual(await within(storing, 'upload stored', 20000), size);
+    assert.strictEqual(stream.error, null);
+    assert.strictEqual(a.errors, undefined);
   });
 
   // A peer host is a server-side Client behind a data channel: its reader's

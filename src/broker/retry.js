@@ -4,7 +4,7 @@
 // release, or the dead-letter queue. One table for every broker, so a
 // procedure's failure means the same thing on Redis and on Kafka.
 
-const { backoffDelay } = require('../utils.js');
+const { backoffDelay, positiveInteger } = require('../utils.js');
 const { ConfigError } = require('../errors.js');
 
 // Transient by default — 500 included: a queue's 500 is usually a
@@ -26,7 +26,6 @@ const DEFAULT_RETRY = Object.freeze({
 // the process). Deterministic, so the contract tests can bound it.
 const CRASH_BACKOFF = Object.freeze({ minDelay: 50, maxDelay: 1000, factor: 2, jitter: false });
 
-const positiveInteger = (value) => Number.isInteger(value) && value > 0;
 const nonNegative = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
 const statusCodes = (list) => {
@@ -72,4 +71,4 @@ const decide = ({ code, attempt, retry = DEFAULT_RETRY, draining = false, random
 };
 const crashDelay = (attempt) => backoffDelay({ ...CRASH_BACKOFF, attempt: Math.max(0, attempt - 1) });
 
-module.exports = { DEFAULT_RETRY_ON, DEFAULT_RETRY, positiveInteger, nonNegative, normalizeRetry, decide, crashDelay };
+module.exports = { DEFAULT_RETRY_ON, DEFAULT_RETRY, nonNegative, normalizeRetry, decide, crashDelay };

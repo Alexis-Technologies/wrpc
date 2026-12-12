@@ -465,3 +465,20 @@ describe('toKebab', () => {
     for (const [input] of cases) assert.strictEqual(toKebab(input), toKebab(input).toLowerCase(), input);
   });
 });
+
+// The ids a late answer may still come on — a call this end cancelled, a
+// stream it stopped sending (MAX_CANCELLED on a client, MAX_STOPPED on a
+// server): the peer decides how many there are.
+describe('remember: a set that keeps the newest of what it is given', () => {
+  const { remember } = require('../src/utils.js');
+
+  it('should let go of the oldest id past its size, and keep an id it already had where it was', () => {
+    const ids = new Set();
+    for (let i = 0; i < 5; i++) remember(ids, `id-${i}`, 3);
+    assert.deepStrictEqual([...ids], ['id-2', 'id-3', 'id-4']);
+    remember(ids, 'id-3', 3);
+    assert.deepStrictEqual([...ids], ['id-2', 'id-3', 'id-4'], 'an id it had was counted twice');
+    remember(ids, 'id-5', 3);
+    assert.deepStrictEqual([...ids], ['id-3', 'id-4', 'id-5']);
+  });
+});

@@ -1,7 +1,7 @@
 'use strict';
 
 const { jsonParse } = require('../utils.js');
-const { WrpcReadable, overCap, shown } = require('../streams.js');
+const { WrpcReadable, overCap, shown, paceReader, ledgerOf } = require('../streams.js');
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
 const { hasBytes, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
@@ -347,7 +347,14 @@ const handleRpc = async (client, packet, router) => {
         // to choose and to miss: not an error-level line with a stack for
         // each. A procedure that outran its own timeout still is.
         const callers = code === 408 && budget > 0 && (proc.timeout === 0 || budget < proc.timeout);
-        return void client.error(code, { id, error, level: callers ? levelFor(client, 'call.deadline') : 'error' });
+        // Nor is a 429: what a handler answers a caller that asked for more
+        // than it may have — one download too many (`maxOutboundStreams`), a
+        // rate limit of the application's own — is that caller's to drive in
+        // a loop, each one a line with a stack.
+        let level = 'error';
+        if (callers) level = levelFor(client, 'call.deadline');
+        else if (code === 429) level = levelFor(client, 'call.limited');
+        return void client.error(code, { id, error, level });
       } finally {
         release(client, id, controller);
         if (enabled) {
@@ -540,6 +547,16 @@ const tellSender = (client, stream, asked) => (reason) => {
   client.error(code, { id: stream.id, error, level: 'debug' });
 };
 
+// Where the carrier cannot hold a sender back — uWebSockets.js, whatever
+// `attach` binds — a sender that asked (`pace` on its announcement) is told
+// how far it may send instead: a window past what its reader has taken
+// (WrpcReadable's onPace), a share of what the connection may hold
+// (windowOf). Its reader falling behind then stops the sender at the limit,
+// where it used to fail the stream with the 413 of `maxStreamBuffer`.
+const paceSender = (client, readable) => {
+  paceReader(client.streams, readable, client.maxStreamBuffer, (word) => client.send(word));
+};
+
 // A peer that breaks the stream protocol — a chunk for a stream it never
 // announced, an `end` short of the size it promised, a packet that is none —
 // is answered 400 every time, and can do it in a loop: each used to be an
@@ -566,6 +583,10 @@ const handleStream = async (client, packet) => {
     // call would register a stream and never answer, hanging the request
     if (!client.persistent) throw new WrpcError('Streams require a persistent connection', { code: 400 });
     if (!client.binary) throw new WrpcError('Streams require a binary transport', { code: 400 });
+    // The receiver's word on a stream this end SENDS: how far it may go
+    // (Client.paceStream). Told apart by its status, never by which map
+    // holds the id — both ends make ids, and one of each may be the same.
+    if (status === 'limit') return void client.paceStream(packet);
     const stream = client.streams.get(id);
     if (status) {
       // A terminate promises nothing, so one for a stream this end does not
@@ -615,7 +636,7 @@ const handleStream = async (client, packet) => {
     // readable until a handler reads it, and the peer decides how many.
     if (client.streams.size >= client.maxStreams) {
       client.otel.recordStream('receive', 'refused', 429);
-      client.log.debug({ event: 'stream.capacity', code: 429, max: client.maxStreams });
+      client.log.debug({ event: 'stream.capacity', code: 429, max: client.maxStreams, direction: 'receive' });
       return void client.error(429, {
         id,
         error: new WrpcError('Too many open streams', { code: 429 }),
@@ -624,7 +645,21 @@ const handleStream = async (client, packet) => {
     }
     {
       const readable = new WrpcReadable(id, name, size);
+      // A chunk waits for room only where its wait pauses the socket; where
+      // nothing does, it is queued as it comes and `maxStreamBuffer` is the
+      // bound (handleBinary). And where it pauses, room is the connection's
+      // as well as the stream's: what all of its streams have queued is
+      // counted (ledgerOf), so that the socket stays paused while they hold
+      // more than `maxStreamBuffer` allows — whichever reader is behind.
+      if (client.paced) {
+        readable.maxWaiting = Infinity;
+        client.ledger ??= ledgerOf(client);
+        readable.ledger = client.ledger;
+      } else {
+        readable.maxWaiting = 0;
+      }
       readable.onCancel = tellSender(client, readable, packet.cancel === true);
+      if (packet.pace === true && !client.paced) paceSender(client, readable);
       // Counted when it is over, however that comes about: read to its end
       // (closed), cut short or refused by a cap (failed, with its code), or
       // let go of by its reader (terminated).
@@ -672,9 +707,13 @@ const handleBinary = async (client, data, router = null, options = EMPTY_OPTIONS
     // (tellSender), its reader — if one ever comes — told why.
     //
     // A stream that HAS a reader is held back by it where the carrier can
-    // pause (`client.paced`). Where it cannot, a reader that is behind is
-    // held to the same cap — the alternative was a queue a thousand chunks
-    // long, of chunks as large as the peer liked.
+    // pause (`client.paced`): its chunk waits, and is never refused — but
+    // what it has queued counts against the cap of the stream nobody reads
+    // yet, which it did not: a backlog left the count with its first reader,
+    // and a connection held its cap once for every upload sent ahead of a
+    // call. Where the carrier cannot pause, a reader that is behind is held
+    // to the same cap — the alternative was a queue a thousand chunks long,
+    // of chunks as large as the peer liked.
     // The rule itself is overCap's (streams.js), one for both ends.
     const refusal = overCap(client.streams, upstream, payload.length, client.maxStreamBuffer, client.paced);
     if (refusal !== null) {
@@ -838,8 +877,14 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
     // names this end's. Anywhere else the field means nothing.
     if (packet.v !== undefined) {
       const v = client.negotiateRevision(packet.v);
-      if (v !== 0) return void client.send({ type: 'pong', v });
+      // `pace`: this end keeps to a stream's limit and says its own — what
+      // a port's page asks before it sets `pace` on an announcement, since
+      // what is behind a port may be a worker that carries neither.
+      if (v !== 0) return void client.send({ type: 'pong', v, pace: true });
     }
+    // The ping a port paces what it posts by is answered in kind: its page
+    // tells this pong from the one that answers its heartbeat.
+    if (packet.pace === true) return void client.send({ type: 'pong', pace: true });
     return void client.send({ type: 'pong' });
   } else if (type === 'pong' && client.persistent) {
     return; // answer to a server-initiated ping; liveness is the transport's

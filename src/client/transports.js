@@ -5,7 +5,7 @@
 // one seam every transport, built-in or not, goes through.
 
 const { WrpcClient, ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus } = require('./core.js');
-const { jsonParse } = require('../utils.js');
+const { jsonParse, positiveInteger, normalizeWaterMarks, WRITE_HIGH_WATER_MARK } = require('../utils.js');
 const { decodeAttachments } = require('../attachments.js');
 const { createWsCompression } = require('./ws-compression.js');
 const { openSocket } = require('./ws-handshake.js');
@@ -19,6 +19,51 @@ const { WebSocket } = globalThis;
 // no preflight.
 const ACCEPT_FRAMES = 'application/octet-stream, application/json';
 
+// How far the ws transport's high-water mark may grow (`ws.maxHighWaterMark`)
+// unless an option says otherwise, and how it looks at the socket: a
+// WebSocket has no 'bufferedamountlow', so while a write is owed a 'drain'
+// ONE timer asks — a millisecond after the refusal, then twice as late each
+// time up to POLL_MAX, so a fast link is asked often and a slow one rarely.
+// A tick that fires POLL_LATE past its time is a page whose timers are
+// throttled (a hidden tab: one a second, then one a minute): the mark then
+// doubles, so that such a page sends more per tick instead of a megabyte.
+const MAX_HIGH_WATER_MARK = 16 * 1024 * 1024;
+const POLL_MIN = 1;
+const POLL_MAX = 64;
+const POLL_LATE = 500;
+// And how the mark comes back: halved once this many ticks in a row came on
+// time and found the socket dry. One late tick — a long task, a pause of the
+// collector, a laptop lid — used to raise it for the life of the connection,
+// and with it what a call waits behind (the reason a writer is paced at
+// all). Not at the first tick on time: on a page whose timers are throttled
+// to a second, a tick armed behind a drain a message announced lands
+// anywhere in that second, and every other one of them is "on time".
+const POLL_CALM = 8;
+
+// The `ws` option, checked: the two marks (normalizeWaterMarks) and the
+// ceiling the high one may grow to — at least the mark itself, which is
+// what switches the growth off.
+const wsMarks = (options = {}) => {
+  const { highWaterMark, lowWaterMark, maxHighWaterMark } = options;
+  const { high, low } = normalizeWaterMarks(highWaterMark, lowWaterMark, 'WebSocket: options.ws');
+  if (maxHighWaterMark === undefined) return { high, low, ceiling: Math.max(MAX_HIGH_WATER_MARK, high) };
+  if (!positiveInteger(maxHighWaterMark) || maxHighWaterMark < high) {
+    throw new ConfigError('WebSocket: options.ws: maxHighWaterMark must be an integer of bytes, highWaterMark or more');
+  }
+  return { high, low, ceiling: maxHighWaterMark };
+};
+
+// The ping a worker's port paces itself by (ClientEventTransport.write): a
+// port takes whatever it is posted, like a WebSocket, and has not even a
+// `bufferedAmount` to ask — so its far end is asked instead, and the pong
+// is the 'drain'. `pace` tells it from a heartbeat, for a worker that holds
+// the answer back while its own socket is full — and the answer says `pace`
+// too, so that the pong of a heartbeat asked meanwhile is not taken for it.
+// An end older than that answers it at once, like any ping, with a pong
+// like any other.
+const PACE_PING = { type: 'ping', pace: true };
+const PACE_PING_TEXT = JSON.stringify(PACE_PING);
+
 const isPongText = (data) => typeof data === 'string' && data.startsWith('{"type":"pong"');
 
 // What the other end wrote, through the codec — null for anything it does
@@ -29,6 +74,20 @@ const decodeQuietly = (codec, data) => {
   } catch {
     return null;
   }
+};
+
+// The worker to dial in place of `worker`: itself, unless it is a
+// ServiceWorker that was replaced. Such a one is `redundant` for good and
+// what is posted to it goes nowhere — a page that held on to it dialled it
+// again at every heartbeat it missed, and "opened", since a port cannot fail
+// to. The worker that took over is the page's controller: taken only when it
+// is another one and alive, because a browser calls the old worker redundant
+// before it has moved the page to the new one — until then there is nobody
+// to dial, and the open says so (the reconnect cycle asks again).
+const successorOf = (worker) => {
+  if (!worker || worker.state !== 'redundant') return worker;
+  const controller = globalThis.navigator?.serviceWorker?.controller;
+  return controller && controller !== worker && controller.state !== 'redundant' ? controller : null;
 };
 
 // The answer to the first ping, or null for a message that is none.
@@ -67,6 +126,25 @@ class ClientWsTransport extends ClientTransport {
   // Said once: tokens rode an offer of `wrpc.v1` alone, and `wrpc.v1` came
   // back — which a 1.0 server and a 2.x one without frames both answer.
   #ambiguous = false;
+  // Outbound flow control (wsMarks): write() answers false while the socket
+  // holds more than `#mark` — the `ws.highWaterMark` of this open, grown on
+  // a late tick up to `#ceiling` — and 'drain' follows at `#lowWater`.
+  #mark = 0;
+  #lowWater = 0;
+  #ceiling = 0;
+  // What the mark comes back to (`ws.highWaterMark`), and how many ticks in
+  // a row found the socket dry on time (POLL_CALM).
+  #high = 0;
+  #calm = 0;
+  // A write was answered false and no 'drain' followed yet: #poll is armed.
+  #blocked = false;
+  #poll = null;
+  #delay = POLL_MIN;
+  // What the sealer of an encrypted connection was handed and has not
+  // written yet, in bytes and in messages: sealing is asynchronous in a
+  // browser, so until it has caught up none of it is in `bufferedAmount`.
+  #sealing = 0;
+  #unsealed = 0;
 
   /** The session's facts once established (see WrpcClient#encryption), or null. */
   encryption = null;
@@ -83,6 +161,12 @@ class ClientWsTransport extends ClientTransport {
     // would not be either: the option is left off there.
     this.#compression = this.codec ? null : createWsCompression(options.compression);
     this.#negotiating = this.#compression !== null;
+    const { high, low, ceiling } = wsMarks(options.ws);
+    this.#idle();
+    this.#mark = high;
+    this.#high = high;
+    this.#lowWater = low;
+    this.#ceiling = ceiling;
     const opening = new Promise((resolve, reject) => {
       // The client OFFERS the protocol revisions it speaks, newest first, and
       // the server selects one (see protocol.md#versioning): a 1.0 server
@@ -182,7 +266,7 @@ class ClientWsTransport extends ClientTransport {
         // is what rejects the pending open.
         this.#secure = encryption.secure({
           kind: 'ws',
-          write: (bytes) => socket.send(bytes),
+          write: (bytes) => this.#sealed(socket, bytes),
           deliver: (data) => this.#deliver(data),
           fail: (error) => {
             this.log?.warn({ event: 'encryption.failed', err: error });
@@ -228,6 +312,7 @@ class ClientWsTransport extends ClientTransport {
     const socket = this.#socket;
     this.active = false;
     this.#socket = null;
+    this.#idle();
     this.#secure?.cancel();
     this.#secure = null;
     this.encryption = null;
@@ -240,22 +325,116 @@ class ClientWsTransport extends ClientTransport {
     // Only until the first pong answered the offer — a plain pong is a
     // no, and either way nothing is inspected after that.
     if (this.#negotiating && this.#compression.accept(data) !== null) this.#negotiating = false;
+    // A message is a turn of the loop no timer had to grant: a held writer
+    // is looked at here too, which is what a throttled page has plenty of.
+    if (this.#blocked) this.#drained();
     this.emit('message', data);
+  }
+
+  // What the sealer wrote goes to the socket — and once it has caught up
+  // with what it was handed (#send), its bytes are the socket's to count.
+  // Not for a frame of the handshake, which nothing was counted for.
+  #sealed(socket, bytes) {
+    socket.send(bytes);
+    if (this.#unsealed > 0 && --this.#unsealed === 0) this.#sealing = 0;
   }
 
   // Compress, then seal: ciphertext does not compress.
   #send(data) {
-    if (this.#secure !== null) return void this.#secure.send(data);
-    this.#socket.send(data);
+    if (this.#secure === null) return void this.#socket.send(data);
+    // Counted before the sealer is handed it: where sealing is synchronous
+    // (Node) the write below has happened by the time send() returns.
+    this.#sealing += data.length ?? data.byteLength ?? 0;
+    this.#unsealed++;
+    this.#secure.send(data);
   }
 
+  // No writer is owed anything: a connection that opens, closes or is let
+  // go of starts from here.
+  #idle() {
+    if (this.#poll !== null) clearTimeout(this.#poll);
+    this.#poll = null;
+    this.#blocked = false;
+    this.#calm = 0;
+    this.#sealing = 0;
+    this.#unsealed = 0;
+  }
+
+  // What this connection took and has not sent yet. A WebSocket that
+  // reports no `bufferedAmount` holds nothing as far as anybody can tell:
+  // `undefined` made every comparison below false, and every write a refusal.
+  #queued() {
+    return (this.#socket.bufferedAmount || 0) + this.#sealing;
+  }
+
+  // The 'drain' a refused write is owed, once the socket is back at the low
+  // mark. Answers whether it was announced.
+  #drained() {
+    if (this.#queued() > this.#lowWater) return false;
+    if (this.#poll !== null) clearTimeout(this.#poll);
+    this.#poll = null;
+    this.#blocked = false;
+    // wRPC's own listeners: the client's re-announcement, the streams' hub.
+    void this.emit('drain');
+    return true;
+  }
+
+  // Asks the socket again in `#delay`, for as long as a write is owed its
+  // 'drain'. Scoped to the socket it was armed for: a tick that outlived it
+  // — a socket that closed leaves one, at most 64 ms long — has nobody to
+  // tell: the close did, and the next open starts anew (#idle).
+  #watch() {
+    const socket = this.#socket;
+    const delay = this.#delay;
+    const due = Date.now() + delay;
+    this.#poll = setTimeout(() => {
+      this.#poll = null;
+      if (this.#socket !== socket) return;
+      const late = Date.now() - due >= POLL_LATE;
+      if (!this.#drained()) {
+        this.#delay = Math.min(delay * 2, POLL_MAX);
+        return void this.#watch();
+      }
+      // The socket ran dry behind a tick that came late: what the mark let
+      // through was all this page could send until its next one. And behind
+      // POLL_CALM of them on time: the page is in front again.
+      if (late) {
+        this.#calm = 0;
+        return void this.#move(Math.min(this.#mark * 2, this.#ceiling));
+      }
+      if (this.#mark === this.#high || ++this.#calm < POLL_CALM) return;
+      this.#calm = 0;
+      this.#move(Math.max(this.#high, this.#mark / 2));
+    }, delay);
+    // Node: not a reason to keep a process alive. A browser's timer has none.
+    this.#poll.unref?.();
+  }
+
+  // The mark, moved — said at debug: a page that sends sixteen megabytes
+  // before it answers false is one whose timers are held back, and nothing
+  // else tells which connection that is.
+  #move(mark) {
+    if (mark === this.#mark) return;
+    this.#mark = mark;
+    this.log?.debug({ event: 'ws.mark', mark, ceiling: this.#ceiling });
+  }
+
+  // Reports whether the socket is under its high-water mark: false means
+  // wait for 'drain'. A WebSocket takes whatever it is sent — a whole upload,
+  // which used to sit in `bufferedAmount` in one piece (63.5 of 64 MiB) —
+  // so the pacing is this transport's: the answer every writer above it
+  // already waited on (WrpcWritable, writeAll, the Blob uploader).
   write(data) {
     if (!this.active) throw new ClosedError('Not connected');
-    if (this.#compression !== null) {
-      const frame = this.#compression.encode(data);
-      if (frame !== null) return void this.#send(frame);
+    const frame = this.#compression === null ? null : this.#compression.encode(data);
+    this.#send(frame ?? data);
+    if (this.#queued() <= this.#mark) return true;
+    if (!this.#blocked) {
+      this.#blocked = true;
+      this.#delay = POLL_MIN;
+      this.#watch();
     }
-    this.#send(data);
+    return false;
   }
 }
 
@@ -463,12 +642,41 @@ class ClientEventTransport extends ClientTransport {
   // or a server the port is attached to — said it reads framed messages,
   // this side sends none. A 1.0 worker answers a plain pong.
   revision = 1;
+  // And until that pong said `pace`: what is behind a port may be a worker
+  // of an older release, which routes a stream's limit to no page at all
+  // (2.0.1 hands one that crossed the stream's end to every page, each of
+  // which had never heard of the stream).
+  pacing = false;
+  // A port says nothing when its far end is gone — a worker that was
+  // terminated or crashed, a ServiceWorker its browser stopped: a call
+  // waited out its timeout, and a writer held by write() waited for a pong
+  // that never came, for good. The client's heartbeat is the one thing that
+  // notices; a worker answers its ping itself (WrpcClientProxy), at once.
+  heartbeat = true;
 
   #port = null;
+  // What `worker` was given as, kept as given — a function is asked again
+  // on every open — and what this open dialled: the worker, or the port of
+  // a SharedWorker.
+  #source = null;
   #worker = null;
+  // The ServiceWorker this open dialled, listened to for its end
+  // (#watch), and the listener.
+  #watched = null;
+  #onState = null;
+  // Counts the opens that asked a function and every close: the answer of
+  // one that was given up meanwhile is nobody's (open).
+  #attempt = 0;
   // Set by a pong that names a revision at all: a 2.x end, which also
   // understands the goodbye a 1.0 proxy would throw on.
   #modern = false;
+  // The pacing of write(): what was posted since the far end last answered,
+  // whether it was asked again, and whether it answers at all — nothing is
+  // paced before the first pong, by an end that may answer none (a server
+  // under a codec of bytes reads a ping as a chunk).
+  #posted = 0;
+  #asked = false;
+  #answers = false;
 
   // @deprecated Kept as the class-level singleton it always was, for code
   // that still calls it — but connect() no longer does: each connect({
@@ -485,16 +693,38 @@ class ClientEventTransport extends ClientTransport {
 
   async open(options = {}) {
     if (this.active) return;
-    const worker = options.worker ?? this.#worker;
-    if (!worker) throw new ConfigError('Worker not provided');
+    const source = options.worker ?? this.#source;
+    if (!source) throw new ConfigError('Worker not provided');
+    this.#source = source;
+    // A function is asked for the worker on EVERY open, like the channel of
+    // a WebRTC transport: the worker of the last open may be gone — a
+    // ServiceWorker is replaced under a page that stays. The answer of an
+    // open that was given up meanwhile (the connect deadline terminates the
+    // transport) opens nothing: it used to post a connect on top of the
+    // attempt that followed. A worker handed over as it is takes no turn of
+    // the loop to dial.
+    let worker = source;
+    if (typeof source === 'function') {
+      const attempt = ++this.#attempt;
+      worker = await source();
+      if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
+    }
+    worker = successorOf(worker);
+    // Nobody to dial yet: not a mistake in a program, and asked again.
+    if (!worker) throw new ClosedError('Worker not available');
     // A SharedWorker is reached through its `port`; a ServiceWorker, a
-    // dedicated Worker or a raw MessagePort posts directly. Resolved once,
-    // so online()/offline() and every reopen address the same target.
+    // dedicated Worker or a raw MessagePort posts directly. Resolved for
+    // this open: online() and offline() address what it dialled.
     this.#worker = worker.port ?? worker;
+    this.#watch(worker);
     const { port1, port2 } = new MessageChannel();
     this.#port = port1;
     this.revision = 1;
+    this.pacing = false;
     this.#modern = false;
+    this.#posted = 0;
+    this.#asked = false;
+    this.#answers = false;
     // What this side reads: 2, or 1 under `attachments: false` / a codec.
     const { codec } = this;
     const mine = this.attachments !== false && !codec ? 2 : 1;
@@ -510,7 +740,22 @@ class ClientEventTransport extends ClientTransport {
           negotiating = false;
           this.#modern = pong.v !== undefined;
           this.revision = pong.v === 2 && mine === 2 ? 2 : 1;
+          this.pacing = pong.pace === true;
+          this.#answers = true;
           return;
+        }
+      }
+      // The answer to this transport's own ping (write): what was posted
+      // before it has been taken, and its writers may go on. It says `pace`
+      // where the far end carries limits (`pacing`) — any other pong then
+      // is the client's, the answer to its heartbeat. An end that never
+      // said `pace` answers every ping at once and alike: any pong does.
+      if (this.#asked) {
+        const pong = readPong(codec, data);
+        if (pong?.type === 'pong' && (pong.pace === true || !this.pacing)) {
+          this.#asked = false;
+          this.#posted = 0;
+          return void this.emit('drain');
         }
       }
       this.emit('message', data);
@@ -535,12 +780,39 @@ class ClientEventTransport extends ClientTransport {
     this.emit('open');
   }
 
+  // A ServiceWorker says when it is over: `redundant`, once another took
+  // its place or it was unregistered. Waiting for a heartbeat to miss it was
+  // forty seconds of calls into a port nobody reads — so the port is closed
+  // at once, and the open that follows dials the worker that took over
+  // (successorOf). Only a ServiceWorker has a `state`: a dedicated Worker, a
+  // SharedWorker and a MessagePort are left alone.
+  #watch(worker) {
+    this.#unwatch();
+    if (worker.state === undefined || typeof worker.addEventListener !== 'function') return;
+    const onState = () => {
+      if (worker.state === 'redundant') this.terminate();
+    };
+    worker.addEventListener('statechange', onState);
+    this.#watched = worker;
+    this.#onState = onState;
+  }
+
+  #unwatch() {
+    if (this.#watched === null) return;
+    this.#watched.removeEventListener?.('statechange', this.#onState);
+    this.#watched = null;
+    this.#onState = null;
+  }
+
   close() {
+    // Whatever open is asking a function for its worker is given up.
+    this.#attempt++;
     // A second close (terminate() after close(), or #openOrClose cleaning up
     // an open() that threw before a port existed) has nothing to close —
     // and must not replace the original error with a TypeError.
     if (!this.active) return;
     this.active = false;
+    this.#unwatch();
     // A goodbye first: the worker releases what this page was waiting for
     // on it, where a MessagePort's own close event may never fire. Only to
     // an end that named a revision: a 1.0 proxy reads every message as a
@@ -552,20 +824,45 @@ class ClientEventTransport extends ClientTransport {
     }
     this.#port.close();
     this.#port = null;
+    this.#asked = false;
     this.emit('close');
   }
 
   online() {
-    if (this.#worker) this.#worker.postMessage({ type: 'wrpc:online' });
+    this.#tell('wrpc:online');
   }
 
   offline() {
-    if (this.#worker) this.#worker.postMessage({ type: 'wrpc:offline' });
+    this.#tell('wrpc:offline');
   }
 
+  // To the worker the last open dialled. One that is gone may throw — and
+  // WrpcClient.online() tells every connection in one loop, the ones behind
+  // this one included: the open that follows finds another worker.
+  #tell(type) {
+    try {
+      this.#worker?.postMessage({ type });
+    } catch {
+      // Nobody to tell.
+    }
+  }
+
+  // Reports whether the far end has taken what was posted: false once more
+  // than a megabyte went since it last answered — wait for 'drain', which is
+  // its pong. No timer in it, so a hidden tab is paced like one in front;
+  // and it is what stops a writer that never yields (writeAll() over one
+  // buffer), which a message telling it to wait could not reach.
   write(data) {
     if (!this.#port) throw new ClosedError('Not connected');
     this.#port.postMessage(data);
+    if (!this.#answers) return true;
+    this.#posted += data.length ?? data.byteLength ?? 0;
+    if (this.#posted <= WRITE_HIGH_WATER_MARK) return true;
+    if (!this.#asked) {
+      this.#asked = true;
+      this.#port.postMessage(this.codec ? this.codec.encode(PACE_PING) : PACE_PING_TEXT);
+    }
+    return false;
   }
 }
 

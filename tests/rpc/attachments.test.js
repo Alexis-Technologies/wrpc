@@ -403,7 +403,8 @@ describe('attachments', () => {
       // and is answered with the server's — only then do frames travel.
       port2.postMessage('{"type":"ping","v":2}');
       await waitFor(() => replies.length === 1);
-      assert.deepStrictEqual(JSON.parse(replies.shift()), { type: 'pong', v: 2 });
+      // `pace`: this end keeps to a stream's limit, and says its own.
+      assert.deepStrictEqual(JSON.parse(replies.shift()), { type: 'pong', v: 2, pace: true });
       // Up: a call with bytes, posted as the frame a client would build.
       port2.postMessage(
         encodeAttachments({ type: 'call', id: 'p1', method: 'files/put', args: { name: 'p', body: bytes(6, 2) } }),

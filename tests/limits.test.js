@@ -21,8 +21,10 @@ const SERVER_LIMITS = [
   'maxSubscriptions',
   'maxCalls',
   'maxStreams',
+  'maxOutboundStreams',
   'maxStreamBuffer',
   'streamIdleTimeout',
+  'streamHoldTimeout',
 ];
 
 describe('checkLimit', () => {
@@ -55,13 +57,25 @@ describe('a limit that is none', () => {
         });
       }
     }
-    const rpc = new RpcServer({ router: router(), logger: false, maxStreamBuffer: Infinity, maxStreams: 0 });
-    assert.deepStrictEqual([rpc.limits.maxStreamBuffer, rpc.limits.maxStreams], [Infinity, 0]);
+    const rpc = new RpcServer({
+      router: router(),
+      logger: false,
+      maxStreamBuffer: Infinity,
+      maxStreams: 0,
+      maxOutboundStreams: Infinity,
+    });
+    assert.deepStrictEqual(
+      [rpc.limits.maxStreamBuffer, rpc.limits.maxStreams, rpc.limits.maxOutboundStreams],
+      [Infinity, 0, Infinity],
+    );
+    // As many of its own as of the peer's, unless said.
+    assert.strictEqual(new RpcServer({ router: router(), logger: false }).limits.maxOutboundStreams, 256);
   });
 
   it('should be refused by WrpcClient for a stream limit', async (t) => {
     const { url } = await bootServer(t, { router: router() });
-    for (const name of ['maxStreams', 'maxStreamBuffer', 'streamIdleTimeout']) {
+    const names = ['maxStreams', 'maxOutboundStreams', 'maxStreamBuffer', 'streamIdleTimeout', 'streamHoldTimeout'];
+    for (const name of names) {
       for (const value of WRONG) {
         await assert.rejects(WrpcClient.connect(url, { reconnect: false, heartbeat: false, [name]: value }), {
           name: 'ConfigError',

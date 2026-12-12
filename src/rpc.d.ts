@@ -6,7 +6,16 @@
 // the client. It has no runtime file of its own: the names below ship through
 // the main barrel and, for a browser peer, through @alexify/wrpc/webrtc.
 import type { EncryptionInfo } from './encryption/browser.js';
-import { Emitter, WrpcError, WrpcReadable, WrpcWritable, WrpcLogWriter, WrpcLogger, WrpcCodec } from './client.js';
+import {
+  Emitter,
+  WrpcError,
+  WrpcReadable,
+  WrpcWritable,
+  WrpcLogWriter,
+  WrpcLogger,
+  WrpcCodec,
+  StreamLedger,
+} from './client.js';
 
 // ---------------------------------------------------------------------------
 // Router / procedures
@@ -850,10 +859,20 @@ export class Client extends Emitter {
   maxCalls: number;
   /** Binary streams the peer may hold open here; past it a `stream` packet answers 429. */
   maxStreams: number;
-  /** Bytes the peer may have sent into streams nobody reads yet; past it the stream fails with 413. */
+  /** Binary streams this end may have open towards the peer; past it `createStream()` throws a 429. */
+  maxOutboundStreams: number;
+  /**
+   * Bytes the peer's streams may hold on this connection. Past it a stream
+   * nobody reads yet fails with 413; a stream being read is held back
+   * instead — its socket paused, or its sender told a limit — and fails only
+   * where neither can be done (`paced`). Yours to change, per connection: it
+   * is read for every chunk.
+   */
   maxStreamBuffer: number;
   /** Milliseconds a stream of the peer's may go without a reader and without a byte before it fails with 408. */
   streamIdleTimeout: number;
+  /** Milliseconds a stream this end sends may stand at one limit of its receiver's before it is stopped with 408. */
+  streamHoldTimeout: number;
   /**
    * True when the carrier can hold the peer back while a stream's reader is
    * behind — a socket that is paused (the built-in WebSocket engine,
@@ -862,6 +881,12 @@ export class Client extends Emitter {
    * counts against `maxStreamBuffer` like an unread stream's.
    */
   paced: boolean;
+  /**
+   * Where `paced`: what the peer's streams have queued on this connection,
+   * counted as it comes and goes — null until the peer announces a stream,
+   * and on a carrier that cannot pause.
+   */
+  ledger: StreamLedger | null;
   /** True once this peer has broken the stream protocol on this connection: the first time is logged as a warning. */
   violated: boolean;
   /** True when the session store could not be asked for this client's token: a session procedure answers 503, not 403. */
@@ -956,11 +981,19 @@ export class Client extends Emitter {
   /** The rooms this client is in — a copy, safe to iterate while leaving. */
   readonly rooms: Set<string>;
   getStream(id: string): WrpcReadable;
+  /**
+   * Opens a stream towards the peer and announces it. Throws an
+   * `ArgumentError` for a name or a size that is none, and a `WrpcError` of
+   * `429` (`Too many open streams`) once `maxOutboundStreams` of them are
+   * open — thrown from a handler, that is its call's answer.
+   */
   createStream(name: string, size: number): WrpcWritable;
   /**
    * Arms the sweep behind `streamIdleTimeout`, while this client holds
-   * streams of the peer's. What the dispatcher calls when it registers one;
-   * a host with a dispatch of its own calls it too.
+   * streams of either direction: what the peer announced and nobody reads,
+   * and what this end sends to a receiver that holds it back and went
+   * silent. What the dispatcher calls when it registers one, and
+   * `createStream()`; a host with a dispatch of its own calls it too.
    */
   watchStreams(): void;
   /**
@@ -971,6 +1004,14 @@ export class Client extends Emitter {
    * the dispatcher calls; a host with a dispatch of its own calls it too.
    */
   cancelStream(packet: { id: string; error: { message?: unknown; code?: unknown } }): boolean;
+  /**
+   * The peer's word on how far a stream this end is sending may go — a
+   * `stream` packet of status `limit` on the stream's id, from a receiver
+   * whose carrier cannot hold this end back any other way. The writable
+   * keeps to it (`WrpcWritable.pace`). What the dispatcher calls; a host
+   * with a dispatch of its own calls it too.
+   */
+  paceStream(packet: { id: string; limit: number }): void;
   initializeSession(token?: string, data?: State): boolean;
   finalizeSession(): Promise<boolean>;
   startSession(token?: string, data?: State): boolean;

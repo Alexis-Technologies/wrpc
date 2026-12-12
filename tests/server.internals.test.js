@@ -140,7 +140,8 @@ describe('Client over WS transport', () => {
     const client = createClient(transport);
     const stream = client.createStream('upload', 10);
     assert.ok(stream instanceof WrpcWritable);
-    assert.deepStrictEqual(transport.sent, [{ type: 'stream', id: stream.id, name: 'upload', size: 10, cancel: true }]);
+    const announced = { type: 'stream', id: stream.id, name: 'upload', size: 10, cancel: true, pace: true };
+    assert.deepStrictEqual(transport.sent, [announced]);
     // `streams` is what the peer announced: getStream() is never handed
     // this end's own writable, and `maxStreams` never counts it.
     assert.strictEqual(client.streams.size, 0);

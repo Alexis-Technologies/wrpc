@@ -5,13 +5,15 @@
 // they reach the RpcServer only through the options bag #addClient builds,
 // so the dependency is one-way: core requires this file, never the reverse.
 
-const { Emitter, jsonParse } = require('../utils.js');
+const { Emitter, jsonParse, remember } = require('../utils.js');
 const { STATUS_CODES } = require('../status.js');
 const { generateUUID } = require('../runtime/node.js');
 const {
   WrpcWritable,
   sweepStreams,
+  sweepWritables,
   STREAM_IDLE_TIMEOUT: DEFAULT_STREAM_IDLE_TIMEOUT,
+  STREAM_HOLD_TIMEOUT: DEFAULT_STREAM_HOLD_TIMEOUT,
   MAX_STREAMS: DEFAULT_MAX_STREAMS,
   MAX_STREAM_BUFFER: DEFAULT_MAX_STREAM_BUFFER,
 } = require('../streams.js');
@@ -37,6 +39,9 @@ const DEFAULT_MAX_CALLS = 1000;
 // MAX_STREAM_BUFFER in streams.js, where the reasons are).
 // The longest delay a timer takes: past it Node fires after a millisecond.
 const MAX_TIMER = 2 ** 31 - 1;
+// How many streams this end stopped sending for a silent receiver it
+// remembers the ids of (see Client.cancelStream).
+const MAX_STOPPED = 64;
 // How long client.ask() waits for the peer's answer. Mirrors the client's
 // default call timeout: an ask is a call travelling the other way.
 const DEFAULT_ASK_TIMEOUT = 7_000;
@@ -166,8 +171,14 @@ class Client extends Emitter {
   // holds what the peer announced. Where the peer's word on one finds its
   // writable (cancelStream); each takes itself out (WrpcWritable).
   #writables = new Map();
-  // The timer of the next sweep of `streams`, while there are any.
+  // The streams this end stopped sending because their receiver went silent
+  // (watchStreams), by id: that receiver's own word on one may be on its
+  // way still, and is nobody's warning when it comes.
+  #stopped = new Set();
+  // The timer of the next sweep of the streams of both directions, while
+  // there are any — and never again once the connection is gone.
   #sweeper = null;
+  #gone = false;
   #ready = null;
   #isReady = false;
   /** The REST response seam (see Context.http); null except on a REST call. */
@@ -199,8 +210,10 @@ class Client extends Emitter {
       maxSubscriptions = DEFAULT_MAX_SUBSCRIPTIONS,
       maxCalls = DEFAULT_MAX_CALLS,
       maxStreams = DEFAULT_MAX_STREAMS,
+      maxOutboundStreams = DEFAULT_MAX_STREAMS,
       maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
       streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
+      streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
       generateId,
       codec = null,
       meta = null,
@@ -233,15 +246,29 @@ class Client extends Emitter {
     this.maxSubscriptions = maxSubscriptions;
     this.maxCalls = maxCalls;
     this.maxStreams = maxStreams;
+    // And how many streams THIS end may have open towards the peer at once
+    // (createStream): a stream a handler opens is held by its receiver for as
+    // long as that likes — up to `streamHoldTimeout` at one limit — with its
+    // producer behind it, and a peer that calls a download in a loop decides
+    // how many.
+    this.maxOutboundStreams = maxOutboundStreams;
     this.maxStreamBuffer = maxStreamBuffer;
     // How long a stream of the peer's may go without a reader and without a
     // byte before it is failed and forgotten (watchStreams).
     this.streamIdleTimeout = streamIdleTimeout;
+    // How long a stream this end sends may stand at one limit of its
+    // receiver's before the same sweep stops it (sweepWritables).
+    this.streamHoldTimeout = streamHoldTimeout;
     // Whether this client's carrier can hold the peer back while a stream's
     // reader is behind (a socket with pause()): set by whoever attaches the
     // transport. Where it cannot, what a reader is behind by counts against
     // `maxStreamBuffer` (heldBytes in streams.js).
     this.paced = false;
+    // Where it can: what the peer's streams have queued on this connection,
+    // kept in step by the streams themselves (ledgerOf in streams.js) —
+    // made with the first stream the peer announces, since most connections
+    // carry none.
+    this.ledger = null;
     // Whether this peer has broken the stream protocol on this connection:
     // the first time is a warning, the rest are not (the dispatcher's
     // `violation`).
@@ -600,6 +627,16 @@ class Client extends Emitter {
     if (!this.binary) {
       throw new WrpcError(`Can't send wrpc streams over a text-only transport`, { code: 400, expose: true });
     }
+    // Capped like the streams the peer announces (`maxStreams`), and with
+    // the same answer: thrown here, it is what the call that asked for one
+    // stream too many is answered with. Counted by what is OPEN — a writable
+    // leaves `#writables` by itself at its end, its terminate, a cancel, the
+    // transport's close.
+    if (this.#writables.size >= this.maxOutboundStreams) {
+      this.#otel.recordStream('send', 'refused', 429);
+      this.#log.debug({ event: 'stream.capacity', code: 429, max: this.maxOutboundStreams, direction: 'send' });
+      throw new WrpcError('Too many open streams', { code: 429 });
+    }
     // The name and the size are the writable's to check (WrpcWritable): one
     // check for this end and for a client's. Zero is a size — an empty file
     // is a file.
@@ -614,23 +651,31 @@ class Client extends Emitter {
     // uploads were answered 429. It watches the transport's 'close' itself
     // until it finishes, and is in `#writables` — its own registry, which
     // it leaves by itself — only while it is open.
-    return new WrpcWritable(id, name, size, this.#transport, this.#otel, this.#writables);
+    const stream = new WrpcWritable(id, name, size, this.#transport, this.#otel, this.#writables);
+    // What its receiver holds back and says nothing about is not sent for
+    // the connection's life.
+    this.watchStreams();
+    return stream;
   }
 
   /**
-   * Arms the sweep of the streams the peer announced — what whoever
-   * registers one calls. A timer per connection, and only while it holds
-   * streams: each tick ends what has had no reader and no byte since the
-   * tick before (sweepStreams), and arms the next while any are left.
-   * `streamIdleTimeout: Infinity` — or anything a timer cannot count — turns
-   * it off.
+   * Arms the sweep of the connection's streams — what whoever registers one
+   * calls. A timer per connection, and only while it holds streams of
+   * either direction: each tick ends what the peer announced and has had no
+   * reader and no byte since the tick before, or a reader that took nothing
+   * of what waited for it (sweepStreams), and what this end sends to a
+   * receiver that holds it back and went silent (sweepWritables) — and arms
+   * the next while any are left. `streamIdleTimeout: Infinity` — or anything
+   * a timer cannot count — turns both off.
    */
   watchStreams() {
-    if (this.#sweeper !== null || !(this.streamIdleTimeout <= MAX_TIMER)) return;
+    if (this.#sweeper !== null || this.#gone || !(this.streamIdleTimeout <= MAX_TIMER)) return;
     this.#sweeper = setTimeout(() => {
       this.#sweeper = null;
       sweepStreams(this.streams);
-      if (this.streams.size > 0) this.watchStreams();
+      const stopped = sweepWritables(this.#writables, this.streamHoldTimeout);
+      if (stopped !== null) this.#stop(stopped);
+      if (this.streams.size > 0 || this.#writables.size > 0) this.watchStreams();
     }, this.streamIdleTimeout);
     // Not a reason to keep a process alive.
     if (typeof this.#sweeper.unref === 'function') this.#sweeper.unref();
@@ -645,7 +690,9 @@ class Client extends Emitter {
    */
   cancelStream({ id, error }) {
     const stream = this.#writables.get(id);
-    if (!stream) return false;
+    // One this end stopped itself, for a receiver that said nothing: what
+    // that receiver says of it now is late, not lost.
+    if (!stream) return this.#stopped.delete(id);
     const { message, code } = error;
     const reason = new WrpcError(typeof message === 'string' ? clip(message, 255) : 'Stream refused', {
       code: Number.isInteger(code) ? code : 400,
@@ -653,6 +700,27 @@ class Client extends Emitter {
     this.#log.debug({ event: 'stream.cancelled', id: clip(id), code: reason.code });
     stream.cancel(reason);
     return true;
+  }
+
+  /**
+   * The peer's word on how far a stream this end is sending may go: a
+   * `stream` packet of status `limit` on the stream's id, from a receiver
+   * whose carrier cannot hold this end back any other way. The writable
+   * keeps to it (WrpcWritable.pace). One for a stream that is over crossed
+   * its end on the wire, and is nobody's.
+   */
+  paceStream({ id, limit }) {
+    this.#writables.get(id)?.pace(limit);
+  }
+
+  // The streams the sweep just stopped sending, said and remembered.
+  #stop(ids) {
+    const stopped = this.#stopped;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      this.#log.debug({ event: 'stream.stalled', id: clip(id), code: 408 });
+      remember(stopped, id, MAX_STOPPED);
+    }
   }
 
   // A host with no session manager (a browser-side peer host, a standalone
@@ -765,6 +833,9 @@ class Client extends Emitter {
     this.streams.clear();
     clearTimeout(this.#sweeper);
     this.#sweeper = null;
+    // A handler may still open a stream on a client that left: it is not
+    // swept for a connection that is not there.
+    this.#gone = true;
     // Each writable leaves at the transport's 'close' by itself; a transport
     // that announces none is covered here.
     this.#writables.clear();
@@ -775,6 +846,7 @@ module.exports = {
   DEFAULT_MAX_STREAMS,
   DEFAULT_MAX_STREAM_BUFFER,
   DEFAULT_STREAM_IDLE_TIMEOUT,
+  DEFAULT_STREAM_HOLD_TIMEOUT,
   DEFAULT_MAX_SUBSCRIPTIONS,
   DEFAULT_MAX_CALLS,
   FROZEN_EMPTY,

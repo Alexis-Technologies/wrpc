@@ -8,7 +8,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { WrpcReadable, heldBytes, CHUNK_COST } = require('../src/streams.js');
+const { WrpcReadable, heldBytes, ledgerOf, overCap, CHUNK_COST } = require('../src/streams.js');
 const { defineRouter, procedure, RpcServer } = require('../index.js');
 const { ServerTransport } = require('../src/rpc/server-transport.js');
 const { chunkEncode } = require('../src/chunks.js');
@@ -187,11 +187,325 @@ describe('the queue of a readable', () => {
     await read.push(new Uint8Array(40));
     await over.push(new Uint8Array(50));
     await over.terminate();
-    // Where the carrier paces a stream that has a reader, only the unread one
-    // counts: two chunks of thirty bytes. The one that is over holds nothing.
-    assert.strictEqual(heldBytes(streams, true), 30 + 2 * CHUNK_COST);
-    // Where it cannot, what the reader is behind by counts as well.
-    assert.strictEqual(heldBytes(streams, false), 30 + 2 * CHUNK_COST + 40 + CHUNK_COST);
+    // Two chunks of thirty bytes nobody reads, and the forty a reader is
+    // behind by: whatever the peer sent is here, reader or not. The stream
+    // that is over holds nothing.
+    assert.strictEqual(heldBytes(streams), 30 + 2 * CHUNK_COST + 40 + CHUNK_COST);
+  });
+
+  // Where the carrier can pause, the same count is kept in step by the
+  // streams themselves — it is asked for every chunk — and by who reads what:
+  // a stream that had a reader used not to be counted at all there, and took
+  // its backlog out of the count with it.
+  describe('the ledger of a connection that can pause', () => {
+    const streamsOf = (cap) => {
+      const ledger = ledgerOf({ maxStreamBuffer: cap });
+      const open = (id, size = 1000) => {
+        const readable = new WrpcReadable(id, id, size);
+        readable.ledger = ledger;
+        readable.maxWaiting = Infinity;
+        return readable;
+      };
+      return { ledger, open };
+    };
+    const counted = (ledger) => [ledger.readers, ledger.unread];
+
+    it('should count what a stream queues as unread until its first reader comes, then as its readers', async () => {
+      const { ledger, open } = streamsOf(10_000);
+      const ahead = open('ahead');
+      await ahead.push(new Uint8Array(10));
+      await ahead.push(new Uint8Array(20));
+      assert.deepStrictEqual(counted(ledger), [0, 30 + 2 * CHUNK_COST]);
+      // Its first reader takes a chunk, and brings the rest with it.
+      assert.strictEqual((await ahead.read()).length, 10);
+      assert.deepStrictEqual(counted(ledger), [20 + CHUNK_COST, 0]);
+      await ahead.push(new Uint8Array(40));
+      assert.deepStrictEqual(counted(ledger), [60 + 2 * CHUNK_COST, 0]);
+      ahead.pull();
+      ahead.pull();
+      assert.deepStrictEqual(counted(ledger), [0, 0]);
+    });
+
+    it('should count a reader that came before the first byte from the start', async () => {
+      const { ledger, open } = streamsOf(10_000);
+      const stream = open('early');
+      const first = stream.read();
+      await stream.push(new Uint8Array(10));
+      assert.strictEqual((await first).length, 10);
+      await stream.push(new Uint8Array(7));
+      assert.deepStrictEqual(counted(ledger), [7 + CHUNK_COST, 0]);
+    });
+
+    it('should give back every byte of a stream that ends, fails or is let go of', async () => {
+      const { ledger, open } = streamsOf(10_000);
+      const unread = open('unread');
+      const failed = open('failed');
+      const dropped = open('dropped');
+      const whole = open('whole', 10);
+      await unread.push(new Uint8Array(10));
+      await failed.push(new Uint8Array(20));
+      await failed.read();
+      await failed.push(new Uint8Array(30));
+      await dropped.push(new Uint8Array(40));
+      await whole.push(new Uint8Array(10));
+      assert.deepStrictEqual(counted(ledger), [30 + CHUNK_COST, 60 + 3 * CHUNK_COST]);
+      unread.fail('never read', 408);
+      failed.fail('cut short');
+      await dropped.terminate();
+      assert.deepStrictEqual(counted(ledger), [0, 10 + CHUNK_COST]);
+      await whole.read();
+      await whole.end();
+      assert.deepStrictEqual(counted(ledger), [0, 0]);
+      assert.strictEqual(ledger.waiting.size, 0);
+    });
+
+    // A stream being read, with `bytes` in its queue and a reader that took
+    // one byte and stopped.
+    const reading = async (open, id, bytes) => {
+      const stream = open(id, 1_000_000);
+      await stream.push(new Uint8Array(1));
+      stream.pull();
+      if (bytes > 0) await stream.push(new Uint8Array(bytes));
+      return stream;
+    };
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    // Whether `push` has settled by the next turn of the loop.
+    const settled = async (push) => {
+      let done = false;
+      void push.then(() => void (done = true));
+      await turn();
+      return done;
+    };
+
+    it('should make a chunk wait while the readers hold more than half the cap, and let it in when ANOTHER stream makes room', async () => {
+      const { ledger, open } = streamsOf(20_000);
+      const slow = await reading(open, 'slow', 9_000);
+      const mine = await reading(open, 'mine', 2_000);
+      assert.ok(ledger.readers > 10_000);
+      const push = mine.push(new Uint8Array(500));
+      assert.strictEqual(await settled(push), false, 'a chunk was let into a connection over its half');
+      assert.deepStrictEqual([mine.waiting, ledger.waiting.has(mine)], [1, true]);
+      // Its own reader made no room: the other stream's did.
+      slow.pull();
+      assert.strictEqual(await settled(push), true, 'room another reader made let nothing in');
+      assert.deepStrictEqual([mine.waiting, mine.queued, ledger.waiting.size], [0, 2, 0]);
+    });
+
+    it('should let it in when another stream ends, fails or is let go of', async () => {
+      for (const end of [(stream) => stream.fail('cut short'), (stream) => stream.terminate()]) {
+        const { ledger, open } = streamsOf(20_000);
+        const other = await reading(open, 'other', 9_000);
+        const mine = await reading(open, 'mine', 2_000);
+        const push = mine.push(new Uint8Array(500));
+        assert.strictEqual(await settled(push), false);
+        await end(other);
+        assert.strictEqual(await settled(push), true);
+        assert.deepStrictEqual([ledger.readers, ledger.waiting.size], [2_500 + 2 * CHUNK_COST, 0]);
+      }
+    });
+
+    // Its reader is waiting for exactly that chunk — and may be the one who
+    // reads the other streams next. A wait for "any reader" stopped a
+    // handler that took one chunk of a backlog and read another upload first.
+    it('should let a stream with nothing queued take a chunk, whatever the connection holds', async () => {
+      const { ledger, open } = streamsOf(20_000);
+      await reading(open, 'backlog', 19_000);
+      const mine = await reading(open, 'mine', 0);
+      assert.ok(ledger.readers > 10_000);
+      assert.strictEqual(await settled(mine.push(new Uint8Array(500))), true);
+      // The next one waits for its own reader to take that.
+      const push = mine.push(new Uint8Array(500));
+      assert.strictEqual(await settled(push), false);
+      mine.pull();
+      assert.strictEqual(await settled(push), true);
+    });
+
+    it('should wait while everything the connection holds is over the cap, whoever holds it', async () => {
+      const { ledger, open } = streamsOf(20_000);
+      const ahead = open('ahead', 1_000_000);
+      await ahead.push(new Uint8Array(19_000)); // sent ahead of its reader
+      const mine = await reading(open, 'mine', 2_000);
+      assert.ok(ledger.readers < 10_000 && ledger.readers + ledger.unread > 20_000);
+      const push = mine.push(new Uint8Array(500));
+      assert.strictEqual(await settled(push), false);
+      // The stream nobody read is swept: its bytes are room.
+      ahead.fail('never read', 408);
+      assert.strictEqual(await settled(push), true);
+    });
+
+    it('should keep the order of the chunks that waited for the connection', async () => {
+      const { open } = streamsOf(20_000);
+      const slow = await reading(open, 'slow', 12_000);
+      const mine = await reading(open, 'mine', 100);
+      const pushes = [];
+      for (let i = 1; i <= 5; i++) pushes.push(mine.push(Uint8Array.of(i)));
+      await turn();
+      assert.strictEqual(mine.waiting, 5);
+      slow.pull();
+      await Promise.all(pushes);
+      mine.pull();
+      const order = [];
+      while (mine.queued > 0) order.push(mine.pull()[0]);
+      assert.deepStrictEqual(order, [1, 2, 3, 4, 5]);
+    });
+
+    it('should follow a maxStreamBuffer its owner changed', async () => {
+      const owner = { maxStreamBuffer: 20_000 };
+      const ledger = ledgerOf(owner);
+      const open = (id) => {
+        const readable = new WrpcReadable(id, id, 1_000_000);
+        readable.ledger = ledger;
+        readable.maxWaiting = Infinity;
+        return readable;
+      };
+      await reading(open, 'slow', 12_000);
+      const mine = await reading(open, 'mine', 100);
+      owner.maxStreamBuffer = 100_000;
+      assert.strictEqual(await settled(mine.push(new Uint8Array(500))), true);
+      owner.maxStreamBuffer = 20_000;
+      assert.strictEqual(await settled(mine.push(new Uint8Array(500))), false);
+    });
+
+    it('should hold nothing back for the connection under maxStreamBuffer: Infinity', async () => {
+      const { ledger, open } = streamsOf(Infinity);
+      await reading(open, 'slow', 500_000);
+      const mine = await reading(open, 'mine', 100);
+      assert.strictEqual(await settled(mine.push(new Uint8Array(500))), true);
+      assert.strictEqual(ledger.waiting.size, 0);
+    });
+
+    // The wait for the connection has a deadline, and only that wait: a
+    // reader that is slow under what its connection may hold is nobody's to
+    // end — and one that set its stream aside holds a socket every other
+    // stream of the connection is behind.
+    it('should call a stream being read idle only while a chunk waits for the connection, and only one not all here', async () => {
+      const { ledger, open } = streamsOf(20_000);
+      const aside = await reading(open, 'aside', 12_000);
+      const whole = open('whole', 1_001);
+      await whole.push(new Uint8Array(1));
+      whole.pull();
+      await whole.push(new Uint8Array(1_000)); // all of it is here
+      const mine = await reading(open, 'mine', 100);
+      // Nothing waits: no stream that is being read is idle, however long.
+      assert.deepStrictEqual([aside.idle(), aside.idle(), mine.idle(), mine.idle()], [false, false, false, false]);
+      const push = mine.push(new Uint8Array(500));
+      assert.strictEqual(await settled(push), false);
+      assert.strictEqual(ledger.waiting.size, 1);
+      // Asked twice with nothing read between: a whole interval.
+      assert.deepStrictEqual([aside.idle(), mine.idle(), whole.idle()], [false, false, false]);
+      assert.deepStrictEqual([aside.idle(), mine.idle(), whole.idle()], [true, true, false]);
+      // A reader that took something starts over.
+      aside.pull();
+      assert.strictEqual(aside.idle(), false);
+      void push;
+    });
+
+    it('should count a stream whose last chunk waits as not all here', async () => {
+      const { ledger, open } = streamsOf(20_000);
+      await reading(open, 'slow', 12_000);
+      const last = open('last', 601);
+      await last.push(new Uint8Array(1));
+      last.pull();
+      await last.push(new Uint8Array(100));
+      const push = last.push(new Uint8Array(500)); // every announced byte is here, the last 500 waiting
+      assert.strictEqual(await settled(push), false);
+      assert.deepStrictEqual([last.bytesReceived, last.waiting, ledger.waiting.has(last)], [601, 1, true]);
+      assert.deepStrictEqual([last.idle(), last.idle()], [false, true]);
+    });
+
+    // The rules together, over what a socket does: the next message is
+    // handed over only while no chunk waits (attachSocket's `inflight`), so a
+    // chunk that waits holds every stream behind it. Random traffic, readers
+    // that are slow and alive — a model of the readables alone, without that
+    // socket, passed two designs that hang on a real connection.
+    it('should keep the order, deliver every stream that is read and come back to nothing held, whatever arrives', async () => {
+      let seed = 20261210;
+      const random = (below) => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed % below;
+      };
+      const sizes = [1, 100, 1024, 16 * 1024, 64 * 1024, 200 * 1024];
+      for (let round = 0; round < 25; round++) {
+        const cap = [256 * 1024, 1024 * 1024, 4 * 1024 * 1024][random(3)];
+        const { ledger, open } = streamsOf(cap);
+        const count = 1 + random(8);
+        // What each stream is sent, decided up front: the size is announced.
+        const plans = Array.from({ length: count }, () =>
+          Array.from({ length: 20 + random(60) }, () => sizes[random(sizes.length)]),
+        );
+        const streams = plans.map((plan, k) =>
+          open(
+            `s${k}`,
+            plan.reduce((sum, length) => sum + length, 0),
+          ),
+        );
+        const traffic = [];
+        const cursors = plans.map(() => 0);
+        for (let left = plans.reduce((sum, plan) => sum + plan.length, 0); left > 0; left--) {
+          let k = random(count);
+          while (cursors[k] === plans[k].length) k = (k + 1) % count;
+          traffic.push([k, plans[k][cursors[k]], cursors[k]++]);
+        }
+        // The socket: paused while any chunk waits.
+        let inflight = 0;
+        let at = 0;
+        let largest = 0;
+        let peak = 0;
+        const pump = () => {
+          while (inflight === 0 && at < traffic.length) {
+            const [k, length, sequence] = traffic[at++];
+            const chunk = new Uint8Array(length);
+            chunk[0] = sequence % 251;
+            largest = Math.max(largest, length + CHUNK_COST);
+            inflight++;
+            void streams[k].push(chunk).then(() => {
+              inflight--;
+              peak = Math.max(peak, ledger.readers + ledger.unread);
+              pump();
+            });
+          }
+        };
+        // A reader each, one of them a turn or two a chunk behind.
+        const readers = streams.map(async (stream, k) => {
+          let sequence = 0;
+          for await (const chunk of stream) {
+            assert.strictEqual(chunk[0], sequence++ % 251, `stream ${k} out of order (round ${round})`);
+            for (let wait = random(3); wait > 0; wait--) await turn();
+          }
+          assert.strictEqual(sequence, plans[k].length, `stream ${k} was not delivered whole (round ${round})`);
+        });
+        pump();
+        // Each is ended once it is all here; a chunk may still be waiting.
+        const ends = streams.map(async (stream) => {
+          await waitFor(() => stream.bytesReceived === stream.size, `a stream was never sent whole (round ${round})`);
+          await stream.end();
+        });
+        await Promise.all([...readers, ...ends]);
+        assert.deepStrictEqual([ledger.readers, ledger.unread, ledger.waiting.size], [0, 0, 0]);
+        // Half the cap for what is read, and a chunk for each stream.
+        assert.ok(peak <= cap / 2 + count * largest, `${peak} bytes were queued under a cap of ${cap}`);
+      }
+    });
+
+    it('should refuse a chunk for a stream nobody reads by everything the connection has queued', async () => {
+      // Room for a thousand bytes in three chunks.
+      const cap = 1000 + 3 * CHUNK_COST;
+      const { ledger, open } = streamsOf(cap);
+      const streams = new Map();
+      const read = open('read');
+      const unread = open('unread');
+      streams.set('read', read).set('unread', unread);
+      await read.push(new Uint8Array(1));
+      await read.read();
+      await read.push(new Uint8Array(600));
+      await unread.push(new Uint8Array(300));
+      assert.deepStrictEqual(counted(ledger), [600 + CHUNK_COST, 300 + CHUNK_COST]);
+      // What its reader is behind by is counted: a hundred bytes fit, 101 do not.
+      assert.strictEqual(overCap(streams, unread, 100, cap, true), null);
+      assert.match(overCap(streams, unread, 101, cap, true), /nobody reads yet/);
+      // A stream that is being read is never refused where its socket is paused for it.
+      assert.strictEqual(overCap(streams, read, 10_000, cap, true), null);
+    });
   });
 
   // A carrier `RpcServer.attach` binds — a WebRTC channel, a broker session —
@@ -230,8 +544,9 @@ describe('the queue of a readable', () => {
   // connection lived. On uWebSockets.js a 100 MiB upload into a sink that
   // stalled once was read to 75.2 MiB and never answered.
   it('should fail the stream when a reader falls too far behind; nothing is dropped in silence', async (t) => {
-    // Every other chunk raises the high-water mark by one and waits, the one
-    // behind it is queued: some two thousand of them reach the limit.
+    // Thirty-three are queued, a thousand wait behind them, and the chunk
+    // after those fails the stream: the default of a readable whose feeder
+    // set no limit on the wait (maxWaiting).
     const chunks = 2600;
     const readable = new WrpcReadable('s', 'behind', chunks);
     const first = Uint8Array.of(1);
@@ -269,7 +584,11 @@ describe('the queue of a readable', () => {
     );
   });
 
-  it('should answer a stalled handler on a carrier with no socket to pause, not leave it waiting', async () => {
+  // A chunk used to wait for room here too, where nothing waits for its
+  // push: sixteen hundred of them behind a sink that stalled once ran the
+  // count to a thousand and failed an upload of 1.6 MiB under a cap of 64 —
+  // what a 3.0.0 client, which keeps to no limit, sends in one burst.
+  it('should store what ran ahead of a handler that stalled once, on a carrier with no socket to pause', async () => {
     let release;
     const stalled = new Promise((resolve) => {
       release = resolve;
@@ -303,12 +622,11 @@ describe('the queue of a readable', () => {
     }
     transport.emit('packet', JSON.stringify({ type: 'stream', id: 'up', status: 'end' }));
     release();
-    await waitFor(() => transport.answer('c'), 'the handler of a stream that lost chunks was never answered');
-    assert.strictEqual(transport.answer('c').error.code, 413);
-    // The sender heard once, on the stream's id — not once per dropped chunk.
+    await waitFor(() => transport.answer('c'), 'the handler of a stream that ran ahead of it was never answered');
+    assert.deepStrictEqual(transport.answer('c').result, chunks * KIB);
+    // Nothing was said on the stream's id: it arrived, and was read.
     const told = transport.sent.filter((data) => typeof data === 'string' && JSON.parse(data).id === 'up');
-    assert.strictEqual(told.length, 1);
-    assert.strictEqual(JSON.parse(told[0]).error.code, 413);
+    assert.deepStrictEqual(told, []);
     transport.close();
     await rpc.close();
   });

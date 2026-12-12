@@ -607,21 +607,24 @@ commands):
 
 - **wRPC adds little to the channel.** Over the same node-datachannel pair,
   wRPC's calls run at 95–100% of a raw echo with no RPC layer, and its
-  streams at 90% of the bare channel. Opening a pair took 506 ms in
+  streams at 94% of the bare channel. Opening a pair took 508 ms in
   node-datachannel — its own ICE and DTLS; wRPC's share was under a
   millisecond — and about 5 ms in Chrome.
 - **The channel is not a WebSocket.** From Chrome, with both peers in one
-  page, a data channel carried about 5,000 small calls a second and 14 MiB/s
-  of stream; in Node, between a third (small calls) and a sixteenth
+  page, a data channel carried about 7,000 small calls a second and 31 MiB/s
+  of stream; in Node, between a third (small calls) and a twelfth
   (streams) of what the WebSocket carries. A
   peer-to-peer link is worth it for what it removes — the server from the
   data path — not for throughput.
 
 ## What it cannot do
 
-- **Receive-side backpressure.** A data channel has no `pause()`: a fast
-  peer streaming a large file to a slow consumer accumulates in the
-  receiving `WrpcReadable`. Size uploads accordingly, or ask before sending.
+- **Pause a channel.** A data channel has no `pause()`, so a slow consumer
+  cannot hold a fast peer back through the channel itself. The host says
+  [how far a stream may be sent](./streams#limit) instead — a share of its
+  `maxStreamBuffer` past what the consumer has read — and a peer from 3.1
+  keeps to it; facing an older peer, the stream that runs ahead of its
+  reader fails with `413` at `maxStreamBuffer`.
 - **Real sessions.** A peer has no session store. `trust: 'link'` trusts
   the relay's word, [trust assertions](./webrtc-trust) verify the server's
   signed word about a peer at issue time — neither is revocable while a

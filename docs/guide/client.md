@@ -124,12 +124,15 @@ await WrpcClient.connect(url, {
 | `reconnectTimeout` | — | Shorthand for `reconnect.minDelay`. |
 | `heartbeat` | `{ interval: 30000, timeout: 10000 }` | `false` disables it. |
 | `maxStreams` | `256` | [Binary streams](./streams#limits) the server may have open on this client at once; past it an announcement is refused (`429` to a server that asked to hear). |
-| `maxStreamBuffer` | 64 MiB | Bytes this client holds in streams for readers that have not taken them — nothing in a browser can pause a WebSocket, so a reader that is behind counts too. The stream past it fails with `413`. |
-| `streamIdleTimeout` | `30000` | Milliseconds a stream from the server may go without a reader and without a byte before it fails with `408` and is forgotten. `Infinity` turns it off. |
+| `maxOutboundStreams` | `256` | Streams this client may have open **towards** the server at once; past it `createStream()` and `createBlobUploader()` throw a `WrpcError` of `429`. `Infinity` lifts it. |
+| `maxStreamBuffer` | 64 MiB | Bytes this client holds in streams for readers that have not taken them — nothing in a browser can pause a WebSocket, so a reader that is behind counts too, past its mark of 32 chunks or two megabytes. The stream past it fails with `413`. It is also what [the window](./streams#limit) a download is held to is a share of: a server that waits on `write()`'s answer never gets that far. |
+| `streamIdleTimeout` | `30000` | Milliseconds a stream from the server may go without a reader and without a byte — or with a reader that takes nothing of what waits — before it fails with `408` and is forgotten; and, twice that, how long an upload the server [holds back](./streams#limit) may hear nothing before this client stops it with a `408`. `Infinity` turns all of it off. |
+| `streamHoldTimeout` | `300000` | Milliseconds an upload may stand at **one** [limit](./streams#limit) of the server's before this client stops it with a `408` — a server that keeps repeating a limit and never moves it. Looked at on the sweeps of `streamIdleTimeout`; `Infinity` turns it off. |
+| `ws` | `{ highWaterMark: 1 MiB, lowWaterMark: 256 KiB, maxHighWaterMark: 16 MiB }` | The marks the `ws` transport [paces its writers](./streams#backpressure) by, in bytes the socket holds unsent: a stream's `write()` answers `false` above `highWaterMark`, and `'drain'` follows at `lowWaterMark`. `maxHighWaterMark` is how far the mark may grow in a tab whose timers are throttled — it comes back once they are not; equal to `highWaterMark`, it never grows. A value that is no positive integer, a low mark above the high one or a ceiling below it is a `ConfigError` from `connect()`. |
 | `batch` | off | `true` takes the defaults. |
 | `retry` | off | Opt-in per-call retry: `{ attempts, on: [503], minDelay, maxDelay, factor, jitter }`, `true` for the defaults. Coded failures re-issue with a fresh packet id after a jittered backoff — never a silent offline buffer. |
 | `transport` | from the URL | `'ws'`, `'http'`, `'sse'`, `'wt'`, `'webrtc'`, `'broker'` or anything registered — or an ordered fallback list such as `['wt', 'ws']`. See [Transports](#transports). |
-| `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — see [Workers](#workers). |
+| `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
 | `authenticate` | — | Presents the connection's credential; awaited before the reconnect restore — see [Authenticating](#authenticating). |
 | `refresh` | — | Single-flight credential refresh with a one-shot retry — see [Refreshing a credential](#refreshing-a-credential). |
 | `headers` | — | Connection-phase headers, re-evaluated per open; validated by `schema.headers` — see [Metadata](./metadata). |
@@ -402,8 +405,20 @@ Each transport decides whether it wants one: the persistent ones — the
 WebSocket, [SSE](./sse), [WebTransport](./wt), a [WebRTC](./webrtc) data channel
 and a [broker session](./brokers/rpc) — do; plain HTTP and a stateless broker
 request do not, since a request/response transport has no connection to keep
-alive. Behind a [worker](#workers), the `WrpcClientProxy` keeps the heartbeat
-with the server, not the page.
+alive. Behind a [worker](#workers) there are two: the `WrpcClientProxy` keeps
+one with the server, and each page keeps one with the worker, which answers
+it itself. A port says nothing when its worker is gone — terminated, crashed,
+a Service Worker its browser stopped — so without it a call waited out its
+timeout and an upload the worker was pacing waited for good; with it the page
+closes the port and dials the worker again, which also wakes a Service Worker
+that was stopped. A worker that is gone for good is dialled, found silent and
+dialled again, one `heartbeat-timeout` at a time: a port cannot fail to open.
+A Service Worker that was **replaced** is not waited for like that — it says
+so, and the page [dials the one that took over](#a-worker-that-is-replaced).
+
+A deadline that fires a whole `timeout` late was slept through — a tab that
+was frozen, a loop that was blocked — and the pong may be waiting right
+behind it: the client asks once more before it gives the connection up.
 
 ## Events
 
@@ -484,6 +499,41 @@ is derived from the worker's own `location` — right for a Service Worker on
 the site it serves, and what a SharedWorker proxying to another origin
 overrides.
 
+### A worker that is replaced {#a-worker-that-is-replaced}
+
+A page outlives its Service Worker: a new version installs, takes over, and
+the old one is `redundant` for good — whatever is posted to it goes nowhere.
+The client follows by itself. It listens to the worker it dialled, closes the
+port the moment that worker turns `redundant` (no heartbeat is waited for),
+and the reconnect that follows dials `navigator.serviceWorker.controller`:
+the worker that took over. Calls and streams in flight fail as on any
+reconnect (`503`); subscriptions, loaded units and `authenticate` are
+restored. A browser calls the old worker redundant a moment **before** it
+moves the page to the new one, so until the page has a controller that is
+another worker and alive, an open fails (`Worker not available`) and the
+reconnect cycle keeps asking — in Chrome the page is back within some tens
+of milliseconds, whether the new worker calls `clients.claim()` or only
+`skipWaiting()`. A worker that waits (no `skipWaiting()`) replaces nothing
+while the page is open, and neither does `unregister()`: the page keeps its
+worker, and its connection, until it unloads.
+
+`worker` also takes a **function**, asked on every open — for a worker that
+is not the page's controller, or one you want to choose yourself:
+
+```js
+const client = await WrpcClient.connect(url, {
+  // the registration's active worker, whichever version that is by now
+  worker: async () => (await navigator.serviceWorker.ready).active,
+});
+```
+
+It may be async and is held to `connectTimeout`; answering `null` fails that
+open and is asked again at the next. On the **first** `connect()` a failed
+open is a rejection, so wait for the worker there, as above. Until 3.1 the
+client dialled the object it was handed for as long as it lived: after an
+update, every reconnect "opened" a port to the dead worker and timed out on
+its heartbeat, for good.
+
 The packets are identical on both hops, so nothing above the transport
 changes. Each `connect()` gets its own `MessageChannel` to the worker — two
 workers from one page are two independent clients; the
@@ -491,6 +541,26 @@ proxy routes answers back to the port that asked and broadcasts events to
 every port, sends a binary stream's chunks after its announcement, and lets
 go of a port when its page closes it, terminating any upload it left half
 sent.
+
+An upload is [held back](./streams#backpressure) across both hops. A port
+takes whatever it is posted and has no buffer to ask about, so the page asks
+the worker instead: a megabyte posted, a ping, and the pong is the stream's
+`'drain'`. The worker answers once it has taken what the page posted — and
+not while its own socket is full, which is what keeps a large upload out of
+the worker's memory. No timer is involved, so a hidden tab uploads as fast
+as one in front; the socket's own marks are the proxy's
+[`ws` option](#options). Nothing is asked before the worker's first answer
+to the port — the moment `connect()` resolves is a few messages earlier.
+
+A stream's [limit](./streams#limit) crosses the worker too. The server's
+word on an upload goes to the page that announced it. A page's word on a
+server stream goes up as the least of what the pages reading that stream
+said — every page is sent the stream, and the slowest reader is the one to
+wait for; a page that has said nothing for a minute no longer counts, so a
+tab that died without closing its port does not hold the page beside it.
+And an upload the worker cannot take further — its connection lost, or
+never made — is answered `503` on the stream's id: its `writable.error`
+says so and `upload()` rejects, where it used to resolve with nothing sent.
 
 This is also how a purely local backend — one fronting `IndexedDB`, say —
 joins a client that otherwise talks to remote services over `ws`/`http`/`wt`;
@@ -507,6 +577,6 @@ Vite, esbuild with `platform: 'browser'`, Rollup (with
 `@rollup/plugin-node-resolve` and `browser: true`), Parcel, Bun. It contains the client, the streams and the
 chunk helpers, and **no Node builtins** — the server half is not in it.
 
-The main entry is ~31 KB min+gzip in that build; `scripts/size.js` enforces a
+The main entry is ~35 KB min+gzip in that build; `scripts/size.js` enforces a
 budget on it in CI. See [Browser & bundling](./browser) for the full table, the
 `browser` field map, and what is deliberately missing from that entry.

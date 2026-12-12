@@ -161,6 +161,33 @@ export interface ReadableOptions {
   highWaterMark?: number;
 }
 
+/** What the `event` transport dials: the worker that holds the connection, or a port to it. */
+export type WorkerTarget = ServiceWorker | SharedWorker | Worker | MessagePort;
+
+/**
+ * The `worker` option: the worker itself, or a function asked for it on
+ * every open — sync or async, and `null` when there is none to dial yet.
+ */
+export type WorkerSource =
+  | WorkerTarget
+  | (() => WorkerTarget | null | undefined | Promise<WorkerTarget | null | undefined>);
+
+/**
+ * What the streams of one connection have in their queues, where its carrier
+ * can pause: kept in step by the streams it is handed to (`WrpcReadable`'s
+ * `ledger`). Bytes, each queued chunk with what it costs to hold.
+ */
+export interface StreamLedger {
+  /** Whose connection it is: its `maxStreamBuffer` is read each time it is asked. */
+  owner: { maxStreamBuffer: number };
+  /** What the streams somebody reads have queued. */
+  readers: number;
+  /** What the streams nobody reads yet have queued. */
+  unread: number;
+  /** The streams with a chunk that waits for the connection to have room. */
+  waiting: Set<WrpcReadable>;
+}
+
 /**
  * Events: `'close'` — the stream is over, once, however that came about:
  * `status` and `error` say how. `'end'` and `'error'` are `pipe()`'s.
@@ -184,10 +211,29 @@ export class WrpcReadable extends Emitter {
   readonly label: string;
   /**
    * Whether nothing happened to it since this was last asked — no reader
-   * came, no byte arrived. What the sweep behind `streamIdleTimeout` asks of
-   * a stream; asking moves its mark, so it is the feeder's to call.
+   * came, no byte arrived; or, for a stream whose sender is held — to a
+   * limit (`onPace`), or by a socket paused while a chunk waits for its
+   * connection to have room (`ledger`) — its reader took nothing of what
+   * waited for it. What the sweep behind `streamIdleTimeout` asks of a
+   * stream; asking moves its mark, so it is the feeder's to call.
    */
   idle(): boolean;
+  /**
+   * Whether its reader is behind by more than the mark: more chunks wait for
+   * it than `highWaterMark`, or more bytes than two megabytes — with
+   * `coming` bytes of a chunk on its way in. What a host asks before it
+   * sums what its connection holds against `maxStreamBuffer`.
+   */
+  behind(coming?: number): boolean;
+  /** How many chunks wait in `push()` for room in the queue. */
+  readonly waiting: number;
+  /**
+   * What its sender was told it may send and its reader has not taken, in
+   * bytes — no more than its `size`, and 0 for a stream no limit was said
+   * for or one that is over. What a host takes off half its
+   * `maxStreamBuffer` before it says another stream's limit.
+   */
+  readonly promised: number;
   /** False once the stream is over — closed, terminated or failed. Nothing pushed after that is kept. */
   streaming: boolean;
   /** `'active'`, `'closed'` (every announced byte was read) or `'terminated'` (cut short — see `error`). */
@@ -204,7 +250,11 @@ export class WrpcReadable extends Emitter {
    * with it.
    */
   error: (Error & { code: number }) | null;
-  /** True once anybody read from it: from then on its high-water mark holds the sender back. */
+  /**
+   * True once anybody read from it: from then on its mark holds the sender
+   * back where the carrier can be paused — a chunk past it waits in
+   * `push()` — and its limit does where it cannot (`onPace`).
+   */
   readonly consuming: boolean;
   /**
    * Who hears that the stream is over on this side before its sender ended
@@ -215,12 +265,59 @@ export class WrpcReadable extends Emitter {
    * Never called for a stream read to its end.
    */
   onCancel: ((error: (Error & { code: number }) | null) => void) | null;
+  /**
+   * Who tells the sender how far it may send — up to byte `limit` of the
+   * stream — where nothing else holds it back: set, with `window`, by
+   * whoever feeds the stream over a carrier it cannot pause, for a sender
+   * whose announcement carried `pace`, and dropped with the stream. Called
+   * once a reader is there, then each time half a window more was read, and
+   * again after ten seconds for a reader that is slower than that. The
+   * feeder's to set: a client and a server-side `Client` do, for the streams
+   * they hand out.
+   */
+  onPace: ((limit: number) => void) | null;
+  /**
+   * With `onPace`: how many bytes past what was read the sender may go —
+   * asked when a limit is due, with how far the stream's own reader has
+   * taken its window (`reach`: two megabytes, doubled while it keeps up).
+   * The feeder's to set.
+   */
+  window: ((reach: number) => number) | null;
+  /**
+   * What its connection's streams have queued, or null: set by whoever
+   * feeds the stream over a carrier it CAN pause (a server over the built-in
+   * WebSocket engine or WebTransport), one for all the streams of a
+   * connection, and kept in step by the stream. A chunk then waits not only
+   * for its own queue but for the connection — while this stream's reader
+   * has something to take and the streams being read hold more than half of
+   * `maxStreamBuffer`, or all of them more than the whole — and is let in
+   * when any of them makes room.
+   */
+  ledger: StreamLedger | null;
+  /**
+   * How many chunks the queue takes before the next one waits for room (32,
+   * or the `highWaterMark` option) — where a chunk waits at all
+   * (`maxWaiting`). Two megabytes in the queue are the mark as well,
+   * however few chunks they are. Nothing raises it: until 3.0 ten waiting
+   * chunks did, one each.
+   */
   highWaterMark: number;
+  /**
+   * How many chunks may wait for room at once — in the order they came, the
+   * chunk after them failing the stream with `413`. Set by whoever feeds
+   * the stream: `0` where nothing waits for `push()`, so a chunk is queued
+   * as it comes and the feeder caps what the stream holds (a carrier that
+   * cannot pause, every client); `Infinity` where the wait pauses the
+   * sender's socket (a server over an engine that can); `1000` unless said.
+   */
+  maxWaiting: number;
   constructor(id: string, name: string, size: number, options?: ReadableOptions);
   /**
    * The feeding side. A chunk for a stream that is over is dropped
    * (`undefined`); the chunk that takes it past the announced `size` fails
-   * the stream and rejects.
+   * the stream and rejects. Past the mark of a stream that has a reader it
+   * resolves once there is room (`maxWaiting`), behind every chunk that
+   * waited before it.
    */
   push(data: ArrayBufferView): Promise<ArrayBufferView | undefined>;
   finalize(writable: WritableLike): Promise<void>;
@@ -265,6 +362,11 @@ export class WrpcReadable extends Emitter {
   /** The next chunk, or null once the stream is over. */
   read(): Promise<ArrayBufferView | null>;
   pull(): ArrayBufferView | undefined;
+  /**
+   * Fails the stream (`413`) and throws once as many chunks wait for room
+   * as may (`maxWaiting`); nothing otherwise. `push()` asks it for a chunk
+   * that is about to wait.
+   */
   checkStreamLimits(): void;
   waitEvent(event: PropertyKey): Promise<unknown>;
   [Symbol.asyncIterator](): AsyncIterableIterator<ArrayBufferView>;
@@ -337,8 +439,37 @@ export class WrpcWritable extends Emitter {
    * released, and the `terminate` that lets the receiver forget the stream
    * goes out. What a client and a server-side `Client` call when an answer
    * arrives on the stream's id; a no-op on a stream that is already over.
+   * `outcome` is what a host that counts streams hears of it: `'cancelled'`
+   * for a receiver's word, `'stalled'` for a stream this end stopped itself.
    */
-  cancel(error: Error & { code: number }): void;
+  cancel(error: Error & { code: number }, outcome?: 'cancelled' | 'stalled'): void;
+  /**
+   * The receiver's word on how far the stream may be sent: up to byte
+   * `limit`. From there `write()` answers `false` — the chunk is sent all
+   * the same — and `'drain'` follows once a later limit is past what went
+   * and the transport is not full itself. Until a receiver says one, nothing
+   * but the transport holds the stream back. The limit only moves forward;
+   * what is no non-negative integer is ignored. What a client and a
+   * server-side `Client` call when a `stream` packet of status `limit`
+   * arrives on the stream's id: the transport owner's to call, not the
+   * writer's.
+   */
+  pace(limit: number): void;
+  /**
+   * Whether its receiver holds the stream back and has said nothing for two
+   * whole intervals — true at the third ask in a row — or has held it at one
+   * limit for longer than `hold` ms, whatever it said meanwhile. What a
+   * connection's sweep asks of every stream it sends, and stops with a `408`
+   * when the answer is yes. Asking moves its count: it is the transport
+   * owner's to call.
+   */
+  stalled(hold?: number): boolean;
+  /**
+   * Milliseconds the stream has stood at the limit that holds it — since it
+   * got there, or since that limit last moved and left it held; 0 while
+   * nothing holds it.
+   */
+  readonly stuck: number;
 }
 
 export interface BlobUploader {
@@ -384,6 +515,14 @@ declare class ClientTransport extends Emitter {
   static encrypts?: boolean | 'request' | 'keys';
   /** @experimental The facts of the encrypted session once established — a `static encrypts = true` transport sets it before `'open'`. */
   encryption?: EncryptionInfo | null;
+  /**
+   * Whether the far end carries a stream's limit (`pace` on an announcement,
+   * `status: 'limit'` back): `true` on every transport that reaches a wRPC
+   * end directly — one that reads neither ignores the field and says
+   * nothing — and on a worker's port only once its first pong said `pace`.
+   * A transport of your own that fronts something else sets it `false`.
+   */
+  pacing: boolean;
   /**
    * The protocol revision this connection speaks: 2 by default (the carriers
    * 1.0 never had); a transport a 1.0 peer can be behind starts at 1 and
@@ -432,6 +571,33 @@ export interface SendEventOptions {
    * the packet does not fit in one datagram.
    */
   unreliable?: boolean;
+}
+
+/**
+ * The `ws` option of connect(): the outbound flow control of the WebSocket
+ * transport, in a browser and in Node alike. A WebSocket takes whatever it
+ * is sent, so the transport paces its writers itself: `write()` answers
+ * `false` while the socket holds more than the high-water mark unsent
+ * (`bufferedAmount`), and `'drain'` follows once it is back at the low one —
+ * which is what a stream's `write()`, `writeAll()` and a Blob uploader wait
+ * on.
+ */
+export interface WsTransportOptions {
+  /** Bytes the socket holds unsent above which write() answers false (default 1 MiB). */
+  highWaterMark?: number;
+  /** Level at which 'drain' follows a refused write (default 256 KiB, never above `highWaterMark`). */
+  lowWaterMark?: number;
+  /**
+   * How far `highWaterMark` may grow on a page whose timers are throttled
+   * (default 16 MiB, never below `highWaterMark`). A WebSocket has no drain
+   * event, so the socket is asked on a timer — and a hidden tab is granted
+   * one timer a second, then one a minute: the mark doubles each time the
+   * socket ran dry behind a late tick, so such a page sends more per tick,
+   * and halves back, down to `highWaterMark`, once eight ticks in a row came
+   * on time — the page is in front again. Said at debug as `ws.mark`. Equal
+   * to `highWaterMark`, the mark never grows.
+   */
+  maxHighWaterMark?: number;
 }
 
 /** @experimental The `wt` option of connect(), and ClientWtTransport's constructor options. */
@@ -556,6 +722,13 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    * 1.0 made of them (`{ "0": 137, … }`).
    */
   readonly revision: 1 | 2;
+  /**
+   * Whether the connection carries a stream's limit: a stream this client
+   * sends asks to be told one (`pace` on its announcement) and one it
+   * receives is told one only where this is true. False behind a worker of
+   * an older release, which carries none.
+   */
+  readonly pacing: boolean;
 
   constructor(url: string, transport: ClientTransport, options?: WrpcClientOptions);
   /** Reconnect attempts made since the last successful open. */
@@ -581,6 +754,12 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    */
   use(introspection: Record<string, Record<string, WrpcMethodInfo>>): this;
   getStream(id: string): WrpcReadable | WrpcWritable;
+  /**
+   * Opens a stream towards the server and announces it. Throws an
+   * `ArgumentError` for a name or a size that is none, and a `WrpcError` of
+   * `429` (`Too many open streams`) once `maxOutboundStreams` of them are
+   * open; `createBlobUploader()` throws the same.
+   */
   createStream(name: string, size: number): WrpcWritable;
   createBlobUploader(blob: Blob): BlobUploader;
   send(packet: object): void;
@@ -642,8 +821,12 @@ export interface ReconnectOptions {
 /**
  * App-level heartbeat: `{ type: 'ping' }` out, `{ type: 'pong' }` back.
  * A browser WebSocket exposes no protocol ping, so this is the only way to
- * notice a connection that died without a close frame. WebSocket transport
- * only; `false` disables it.
+ * notice a connection that died without a close frame — and a port to a
+ * worker says nothing when its worker is gone. Every persistent transport
+ * takes one (a page behind a worker pings the worker, which answers
+ * itself); `false` disables it. A deadline that fires a whole `timeout`
+ * late was slept through, and is asked once more before the connection is
+ * given up.
  */
 export interface HeartbeatOptions {
   /** Milliseconds between pings; default 30000. */
@@ -1048,9 +1231,19 @@ export interface WrpcClientOptions {
    * without a byte before it is failed with `408` and forgotten — a
    * download nobody asked for is not kept for the life of the connection.
    * Swept on a timer of that period, so a stream goes between one and two
-   * of them. Default 30000; `Infinity` turns it off.
+   * of them. Default 30000; `Infinity` turns it off. The same sweep ends a
+   * download whose reader takes nothing of what waits for it while the
+   * server is held back, and — after two whole periods of silence — an
+   * upload the server holds back, both with `408`.
    */
   streamIdleTimeout?: number;
+  /**
+   * Milliseconds an upload may stand at ONE limit of the server's before
+   * this client stops it with `408` — a server that keeps repeating a limit
+   * and never moves it. Looked at on the sweeps of `streamIdleTimeout`.
+   * Default 300000; `Infinity` turns it off.
+   */
+  streamHoldTimeout?: number;
   /**
    * Streams the server may have open on this client at once — announced and
    * not yet ended. Past it an announcement is refused: answered `429` on the
@@ -1059,12 +1252,24 @@ export interface WrpcClientOptions {
    */
   maxStreams?: number;
   /**
+   * Streams this client may have open towards its server at once — the ones
+   * `createStream()` and `createBlobUploader()` open, until each is ended,
+   * terminated or refused. Past it they throw a `WrpcError` of `429`, where
+   * a server would have answered the announcement the same. Default 256;
+   * `Infinity` lifts it.
+   */
+  maxOutboundStreams?: number;
+  /**
    * Bytes this client may be holding in streams whose reader has not taken
    * them — streams nobody reads yet, and, because nothing here can hold a
-   * server back, what a reader that is behind is behind by. The stream that
-   * goes past it fails with `413`: its reader is thrown the error, and a
-   * server that asked is told and stops. A chunk counts as its bytes plus
-   * 256. Default 64 MiB; `Infinity` lifts it.
+   * server back, what a reader that is behind is behind by, past its mark
+   * of 32 chunks or two megabytes. The stream that goes past it fails with
+   * `413`: its reader is thrown the error, and a server that asked is told
+   * and stops. A chunk counts as its bytes plus 256. It is also what the
+   * window a download is held to is a share of: half of it, among the
+   * streams open, less what the others were told — a server that waits on
+   * `write()`'s answer never gets as far as the `413`. Default 64 MiB;
+   * `Infinity` lifts it.
    */
   maxStreamBuffer?: number;
   /**
@@ -1248,8 +1453,21 @@ export interface WrpcClientOptions {
    * (`navigator.serviceWorker.controller`), a `SharedWorker` (reached
    * through its `port`), a dedicated `Worker`, or a raw `MessagePort` — the
    * worker side runs a `WrpcClientProxy`.
+   *
+   * Or a function that answers one, asked on **every** open — the first, and
+   * each reconnect: the worker of the last open may be gone. One that
+   * answers nothing (`null`, `undefined`) fails that open with a
+   * `ClosedError`, and the reconnect cycle asks again; a first `connect()`
+   * rejects with it, so wait for the worker there
+   * (`async () => (await navigator.serviceWorker.ready).active`). It is held
+   * to `connectTimeout`.
+   *
+   * A `ServiceWorker` that is replaced under the page is followed without a
+   * function: the port closes as soon as it turns `redundant`, and the next
+   * open dials `navigator.serviceWorker.controller` — the worker that took
+   * over — once the page has one.
    */
-  worker?: ServiceWorker | SharedWorker | Worker | MessagePort;
+  worker?: WorkerSource;
   /** The RtcLink a `transport: 'webrtc'` client speaks over (`@alexify/wrpc/webrtc`). */
   link?: import('./webrtc/browser.js').RtcLink;
   /**
@@ -1259,6 +1477,12 @@ export interface WrpcClientOptions {
   channel?: import('./webrtc/browser.js').ChannelSource;
   /** With `channel`: the message size to fragment at (default 16 KiB). */
   maxMessageSize?: number;
+  /**
+   * Options of the `ws` transport: the marks its writers are paced by
+   * (`highWaterMark` 1 MiB, `lowWaterMark` 256 KiB, `maxHighWaterMark`
+   * 16 MiB). A `WrpcClientProxy` hands them to the socket it owns.
+   */
+  ws?: WsTransportOptions;
   /**
    * @experimental Options of the `wt` transport (WebTransport over HTTP/3):
    * the `WebTransportOptions` handed to the constructor, plus the

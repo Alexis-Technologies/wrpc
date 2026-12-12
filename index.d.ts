@@ -441,10 +441,20 @@ export interface RpcServerOptions {
   /** Binary streams a peer may hold open on one connection; past it a `stream` packet answers 429. Default 256. */
   maxStreams?: number;
   /**
-   * Bytes one connection may have sent into streams no handler reads yet
-   * (a readable holds everything until it has a reader); the stream whose
-   * chunk goes past it fails and is answered 413. Default 64 MiB;
-   * `Infinity` lifts it.
+   * Binary streams this server may have open towards one connection at once
+   * — the ones a handler opens with `createStream()`. Past it
+   * `createStream()` throws a `WrpcError` of `429`, which is what the call
+   * that asked for one stream too many is answered. A stream counts while
+   * it is open: until its `end()`, its `terminate()`, its receiver's word or
+   * the connection's close. Default 256; `Infinity` lifts it.
+   */
+  maxOutboundStreams?: number;
+  /**
+   * Bytes the streams of one connection may hold: what no handler reads yet
+   * (a readable holds everything until it has a reader) and what handlers
+   * that read are behind by. The stream nobody reads whose chunk goes past
+   * it fails and is answered 413; a stream being read is held back instead,
+   * where its carrier can do that. Default 64 MiB; `Infinity` lifts it.
    */
   maxStreamBuffer?: number;
   /**
@@ -453,9 +463,20 @@ export interface RpcServerOptions {
    * whose call was refused before its handler read it gives its bytes and
    * its slot back, instead of holding them for the life of the connection.
    * Swept on a timer of that period, so a stream goes between one and two
-   * of them. Default 30000; `Infinity` turns it off.
+   * of them. Default 30000; `Infinity` turns it off. The same sweep ends a
+   * stream whose reader takes nothing of what waits for it while its sender
+   * is held back, and — after two whole periods of silence — a stream this
+   * server sends to a receiver that holds it back, both with `408`.
    */
   streamIdleTimeout?: number;
+  /**
+   * Milliseconds a stream this server sends may stand at ONE limit of its
+   * receiver's before it is stopped with `408`: a receiver that repeats its
+   * limit is alive, and one that repeats the same limit holds a handler's
+   * producer for as long as it likes. Looked at on the sweeps of
+   * `streamIdleTimeout`. Default 300000; `Infinity` turns it off.
+   */
+  streamHoldTimeout?: number;
   /** SSE channel options, or `false` to remove the events endpoint. */
   sse?: import('./src/sse/index.js').SseOptions | false;
   /**
@@ -633,8 +654,10 @@ export declare class RpcServer extends Emitter {
     maxSubscriptions: number;
     maxCalls: number;
     maxStreams: number;
+    maxOutboundStreams: number;
     maxStreamBuffer: number;
     streamIdleTimeout: number;
+    streamHoldTimeout: number;
     compression: NormalizedCompression | null;
     attachments: boolean;
   }>;

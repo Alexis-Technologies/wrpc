@@ -143,6 +143,9 @@ importers:
       wrpc-v2:
         specifier: npm:@alexify/wrpc@2.0.1
         version: '@alexify/wrpc@2.0.1'
+      wrpc-v3:
+        specifier: npm:@alexify/wrpc@3.0.0
+        version: '@alexify/wrpc@3.0.0'
       ws:
         specifier: ^8.21.3
         version: 8.21.3
@@ -161,6 +164,11 @@ packages:
 
   '@alexify/wrpc@2.0.1':
     resolution: {integrity: sha512-XRCrt8PgjTXzf4Utu9pMPGccTNNs5NylyiYCiCvGTEYlHPnszfgi9oJQ/ge6KZ00aMyo+K57J1x2V5L4bp+soA==}
+    engines: {node: '>=22'}
+    hasBin: true
+
+  '@alexify/wrpc@3.0.0':
+    resolution: {integrity: sha512-74RU6k7lUKcH9+a6tuNdHthqHF4DTAlfTy4USBnCpFXDAfuLp/SXAAUyO7nxqPpVbhp2OtmKrwIr649igcjV+Q==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -3560,7 +3568,7 @@ packages:
     version: 20.69.0
 
   uWebSockets.js@https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/fcfc622a4286909593b7f390056d89e0ca3b56b9:
-    resolution: {gitHosted: true, tarball: https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/fcfc622a4286909593b7f390056d89e0ca3b56b9}
+    resolution: {gitHosted: true, integrity: sha512-jqhmfgWjK666yl7yeIsZYjFtPU1wL+4+H4BZZ9vxAk7ntzA+EC6juu9xuD6aOa6jtoC6EzUZAlPBojgZtzXXCA==, tarball: https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/fcfc622a4286909593b7f390056d89e0ca3b56b9}
     version: 20.57.0
 
   undici-types@6.21.0:
@@ -3761,6 +3769,8 @@ snapshots:
   '@alexify/wrpc@1.0.0': {}
 
   '@alexify/wrpc@2.0.1': {}
+
+  '@alexify/wrpc@3.0.0': {}
 
   '@algolia/abtesting@1.22.0':
     dependencies:

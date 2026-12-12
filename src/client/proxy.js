@@ -9,8 +9,25 @@ const { Emitter, jsonParse } = require('../utils.js');
 const { WrpcClient, CALL_TIMEOUT, normalizeReconnect, viewOf } = require('./core.js');
 const { isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 const { chunkDecode } = require('../chunks.js');
-const { MAX_STREAMS } = require('../streams.js');
+const { MAX_STREAMS, isLimit, shown } = require('../streams.js');
+const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { ConfigError, ArgumentError, ClosedError, ProtocolError } = require('../errors.js');
+
+// How long the page whose limit holds a server stream back may say nothing
+// before the pages beside it stop waiting for it (#least), and how often the
+// worker looks (#watchLimits). A reader that is taking chunks says its limit
+// every ten seconds (PACE_REPEAT in streams.js): three of those missed is a
+// page that is not there — and it is well inside the two sweeps a sender
+// gives a receiver that went silent, which a minute was not.
+const LIMIT_AGE = 30_000;
+const LIMIT_TICK = 10_000;
+
+// The answer to a page's pacing ping (#ack): it says `pace`, as the ping
+// did. A page's heartbeat is answered at once with a pong that does not —
+// and one of those arriving while this one is held back for a full socket
+// was taken for it: the page's writers went on, and its heartbeat, robbed
+// of its pong, closed a port that was alive.
+const PACE_PONG = '{"type":"pong","pace":true}';
 
 // The page's packet: JSON text, or an attachments frame carrying one (a
 // call with bytes in its args). Anything else — bytes that are no frame,
@@ -50,6 +67,21 @@ class WrpcClientProxy extends Emitter {
   // The server streams whose sender asked to hear when nobody reads them
   // (`cancel` on the announcement): what #drop may answer.
   #askers = new Set();
+  // The pages' uploads whose writer listens for a word on its stream
+  // (`cancel` on ITS announcement): what a lost upstream, or one that could
+  // not be reached, answers — a page of an older release reports such an
+  // answer as a callback nobody waited for.
+  #hearing = new Set();
+  // How far each page that reads a server stream said it may be sent, and
+  // when: download id -> port -> { limit, at }. What goes upstream is the
+  // least of them (#say) — the stream reaches every page that holds it, and
+  // the slowest reader is the one to wait for.
+  #limits = new Map();
+  // Whose limit that least one is, by download id — the page the others
+  // wait for — and the timer that asks how long it has said nothing
+  // (#watchLimits).
+  #holders = new Map();
+  #ager = null;
   // The connect in progress: pages whose first packets arrive together
   // share it, where each used to open its own upstream socket.
   #opening = null;
@@ -61,8 +93,18 @@ class WrpcClientProxy extends Emitter {
   // string; the two that are only ever objects are null when not given.
   #heartbeat = undefined;
   #logger = undefined;
+  // The worker's own lines, to the same logger (`logger: false` silences
+  // them): what happens between the pages and the socket is seen by no page
+  // and by no server.
+  #log = null;
   #telemetry = null;
   #encryption = null;
+  // The marks of the socket this worker writes to (`ws` of connect()).
+  #ws = undefined;
+  // That socket is full — its last write answered false and it has not
+  // drained — and the pages whose pacing ping waits for it to (#ack).
+  #choked = false;
+  #waiting = new Set();
   #url = undefined;
 
   // The control bus: `wrpc:*` objects, a transferred port riding on
@@ -77,8 +119,9 @@ class WrpcClientProxy extends Emitter {
   }
 
   constructor(options = {}) {
-    super();
-    const { callTimeout, heartbeat, logger, telemetry, url, encryption } = options;
+    super({ warn: emitterWarning(options.logger) });
+    const { callTimeout, heartbeat, logger, telemetry, url, encryption, ws } = options;
+    this.#log = createLoggerWriter(logger);
     if (callTimeout) this.#callTimeout = callTimeout;
     this.#reconnect = normalizeReconnect(options);
     this.#heartbeat = heartbeat;
@@ -89,6 +132,7 @@ class WrpcClientProxy extends Emitter {
     // The hop that leaves the machine is this worker's, so session
     // encryption (createEncryption) is configured here, not on the page.
     this.#encryption = encryption ?? null;
+    this.#ws = ws;
     this.#url = url;
     if (typeof self === 'undefined') {
       throw new ConfigError('WrpcClientProxy must run in a worker context');
@@ -126,6 +170,7 @@ class WrpcClientProxy extends Emitter {
       logger: this.#logger,
       telemetry: this.#telemetry ?? undefined,
       encryption: this.#encryption ?? undefined,
+      ws: this.#ws,
       proxy: (data, packet, chunk) => (chunk ? this.#proxyChunk(data) : this.#proxyPacket(data, packet)),
     };
     this.#connection = await WrpcClient.connect(url, options);
@@ -134,7 +179,9 @@ class WrpcClientProxy extends Emitter {
     // packets. Each page hears it now, where it used to wait out its
     // callTimeout: a call its error, a subscription its end. A reconnect
     // starts with none.
+    this.#connection.on('drain', () => this.#unchoke());
     this.#connection.on('close', () => {
+      this.#unchoke();
       const error = { message: 'The worker lost its connection to the server', code: 503 };
       for (const entry of this.#pending) {
         const id = entry[0];
@@ -146,12 +193,20 @@ class WrpcClientProxy extends Emitter {
       for (const entry of this.#downloads) {
         this.#to(entry[1], JSON.stringify({ type: 'stream', id: entry[0], status: 'terminate' }));
       }
+      // And an upload will be taken no further: its writer — which may be
+      // held at a limit nobody is left to raise — is told, where it asked.
+      for (const entry of this.#uploads) {
+        const id = entry[0];
+        if (this.#hearing.has(id)) entry[1].postMessage(JSON.stringify({ type: 'callback', id, error }));
+      }
       this.#pending.clear();
       this.#feeds.clear();
       this.#calls.clear();
       this.#uploads.clear();
+      this.#hearing.clear();
       this.#downloads.clear();
       this.#askers.clear();
+      this.#forgetLimits();
     });
   }
 
@@ -162,6 +217,7 @@ class WrpcClientProxy extends Emitter {
   // of the connection with nobody to hear the answer.
   #release(port) {
     if (!this.#ports.delete(port)) return;
+    this.#waiting.delete(port);
     const connection = this.#connection;
     const live = connection !== null && connection.active;
     for (const entry of this.#pending) {
@@ -176,7 +232,19 @@ class WrpcClientProxy extends Emitter {
       else if (feed) connection.send({ type: 'unsubscribe', id });
       else connection.send({ type: 'cancel', id });
     }
-    for (const entry of this.#uploads) if (entry[1] === port) this.#uploads.delete(entry[0]);
+    for (const entry of this.#uploads) {
+      if (entry[1] !== port) continue;
+      this.#uploads.delete(entry[0]);
+      this.#hearing.delete(entry[0]);
+    }
+    // What this page said of a server stream no longer holds it back: the
+    // readers that are left are the ones to wait for.
+    for (const entry of this.#limits) {
+      if (!entry[1].delete(port)) continue;
+      if (this.#holders.get(entry[0]) === port) this.#holders.delete(entry[0]);
+      if (entry[1].size === 0) this.#limits.delete(entry[0]);
+      else if (live) this.#say(entry[0], entry[1]);
+    }
     // A server stream this page held: with its last holder gone nobody is
     // left to read it, and the server — which went on sending it to a
     // worker that dropped every chunk — is told to stop.
@@ -190,6 +258,8 @@ class WrpcClientProxy extends Emitter {
   // its reader let go of, from the worker, for the pages that are gone.
   #drop(id) {
     this.#downloads.delete(id);
+    this.#limits.delete(id);
+    this.#holders.delete(id);
     if (this.#askers.delete(id)) this.#answer(id, 'Stream is no longer read', 499);
   }
 
@@ -202,6 +272,7 @@ class WrpcClientProxy extends Emitter {
   }
 
   close() {
+    this.#forgetLimits();
     if (!this.#connection) return;
     this.#connection.close();
     this.#connection = null;
@@ -243,9 +314,14 @@ class WrpcClientProxy extends Emitter {
     // ping that names a revision is the page's first, and is answered with
     // this end's: the proxy reads frames, whatever is upstream of it.
     if (packet.type === 'ping') {
+      // The ping a page paces what it posts by: answered when this worker
+      // has taken it, not before (#ack).
+      if (packet.pace === true) return this.#ack(port);
       if (packet.v === undefined) return void port.postMessage('{"type":"pong"}');
       if (packet.v === 2) this.#modern.add(port);
-      return void port.postMessage('{"type":"pong","v":2}');
+      // `pace`: a stream's limit is carried both ways from here (#limit,
+      // #proxyStream), so the page may ask for one and say its own.
+      return void port.postMessage('{"type":"pong","v":2,"pace":true}');
     }
     if (packet.type === 'pong') return;
     // A batch — the page's `batch: true` — is its calls in one frame: each
@@ -267,9 +343,20 @@ class WrpcClientProxy extends Emitter {
     // An upload is this page's from its announcement to its end — said
     // before the await, so a chunk posted right behind it finds it.
     if (packet.type === 'stream') {
-      if (!packet.status) this.#uploads.set(packet.id, port);
-      else if (this.#uploads.get(packet.id) === port) this.#uploads.delete(packet.id);
+      // The page's word on a stream of the SERVER's: how far it may be
+      // sent. Not this page's upload, whatever its id — both ends make ids.
+      if (packet.status === 'limit') return this.#limit(packet, port);
+      if (!packet.status) {
+        this.#uploads.set(packet.id, port);
+        if (packet.cancel === true) this.#hearing.add(packet.id);
+      } else if (this.#uploads.get(packet.id) === port) {
+        this.#uploads.delete(packet.id);
+        this.#hearing.delete(packet.id);
+      }
     }
+    // A page's word that it no longer reads a server stream is that page's
+    // alone while another one reads it (#parted): not the server's to hear.
+    if (packet.type === 'callback' && packet.error && this.#parted(packet.id, port)) return;
     await this.#upstream();
     this.#track(packet, port);
     this.#forward(data, packet);
@@ -293,9 +380,44 @@ class WrpcClientProxy extends Emitter {
   // unless the server speaks revision 1 and reads none, where it leaves as
   // the JSON of the packet it carries.
   #forward(data, packet) {
-    if (typeof data === 'string') return void this.#connection.write(data);
-    if (this.#connection.revision !== 2) return void this.#connection.write(JSON.stringify(packet));
-    this.#connection.write(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+    if (typeof data === 'string') return void this.#write(data);
+    if (this.#connection.revision !== 2) return void this.#write(JSON.stringify(packet));
+    this.#write(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+  }
+
+  // What the pages wrote goes up through ONE socket, and that socket says
+  // when it is full. A page cannot see it — a port has no `bufferedAmount`
+  // — so the worker remembers, and holds back the answer the page paces
+  // itself by (#ack): the upload of a page behind a worker used to sit in
+  // the worker's socket whole.
+  #write(data) {
+    if (this.#connection.write(data) !== false || this.#choked) return;
+    this.#choked = true;
+    this.#log.debug({ event: 'proxy.choked', pages: this.#ports.size });
+  }
+
+  // The answer to a page's pacing ping (its port's write): given once what
+  // the page posted before the ping has gone up — behind the same wait as
+  // its packets and its chunks, so a page is not answered a megabyte at a
+  // time while this worker is still connecting — and, while the socket is
+  // full, once that drained. Answered whatever became of the connection: a
+  // page is told of a worker that cannot connect by the calls it refuses,
+  // not by a writer parked for good.
+  async #ack(port) {
+    try {
+      await this.#upstream();
+    } catch {
+      // Nothing to wait for: the page goes on, into packets that are refused.
+    }
+    if (this.#choked) return void this.#waiting.add(port);
+    port.postMessage(PACE_PONG);
+  }
+
+  // The socket drained, or is gone: every page that waited for it goes on.
+  #unchoke() {
+    this.#choked = false;
+    for (const port of this.#waiting) port.postMessage(PACE_PONG);
+    this.#waiting.clear();
   }
 
   // The connection the pages' traffic goes up on, opened if it is not.
@@ -314,20 +436,157 @@ class WrpcClientProxy extends Emitter {
       throw new ProtocolError('Invalid JSON packet');
     }
     await this.#upstream();
-    this.#connection.write(view);
+    this.#write(view);
   }
 
   // The page's call could not be forwarded: it hears a coded error now
-  // rather than its callTimeout later. Anything without a caller is dropped.
+  // rather than its callTimeout later. So does the writer of an upload whose
+  // announcement could not be — where it listens (`cancel`): the stream is
+  // forgotten here, its chunks dropped, and upload() rejects, where it used
+  // to resolve with nothing sent. Anything without a caller is dropped.
   #refuse(data, port, error) {
     const parsed = parsePacket(data);
     const code = Number.isInteger(error?.code) ? error.code : 503;
     const message = typeof error?.message === 'string' ? error.message : 'Proxy could not forward the call';
     // Every call of a batch is a call that could not be forwarded.
     for (const packet of Array.isArray(parsed) ? parsed : [parsed]) {
-      if (!packet || packet.type !== 'call' || typeof packet.id !== 'string') continue;
-      port.postMessage(JSON.stringify({ type: 'callback', id: packet.id, error: { message, code } }));
+      if (!packet || typeof packet.id !== 'string') continue;
+      const { id, type } = packet;
+      const isUpload = type === 'stream' && !packet.status && this.#uploads.get(id) === port;
+      if (isUpload) this.#uploads.delete(id);
+      if (type !== 'call' && !(isUpload && this.#hearing.delete(id))) continue;
+      port.postMessage(JSON.stringify({ type: 'callback', id, error: { message, code } }));
     }
+  }
+
+  // A page's word on a server stream it reads: how far the stream may be
+  // sent. Remembered per page, and what goes up is the least of what the
+  // pages reading it said (#say). Only of a stream this page holds, and
+  // only a limit: the rest is a page's mistake, and nobody's packet.
+  async #limit({ id, limit }, port) {
+    const holders = this.#downloads.get(id);
+    if (holders === undefined || !holders.has(port) || !isLimit(limit)) return;
+    let said = this.#limits.get(id);
+    if (said === undefined) {
+      said = new Map();
+      this.#limits.set(id, said);
+    }
+    said.set(port, { limit, at: Date.now() });
+    if (said.size > 1) this.#watchLimits();
+    await this.#upstream();
+    // Forgotten meanwhile: the stream ended, or its last reader left.
+    if (this.#limits.get(id) === said) this.#say(id, said);
+  }
+
+  // Says upstream how far a server stream may be sent: the least of what
+  // its readers said (#least). Every word of a page goes up, a repeat too —
+  // it is what tells the server that a reader is slow rather than gone.
+  #say(id, said) {
+    const least = this.#least(id, said);
+    if (least !== Infinity) this.#connection.send({ type: 'stream', id, status: 'limit', limit: least });
+  }
+
+  // The least of what the pages reading a stream said, or Infinity — and
+  // whose it is: the page the others wait for (#holders). THAT page is let
+  // go of once it has said nothing for LIMIT_AGE: a tab that froze, or died
+  // without closing its port, would hold the stream of the page beside it
+  // for good, and a reader that is alive says its limit every ten seconds.
+  //
+  // Only the page that holds the stream ages. The ones waiting behind it
+  // say nothing either — a reader speaks as it reads, and there is nothing
+  // for it to read — so a rule that dropped every quiet page dropped the
+  // healthy one with the frozen one, and said nothing upstream at all. A
+  // page that becomes the one to wait for starts its time then; and one let
+  // go of by mistake comes back with its next word, as soon as bytes reach
+  // it again.
+  #least(id, said) {
+    const now = Date.now();
+    for (;;) {
+      let least = Infinity;
+      let holder = null;
+      for (const entry of said) {
+        if (entry[1].limit >= least) continue;
+        least = entry[1].limit;
+        holder = entry[0];
+      }
+      if (holder === null) {
+        this.#holders.delete(id);
+        return Infinity;
+      }
+      const word = said.get(holder);
+      if (this.#holders.get(id) !== holder) {
+        this.#holders.set(id, holder);
+        word.at = now;
+        return least;
+      }
+      if (now - word.at <= LIMIT_AGE) return least;
+      said.delete(holder);
+      this.#holders.delete(id);
+      this.#log.debug({ event: 'proxy.limit.aged', id: shown(id), limit: least });
+    }
+  }
+
+  // Armed while two pages or more read one server stream: each tick asks of
+  // every such stream whether the page that holds it is still there
+  // (#least), and says the next one's limit upstream when it was let go of —
+  // nothing else: a word from here that changed nothing would be the worker
+  // answering for pages that are gone. A page says its limit only as it
+  // reads, so with the stream held nobody speaks, and nothing but a clock
+  // finds the page that never will again: the stream stood until its
+  // server stopped it for every page (408), the age of a limit never asked.
+  #watchLimits() {
+    if (this.#ager !== null) return;
+    this.#ager = setTimeout(() => {
+      this.#ager = null;
+      const connection = this.#connection;
+      const live = connection !== null && connection.active;
+      let again = false;
+      for (const entry of this.#limits) {
+        const id = entry[0];
+        const said = entry[1];
+        if (said.size < 2) continue;
+        const holder = this.#holders.get(id);
+        const least = this.#least(id, said);
+        const moved = least !== Infinity && this.#holders.get(id) !== holder;
+        if (live && moved) connection.send({ type: 'stream', id, status: 'limit', limit: least });
+        if (said.size > 1) again = true;
+      }
+      if (again) this.#watchLimits();
+    }, LIMIT_TICK);
+    // Node: not a reason to keep a process alive. A worker's timer has none.
+    this.#ager.unref?.();
+  }
+
+  // Every limit, with the connection they were said for.
+  #forgetLimits() {
+    this.#limits.clear();
+    this.#holders.clear();
+    if (this.#ager !== null) clearTimeout(this.#ager);
+    this.#ager = null;
+  }
+
+  // A page's word on a server stream of its own — `callback` with an error
+  // on the stream's id: its copy failed, or its reader let go — while
+  // another page is known to read that stream (it said a limit). The word
+  // is this page's alone then: it is taken out of the pages that hold the
+  // stream and of the ones it waits for, told the stream is over for it,
+  // and the server hears nothing but how far the others let it go. Sent up
+  // as it was, it ended the stream for the page that was reading it.
+  //
+  // With no other reader known the word goes up as before: a stream nobody
+  // reads is the server's to stop. Answers whether it was kept here.
+  #parted(id, port) {
+    const holders = this.#downloads.get(id);
+    const said = this.#limits.get(id);
+    if (holders === undefined || said === undefined || !holders.has(port)) return false;
+    if (said.size - (said.has(port) ? 1 : 0) === 0) return false;
+    holders.delete(port);
+    said.delete(port);
+    if (this.#holders.get(id) === port) this.#holders.delete(id);
+    port.postMessage(JSON.stringify({ type: 'stream', id, status: 'terminate' }));
+    const connection = this.#connection;
+    if (connection !== null && connection.active) this.#say(id, said);
+    return true;
   }
 
   // `packet` is the already-parsed form of `data` (the client parses once —
@@ -369,6 +628,14 @@ class WrpcClientProxy extends Emitter {
   // page there is. Its end goes where the stream went.
   #proxyStream(data, parsed, port) {
     const { id, status } = parsed;
+    // The server's word on an upload: how far its page may send it. To the
+    // page that announced it and no other — and before anything below, which
+    // is about the server's own streams, takes the id for one of those.
+    if (status === 'limit') {
+      const owner = this.#uploads.get(id);
+      if (owner !== undefined) this.#post(owner, data, parsed);
+      return;
+    }
     if (status) {
       // Where the stream went — or, for one this worker saw no announcement
       // of, to the page that waits on the id. One nobody holds and nobody
@@ -377,6 +644,8 @@ class WrpcClientProxy extends Emitter {
       const holders = this.#downloads.get(id) ?? (port ? [port] : null);
       this.#downloads.delete(id);
       this.#askers.delete(id);
+      this.#limits.delete(id);
+      this.#holders.delete(id);
       if (holders !== null) for (const each of holders) this.#post(each, data, parsed);
       if (port && (status === 'end' || status === 'terminate')) this.#pending.delete(id);
       return;

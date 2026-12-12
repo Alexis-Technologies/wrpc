@@ -206,6 +206,8 @@ has the upgrade order.
 | `seq`, `ch` and `at` on a **signed cluster envelope** — the sender's counter, channel and clock, under `cluster.secret` | [Cluster channels](#cluster-channels) | **Not additive** one way. A 1.0 instance verifies a 2.0 envelope as before (the fields are inside the signed bytes) and applies it; a 2.0 instance refuses a 1.0 instance's envelope, which has no counter — the two halves of a mixed cluster stop seeing each other. Accepting one unasked would be a replay hole. Clusters without `secret` are unaffected. | `cluster: { replay: 'accept' }` on the 2.0 instances while a 1.0 instance is left |
 | A stream's announced **`size` is binding** on the receiving end — a chunk past it or an `end` short of it fails the stream (`400` to the sender, an error for the reader) — and a **stream of zero bytes** is one (2.0.1 and earlier checked neither) | [`stream`](#stream-both-directions) | Nothing travels differently. A 1.0 sender that keeps its announcement is served as before; one that does not is answered `400` where its reader was left waiting. A 1.0 receiver checks nothing: against a sender that breaks its announcement its reader waits until the connection closes, as it always did. A 1.0 or 2.0.1 server refuses to open an empty stream (`createStream(name, 0)` throws), and a 1.0 or 2.0.1 receiver forgets one at its `end` — a reader that asks for it afterwards is told it was never announced. A receiver newer than 2.0.1 also treats a sender's `terminate`, and a connection that closes, as a stream **cut short** — an error for its reader (`499`, `503`), where the reader's loop used to stop as if the stream had ended. | nothing; do not send an empty stream to a 1.0 or 2.0.1 receiver |
 | **`cancel`** on a `stream` announcement, and the `callback` error on the stream's id it asks for — `499`, a reader that let go — in both directions (newer than 2.0.1); and a sender that **stops** when its stream is answered | [`stream`](#stream-both-directions) | Opt-in per stream. A 1.0 or 2.0.1 sender never sets the field, so it is never told that a reader let go: it sends the whole stream, which is dropped on arrival, as before. A 1.0 or 2.0.1 receiver ignores the field and never says it: its sender writes to the end. A failed stream is answered as 1.0 answered its own stream errors — on the stream's id — and an older client reports that as a callback nobody waited for. A newer sender that is answered stops and sends one `terminate`; a 1.0 or 2.0.1 server that had **refused** the announcement holds no such stream and answers that `terminate` with `400` (`… is not initialized`) — one more error on the client's side for a stream that was refused anyway, where a newer server says nothing. | nothing |
+| **`pace`** on a `stream` announcement, and the `stream` packet of status **`limit`** it asks for — how far the sender may send, said by a receiver that cannot hold its carrier back — in both directions (since 3.1); and `pace` on a worker port's first `pong` | [Flow control](#stream-flow-control) | Opt-in per stream. A 1.0, 2.x or 3.0 sender never sets the field, so it is never told a limit: it is paced by its carrier alone, and where that carrier cannot be paused a reader that falls behind still ends in `413`, as before. A 1.0, 2.x or 3.0 receiver ignores the field and never says a limit: a newer sender facing it is held by nothing but its transport. An older worker answers a `pong` without `pace`, and the page behind it neither sets the field nor says a limit. | nothing |
+| `pace` on a **`ping`** — what a worker's port paces its posts by: its `pong` is the port's drain | [`ping` / `pong`](#ping-pong-both-directions) | Additive: every end answers a ping, whatever it carries. An end from 3.1 answers this one with a `pong` that says `pace` too — what tells it from the answer to a heartbeat asked meanwhile — and a worker holds that answer while its own socket is full; a server a port is attached to answers at once. An older end answers at once with a plain `pong`, which a page takes for the answer where the far end never said `pace` on its first — the page is then paced by the far end's message loop alone, as nothing paced it before. An older page sends no such ping. | nothing |
 | `headers` and `cache` on a procedure's `http` descriptor in **introspection** | [Introspection](#introspection) | Additive: unknown keys of a descriptor are ignored. | nothing |
 | **WebRTC**: the data-channel framing, the signaling messages, the trust assertions | [WebRTC](#webrtc) | A new carrier: a 1.0 peer has no WebRTC transport and never meets it. | nothing |
 | The **compression rule** — `enc` lists, a sender compresses with the first codec of its own list the peer announced | [Compression](#compression) | Governs only what two 2.0 ends negotiate. | nothing |
@@ -512,10 +514,20 @@ within its timeout. On a WebRTC link each direction has its own client and
 its own channel (see [WebRTC](#webrtc)), so each direction heartbeats on its
 own channel.
 
-Two optional fields ride the pair, both ignored by a peer that does not know
-them: `enc`, the [compression](#compression) offer of a Node WebSocket
-client, and `v`, the revision a [worker port](#versioning) names on its
-first ping.
+Three optional fields ride the pair, all ignored by a peer that does not
+know them: `enc`, the [compression](#compression) offer of a Node WebSocket
+client; `v`, the revision a [worker port](#versioning) names on its first
+ping; and `pace: true` — on the pong that answers that first ping, from an
+end that keeps to a stream's limit and says its own
+([Flow control](#stream-flow-control)), and on a later ping, from a port
+that paces what it posts by the answer: a megabyte posted, a ping, and
+nothing more until the pong. An end that said `pace` on its first pong
+answers this ping with `{ "type": "pong", "pace": true }`, and the port takes
+no other pong for it: a heartbeat asked meanwhile is answered at once, by a
+pong that says no `pace`. An end that never said it answers every ping
+alike, and any pong is the answer. A worker MAY hold the answer back until
+it has taken what was posted before the ping, and while the socket it
+forwards to is full — which is all the flow control a port has.
 
 ### `subscribe` / `data` / `end` / `unsubscribe` — a stream of values
 
@@ -627,10 +639,10 @@ false` and start every trace itself.
 The opening packet announces a stream; `status` is `end` or `terminate` and
 closes it. The payload travels as binary chunks in between.
 
-The opening packet MAY carry one more field:
+The opening packet MAY carry two more fields:
 
 ```json
-{ "type": "stream", "id": "9a2c…", "name": "video.mp4", "size": 104857600, "cancel": true }
+{ "type": "stream", "id": "9a2c…", "name": "video.mp4", "size": 104857600, "cancel": true, "pace": true }
 ```
 
 `cancel: true` says that the sender **listens for its receiver's word** on
@@ -638,6 +650,12 @@ this stream — the `callback` error on the stream's id described below — and
 stops when it hears it. It is what lets a receiver say that its reader let
 go of the stream, to that sender and to no other. Absent, or anything but
 `true`, it is the stream 1.0 announced.
+
+`pace: true` says that the sender **keeps to the limit its receiver says**
+— the `limit` packet under [Flow control](#stream-flow-control) below. It
+is what lets a receiver that cannot hold its carrier back hold this sender
+back instead. Absent, or anything but `true`, the stream is paced by its
+carrier alone, as every stream was before.
 
 `size` is the number of bytes the sender will send — a non-negative integer;
 zero is a stream with no chunks — and it is **binding**:
@@ -656,9 +674,12 @@ zero is a stream with no chunks — and it is **binding**:
   the sender's own `end` or `terminate`, which it does not answer again. A
   client reports the failure locally, and answers a chunk past the size the
   same way where the server's announcement carried `cancel`.
-- A receiver MAY cap the bytes it holds in streams nothing reads yet (a
-  wRPC server's `maxStreamBuffer`, 64 MiB per connection by default) and
-  fail the stream whose chunk goes past it the same way, with `413`.
+- A receiver MAY cap the bytes it holds in streams (a wRPC server's
+  `maxStreamBuffer`, 64 MiB per connection by default) and fail the stream
+  nothing reads yet whose chunk goes past it the same way, with `413`. What
+  a slow reader has not taken yet counts towards it; a stream that is being
+  read is held back instead — by its carrier where that can pause, by a
+  `limit` where it cannot (below).
 - A sender answered on a stream's id — the failures above, an announcement
   refused with `429`, a reader that let go — SHOULD stop: it sends nothing
   more into that stream but one `terminate`, which is what lets the
@@ -689,7 +710,7 @@ zero is a stream with no chunks — and it is **binding**:
   answered again. The receiver keeps the id until the sender's `end` or
   `terminate`, so what was still on its way is dropped quietly rather than
   answered "not initialized" chunk by chunk.
-- A `status` that is neither `end` nor `terminate`, a negative or
+- A `status` that is none of `end`, `terminate` and `limit`, a negative or
   non-integer `size`, and a second announcement of an open id are answered
   `400` on the stream's id and change nothing. So is an `end` for a stream
   the receiver does not hold; a `terminate` for one is not answered — it
@@ -698,13 +719,88 @@ zero is a stream with no chunks — and it is **binding**:
 
 The size rules are no change to what travels: the packets and the chunk
 framing are revision 1's, and a peer that keeps its announcements — every
-wRPC sender does, a 1.0 one included — is served as before. `cancel` is an
-additive field under the rule of [Stability](#stability), and what it asks
-for is sent to nobody that did not set it — so it is negotiated per stream,
-not by the [revision](#versioning): revision 2 is also what 2.0.0 and 2.0.1
-speak, and they know neither the field nor the answer. What an older peer
-does on either side of a stream is under
+wRPC sender does, a 1.0 one included — is served as before. `cancel` and
+`pace` are additive fields under the rule of [Stability](#stability), and
+what each asks for is sent to nobody that did not set it — so they are
+negotiated per stream, not by the [revision](#versioning): revision 2 is
+also what 2.0.0 and 2.0.1 speak, and they know neither the fields nor the
+answers. What an older peer does on either side of a stream is under
 [Changes since 1.0](#changes-since-1-0).
+
+#### Flow control {#stream-flow-control}
+
+A stream is paced by whatever carries it: a sender that honours its
+transport's answer is held back by a full socket, and a receiver that can
+stop reading its socket holds the sender back through TCP. Some carriers
+cannot be stopped from the receiving side — a uWebSockets.js socket has no
+pause, nor has a WebRTC data channel, a broker session, a worker's port or a
+browser's WebSocket — and there, whatever the peer sent arrived, reader or
+not. For a stream announced with `pace: true` such a receiver says how far
+the sender may go:
+
+```json
+{ "type": "stream", "id": "9a2c…", "status": "limit", "limit": 2097152 }
+```
+
+- `limit` is an **absolute offset**: the sender may send up to byte `limit`
+  of the stream — a non-negative integer. A packet that repeats a limit, or
+  arrives late, changes nothing; a sender ignores a `limit` that is lower
+  than the last, and anything that is no such integer.
+- It travels in whichever direction the stream's **receiver** is — a server
+  says it of an upload, a client of a download — on the stream's id, and a
+  sender tells it from a stream of the peer's own by the `status`, never by
+  looking the id up: both ends make ids, and one of each may be the same.
+  One for a stream its sender has already ended crossed the end on the
+  wire, and is dropped.
+- A receiver says nothing **before its stream has a reader**: the call that
+  brings one may be sent after the upload, and a sender held to a limit
+  meanwhile would wait for a reader its own wait kept away. Until then the
+  stream is bounded by what a receiver holds unread (`413`, above). Once a
+  reader is there it says a limit a window past what was read — a wRPC end:
+  an equal share of half its `maxStreamBuffer` among the connection's open
+  streams, 2 MiB to start with and 64 KiB at least, and no more than is left
+  of that half once what it told its other streams is taken off — and says a
+  new one each time half a window more was read. A window is a round trip's
+  worth at most, so a wRPC end widens it for a reader that keeps up: doubled
+  at a limit said within a second of the last by a reader that had run dry,
+  halved back when half a window takes more than four.
+- Until the first `limit` arrives, the sender is held by its carrier alone.
+  From then on it SHOULD send no byte past the limit — a wRPC writable's
+  `write()` answers `false` there and `'drain'` follows the next limit. A
+  stream whose every byte was sent is held by nothing.
+- A receiver whose reader is taking chunks **repeats its limit at least
+  every ten seconds**, so that a sender can tell a reader that is slow from
+  a receiver that is gone. A sender MAY stop a stream it is held on when it
+  has heard nothing for a time of its choosing — it sends `terminate`; a
+  wRPC end does after two whole sweeps of its `streamIdleTimeout`, on the
+  third (`408`). A repeat says a reader is there, not that it reads: a
+  sender MAY also stop a stream that stands at one limit for a time of its
+  choosing — a wRPC end does after its `streamHoldTimeout`, five minutes
+  (`408`). A
+  receiver MAY fail a stream whose reader has taken nothing of what waited
+  for it — a wRPC end does after one sweep, with the `408` a stream nobody
+  read gets — and answers its sender as for any failed stream.
+- A sender that runs past its limit is not answered for that: the receiver's
+  cap on what it holds (`413`) is the only failure, as for a sender that
+  asked for no limit at all.
+- A receiver that can stop its carrier says no limit: a wRPC server over
+  its own WebSocket engine or WebTransport pauses the socket, as before.
+
+A worker's port carries the capability in its first `pong`
+([`ping` / `pong`](#ping-pong-both-directions)): a page sets `pace` on an
+announcement, and says a limit of its own, only where the far end of the
+port answered `"pace": true` — what is behind a port may be a worker of an
+older release, which routes a limit to no page at all.
+
+A worker speaks for the connection it holds. Where several pages read one
+of the server's streams it says upstream the **least** of their limits, and
+lets go of the page that holds the stream once that page has said nothing
+for half a minute; a page's word that its own copy of such a stream is over
+stays with the worker while another page reads it. And an upload it can take
+no further — its connection was lost, or it could not reach the server at
+all — is answered to the page that announced it, on the upload's id:
+`{ "type": "callback", "id": …, "error": { "code": 503, … } }`, where that
+announcement carried `cancel`.
 
 ### Binary chunks
 

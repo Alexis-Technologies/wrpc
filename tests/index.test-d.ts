@@ -42,6 +42,14 @@ expectAssignable<WrpcClientOptions>({ worker: {} as SharedWorker });
 expectAssignable<WrpcClientOptions>({ worker: {} as Worker });
 expectAssignable<WrpcClientOptions>({ worker: {} as MessagePort });
 expectError<WrpcClientOptions>({ worker: 'sw.js' });
+// Or a function asked on every open: the worker of the last one may be gone.
+declare const container: ServiceWorkerContainer;
+expectAssignable<WrpcClientOptions>({ worker: () => container.controller });
+expectAssignable<WrpcClientOptions>({ worker: async () => (await container.ready).active });
+expectAssignable<WrpcClientOptions>({ worker: () => undefined });
+expectAssignable<wrpc.WorkerSource>({} as SharedWorker);
+expectAssignable<wrpc.WorkerTarget>({} as Worker);
+expectError<WrpcClientOptions>({ worker: () => 'sw.js' });
 expectType<WrpcClientProxy>(new wrpc.WrpcClientProxy({ url: 'wss://api.example.com', callTimeout: 7000 }));
 expectType<typeof WrpcError>(wrpc.WrpcError);
 expectType<typeof Server>(wrpc.Server);
@@ -252,6 +260,7 @@ expectError(rpc.attach(inbound, { meta: 'x-tenant: t1' }));
 expectType<number>(rpc.limits.maxBatch);
 expectType<number>(rpc.limits.maxCalls);
 expectType<number>(rpc.limits.maxStreamBuffer);
+expectType<number>(rpc.limits.maxOutboundStreams);
 expectType<boolean>(rpc.limits.attachments);
 expectType<import('../index.js').NormalizedCompression | null>(rpc.limits.compression);
 expectType<ReadonlyArray<string> | undefined>(rpc.limits.compression?.ids);
@@ -408,6 +417,21 @@ expectAssignable<wrpc.CompressionOptions>({ threshold: 2048 });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: 'wt', compression: true });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { compression: { threshold: 4096 } } });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { maxBackpressure: 0 } });
+// The marks the ws transport paces its writers by, on connect() and on the
+// worker proxy, which owns the socket there.
+expectAssignable<wrpc.WsTransportOptions>({ highWaterMark: 1 << 20, lowWaterMark: 1 << 18, maxHighWaterMark: 1 << 24 });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: 65536 } });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: 60_000 });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: '5m' });
+expectAssignable<wrpc.RpcServerOptions>({ router, streamHoldTimeout: Infinity });
+// How many streams one end may have open towards the other: its own to cap.
+expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: 16 });
+expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: Infinity });
+expectError<wrpc.RpcServerOptions>({ router, maxOutboundStreams: '16' });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: 8 });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: true });
+expectAssignable<wrpc.WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: '1mb' } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ compression: 'zstd' });
 // A platform codec by name, or built with its own level — the name lives under `codec`
 expectAssignable<wrpc.CompressionOptions>({ codec: 'zstd' });
@@ -668,6 +692,11 @@ expectType<Promise<unknown>>(serverClient.ready);
 expectType<boolean>(
   serverClient.cancelStream({ id: 's', error: { message: 'Stream blob is no longer read', code: 499 } }),
 );
+// The peer's word on how far a stream this end sends may go.
+expectType<void>(serverClient.paceStream({ id: 's', limit: 1 << 20 }));
+expectType<number>(serverClient.streamHoldTimeout);
+expectType<number>(serverClient.maxOutboundStreams);
+expectType<wrpc.StreamLedger | null>(serverClient.ledger);
 
 // context.callMeta: the per-call metadata bag, frozen-empty by default
 expectType<Readonly<Record<string, unknown>>>(serverContext.callMeta);
@@ -732,6 +761,26 @@ expectType<(Error & { code: number }) | null>(readable.error);
 expectType<Error & { code: number }>(readable.fail('refused', 413));
 expectType<((error: (Error & { code: number }) | null) => void) | null>(readable.onCancel);
 readable.onCancel = (error) => void error?.code;
+// Who tells the sender how far it may send, and by how much past the reader.
+expectType<((limit: number) => void) | null>(readable.onPace);
+expectType<((reach: number) => number) | null>(readable.window);
+readable.onPace = (limit) => void limit.toFixed();
+readable.window = () => 1 << 20;
+readable.window = (reach) => Math.min(reach, 1 << 20);
+expectType<number>(readable.promised);
+expectType<boolean>(readable.behind());
+expectType<boolean>(readable.behind(65536));
+// What its connection's streams have queued, where the carrier can pause.
+expectType<wrpc.StreamLedger | null>(readable.ledger);
+if (readable.ledger) {
+  expectType<number>(readable.ledger.readers + readable.ledger.unread);
+  expectType<Set<wrpc.WrpcReadable>>(readable.ledger.waiting);
+}
+// The wait for room: how many chunks are in it, and how many may be.
+expectType<number>(readable.waiting);
+expectType<number>(readable.maxWaiting);
+readable.maxWaiting = 0;
+readable.maxWaiting = Infinity;
 expectType<Promise<void>>(readable.terminate());
 expectType<Promise<void>>(readable.terminate('Larger than your plan allows', 413));
 declare const writable: WrpcWritable;
@@ -741,6 +790,12 @@ expectType<Promise<boolean>>(writable.writeAll(new Uint8Array(1)));
 expectType<Promise<boolean>>(writable.writeAll(Buffer.alloc(1), 16 * 1024));
 expectType<(Error & { code: number }) | null>(writable.error);
 expectType<void>(writable.cancel(Object.assign(new Error('refused'), { code: 413 })));
+expectType<void>(writable.pace(1 << 20));
+expectType<boolean>(writable.stalled());
+expectType<boolean>(writable.stalled(300_000));
+expectType<number>(writable.stuck);
+expectType<void>(writable.cancel(Object.assign(new Error('held'), { code: 408 }), 'stalled'));
+expectError(writable.cancel(Object.assign(new Error('held'), { code: 408 }), 'gone'));
 expectType<WrpcWritable>(
   new wrpc.WrpcWritable('id', 'blob', 1, writable.transport, null, new Map<string, WrpcWritable>()),
 );
@@ -978,6 +1033,7 @@ expectAssignable<object | null | undefined>(clientWs.encryption);
 {
   const client = {} as WrpcClient;
   expectType<1 | 2>(client.revision);
+  expectType<boolean>(client.pacing);
   const rpc = {} as RpcServer;
   expectType<1 | 2>(rpc.revision);
   const peer = {} as Client;

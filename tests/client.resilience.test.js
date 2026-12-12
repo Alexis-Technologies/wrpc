@@ -342,11 +342,103 @@ describe('heartbeat', () => {
     assert.ok(logged.length > 0, 'the connection failure reached the console instead of throwing');
   });
 
+  // A port says nothing when its worker is gone: an upload held by write()
+  // waited for a pong that never came — writeAll() was still pending after
+  // sixty sweeps — and nothing closed the port.
+  it('should close a port whose far end stopped answering, end the upload it held and dial the worker again', async (t) => {
+    const dialled = [];
+    let alive = true;
+    // A worker's proxy as a page sees it, while it lives: the first pong of
+    // a port and the answer to its heartbeat, at once. Its socket is full,
+    // so the pacing ping waits — and then the worker is gone.
+    const worker = {
+      postMessage(message, transfer = []) {
+        if (message?.type !== 'wrpc:connect') return;
+        const far = transfer[0];
+        dialled.push(far);
+        far.onmessage = ({ data }) => {
+          if (!alive || typeof data !== 'string' || !data.includes('"ping"') || data.includes('"pace"')) return;
+          far.postMessage(data.includes('"v"') ? '{"type":"pong","v":2,"pace":true}' : '{"type":"pong"}');
+        };
+        far.start();
+      },
+    };
+    const client = await WrpcClient.connect('ws://page.test', {
+      worker,
+      heartbeat: { interval: 20, timeout: 40 },
+      reconnect: { minDelay: 5, maxDelay: 5 },
+      logger: false,
+    });
+    client.on('error', noop);
+    t.after(() => {
+      client.close();
+      for (const far of dialled) far.close();
+    });
+    await waitFor(() => client.pacing, 'the port never heard its far end');
+    const size = 4 * 1024 * 1024;
+    const stream = client.createStream('upload.bin', size);
+    const written = stream.writeAll(new Uint8Array(size));
+    alive = false;
+    assert.strictEqual(await written, false, 'a writer held for good behind a worker that is gone');
+    assert.strictEqual(stream.closed, true);
+    alive = true;
+    await waitFor(() => dialled.length > 1 && client.active, 'the worker was never dialled again');
+  });
+
+  // A tab that was frozen runs the deadline of its pong before the pong
+  // that has waited in its queue all along: a port to a worker that answered
+  // at once was closed for it.
+  it('should ask once more when the deadline of its pong was slept through, and close on a second miss', async (t) => {
+    const fake = registerFake('fake-sleeper');
+    const sent = [];
+    WrpcClient.transport['fake-sleeper'] = class extends WrpcClient.transport['fake-sleeper'] {
+      constructor(url) {
+        super(url);
+        this.heartbeat = true;
+      }
+
+      send(packet) {
+        sent.push(packet);
+        return true;
+      }
+    };
+    t.after(() => fake.teardown());
+    // The clock alone is the test's: the timers are real, and short. (Node
+    // 22.0.0's mocked clearTimeout throws on a timer that is null, which is
+    // what a client clears on its first open.)
+    t.mock.timers.enable({ apis: ['Date'] });
+    const client = await WrpcClient.connect('ws://x/api', {
+      transport: 'fake-sleeper',
+      heartbeat: { interval: 20, timeout: 40 },
+      reconnect: false,
+      logger: false,
+    });
+    client.on('error', noop);
+    let timeouts = 0;
+    client.on('heartbeat-timeout', () => timeouts++);
+    const pings = () => sent.filter((packet) => packet.type === 'ping').length;
+    // A wait of its own: the suite's waitFor reads the clock this test moves.
+    const until = async (predicate, message) => {
+      for (let i = 0; i < 400 && !predicate(); i++) await timers.setTimeout(5);
+      assert.ok(predicate(), message);
+    };
+    await until(() => pings() === 1, 'the first ping never left');
+    // Five seconds asleep, as the clock tells it: the deadline fires that late.
+    t.mock.timers.setTime(Date.now() + 5000);
+    await until(() => pings() === 2, 'a port was closed for a deadline it slept through');
+    assert.deepStrictEqual([timeouts, client.active], [0, true]);
+    // The second one is answered by nobody, on time: the far end is gone.
+    await until(() => timeouts === 1, 'a far end that is gone was asked for good');
+    assert.strictEqual(client.active, false);
+  });
+
+  // A port to a worker dies silently too: a worker that was terminated, a
+  // ServiceWorker its browser stopped. It used to be given none.
   it('should be given only to a transport that can die silently', () => {
     const { ws: WsTransport, http: HttpTransport, event: EventTransport } = WrpcClient.transport;
     assert.strictEqual(new WsTransport('ws://127.0.0.1:1').heartbeat, true);
     assert.strictEqual(new HttpTransport('http://127.0.0.1:1').heartbeat, false);
-    assert.strictEqual(new EventTransport('http://127.0.0.1:1').heartbeat, false);
+    assert.strictEqual(new EventTransport('http://127.0.0.1:1').heartbeat, true);
   });
 });
 

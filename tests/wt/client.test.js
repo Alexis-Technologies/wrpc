@@ -259,6 +259,11 @@ describe('wt transport', () => {
     stream.terminate();
     // A bad value in the bag is said when the session is opened.
     await assert.rejects(connect({ maxBackpressure: -1 }), /maxBackpressure must be a non-negative integer/);
+    await assert.rejects(connect({ highWaterMark: '1mb' }), /highWaterMark must be a positive integer of bytes/);
+    await assert.rejects(
+      connect({ highWaterMark: 16, lowWaterMark: 64 }),
+      /lowWaterMark must not exceed highWaterMark/,
+    );
     assert.throws(
       () => new ClientWtTransport(ENDPOINT, { maxBackpressure: 1.5 }),
       /wt transport: options: maxBackpressure must be/,

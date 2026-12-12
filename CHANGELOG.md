@@ -13,6 +13,386 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [3.1.0] - 2026-12-12
+
+### Added
+
+- **`worker` takes a function**, asked on every open — the first, and each
+  reconnect: `connect(url, { worker: async () => (await
+  navigator.serviceWorker.ready).active })`. The worker of the last open may
+  be gone; a function that answers `null` fails that open (`ClosedError`,
+  `Worker not available`) and is asked again at the next. Sync or async, and
+  held to `connectTimeout`. `WorkerSource` and `WorkerTarget` are its types.
+- **`maxOutboundStreams`: how many streams one end may have open towards
+  the other.** `maxStreams` counts what a peer announces; what a handler
+  opened with `createStream()` was counted by nothing — a writable, and the
+  file or the cursor feeding it, held for as long as its receiver takes (up
+  to `streamHoldTimeout` at one limit), as many of them as a peer cared to
+  call for. An option of `RpcServer`, `Server` and the adapters, `PeerHost`
+  and `WrpcClient`, 256 by default like `maxStreams`, `Infinity` lifts it,
+  and a field of the server-side `Client`. Past it `createStream()` — and a
+  client's `createBlobUploader()` — throws a `WrpcError` of `429`, `Too many
+  open streams`, before anything is announced; thrown from a handler, that
+  is its call's answer. Said as `stream.capacity` at debug, with a
+  `direction` now (`send` here, `receive` for `maxStreams`), and counted
+  as `send` / `refused` / `429` in `wrpc.server.streams`.
+- **`WrpcReadable.ledger` and `Client.ledger`**: what the streams of one
+  connection have queued where its socket can be paused — `readers`,
+  `unread`, and the streams with a chunk `waiting` for the connection — the
+  count behind `maxStreamBuffer` there, kept in step by the streams
+  themselves. Null on a carrier that cannot pause, and until a peer announces
+  its first stream.
+- **`WrpcReadable.maxWaiting` and `waiting`**: how many chunks may wait in
+  `push()` for room in the queue, and how many do. Whoever feeds a readable
+  sets the first by what a wait is worth there — `0` where nothing waits for
+  `push()`, `Infinity` where the wait pauses a socket; a server and a client
+  set it for the streams they hand out.
+- **`ws` on `connect()`: the marks the WebSocket transport paces its writers
+  by** — `highWaterMark` (1 MiB), `lowWaterMark` (256 KiB) and
+  `maxHighWaterMark` (16 MiB), in bytes the socket holds unsent. A value that
+  is no positive integer, a low mark above the high one or a ceiling below
+  it is a `ConfigError`. `WrpcClientProxy` takes the same option for the
+  socket it owns. The mark doubles behind a poll tick that came late — a
+  hidden tab — and halves back once eight in a row came on time, so one
+  long task does not leave a connection with sixteen megabytes in front of
+  every call for the rest of its life; each move is said at debug,
+  `ws.mark`.
+- **A stream's window: `pace` on its announcement, and the `limit` its
+  receiver says.** Where a carrier cannot hold a sender back — a
+  uWebSockets.js socket has no pause, nor has a WebRTC data channel, a broker
+  session, a worker's port or a browser's WebSocket — the receiver says how
+  far the stream may be sent, `{ type: 'stream', id, status: 'limit', limit }`,
+  and the sender's `write()` answers `false` there until the next one. The
+  window is an equal share of half of `maxStreamBuffer` among the
+  connection's open streams, 2 MiB to start with and 64 KiB at least — it
+  follows a reader that keeps up, doubled while half of it is read in under
+  a second, since a window is a round trip's worth at most: two megabytes a
+  round trip were 20 MiB/s over a link of 100 ms that carries 200, and are
+  168 (`bench/stream-rtt.js`) — and no more
+  than is left of that half once what the other streams were told is taken
+  off — what a connection is promised stays under its cap however its
+  streams opened, where a share alone let 120 uploads opened one after
+  another hold 91 MiB under a cap of 64; nothing is
+  said before the stream has a reader, so an upload sent ahead of its call is
+  bounded as before. Opt-in per stream, like `cancel`: every wRPC writer
+  asks from this release, an older peer neither asks nor answers, and what an
+  older peer does is in the protocol's
+  [Changes since 1.0](./docs/reference/protocol.md#changes-since-1-0). New on
+  the classes: `WrpcWritable.pace(limit)` and `stalled()`,
+  `WrpcReadable.onPace` and `window`, a server-side `Client.paceStream()`,
+  `pacing` on `WrpcClient` and on a client transport. A worker's port says
+  `pace` in its first `pong` once it carries the limit.
+- **`streamHoldTimeout`: how long a stream may stand at one limit.** A
+  receiver that repeats its limit is alive — and one that repeats the SAME
+  limit held its sender for as long as it liked: twenty downloads stood for
+  good behind a receiver that took no byte and said `limit: 0` again each
+  time it was due, each with its handler's producer and whatever that kept
+  open. A stream held at one limit for five minutes — the default on a
+  server, a `PeerHost` and a client; `Infinity` turns it off — is stopped by
+  the sweep of `streamIdleTimeout` with `408`, `Stream … was held at one
+  limit by its receiver`. A limit that moves, however slowly, starts the
+  time over. On the classes: `WrpcWritable.stalled(hold)` takes the time,
+  `stuck` reads how long the stream has stood, and `cancel(error, outcome)`
+  says what a host that counts streams is to hear.
+
+### Changed
+
+- **The 257th stream a handler has open on one connection is refused.**
+  `maxOutboundStreams` (see Added) is 256 unless set: a server whose
+  handlers legitimately keep more downloads open towards one client at once
+  gets a `429` from `createStream()` where it got a stream. **Upgrading:**
+  raise the option — `Infinity` is the old behaviour — or end the streams
+  that are done; a client that calls for more than its server will open is
+  answered `429` on the call and may try again.
+- **A `429` a handler answers is no longer an `error` line with a stack for
+  each.** The first on a server is a `warn`, the ones in the ten seconds
+  behind it `debug` — as for a `403` and a caller's own `408`: it is what a
+  caller that asks for more than it may have gets, a rate limit of your own
+  included, and it is the caller's to drive in a loop.
+- **An upload sent ahead of its call is refused sooner on a busy
+  connection, and a stream its handler set aside can end with `408` — on
+  the built-in engine and WebTransport.** Both follow from counting the
+  streams being read (see Fixed). A stream nobody reads yet used to have
+  the whole of `maxStreamBuffer` whatever the connection's readers were
+  behind by; it has what they left of it now, and is answered `413` past
+  that. And one socket carries every stream of a connection, so a chunk that
+  waits for the connection holds all of them: a handler that looks at
+  several uploads and then reads them one after another, while their sender
+  writes them in turn, can wait for bytes that lie behind a chunk of a stream
+  it has set aside. That wait has a deadline — while a chunk waits for the
+  connection, a stream being read whose reader had chunks queued and took
+  none for a whole `streamIdleTimeout` fails with `408` (`Stream … was left
+  unread by its reader`), its sender is told, and the connection goes on.
+  Nothing changes for a connection under half its cap, for a reader that is
+  slow and takes its chunks, or for one held by its own stream's mark alone.
+  **Upgrading:** read streams as they arrive or to their end, or raise
+  `maxStreamBuffer` for a connection that legitimately holds more — it is a
+  field of the server-side `Client`, read for every chunk.
+- **A `WrpcReadable` no longer raises its own `highWaterMark`**, and
+  `checkStreamLimits()` fails a stream by how many chunks wait for room
+  (`maxWaiting`, 1000 unless its feeder says otherwise), not by a mark that
+  ten waiting chunks had pushed past 1000. A readable you feed yourself
+  without waiting for `push()` holds 33 chunks and lets a thousand wait
+  where it used to grow its queue to a thousand; one whose `push()` you
+  await is as it was. Under `maxStreamBuffer: Infinity` a carrier that
+  cannot pause holds whatever its peer sends ahead of a slow reader — the
+  count that used to end such a stream at a thousand chunks was no bound in
+  bytes, and is gone.
+- **A stream's `write()` over a WebSocket answers `false`, and `writeAll()`
+  and `upload()` wait.** They resolve once the socket has taken the bytes,
+  where they used to resolve as soon as the bytes were handed to it — against
+  a server that reads slowly, later than before. A writer that ignores the
+  answer still writes; it is the one whose bytes pile up. What it costs and
+  buys, from Chrome 158 against a Node `Server` on loopback
+  (`pnpm bench:browser transports`): 16 MiB up and down at 255 MiB/s where it
+  was 310 — the socket is asked on a timer, and loopback is faster than a
+  timer — and a small call while uploads keep the connection busy at 2.3 ms
+  (p99 5.5 ms) where it was 38 ms (p99 42 ms): the call no longer waits
+  behind an upload the socket had already been handed. From a Node client
+  (`bench/transports.js`): 638 MiB/s where it was 838, and 3.0 ms where it
+  was 10.1.
+- **A reader that stops reading fails its stream with `408` — also where
+  nothing used to end it.** A stream whose sender is held to a limit and
+  whose reader takes nothing of what waits for it for a whole
+  `streamIdleTimeout` fails, and its sender is told. Before, such a reader
+  ended in the `413` of a sender that ran ahead of it — or in nothing at
+  all, while the upload fitted under `maxStreamBuffer`: a handler over
+  uWebSockets.js or `attach` that reads a chunk, works for a minute and
+  reads on stored an 8 MiB upload from a 3.0 client whole, and is answered
+  `408` (`Stream … was left unread by its reader`) with a client of this
+  release, which asks for a limit. Raise `streamIdleTimeout` for a handler
+  that pauses that long between reads; over the built-in engine, where the
+  socket is paused instead, nothing changes.
+- **A sender stops a stream its receiver went silent on.** Held by a
+  receiver that says nothing for two whole sweeps of its own
+  `streamIdleTimeout`, a sender stops the stream itself, on the third: its
+  `writable.error` is a `408`, its receiver is sent a `terminate`, both
+  ends say `stream.stalled` at debug, and a server counts it as `send` /
+  `stalled` in `wrpc.server.streams` — not as `cancelled`, which is a
+  receiver's word. A receiver whose reader is taking chunks repeats its
+  limit every ten seconds, so a reader that is slow and alive is not cut
+  for it. `streamIdleTimeout: Infinity` turns both of these off.
+- **`readable.pipe()` into a `WrpcWritable` is done at its `end()`.** A
+  relay — one stream piped into another — used to wait for the `'close'`
+  its sink announces, which is its transport's: the connection going.
+- **A client transport of your own is asked for limits.** `pacing` is true
+  on `ClientTransport`: a stream sent through any transport that does not
+  say `pacing = false` is announced with `pace: true`, and a download
+  through it says its limit. A far end that reads neither ignores both.
+- **`Client.watchStreams()` and `WrpcReadable.idle()` look at more.** The
+  sweep is armed by `createStream()` too and covers the streams this end
+  sends; `idle()` answers true for a stream whose reader stopped taking
+  what waits while its sender is held, not only for one nobody reads.
+- **A page behind a worker keeps a heartbeat with it**, as it does with a
+  server over a WebSocket: a `ping` every 30 s, answered by the worker
+  itself. A port says nothing when its worker is gone — terminated, crashed,
+  a Service Worker its browser stopped — so a call waited out its timeout,
+  and an upload the worker was pacing waited for a pong that never came:
+  `writeAll()` was still pending after sixty sweeps. A missed pong closes
+  the port now, the upload ends as on any lost connection, and the client
+  dials the worker again — which wakes a Service Worker that was stopped.
+  `heartbeat: false` turns it off, as everywhere. And on every transport a
+  pong deadline that fires a whole `timeout` late — a tab that was frozen —
+  is asked once more before the connection is given up: the pong may be
+  waiting right behind the timer.
+
+### Fixed
+
+- **A page follows a Service Worker that was replaced.** The client dialled
+  the worker object it was handed for as long as it lived. After an update —
+  a new version installs and takes over, the old one is `redundant` for good
+  — every reconnect posted its connect to the dead worker: a port cannot
+  fail to open, so each attempt "connected", missed its heartbeat forty
+  seconds later and dialled the same object again, for as long as the page
+  stayed open. The transport listens to the ServiceWorker it dialled now,
+  closes the port the moment it turns `redundant`, and the reconnect that
+  follows dials `navigator.serviceWorker.controller` — the worker that took
+  over — once the page has one that is alive. The documented
+  `worker: navigator.serviceWorker.controller` needs no change. `online()`
+  and `offline()` reach the worker of the last open, and a worker that
+  throws on them no longer stops the word for the connections behind it.
+  Since 1.0.
+- **A stream read slower than it is sent arrives in the order it was sent —
+  and arrives.** The chunks past a stream's mark waited for room side by
+  side, each on a listener of its own, and past ten of them each one more
+  raised the mark for whoever came next: the chunk behind the eleventh found
+  room and was queued at once, ahead of the eleven that waited. Where nothing
+  holds a sender back — every client, uWebSockets.js, what `attach` binds —
+  a reader slower than its sender has chunks waiting all the time: a download
+  of 4 MiB in chunks of 16 KiB, read a turn a chunk, came out whole and out
+  of order, chunk 47 where chunk 36 belonged, in every release from 1.0 to
+  3.0.0. And a thousand chunks waiting failed the stream — `413`, `Stream …
+  is too far ahead of its reader` — on any engine: an upload of 20,000 chunks
+  of a byte each, of which one read of a socket holds 1,500 and hands every
+  one over through its pause, ended a hundred bytes into its handler.
+  Chunks wait one behind another now, the first of them alone listening for
+  the reader, and each is held to what the queue holds. They wait only where
+  the wait pauses the sender's socket; elsewhere a chunk is queued as it
+  comes and `maxStreamBuffer` is the bound, in bytes — which is also what
+  lets a sender that keeps to no limit (a 3.0.0 client over uWebSockets.js,
+  a 3.0.0 server into a browser) send eight megabytes ahead of a slow reader
+  under a cap of sixty-four. And no count ends a stream whose socket is
+  paused. It is the READING end that is fixed: a release before this one
+  that reads slowly reorders what it is sent as it always did. Since 1.0.
+- **`maxStreamBuffer` bounds what the streams of a connection hold — also
+  the ones being read (security).** Where a socket can be paused — the
+  built-in WebSocket engine, WebTransport — a stream that had a reader was
+  not counted against the cap at all: "paced, not held". It took its backlog
+  out of the count with it, so every upload sent ahead of the call that then
+  read it slowly was a cap's worth of its own: eight uploads of 900 KiB held
+  6.25 MiB on a connection whose cap was one megabyte, and nothing was
+  refused. What a connection could hold was `maxStreams` times its cap —
+  16 GiB with the defaults. The connection's streams are counted together
+  now, read or not, by what they have queued: the streams being read share
+  half of the cap, and past it the next chunk of a stream whose reader still
+  has something to take waits — the socket stays paused — until any of them
+  makes room; a stream nobody reads yet is refused with `413` once all of
+  them, with its chunk, pass the cap. A connection holds its cap and a chunk
+  for each stream being read. See
+  [What a connection holds](./docs/guide/streams.md#shared). Since 2.1.
+- **`maxStreamBuffer` bounds a stream that is read slowly, whatever the size
+  of its chunks.** The mark of a stream that has a reader counted chunks —
+  32 of them — and the size of a chunk is its sender's. On the built-in
+  engine four slow readers held 1024 MiB on a connection whose cap was the
+  default 64 MiB, in 32 chunks of 8 MiB each, before the socket was paused
+  once; on a carrier that cannot pause, eight held 2048 MiB and nothing was
+  refused. The mark is bytes as well now — two megabytes, what 32 chunks of
+  `writeAll()` are: past it a chunk waits and the socket is paused, and
+  where nothing can be paused (uWebSockets.js, what `attach` binds, a
+  client) the connection's streams are summed against the cap and the
+  stream fails with `413`. Such a connection holds its cap and what is
+  under the mark of each stream being read. Since 2.1.
+- **An upload into slow storage arrives whole on uWebSockets.js, over
+  WebRTC and over a broker session — and a slow reader of a download in a
+  browser.** None of those carriers can be paused from the receiving side,
+  so a reader slower than its sender ended in `413` (`Stream … is too far
+  ahead of its reader`) at `maxStreamBuffer`: a handler writing each chunk to
+  object storage failed where it should have waited. The receiver says how
+  far the sender may go instead (see Added), and a sender that waits on
+  `write()`'s answer — `writeAll()`, `upload()`, `pipe()` — keeps to it:
+  256 MiB into a sink that stalls is stored whole over uWebSockets.js, with a
+  megabyte in the client's socket. The `413` stays for a sender that asked
+  for no limit, or wrote past it.
+- **An upload from a page behind a worker no longer sits in the worker.** A
+  `MessagePort` takes whatever it is posted and has no `bufferedAmount`, and
+  `WrpcClientProxy` looked at no answer of the socket it forwards to: a
+  page's upload went into the port, and from there into the worker's socket,
+  whole — and a `writeAll()` over one buffer, which never yields, could not
+  even be told to wait. The page's port paces itself by the worker now: a
+  megabyte posted, a `ping` carrying `pace`, and the `pong` that says `pace`
+  back is the stream's `'drain'`. The worker answers once what the page
+  posted before the ping has gone up, and holds the answer while its own
+  socket is full. No timer is involved, so a hidden tab is paced like one in
+  front. An older worker answers at once, with a pong like any other, and an
+  older page asks nothing.
+- **A stream's limit crosses a worker.** `WrpcClientProxy` carries the
+  server's limit on an upload to the page that announced it, and says
+  upstream the least of what the pages reading a server stream said —
+  repeats included. The page whose limit holds the stream is let go of once
+  it has said nothing for half a minute, by the worker's own clock: a tab
+  that froze is silent, and so is the page held behind it, which has
+  nothing to read — with nobody speaking, nothing asked how old that limit
+  was, and the stream stood until its server stopped it for every page. And
+  a page's word that its own copy is over — it failed there, or its reader
+  let go — stays that page's while another page reads the stream: sent up
+  as it was, it ended the stream for the reader beside it.
+  Its first `pong` to a port says `pace`, which is what lets a page ask for a
+  limit at all: behind a worker of an older release a page asks for none.
+- **`WrpcClientProxy` has lines of its own**, to the `logger` it already
+  took for its connection (`logger: false` silences them, its listener
+  warning too): `proxy.choked` when the socket it writes to is full and the
+  pages are held, `proxy.limit.aged` when a page that held a stream is let go
+  of — both at debug. What happens between the pages and the socket was seen
+  by no page and by no server.
+- **An upload a worker could not forward rejects.** A page's upload whose
+  worker had no connection — never made, or lost meanwhile — was dropped
+  packet by packet, and `upload()` resolved with nothing sent. The writer is
+  answered `503` on the stream's id now, where it listens (`cancel` on its
+  announcement, which every page from 2.1 sets): `writable.error` says why,
+  `writeAll()` resolves `false`, `upload()` rejects.
+- **A WebSocket that reports no `bufferedAmount`** is taken for one that
+  holds nothing, instead of refusing every write.
+- **A large upload over a WebSocket no longer sits in the socket's buffer
+  whole.** A WebSocket takes whatever it is sent, and the client's `ws`
+  transport answered nothing — which a stream's `write()`, `writeAll()` and a
+  Blob uploader all read as "accepted", so nothing ever waited: 63.5 MiB of a
+  64 MiB upload was in `bufferedAmount` at once, in a browser and in Node
+  alike, beside the file itself. The transport answers `false` above
+  `ws.highWaterMark` now and `'drain'` follows at `ws.lowWaterMark`: the same
+  upload holds 1 MiB. A WebSocket has no event for it, so while a write is
+  owed its `'drain'` one timer asks the socket — a millisecond after the
+  refusal, then twice as late each time up to 64 ms — and on each message
+  that arrives. A hidden tab's timers are throttled to one a second, then one
+  a minute: the mark doubles each time the socket ran dry behind a late tick,
+  up to `ws.maxHighWaterMark`, and is back at `ws.highWaterMark` on the next
+  connection. On an encrypted connection the bytes still being sealed count
+  too — in a browser sealing is asynchronous, and none of them had reached
+  the socket by the time `writeAll()` was done writing.
+- **`readable.pipe()` into a sink that answers `false` stores every byte.**
+  `pipe()` waited for a sink's `'drain'` and `'close'` through a
+  `waitEvent()` method that neither a node `Writable` nor a `WrpcWritable`
+  has. The documented `readable.pipe(fs.createWriteStream(path))` therefore
+  ended at the first write a slow disk pushed back on — a `TypeError` on the
+  readable's `'error'`, one buffer of the upload stored and the rest
+  dropped. It waits with `once()` now, which both have; a sink that closes
+  while its `'drain'` is waited for ends the wait, and a `WrpcWritable` used
+  as the sink — a relay — is done at its `end()`.
+- **Many uploads held back at once print no listener warning.** Every
+  `WrpcWritable` its transport answered `false` to parked its own
+  `once('drain')` on it, and a `WrpcClient` is an emitter of ten: the
+  eleventh stream held back on a WebTransport or WebRTC client printed
+  `MaxListenersExceededWarning`, and a listener outlived a stream that
+  closed while it waited. One listener on the transport serves every stream
+  it holds back now, as one has served `'close'` since 2.1, and it is there
+  only while a stream waits. A stream is owed one `'drain'` for however many
+  writes were refused.
+- **A stream that could not be announced leaves nothing behind.**
+  `createStream()` on a client between two connections throws — and the
+  writable had already put itself in the client's registry and on its
+  `'close'`, where it stayed for as long as the client lived.
+- **WebTransport checks its marks.** `wt.highWaterMark` and
+  `wt.lowWaterMark` — and the server's, at `attachSession()` and
+  `acceptSessions()` — go through the check the WebSocket and the WebRTC
+  marks already did: a value that is no positive integer, or a low mark above
+  the high one, is a `ConfigError`, where `'1mb'` used to compare false with
+  everything and `write()` never answered `false`; and a low default follows
+  a high mark set below it.
+
+### Documentation
+
+- **What the mark of a ws client buys.** `ws.highWaterMark` is one trade —
+  megabytes a second against milliseconds in front of a call made while an
+  upload runs — and the performance guide has the table (`bench/ws-marks.js`:
+  414 MiB/s and 3.2 ms at the default megabyte, 542 and 6.5 at four, 599 and
+  137 with no mark an upload reaches). Asking the socket sooner than its
+  timer was measured too, in Node and in Chrome, and is the same trade: it
+  did not land.
+- **[Across transports](./docs/guide/performance.md#across-transports) is
+  measured again**, one run each of `bench/transports.js` and
+  `pnpm bench:browser transports` (Chrome 158) on the tree with the pacing
+  in it: a small call under upload load over a WebSocket is 2.3 ms from
+  Chrome and 3.0 ms from Node, where the page said 46 and 15 — which was the
+  page's case for WebTransport's streams, and is no longer the WebSocket's
+  weakness on a network that loses nothing. The passages that quoted the old
+  figures (the WebTransport and WebRTC guides, "Why wRPC") say the new ones.
+- **The size tables** in the README and the browser guide are the figures
+  of this release: the main browser entry is 34.8 KB min+gzip under a 35 KB
+  budget, SSE 36.2 under 37, WebRTC 66.1 under 67.
+
+### Tooling
+
+- **The published 3.0.0 is run against the tree** (`tests/interop/v3.test.js`,
+  devDependency alias `wrpc-v3`): a client and a server each way — a stream
+  up and down with no limit said, and a sender told that its reader let go,
+  which 2.0.1 does not listen for — and the one place two releases meet
+  inside a deployment: a page of this tree behind a worker of 3.0.0, with
+  its pacing ping and its heartbeat answered by pongs that look alike, and a
+  page of 3.0.0 behind a worker of this tree.
+- **The files of `src/` itself have a coverage floor**:
+  `pnpm test:coverage:floors` holds `src/*.js` — `streams.js`,
+  `transport.js`, the server shell — at 96 / 87 / 92 (lines, branches,
+  functions), where only the directories under it had one.
+
 ## [3.0.0] - 2026-11-29
 
 ### Changed (breaking)
@@ -5535,7 +5915,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.0.1...v2.1.0

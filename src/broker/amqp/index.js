@@ -27,10 +27,9 @@
 //   so every shared queue here is durable.
 
 const { createLoggerWriter } = require('../../logging.js');
-const { backoffDelay } = require('../../utils.js');
+const { backoffDelay, positiveInteger } = require('../../utils.js');
 const { TopicTails } = require('../tail.js');
 const { toBytes, toHeaders, reasonText, encodeToken, tokenEncoder } = require('../ids.js');
-const { positiveInteger } = require('../retry.js');
 const { withHealth } = require('../port.js');
 const {
   ATTEMPT_HEADER,

@@ -51,6 +51,7 @@ const { WrpcClient, WrpcClientProxy } = require('../src/client.js');
 const { encodeAttachments, decodeAttachments } = require('../src/attachments.js');
 const { chunkEncode, chunkDecode } = require('../src/chunks.js');
 const { waitFor } = require('./helpers/wait.js');
+const { recorder } = require('./helpers/recorder.js');
 
 const { emitWarning } = process;
 process.emitWarning = (warning, type, ...args) => {
@@ -478,7 +479,7 @@ describe('WrpcClientProxy', () => {
     ch1.port1.postMessage('{"type":"ping","v":2}');
     ch2.port1.postMessage('{"type":"ping","v":2}');
     await until(() => pongs.length === 2);
-    assert.deepStrictEqual(pongs, ['{"type":"pong","v":2}', '{"type":"pong","v":2}']);
+    assert.deepStrictEqual(pongs, ['{"type":"pong","v":2,"pace":true}', '{"type":"pong","v":2,"pace":true}']);
 
     // Up: the page's client sent a call with bytes as a frame; it goes on
     // the wire as it is.
@@ -547,7 +548,7 @@ describe('WrpcClientProxy', () => {
     old.port1.postMessage('{"type":"ping"}');
     modern.port1.postMessage('{"type":"ping","v":2}');
     await until(() => got.old.length === 1 && got.modern.length === 1);
-    assert.deepStrictEqual([got.old[0], got.modern[0]], ['{"type":"pong"}', '{"type":"pong","v":2}']);
+    assert.deepStrictEqual([got.old[0], got.modern[0]], ['{"type":"pong"}', '{"type":"pong","v":2,"pace":true}']);
 
     // One event with bytes, for every page: each in the form it reads.
     MockWebSocket.last.dispatchMessage(
@@ -643,6 +644,39 @@ describe('WrpcClientProxy', () => {
     }
     assert.deepStrictEqual(unhandled, []);
   });
+  // The proxy rebuilds its options bag for the connection it owns: what it
+  // does not hand over by name is lost there, silently.
+  it('should hand the connection it owns what it was given, the marks of its socket among it', async () => {
+    savedSelf = globalThis.self;
+    globalThis.self = createSwEnv();
+    const originalConnect = WrpcClient.connect;
+    let seen = null;
+    WrpcClient.connect = async (url, options) => {
+      seen = { url, options };
+      throw Object.assign(new Error('no upstream in this test'), { code: 503 });
+    };
+    const ws = { highWaterMark: 4096, lowWaterMark: 1024, maxHighWaterMark: 8192 };
+    const proxy = new WrpcClientProxy({
+      url: 'ws://up.test/api',
+      ws,
+      heartbeat: false,
+      callTimeout: 1234,
+      logger: false,
+    });
+    try {
+      await assert.rejects(proxy.open(), /no upstream in this test/);
+      assert.strictEqual(seen.url, 'ws://up.test/api');
+      assert.deepStrictEqual(seen.options.ws, ws);
+      assert.deepStrictEqual(
+        [seen.options.heartbeat, seen.options.callTimeout, seen.options.logger],
+        [false, 1234, false],
+      );
+    } finally {
+      WrpcClient.connect = originalConnect;
+      proxy.close();
+    }
+  });
+
   it('should give pages whose first calls arrive together one upstream, and tell them of its loss at once', async () => {
     savedSelf = globalThis.self;
     globalThis.self = createSwEnv();
@@ -791,6 +825,541 @@ describe('WrpcClientProxy', () => {
       proxy.close();
       for (const port of [page.port1, page.port2, other.port1, other.port2]) port.close();
     }
+  });
+
+  // A page writes into a port, the worker into ONE socket for every page. A
+  // port has no `bufferedAmount`, and the worker looked at no answer of its
+  // socket: the upload of a page behind a worker sat in the worker's socket
+  // whole. A page paces itself by a ping the worker answers — once it has
+  // taken what the page posted, and not while its socket is full.
+  describe('a page paces what it posts by the worker', () => {
+    const PACE_PING = JSON.stringify({ type: 'ping', pace: true });
+    // The answers to a pacing ping: they say `pace`, as the ping did.
+    const pongsOf = (received) => received.filter((data) => data === '{"type":"pong","pace":true}');
+
+    const stage = async () => {
+      savedSelf = globalThis.self;
+      globalThis.self = createSwEnv();
+      const proxy = new WrpcClientProxy();
+      const page = new MessageChannel();
+      const received = [];
+      globalThis.self.dispatch({ data: { type: 'wrpc:connect' }, ports: [page.port2] });
+      page.port1.onmessage = (event) => received.push(event.data);
+      page.port1.start();
+      const close = () => {
+        proxy.close();
+        page.port1.close();
+        page.port2.close();
+      };
+      return { proxy, page, received, close };
+    };
+
+    it('should answer the ping once what the page posted before it has gone up', async () => {
+      const { page, received, close } = await stage();
+      try {
+        // Not opened yet: the chunk and the ping wait for the same connection.
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-1', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-1', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => pongsOf(received).length === 1);
+        const upstream = MockWebSocket.last;
+        assert.strictEqual(upstream.sentData.length, 2, 'the page was answered before its chunk went up');
+      } finally {
+        close();
+      }
+    });
+
+    it('should hold the answer while its socket is full, and give it when the socket drained', async () => {
+      const { proxy, page, received, close } = await stage();
+      try {
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        // Two megabytes unsent: over the socket's mark, so its write says so.
+        upstream.bufferedAmount = 2 * 1024 * 1024;
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-2', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-2', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => upstream.sentData?.length === 2);
+        for (let i = 0; i < 4; i++) await tick();
+        assert.deepStrictEqual(pongsOf(received), [], 'a page was told to go on into a socket that is full');
+        // A heartbeat is not a pacing ping: answered at once, as it always
+        // was — with a pong that says no `pace`, so the page does not take it
+        // for the one it is held by.
+        page.port1.postMessage(JSON.stringify({ type: 'ping' }));
+        await until(() => received.includes('{"type":"pong"}'));
+        assert.deepStrictEqual(pongsOf(received), [], 'the answer to a heartbeat said `pace`');
+        upstream.bufferedAmount = 0;
+        await until(() => pongsOf(received).length === 1);
+      } finally {
+        close();
+      }
+    });
+
+    it('should answer at once while its socket has room', async () => {
+      const { proxy, page, received, close } = await stage();
+      try {
+        await proxy.open();
+        page.port1.postMessage(PACE_PING);
+        await until(() => pongsOf(received).length === 1);
+      } finally {
+        close();
+      }
+    });
+
+    it('should answer a page whose worker cannot connect, and one that waited when the connection is lost', async () => {
+      const { proxy, page, received, close } = await stage();
+      const originalConnect = WrpcClient.connect;
+      try {
+        WrpcClient.connect = async () => {
+          throw Object.assign(new Error('upstream refused'), { code: 502 });
+        };
+        page.port1.postMessage(PACE_PING);
+        await until(() => pongsOf(received).length === 1);
+        WrpcClient.connect = originalConnect;
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        upstream.bufferedAmount = 2 * 1024 * 1024;
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-3', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-3', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => upstream.sentData?.length === 2);
+        for (let i = 0; i < 4; i++) await tick();
+        assert.strictEqual(pongsOf(received).length, 1);
+        upstream.close();
+        await until(() => pongsOf(received).length === 2);
+      } finally {
+        WrpcClient.connect = originalConnect;
+        close();
+      }
+    });
+
+    // Both halves together: a page's client over its port, the worker, its
+    // socket. writeAll() over one buffer never yields — every answer of a
+    // port was "accepted" — so all of it was in the port, and then in the
+    // worker's socket, before anything else could happen.
+    it('should make a page’s writeAll() wait for the worker a megabyte at a time, and carry every byte up', async () => {
+      savedSelf = globalThis.self;
+      globalThis.self = createSwEnv();
+      const proxy = new WrpcClientProxy();
+      const worker = { postMessage: (data, transfer) => globalThis.self.dispatch({ data, ports: transfer ?? [] }) };
+      const page = await WrpcClient.connect('ws://page.test', { worker, heartbeat: false, reconnect: false });
+      try {
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        // The worker answered the port's first ping: from here it is asked.
+        await until(() => page.revision === 2);
+        const size = 4 * 1024 * 1024;
+        const upload = page.createStream('big.bin', size);
+        let settled = false;
+        const writing = upload.writeAll(new Uint8Array(size)).then((whole) => {
+          settled = true;
+          return whole;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.strictEqual(settled, false, 'four megabytes were posted in one go');
+        assert.strictEqual(await writing, true);
+        upload.end();
+        const uploaded = () => {
+          let bytes = 0;
+          for (const data of upstream.sentData ?? []) {
+            if (typeof data !== 'string') bytes += chunkDecode(bytesOf(data)).payload.length;
+          }
+          return bytes;
+        };
+        await until(() => uploaded() === size);
+      } finally {
+        page.close();
+        proxy.close();
+      }
+    });
+
+    it('should forget a page that left while it waited', async () => {
+      const { proxy, page, received, close } = await stage();
+      try {
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        upstream.bufferedAmount = 2 * 1024 * 1024;
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-4', name: 'big.bin', size: 2 }));
+        page.port1.postMessage(chunkEncode('u-4', new Uint8Array([1, 2])));
+        page.port1.postMessage(PACE_PING);
+        await until(() => upstream.sentData?.length === 2);
+        page.port1.postMessage({ type: 'wrpc:close' });
+        await until(() => upstream.sentData.length === 3); // its upload, terminated
+        upstream.bufferedAmount = 0;
+        for (let i = 0; i < 8; i++) await tick();
+        assert.deepStrictEqual(pongsOf(received), []);
+      } finally {
+        close();
+      }
+    });
+  });
+
+  // A stream's limit is said by its receiver and kept by its sender, and a
+  // worker stands between them: the server's word on an upload is for the
+  // page that announced it, and a page's word on a server stream — which
+  // every page was sent — is one of several the server is to keep to.
+  describe('a stream’s limit crosses the worker', () => {
+    const limitOf = (id, limit) => JSON.stringify({ type: 'stream', id, status: 'limit', limit });
+    const textOf = (data) => (typeof data === 'string' ? data : null);
+    const limitsSent = (upstream, id) => {
+      const limits = [];
+      for (const data of upstream.sentData ?? []) {
+        const packet = textOf(data) === null ? null : JSON.parse(data);
+        if (packet?.type === 'stream' && packet.id === id && packet.status === 'limit') limits.push(packet.limit);
+      }
+      return limits;
+    };
+
+    // What a page hears on its port, as packets: the text of it.
+    const packetsOf = (inbox) => inbox.filter((data) => typeof data === 'string').map((data) => JSON.parse(data));
+
+    // A wait on the loop, not on a timer: for a test whose timers are mocked.
+    const settle = async (predicate, message) => {
+      for (let i = 0; i < 500 && !predicate(); i++) await tick();
+      assert.ok(predicate(), message);
+    };
+
+    // `count` pages on one worker, what each received in `received[i]`.
+    const stage = async (count, options = {}) => {
+      savedSelf = globalThis.self;
+      globalThis.self = createSwEnv();
+      const proxy = new WrpcClientProxy(options);
+      const pages = [];
+      const received = [];
+      for (let i = 0; i < count; i++) {
+        const page = new MessageChannel();
+        const inbox = [];
+        globalThis.self.dispatch({ data: { type: 'wrpc:connect' }, ports: [page.port2] });
+        page.port1.onmessage = (event) => inbox.push(event.data);
+        page.port1.start();
+        pages.push(page);
+        received.push(inbox);
+      }
+      await proxy.open();
+      const close = () => {
+        proxy.close();
+        for (const page of pages) {
+          page.port1.close();
+          page.port2.close();
+        }
+      };
+      return { proxy, pages, received, upstream: MockWebSocket.last, close };
+    };
+
+    it('should bring the server’s limit on an upload to the page that announced it, and no other', async () => {
+      const { pages, received, upstream, close } = await stage(2);
+      try {
+        const announced = { type: 'stream', id: 'u-9', name: 'big.bin', size: 8, cancel: true, pace: true };
+        pages[0].port1.postMessage(JSON.stringify(announced));
+        await until(() => upstream.sentData?.length === 1);
+        upstream.dispatchMessage(limitOf('u-9', 4096));
+        await until(() => received[0].length === 1);
+        for (let i = 0; i < 4; i++) await tick();
+        assert.deepStrictEqual(
+          received[0].map((data) => JSON.parse(data)),
+          [JSON.parse(limitOf('u-9', 4096))],
+        );
+        assert.deepStrictEqual(received[1], [], 'another page was told the limit of an upload it does not send');
+        // And the upload is the page's still: the limit was taken for no
+        // stream of the server's.
+        pages[0].port1.postMessage(chunkEncode('u-9', new Uint8Array([1, 2])));
+        await until(() => upstream.sentData.length === 2);
+        // A limit for an upload nobody here sends crossed its end on the wire.
+        upstream.dispatchMessage(limitOf('u-gone', 1));
+        for (let i = 0; i < 4; i++) await tick();
+        assert.deepStrictEqual([received[0].length, received[1].length], [1, 0]);
+      } finally {
+        close();
+      }
+    });
+
+    it('should say upstream the least of what the pages reading a server stream said, repeats and all', async () => {
+      const { pages, upstream, close } = await stage(3);
+      try {
+        upstream.dispatchMessage(
+          JSON.stringify({ type: 'stream', id: 'd-9', name: 'big.bin', size: 1 << 20, cancel: true, pace: true }),
+        );
+        await tick();
+        const [first, second] = pages;
+        first.port1.postMessage(limitOf('d-9', 1000));
+        await until(() => limitsSent(upstream, 'd-9').length === 1);
+        second.port1.postMessage(limitOf('d-9', 500));
+        await until(() => limitsSent(upstream, 'd-9').length === 2);
+        // The slower reader holds the stream: the faster one's word still
+        // goes up, as a repeat — the server hears that somebody is there.
+        first.port1.postMessage(limitOf('d-9', 2000));
+        await until(() => limitsSent(upstream, 'd-9').length === 3);
+        second.port1.postMessage(limitOf('d-9', 3000));
+        await until(() => limitsSent(upstream, 'd-9').length === 4);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-9'), [1000, 500, 500, 2000]);
+        // What is no limit, and a word on a stream this worker does not hold.
+        first.port1.postMessage(limitOf('d-9', -1));
+        first.port1.postMessage(limitOf('d-9', '4000'));
+        first.port1.postMessage(limitOf('d-none', 4000));
+        // The slower reader leaves: the one that is left is the one to wait for.
+        second.port1.postMessage({ type: 'wrpc:close' });
+        await until(() => limitsSent(upstream, 'd-9').length === 5);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-9').at(-1), 2000);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-none'), []);
+      } finally {
+        close();
+      }
+    });
+
+    it('should not take a page’s limit on a server stream for the end of its own upload of that id', async () => {
+      const { pages, upstream, close } = await stage(1);
+      try {
+        const [page] = pages;
+        upstream.dispatchMessage(JSON.stringify({ type: 'stream', id: 'same', name: 'down.bin', size: 8, pace: true }));
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'same', name: 'up.bin', size: 2, cancel: true }));
+        page.port1.postMessage(limitOf('same', 4));
+        page.port1.postMessage(chunkEncode('same', new Uint8Array([1, 2])));
+        await until(() => upstream.sentData?.length === 3);
+        assert.deepStrictEqual(limitsSent(upstream, 'same'), [4]);
+        const { id, payload } = chunkDecode(bytesOf(upstream.sentData[2]));
+        assert.deepStrictEqual([id, ...payload], ['same', 1, 2], 'its upload was forgotten at the limit');
+      } finally {
+        close();
+      }
+    });
+
+    // A page says its limit as it reads. Held to the limit of a page that
+    // froze, the page beside it has nothing to read and says nothing either:
+    // the age of the frozen page's word was asked only at a word that never
+    // came, and the stream stood until its server stopped it for both.
+    it('should let go of the page that holds a stream once it said nothing for half a minute, with no page speaking', async (t) => {
+      const log = recorder();
+      const { pages, upstream, close } = await stage(2, { heartbeat: false, logger: log.writer });
+      try {
+        t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+        const announced = { type: 'stream', id: 'd-6', name: 'big.bin', size: 1 << 20, pace: true };
+        upstream.dispatchMessage(JSON.stringify(announced));
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-6', 500));
+        await settle(() => limitsSent(upstream, 'd-6').length === 1, 'the first limit never went up');
+        pages[1].port1.postMessage(limitOf('d-6', 9000));
+        await settle(() => limitsSent(upstream, 'd-6').length === 2, 'the second word never went up');
+        for (let i = 0; i < 3; i++) {
+          t.mock.timers.tick(10_000);
+          await tick();
+        }
+        assert.deepStrictEqual(limitsSent(upstream, 'd-6'), [500, 500], 'thirty seconds are not half a minute past');
+        t.mock.timers.tick(10_000);
+        await settle(() => limitsSent(upstream, 'd-6').length === 3, 'a frozen page was waited for for good');
+        // The page beside it said nothing for as long, and is the one waited for now.
+        assert.deepStrictEqual(limitsSent(upstream, 'd-6'), [500, 500, 9000]);
+        const line = log.find('proxy.limit.aged');
+        assert.deepStrictEqual([line.level, line.id, line.limit], ['debug', 'd-6', 500]);
+        for (let i = 0; i < 6; i++) {
+          t.mock.timers.tick(10_000);
+          await tick();
+        }
+        assert.deepStrictEqual(limitsSent(upstream, 'd-6'), [500, 500, 9000], 'the worker spoke for a page by itself');
+        assert.strictEqual(log.all('proxy.limit.aged').length, 1);
+      } finally {
+        t.mock.timers.reset();
+        close();
+      }
+    });
+
+    it('should say nothing by itself for a stream one page reads, however long that page is quiet', async (t) => {
+      const log = recorder();
+      const { pages, upstream, close } = await stage(2, { heartbeat: false, logger: log.writer });
+      try {
+        t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+        upstream.dispatchMessage(
+          JSON.stringify({ type: 'stream', id: 'd-4', name: 'big.bin', size: 1 << 20, pace: true }),
+        );
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-4', 500));
+        await settle(() => limitsSent(upstream, 'd-4').length === 1, 'the limit never went up');
+        for (let i = 0; i < 12; i++) {
+          t.mock.timers.tick(10_000);
+          await tick();
+        }
+        // Its server is the one to find it silent: nobody is held behind it here.
+        assert.deepStrictEqual(limitsSent(upstream, 'd-4'), [500]);
+        assert.strictEqual(log.find('proxy.limit.aged'), undefined);
+        pages[0].port1.postMessage(limitOf('d-4', 600));
+        await settle(() => limitsSent(upstream, 'd-4').length === 2, 'a page that spoke again was not heard');
+      } finally {
+        t.mock.timers.reset();
+        close();
+      }
+    });
+
+    // Sent up as it was, one page's word that its copy was over ended the
+    // stream for the page that was reading it.
+    it('should keep a server stream going for the pages still reading it when one fails its copy', async () => {
+      const { pages, received, upstream, close } = await stage(2, { heartbeat: false });
+      try {
+        const announced = { type: 'stream', id: 'd-5', name: 'feed.bin', size: 1 << 20, cancel: true, pace: true };
+        upstream.dispatchMessage(JSON.stringify(announced));
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-5', 500));
+        await until(() => limitsSent(upstream, 'd-5').length === 1);
+        pages[1].port1.postMessage(limitOf('d-5', 9000));
+        await until(() => limitsSent(upstream, 'd-5').length === 2);
+        const failed = { message: 'Stream feed.bin was left unread by its reader', code: 408 };
+        pages[0].port1.postMessage(JSON.stringify({ type: 'callback', id: 'd-5', error: failed }));
+        // The reader that is left is the one to wait for; the server hears no more than that.
+        await until(() => limitsSent(upstream, 'd-5').length === 3);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-5'), [500, 500, 9000]);
+        const answers = upstream.sentData.filter((data) => typeof data === 'string' && data.includes('"callback"'));
+        assert.deepStrictEqual(answers, [], 'a page that failed its copy ended the stream for the page reading it');
+        // The page that spoke is told its stream is over, and is sent none of what follows.
+        await until(() => packetsOf(received[0]).some((packet) => packet.status === 'terminate'));
+        const before = received[0].length;
+        upstream.dispatchMessage(chunkEncode('d-5', new Uint8Array([1, 2, 3])).buffer);
+        await until(() => received[1].some((data) => typeof data !== 'string'));
+        assert.strictEqual(received[0].length, before, 'a page that let go of the stream was sent more of it');
+      } finally {
+        close();
+      }
+    });
+
+    it('should send up the word of a page that lets go of a stream nobody else is known to read', async () => {
+      const { pages, upstream, close } = await stage(2, { heartbeat: false });
+      try {
+        const announced = { type: 'stream', id: 'd-3', name: 'feed.bin', size: 1 << 20, cancel: true, pace: true };
+        upstream.dispatchMessage(JSON.stringify(announced));
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-3', 500));
+        await until(() => limitsSent(upstream, 'd-3').length === 1);
+        const gone = {
+          type: 'callback',
+          id: 'd-3',
+          error: { message: 'Stream feed.bin is no longer read', code: 499 },
+        };
+        pages[0].port1.postMessage(JSON.stringify(gone));
+        // The other page holds a copy it never read: the stream is the server's to stop.
+        await until(() => upstream.sentData.some((data) => typeof data === 'string' && data.includes('"callback"')));
+        assert.deepStrictEqual(JSON.parse(upstream.sentData.at(-1)), gone);
+      } finally {
+        close();
+      }
+    });
+
+    it('should stop waiting for a page that has said nothing for half a minute, at the next word', async (t) => {
+      const { pages, upstream, close } = await stage(2);
+      try {
+        t.mock.timers.enable({ apis: ['Date'] });
+        upstream.dispatchMessage(
+          JSON.stringify({ type: 'stream', id: 'd-8', name: 'big.bin', size: 1 << 20, pace: true }),
+        );
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-8', 500));
+        await until(() => limitsSent(upstream, 'd-8').length === 1);
+        pages[1].port1.postMessage(limitOf('d-8', 9000));
+        await until(() => limitsSent(upstream, 'd-8').length === 2);
+        // A tab that died without closing its port: a reader that is alive
+        // says its limit every ten seconds.
+        t.mock.timers.setTime(Date.now() + 31_000);
+        pages[1].port1.postMessage(limitOf('d-8', 9500));
+        await until(() => limitsSent(upstream, 'd-8').length === 3);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-8'), [500, 500, 9500]);
+      } finally {
+        close();
+      }
+    });
+
+    it('should tell the writer of an upload that upstream is lost, where it listens', async () => {
+      const { pages, received, upstream, close } = await stage(2);
+      try {
+        const listening = { type: 'stream', id: 'u-7', name: 'a.bin', size: 8, cancel: true, pace: true };
+        pages[0].port1.postMessage(JSON.stringify(listening));
+        // A page of 2.0.1 announces neither: it reports such an answer as a
+        // callback nobody waited for.
+        pages[1].port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-6', name: 'b.bin', size: 8 }));
+        await until(() => upstream.sentData?.length === 2);
+        upstream.close();
+        await until(() => received[0].length === 1);
+        for (let i = 0; i < 4; i++) await tick();
+        const error = { message: 'The worker lost its connection to the server', code: 503 };
+        assert.deepStrictEqual(JSON.parse(received[0][0]), { type: 'callback', id: 'u-7', error });
+        assert.deepStrictEqual(received[1], []);
+      } finally {
+        close();
+      }
+    });
+
+    // The announcement was dropped, the chunks were dropped — and upload()
+    // resolved, with nothing sent and nobody told.
+    it('should tell the writer of an upload its worker could not forward, and drop the rest of it', async () => {
+      savedSelf = globalThis.self;
+      globalThis.self = createSwEnv();
+      const originalConnect = WrpcClient.connect;
+      const dials = [];
+      WrpcClient.connect = async (...args) => {
+        dials.push(args);
+        throw Object.assign(new Error('upstream refused'), { code: 502 });
+      };
+      const proxy = new WrpcClientProxy();
+      const page = new MessageChannel();
+      const received = [];
+      try {
+        globalThis.self.dispatch({ data: { type: 'wrpc:connect' }, ports: [page.port2] });
+        page.port1.onmessage = (event) => received.push(event.data);
+        page.port1.start();
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-5', name: 'a.bin', size: 2, cancel: true }));
+        page.port1.postMessage(chunkEncode('u-5', new Uint8Array([1, 2])));
+        page.port1.postMessage(JSON.stringify({ type: 'stream', id: 'u-4', name: 'b.bin', size: 2 }));
+        await until(() => received.length === 1);
+        for (let i = 0; i < 4; i++) await tick();
+        const error = { message: 'upstream refused', code: 502 };
+        assert.deepStrictEqual(
+          received.map((data) => JSON.parse(data)),
+          [{ type: 'callback', id: 'u-5', error }],
+        );
+        assert.ok(dials.length > 0);
+      } finally {
+        WrpcClient.connect = originalConnect;
+        proxy.close();
+        page.port1.close();
+        page.port2.close();
+      }
+    });
+
+    // Both halves together: a page's client, the worker, its socket.
+    it('should hold a page’s upload to the server’s limit, and say a page’s own limit to the server', async () => {
+      savedSelf = globalThis.self;
+      globalThis.self = createSwEnv();
+      const proxy = new WrpcClientProxy();
+      const worker = { postMessage: (data, transfer) => globalThis.self.dispatch({ data, ports: transfer ?? [] }) };
+      const page = await WrpcClient.connect('ws://page.test', { worker, heartbeat: false, reconnect: false });
+      try {
+        await proxy.open();
+        const upstream = MockWebSocket.last;
+        await until(() => page.pacing);
+        const upload = page.createStream('big.bin', 1 << 20);
+        await until(() => upstream.sentData?.length === 1);
+        assert.strictEqual(JSON.parse(upstream.sentData[0]).pace, true, 'a page behind a worker that carries limits');
+        upstream.dispatchMessage(limitOf(upload.id, 4096));
+        const drained = new Promise((resolve) => upload.once('drain', resolve));
+        await until(() => upload.write(new Uint8Array(1024)) === false);
+        upstream.dispatchMessage(limitOf(upload.id, 1 << 20));
+        await drained;
+        assert.strictEqual(upload.write(new Uint8Array(1024)), true);
+
+        const announced = { type: 'stream', id: 'd-7', name: 'down.bin', size: 1 << 24, cancel: true, pace: true };
+        upstream.dispatchMessage(JSON.stringify(announced));
+        await until(() => {
+          try {
+            return page.getStream('d-7') !== null;
+          } catch {
+            return false;
+          }
+        });
+        void page.getStream('d-7').read();
+        // Half of the page's 64 MiB for its one stream, two megabytes at most.
+        await until(() => limitsSent(upstream, 'd-7').length === 1);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-7'), [2 * 1024 * 1024]);
+      } finally {
+        page.close();
+        proxy.close();
+      }
+    });
   });
 
   it('should terminate the stream upstream of a page that leaves mid-upload', async () => {

@@ -198,11 +198,15 @@ The engine limits decide when a slow peer stops being your problem:
 | `maxBuffer` | Largest inbound message, and the assembly buffer it is put together in (100 MiB default) — compressed or not. |
 | `fragmentThreshold` | Above this, an outbound message is sent fragmented. |
 | `maxPayload` | Largest **inflated** message under permessage-deflate (16 MiB default). An uncompressed message is not bounded by it: `maxBuffer` is its limit, so lower `maxBuffer` to cap every inbound message. |
-| `maxStreamBuffer` | An `RpcServer` option, not an engine's: bytes a connection may have sent into [binary streams](./streams#limits) no handler reads yet (64 MiB default) — and, on an engine that cannot pause (uWebSockets.js), what a stream's reader is behind by. Idle connections can each hold that much: budget `connections × maxStreamBuffer` for the worst case, for at most two `streamIdleTimeout`s. |
-| `streamIdleTimeout` | An `RpcServer` option: milliseconds a stream may go without a reader and without a byte before it fails with `408` and gives its bytes back (30 s default). |
+| `maxStreamBuffer` | An `RpcServer` option, not an engine's: bytes the [binary streams](./streams#limits) of a connection may hold (64 MiB default) — what no handler reads yet, and what handlers that read are behind by: on the built-in engine the socket stays paused while the streams being read [hold more than half of it](./streams#shared), on an engine that cannot pause (uWebSockets.js) a reader that is behind counts against it. Connections can each hold that much: budget `connections × maxStreamBuffer` for the worst case — for at most two `streamIdleTimeout`s where nothing reads. It is also what the [window](./streams#limit) of a stream held back by the server's word is a share of: half of it, divided among the connection's open streams. |
+| `streamIdleTimeout` | An `RpcServer` option: milliseconds a stream may go without a reader and without a byte before it fails with `408` and gives its bytes back (30 s default). The same period ends a stream whose reader takes nothing of what waits for it while its sender is held back (`408`), and — twice it — a download whose receiver holds it back and went silent. |
 
 For streams, honour `write()`'s return value and `'drain'` — that is what
 carries backpressure all the way into TCP; see [Binary streams](./streams#backpressure).
+A client's `ws` transport answers too: it holds at most `ws.highWaterMark`
+(1 MiB) of an upload unsent — up to `ws.maxHighWaterMark` (16 MiB) while the
+page's timers are held back, a hidden tab — so what a browser keeps of a
+large file is the file and a megabyte, not the file twice.
 
 ## A deploy checklist
 

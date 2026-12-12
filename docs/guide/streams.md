@@ -124,20 +124,47 @@ if (!stream.write(chunk)) {
 
 `write()` returns the **transport's real answer**: `false` means the socket
 buffer is above its high-water mark. Wait for `'drain'` before writing more.
-A transport with no flow-control reporting (a browser `WebSocket`, HTTP)
-always reports accepted.
+`writeAll()` and a Blob uploader's `upload()` do exactly that for you.
+
+Every transport that carries streams answers. A WebSocket takes whatever it
+is handed and has no event for "drained", so the client's `ws` transport —
+in a browser and in Node — paces its writers itself: it answers `false`
+while the socket holds more than `ws.highWaterMark` unsent (1 MiB of
+`bufferedAmount`), and asks the socket on a timer until it is back at
+`ws.lowWaterMark` (256 KiB). A 64 MiB upload used to sit in the socket's
+buffer whole; it holds a megabyte. The marks are [options of
+`connect()`](./client#options). A worker's port has no buffer to ask about,
+so it [asks the worker](./client#workers): `false` a megabyte past the
+worker's last answer, and `'drain'` at the next.
+
+::: warning A hidden tab
+A browser grants a hidden tab one timer a second, and after five minutes one
+a minute, so there the socket is asked that seldom. The mark grows to make
+up for it — it doubles each time the socket ran dry behind a late tick, up
+to `ws.maxHighWaterMark` (16 MiB), and halves back once eight ticks in a row
+came on time, so a tab that was hidden once is not left with sixteen megabytes
+in front of every call — but an upload in a tab nobody looks at is
+slower than one in front. Raise `ws.maxHighWaterMark` for more per tick, or
+keep the connection in a [worker](./client#workers), whose timers are not
+throttled the same way.
+:::
 
 `false` can also mean the stream was closed under you — the transport went
 away, or the [receiver ended the stream](#ended-by-the-receiver) — and no
 `'drain'` will ever follow: check `stream.closed`, or listen for `'close'`.
 
 On the receiving side, `WrpcReadable` applies its own high-water mark
-(`highWaterMark`, 32 chunks by default) once a consumer has attached, and the
-server pauses socket reads while chunks are being consumed. So a slow consumer
-pushes back through the queue, through the socket, and into TCP — the producer
-on the other end sees `write()` return `false`. Nothing between them buffers
+(`highWaterMark`, 32 chunks by default — or two megabytes, whichever its
+queue reaches first) once a consumer has attached, and the server pauses
+socket reads while a chunk waits for room. So a slow consumer pushes back
+through the queue, through the socket, and into TCP — the producer on the
+other end sees `write()` return `false`. Nothing between them buffers
 without bound — and what arrives before there is a consumer is bounded by
 [`maxStreamBuffer`](#limits).
+
+A pause stops the socket, not what it had read already: those chunks wait
+too, one behind another, and are let in **in the order they came** as the
+consumer makes room — however many of them one read of the socket held.
 
 ```mermaid
 flowchart LR
@@ -156,6 +183,87 @@ Every dotted arrow is one hop of the same signal travelling backwards: a slow
 consumer pauses socket reads, TCP stops moving bytes, the sender's buffer fills,
 and `write()` starts answering `false`. Nothing in between buffers without
 bound.
+
+### Where the socket cannot be paused {#limit}
+
+That chain needs a receiver that can stop reading. A uWebSockets.js socket
+has no pause, nor has a WebRTC data channel, a broker session, a worker's
+port — or a browser's WebSocket, on the receiving end of a download. There
+the bytes arrive whatever the reader does, so the receiver holds the sender
+back **by its word** instead: it says how far the stream may be sent, and
+the sender's `write()` answers `false` there.
+
+```mermaid
+sequenceDiagram
+  participant W as writer
+  participant R as receiver
+  participant C as reader (slow)
+  W->>R: stream announced with pace
+  W->>R: chunks
+  C->>R: first read
+  R-->>W: limit = read + window
+  W->>R: chunks, up to the limit
+  Note over W: write() answers false
+  C->>R: reads half a window
+  R-->>W: limit, further on
+  Note over W: drain
+```
+
+- The **window** is how far past its reader a stream may be sent: an equal
+  share of half the connection's [`maxStreamBuffer`](#limits) among its open
+  streams — 2 MiB to start with, 64 KiB at least — and no more than is left
+  of that half once what its other streams were told is taken off. One upload
+  under the default 64 MiB runs two megabytes ahead of a sink that stalls;
+  forty at once, 800 KiB each. So what a connection was promised is half the cap and a chunk
+  for each stream, however its streams opened: under the cap while that is
+  `2 × streams × 64 KiB` or more — 32 MiB for 256 of them. A stream that
+  opens beside readers that stalled is told a chunk at a time until
+  [the sweep](#limits) ends them.
+- A window is **a round trip's worth at most**: the sender waits for the next
+  word. So it follows a reader that keeps up — doubled at a word that comes
+  within a second of the last from a reader that had run dry, as far as the
+  stream's share of the cap, and halved back when half of it takes more than
+  four seconds. Over a link of 200 MiB/s with a round trip of 100 ms a stream
+  into a fast sink moves 168 MiB/s, where two megabytes a round trip were 20.
+  A reader that is the slow end never widens it.
+- Nothing is said **before the stream has a reader**. The call that brings
+  the reader may be sent after the upload, and a sender held meanwhile would
+  wait for a reader its own wait kept away. An upload sent ahead of its call
+  is bounded by [`maxStreamBuffer`](#limits), as before.
+- A writer that keeps writing past `false` is not stopped by the limit —
+  it ends at [`maxStreamBuffer`](#limits) with a `413`, as a writer facing an
+  older peer does. `writeAll()`, `upload()` and `pipe()` all wait.
+- **Nobody waits for good.** A reader that takes nothing of what waits for
+  it for a whole [`streamIdleTimeout`](#limits) fails the stream with `408`,
+  and its sender is told. A sender that is held and hears nothing from its
+  receiver for two of them — a page that left behind a worker, a peer whose
+  program hangs — stops the stream itself: its `writable.error` is a `408`,
+  and its receiver is sent a `terminate`. A reader that is slow and alive
+  keeps the sender informed, so it is never cut for being slow — while its
+  limit moves: a stream that stands at **one** limit for
+  [`streamHoldTimeout`](#limits) (five minutes) is stopped the same way,
+  whatever its receiver kept saying.
+
+::: tip Coming from 3.0
+A handler over uWebSockets.js, `attach` or a WebRTC peer that **pauses between
+reads** — takes a chunk, works, reads on — used to be let be while the upload
+fitted under `maxStreamBuffer`: the rest of it waited in memory. With a
+client of 3.1 the sender is held to a limit instead, so a reader that takes
+nothing for a whole `streamIdleTimeout` (30 seconds, swept between one and
+two of them) fails the stream with `408`. Raise `streamIdleTimeout` on a
+server whose handlers pause that long. Over the built-in engine nothing
+changes: there the socket is paused.
+:::
+
+It is opt-in per stream on the wire ([`pace`](../reference/protocol#stream-flow-control)),
+and every wRPC end from 3.1 asks for it and answers it. Facing an older
+peer, a stream is paced by its carrier alone — and on a carrier that cannot
+be paused a reader that falls behind still ends in the `413` under
+[Limits](#limits).
+
+A handler that pairs `stream.write()` with `client.drain()` waits on the
+**transport's** drain, which a limit is not: wait on the stream's own
+`'drain'`, as above, or use `writeAll()`.
 
 ::: tip Verified, not asserted
 `tests/perf/stream-memory.perf.js` (`pnpm test:perf`) streams 1 GiB through and
@@ -190,6 +298,9 @@ dropped on arrival:
 | let go of it with a reason: `readable.terminate(message, code)` | that message and code (`499` unless given) |
 | was sent more than [the announced size](#size) | `400` |
 | holds more unread than [`maxStreamBuffer`](#limits) allows (a server) | `413` |
+| has a reader that stopped taking what waits for it ([`streamIdleTimeout`](#limits)) | `408` |
+| [holds the stream back](#limit) and went silent — said by this end's own sweep, not by the receiver | `408`, `Stream … was held back by a receiver that went silent` |
+| [holds the stream](#limit) at one limit past `streamHoldTimeout` — this end's own sweep again | `408`, `Stream … was held at one limit by its receiver` |
 | has too many streams open ([`maxStreams`](#limits), a server): the announcement itself is refused | `429` |
 
 The word reaches the `WrpcWritable` the stream belongs to, on either end:
@@ -316,6 +427,7 @@ stream that arrived whole:
 | The connection closed | throws `503` (`Connection closed`) |
 | The receiver held too much of it ([limits](#limits)) | throws `413` |
 | Nobody read it within [`streamIdleTimeout`](#limits) | throws `408` |
+| Its reader took nothing of what waited for it for that long, its sender [held back](#limit) | throws `408` (`Stream … was left unread by its reader`) |
 | The reader's own `readable.terminate()` | stops, with no error |
 
 Until 2.0.1 a terminated stream and a lost connection were the quiet end —
@@ -331,28 +443,84 @@ readable — with what was sent into it — until a handler reads it, so the
 number is the peer's to choose and the cap the server's. Past it the
 `stream` packet answers `429` (`stream.capacity` in the log, at debug).
 
+The streams a handler opens are counted too, by
+[`maxOutboundStreams`](./server#rpc-options) (256 as well): a writable, and
+the file or the cursor that feeds it, is held for as long as its receiver
+takes — and a peer that calls a download in a loop decides how many there
+are. Past it `createStream()` **throws** a `WrpcError` of `429`, `Too many
+open streams`, and a handler that lets it through answers its call with
+that; nothing is announced. A stream counts while it is open: until its
+`end()`, its `terminate()`, its receiver's word on it, or the connection's
+close.
+
 What those streams hold is capped too. The high-water mark of the
 [backpressure](#backpressure) above needs a reader — a readable cannot hold
 the socket back for a handler that a later packet on that same socket
 starts — so until one attaches every chunk is kept, and the announced size
 bounds nothing: it is the peer's word. [`maxStreamBuffer`](./server#rpc-options)
-(64 MiB by default) is the most one connection may have sent into streams
-nobody reads yet. The stream whose chunk goes past it fails — its bytes let
-go of, its sender answered `413` (`stream.buffer` in the log, at debug), its
+(64 MiB by default) is the most the streams of one connection may hold. The
+stream nobody reads yet whose chunk goes past it fails — its bytes let go of,
+its sender answered `413` (`stream.buffer` in the log, at debug), its
 reader, if one comes, thrown the same — and the connection's other streams
-keep what they had. A stream being read is not counted, however large: it is
-paced, not held — **where the carrier can hold the sender back**. The built-in
+keep what they had. A stream being read is never refused for it: it is
+paced, **where the carrier can hold the sender back**. The built-in
 WebSocket engine and WebTransport pause the socket while a chunk waits for
-room. uWebSockets.js has no such pause, and neither has a WebRTC data channel
-or a broker session: there, whatever the peer sends arrives, reader or not, so
-what a stream's reader is behind by counts against `maxStreamBuffer` too, and
-the stream that goes past it fails with `413` (`Stream … is too far ahead of
-its reader`) — on both ends, instead of being read with a hole in it. A
-handler that writes each chunk to a slow sink is the case to size the option
-for on those carriers.
+room — for room in its own stream, and for room in the [connection](#shared).
+uWebSockets.js has no such pause, and neither has a WebRTC data channel
+or a broker session: there the receiver [says how far the sender may
+go](#limit), a share of this same option, and a sender that keeps to it —
+every wRPC writer from 3.1 that waits on `write()`'s answer — never runs
+ahead. What a stream's reader is behind by still counts against
+`maxStreamBuffer` on those carriers, for the sender that does not: one that
+asked for no limit (an older client), or wrote on past `false`. Nothing
+makes such a chunk wait — a wait there holds nobody back — so it is queued
+as it comes, in order, and the cap is the bound: under it a burst is taken
+whole, and the stream that goes past it fails with `413` (`Stream … is too
+far ahead of its reader`) — on both ends, instead of being read with a hole
+in it. `maxStreamBuffer: Infinity` therefore means what it says on those
+carriers: whatever the peer sends ahead of a slow reader is kept.
 
 A chunk counts as its bytes plus 256: holding one costs a view and a slot
 whatever it carries, and the size of a chunk is the peer's choice.
+
+#### What a connection holds, where its socket can be paused {#shared}
+
+Every stream is under its own mark, and a connection has 256 of them. So
+the streams of a connection are counted **together**, read or not, by what
+they have queued:
+
+- The streams being read share **half** of `maxStreamBuffer`. Once they hold
+  more, the next chunk of a stream whose reader still has something to take
+  waits — the socket stays paused — until room is made: by its own reader, or
+  by **any other** stream's, or by a stream that ends.
+- A stream whose queue is empty takes its chunk whatever the connection
+  holds. Its reader is waiting for exactly that chunk, and may be the one
+  that reads the others next.
+- A stream nobody reads yet never waits — the call that reads it may be
+  behind it on the same socket — and is refused with `413` once **all** the
+  connection's streams, with its chunk, pass the cap. What a slow reader has
+  not taken yet counts here: an upload sent whole ahead of its call still
+  holds its bytes when the handler has taken the first of them.
+
+A connection therefore holds `maxStreamBuffer` and a chunk for each stream
+being read — plus what its engine had read when the socket was paused: one
+read of the socket, or what waits to be inflated under
+[`perMessageDeflate`](./compression). Until 3.1 a stream that had a reader was not
+counted at all, so an upload sent ahead of its call was a cap's worth of its
+own once its handler came: eight of them held six megabytes under a cap of
+one.
+
+One socket carries all of them, so a chunk that waits holds every stream
+behind it. A handler that looks at several uploads and then reads them **one
+after another**, while their sender writes them in turn, can wait for bytes
+of the first that lie behind a chunk of the second — which waits for room
+only that handler can make. That wait has a deadline: while a chunk waits for
+the connection, a stream being read whose reader had chunks queued and took
+none for a whole [`streamIdleTimeout`](./server#rpc-options) fails with `408`
+(`Stream … was left unread by its reader`), its sender is told, and the
+connection goes on. Read streams as they arrive, or to their end; a reader
+that is slow and takes its chunks is never ended by this, and neither is one
+held only by its own stream's mark.
 
 And a stream **nobody comes to read** is not kept for the life of the
 connection. An upload whose call was refused before its handler looked at the
@@ -368,16 +536,33 @@ its sender has ended it. Its sender is told to stop, unless the stream had
 arrived whole; a reader that comes late, while the sender is still at it, is
 thrown the `408`. The sweep runs on a timer of that period, so a stream goes
 between one and two of them; one that is being read, however slowly, or still
-receiving bytes, is not idle. `Infinity` turns it off.
+receiving bytes, is not idle. The same sweep ends a stream whose reader has
+chunks waiting and takes none while its sender is held back — [to a
+limit](#limit), or by a socket that stays paused for the
+[connection](#shared) — and a stream this end sends to a receiver that holds
+it and went silent. `Infinity` turns all of it off.
 
-**A client has the same three limits for the other direction** — its own
-`maxStreams`, `maxStreamBuffer` and `streamIdleTimeout` options, with the
-same defaults. What sends a client its streams is not always a server it
+A receiver that says its limit again is alive, and one that says the **same**
+limit again holds its sender for as long as it likes: a download nobody takes
+a byte of keeps its handler's producer, and the file or the cursor behind it.
+`streamHoldTimeout` (five minutes by default, both ends) is how long a stream
+may stand at one limit; past it the sender stops the stream with `408`, on
+the same sweep. A reader whose limit moves, however slowly, is never cut by
+it — which is also its edge: a receiver that moves its limit a byte at a time
+holds a sender as a slow reader would, for each of the `maxOutboundStreams`
+it may have open. Give a handler that streams to strangers its own
+deadline.
+
+**A client has the same limits for the other direction** — its own
+`maxStreams`, `maxOutboundStreams`, `maxStreamBuffer` and
+`streamIdleTimeout` options, with the same defaults. What sends a client its streams is not always a server it
 trusts (a WebRTC peer is a stranger), and nothing in a browser can pause a
-WebSocket: so every byte a client's streams hold for readers that have not
-taken it counts, whether the stream has a reader or not. A download that
-runs more than `maxStreamBuffer` ahead of its reader fails with `413`, and
-the server — which asked to hear — stops sending it.
+WebSocket: so a client [says how far a server may send](#limit) once a
+download has a reader, and every byte its streams hold for readers that have
+not taken it counts, whether the stream has a reader or not. A download that
+runs more than `maxStreamBuffer` ahead of its reader — from a server that
+did not wait — fails with `413`, and the server, which asked to hear, stops
+sending it.
 
 So issue the call **before** the upload, as above. The other order — the
 whole upload first, then the call that reads it — works for as long as the

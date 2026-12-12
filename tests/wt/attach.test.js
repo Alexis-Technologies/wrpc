@@ -269,6 +269,10 @@ describe('wt attach', () => {
     // after it: a bad one used to be accepted here and fail every session.
     for (const bad of [
       { maxBackpressure: -5 },
+      // What is no mark compared false with everything, and write() never
+      // answered false: the one check every carrier's pair goes through.
+      { highWaterMark: '1mb' },
+      { highWaterMark: 1024, lowWaterMark: 4096 },
       { acceptTimeout: 0 },
       { closeTimeout: -1 },
       { idleTimeout: 1.5 },
@@ -496,10 +500,10 @@ describe('wt attach', () => {
     // 64 chunks of 64 KiB on a stream of their own, into a handler that
     // takes its time: the core pauses the socket while the readable is over
     // its high-water mark, and the side stream must stop too. It used to
-    // keep flowing around the pause, and the readable's mark had to grow
-    // (checkStreamLimits) to hold what arrived — an overflow in the making.
+    // keep flowing around the pause, and the chunks that arrived waited for
+    // room by the dozen — an overflow in the making.
     let watched = null;
-    const initial = { mark: 0, peak: 0 };
+    const initial = { mark: 0, peak: 0, waiting: 0 };
     const slow = defineRouter({
       files: {
         sink: procedure({
@@ -511,6 +515,7 @@ describe('wt attach', () => {
             let bytes = 0;
             for await (const chunk of readable) {
               initial.peak = Math.max(initial.peak, readable.queue.length);
+              initial.waiting = Math.max(initial.waiting, readable.waiting);
               await timers.setTimeout(2);
               bytes += chunk.length;
             }
@@ -535,10 +540,71 @@ describe('wt attach', () => {
     upload.end();
     assert.strictEqual(await result, chunk * count);
     assert.ok(watched !== null);
-    assert.strictEqual(watched.highWaterMark, initial.mark, 'the mark never had to grow');
+    assert.strictEqual(watched.highWaterMark, initial.mark);
+    // One read of the side stream past the pause, no more.
+    assert.ok(initial.waiting <= 2, `${initial.waiting} chunks waited for room behind a paused session`);
     assert.ok(
       initial.peak <= initial.mark + 2,
       `the queue peaked at ${initial.peak} against a mark of ${initial.mark}`,
     );
+  });
+
+  it('should hold the uploads being read to half of maxStreamBuffer across side streams, and store every byte', async (t) => {
+    // Each upload is a side stream of its own, and each is under its own
+    // mark: four megabytes into four handlers that stall used to be held
+    // whole on a session whose cap was two. The session's streams are
+    // counted together, and the pause that holds them is the session's.
+    const seen = new Map();
+    let ledger = null;
+    let open = null;
+    const gate = new Promise((resolve) => {
+      open = resolve;
+    });
+    const slow = defineRouter({
+      files: {
+        sip: procedure({
+          access: 'public',
+          handler: async (ctx, { stream }) => {
+            const readable = ctx.client.getStream(stream);
+            seen.set(stream, readable);
+            ledger = ctx.client.ledger;
+            let bytes = 0;
+            for await (const chunk of readable) {
+              bytes += chunk.length;
+              if (bytes === chunk.length) await gate;
+            }
+            return bytes;
+          },
+        }),
+      },
+    });
+    const cap = 2 * 1024 * 1024;
+    const { server, url } = await bootServer(t, { router: slow, maxStreamBuffer: cap });
+    const world = attachAll(t, server);
+    const client = await wtClient(t, world, url);
+    await client.load('files');
+    const chunk = 64 * 1024;
+    const count = 16;
+    const uploads = [];
+    for (let i = 0; i < 4; i++) {
+      const upload = client.createStream(`data-${i}`, chunk * count);
+      const stored = client.api.files.sip({ stream: upload.id });
+      const writing = upload.writeAll(new Uint8Array(chunk * count), chunk).then((whole) => {
+        if (whole) upload.end();
+        return whole;
+      });
+      uploads.push({ stored, writing });
+    }
+    await waitFor(() => ledger !== null && ledger.waiting.size > 0, 'nothing waited for the session');
+    await timers.setTimeout(100);
+    const held = ledger.readers + ledger.unread;
+    assert.ok(held <= cap / 2 + chunk + 256, `${held} bytes are queued under a cap of ${cap}`);
+    for (const readable of seen.values()) assert.strictEqual(readable.error, null);
+    open();
+    for (const { stored, writing } of uploads) {
+      assert.strictEqual(await writing, true);
+      assert.strictEqual(await stored, chunk * count);
+    }
+    assert.deepStrictEqual([ledger.readers, ledger.unread, ledger.waiting.size], [0, 0, 0]);
   });
 });

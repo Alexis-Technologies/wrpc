@@ -1,9 +1,13 @@
 'use strict';
 
 // The packages a mixed deployment runs side by side: this tree, the
-// PUBLISHED 1.0 (the `wrpc-v1` devDependency alias — `npm:@alexify/wrpc@1.0.0`)
-// and the PUBLISHED 2.0.1 (`wrpc-v2` — `npm:@alexify/wrpc@2.0.1`), test-only
-// like every other devDependency. 2.0.1 is here because the revision cannot
+// PUBLISHED 1.0 (the `wrpc-v1` devDependency alias — `npm:@alexify/wrpc@1.0.0`),
+// the PUBLISHED 2.0.1 (`wrpc-v2` — `npm:@alexify/wrpc@2.0.1`) and the
+// PUBLISHED 3.0.0 (`wrpc-v3` — `npm:@alexify/wrpc@3.0.0`), test-only like
+// every other devDependency. 3.0.0 is here for the peer 2.0.1 is not: one
+// that knows `cancel` and not `pace` — and for the one place two releases of
+// this package talk to each other inside ONE deployment, a worker shared by
+// tabs that loaded their bundle a release apart. 2.0.1 is here because the revision cannot
 // tell it from this tree — both speak `wrpc.v2` — so what was added after
 // it is asked for by a field it does not know (`cancel` on a stream's
 // announcement), and "an older 2.x peer is spoken to as before" is a claim
@@ -28,6 +32,7 @@ const optional = (name) => {
 const legacy = optional('wrpc-v1');
 if (legacy) optional('wrpc-v1/sse');
 const previous = optional('wrpc-v2');
+const last = optional('wrpc-v3');
 // A skip is a broken environment where the alias IS expected — CI installs
 // every devDependency — and used to pass green with every case skipped, the
 // guard of the alias included (tests/broker/support.js has the same rule).
@@ -41,6 +46,14 @@ if (!previous && process.env.WRPC_INTEGRATION_STRICT) {
     'wrpc-v2 (the published 2.0.1) is not installed — WRPC_INTEGRATION_STRICT is set: a skip would hide a broken environment',
   );
 }
+if (!last && process.env.WRPC_INTEGRATION_STRICT) {
+  throw new Error(
+    'wrpc-v3 (the published 3.0.0) is not installed — WRPC_INTEGRATION_STRICT is set: a skip would hide a broken environment',
+  );
+}
+
+// The downloads a connection opened and has not written yet (`hold`).
+const held = new WeakMap();
 
 // One router, defined with the library that serves it: `echo/say` answers
 // its arguments, `echo/nudge` sends them back as an event first.
@@ -84,6 +97,28 @@ const routerOf = (lib) =>
             stream.end();
           });
           return stream.id;
+        },
+      }),
+      // A download announced and held until its caller says that it reads —
+      // then written in ONE burst, as a release that keeps to no limit
+      // writes: `download` above is all sent before its id is answered, so
+      // it reaches a stream nobody reads yet and never a reader.
+      hold: lib.procedure({
+        access: 'public',
+        handler: async (context, { size }) => {
+          const stream = context.client.createStream('held', size);
+          if (!held.has(context.client)) held.set(context.client, new Map());
+          held.get(context.client).set(stream.id, stream);
+          return stream.id;
+        },
+      }),
+      flood: lib.procedure({
+        access: 'public',
+        handler: async (context, { id, size, pieces }) => {
+          const stream = held.get(context.client).get(id);
+          for (let i = 0; i < pieces; i++) stream.write(new Uint8Array(size / pieces).fill(i + 1));
+          stream.end();
+          return true;
         },
       }),
       // A reader that lets go of an upload, and a download written a piece
@@ -152,6 +187,28 @@ const connect = async (t, lib, url, options = {}) => {
   return client;
 };
 
+/**
+ * A download of `size` bytes written in ONE burst of `pieces` chunks once
+ * its reader is there — what a release that keeps to no limit does — read a
+ * chunk a turn, by a reader slower than its sender. Answers the first byte
+ * of each chunk in the order they came out: chunk `i` is filled with `i + 1`.
+ */
+const sip = async (client, size, pieces) => {
+  const id = await client.api.echo.hold({ size });
+  const readable = client.getStream(id);
+  const marks = [];
+  // Reading before the first byte is sent: the loop asks for a chunk at once.
+  const reading = (async () => {
+    for await (const chunk of readable) {
+      marks.push(chunk[0]);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  })();
+  await client.api.echo.flood({ id, size, pieces });
+  await reading;
+  return marks;
+};
+
 // The BROWSER build of this tree's client, bundled the way an application's
 // bundler does it (the `browser` field map swaps the platform halves in) and
 // evaluated here: Node has the WebSocket, btoa and TextEncoder it needs. It
@@ -177,4 +234,4 @@ const browserBuild = () => {
   return bundled;
 };
 
-module.exports = { next, legacy, previous, boot, connect, routerOf, browserBuild };
+module.exports = { next, legacy, previous, last, boot, connect, routerOf, browserBuild, sip };

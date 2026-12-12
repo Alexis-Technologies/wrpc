@@ -193,16 +193,20 @@ because any peer can drive them:
 | `wrpc.stream.direction` | `wrpc.stream.outcome` | Means |
 | --- | --- | --- |
 | `receive` | `closed` | Read to its end. |
-| `receive` | `failed` + code | Cut short for its reader: `400` (the sender broke its announced size), `413` ([`maxStreamBuffer`](./streams#limits), or a reader too far behind), `408` (nobody read it within `streamIdleTimeout`), `499` (its sender terminated it), `503` (the connection closed). |
+| `receive` | `failed` + code | Cut short for its reader: `400` (the sender broke its announced size), `413` ([`maxStreamBuffer`](./streams#limits), or a reader too far behind), `408` (nobody read it within `streamIdleTimeout`, or its reader took nothing of what waited for that long while its sender was [held back](./streams#limit)), `499` (its sender terminated it), `503` (the connection closed). |
 | `receive` | `terminated` | Its reader let go of it. |
 | `receive` | `refused` + `429` | Announced past `maxStreams`. |
+| `send` | `refused` + `429` | A handler asked for one more than [`maxOutboundStreams`](./streams#limits): never opened, and its call answered `429`. |
 | `send` | `closed` / `terminated` | The handler ended it, or terminated it. |
 | `send` | `cancelled` + code | The receiver ended it: `499` (its reader let go), or the code it failed or was refused with there. |
+| `send` | `stalled` + `408` | This end stopped it itself: its receiver [held it back](./streams#limit) and went silent, or held it at one limit past `streamHoldTimeout`. |
 | `send` | `lost` | The connection closed under it. |
 
 A rising `receive failed 413` is a `maxStreamBuffer` too small for the uploads
 that run ahead of their calls — or, on uWebSockets.js, for a sink slower than
-its network; `receive failed 408` is uploads whose handlers never read them.
+its network; `receive failed 408` is uploads whose handlers never read
+them, or stopped reading; `send stalled` is receivers that went away without
+their connection saying so.
 
 `wrpc.broker.delivery.attempts` is recorded when a message SETTLES — on an
 ack or a dead-letter, never on a retry — so it is the distribution of how
