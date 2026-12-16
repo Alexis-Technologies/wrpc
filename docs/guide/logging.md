@@ -325,7 +325,7 @@ They are what a "connection that works but is missing something" looks like:
 | `handshake.fallback` | warn | The Node WebSocket constructor refused the headers init bag (`reason` is the error's name, never the message: undici repeats a header value in it); the browser carriers were used instead |
 | `transport.fallback` | warn | A transport of the list could not connect; the next one was tried |
 | `authenticate.failed`, `refresh.failed`, `restore.failed` | warn | The `authenticate` hook, the `refresh` hook, or the re-`load()`/re-subscribe after a reconnect failed. `refresh.failed` is said once per run, with `transient`: `true` when the failure was the server's moment (tried again, rested by the breaker), `false` when the credential was refused (the client signs out) |
-| `signed-out` | info | The client [signed out](./client#signing-out) (`reason`: `revoked`, `refresh`, `refresh-unavailable`) — a refused credential, a revoked session — once per sign-out |
+| `signed-out` | info | The client [signed out](./client#signing-out) (`reason`: `revoked`, `refresh`, `authenticate`, `refresh-unavailable`) — a refused credential, a revoked session — once per sign-out |
 | `reconnecting`, `reconnect.failed` | info/warn | A reconnect attempt (`attempt`, `delay`), and the one that gave up |
 | `open`, `reconnected` | info | The connection opened (`url`) — for the first time, or again after `attempts` reconnect attempts |
 | `close` | info | The connection ended (`url`); a reconnect, if any, follows as `reconnecting` |

@@ -173,7 +173,12 @@ const ENTRIES = [
   // `reauthenticate()`, the feeds a refresh still owes, and the advisory
   // `authorize` pre-check of an introspected `authz`. Measured 37,138 B
   // against 35,840.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 37 },
+  // 37 -> 38 for what review 7 found in it (2026-12-16): a refusal of the
+  // credential before is asked again and not refreshed again, the feeds of a
+  // client that makes no call are tried for, a wait for a refresh ends with
+  // its caller and its connection, and a reconnect refused its credential
+  // signs out. Measured 38,017 B against 37,888.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 38 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -263,7 +268,9 @@ const ENTRIES = [
   // 36,864; the main entry stands at 35,666 B of its 35,840.
   // 37 -> 38 for the client's half of per-call auth (2026-12-17), what the
   // main entry's 35 -> 37 lists. Measured 38,526 B against 37,888.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 38 },
+  // 38 -> 39 for what the main entry's 37 -> 38 lists (2026-12-16). Measured
+  // 39,395 B against 38,912.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 39 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

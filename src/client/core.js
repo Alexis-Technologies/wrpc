@@ -36,6 +36,7 @@ const {
   MAX_STREAM_BUFFER,
 } = require('../streams.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
+const { pause, Renewal } = require('./renewal.js');
 const { createClientTelemetry } = require('../telemetry/client.js');
 const { META_HEADER, META_PREFIX, HEADERS_PARAM, META_PARAM, WRPC_V1, WRPC_V2 } = require('../wire.js');
 
@@ -122,23 +123,6 @@ const timeoutOf = (name, value) => {
   throw new ConfigError(`WrpcClient: ${name} must be a number of milliseconds from 1 to 2^31 - 1`);
 };
 
-// The wait between two attempts of a retried call: over at `ms`, or the
-// moment the caller's signal aborts — it used to sleep the whole backoff
-// first. Not unref'd: a call is awaited across it, and on a request
-// transport nothing else holds the loop, so a script exited mid-retry.
-const pause = (ms, signal) => {
-  let wake = null;
-  const woken = new Promise((resolve) => {
-    wake = resolve;
-  });
-  const timer = setTimeout(wake, ms);
-  signal?.addEventListener('abort', wake, { once: true });
-  return woken.then(() => {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', wake);
-  });
-};
-
 // Monotonic where available; Date.now is the fallback for a host without it.
 const now = () => (typeof performance === 'object' ? performance.now() : Date.now());
 
@@ -221,24 +205,6 @@ const toByteView = async (input) => {
 // `details` is the optional wire field, absent on most errors.
 const toWrpcError = (wire) => new WrpcError(wire.message, { code: wire.code, details: wire.details });
 
-// What a refusal's `details.reason` says (a 4.0 server's per-call gate): a
-// right the caller lacks is never helped by a new credential, and a revoked
-// session is over — neither is refreshed.
-const reasonOf = (error) => error?.details?.reason;
-const isForbidden = (error) => error?.code === 403 && reasonOf(error) === 'forbidden';
-const isRevoked = (error) => error?.code === 401 && reasonOf(error) === 'revoked';
-
-// The refusal a caller gets back while its credential is being renewed and
-// its own deadline came first: the original, saying the refresh goes on.
-const pendingRefusal = (error) =>
-  new WrpcError(error.message, { code: error.code, details: { ...error.details, refresh: 'pending' } });
-
-// The refresh schedule's defaults: five attempts a growing wait apart, then
-// a minute when a refusal does not start one.
-const REFRESH_RETRY = Object.freeze({ attempts: 5, minDelay: 500, maxDelay: 30_000 });
-const REFRESH_COOLDOWN = 60_000;
-const SIGN_OUT_MODES = new Set(['anonymous', 'close']);
-
 // What the client's own `authorize` answers for a method the introspected
 // `authz` says it may not call: the server's refusal, said locally — nothing
 // went on the wire, and no refresh helps it.
@@ -247,7 +213,6 @@ const LOCAL_FORBIDDEN = Object.freeze({
   code: 403,
   details: { reason: 'forbidden', local: true },
 });
-const EXHAUSTED_MODES = new Set(['wait', 'signOut']);
 
 const compilePrevalidate = (ajv, schema) => {
   const parts = [];
@@ -605,33 +570,12 @@ class WrpcClient extends Emitter {
   #authenticate = null;
   #authenticating = false;
   #opened = null;
-  // The refresh hook, the codes that trigger it, and the in-flight run
-  // shared by every concurrent refusal (single-flight).
-  #refresh = null;
-  #refreshCodes = [401];
-  #refreshing = null;
-  // How a refresh that failed is told apart (`fatal`: the credential was
-  // refused, the user is signed out; anything else is the server's moment
-  // and is tried again), its schedule, and the breaker that rests it.
-  #refreshFatal = [401, 403];
-  #refreshRetry = REFRESH_RETRY;
-  #refreshCooldown = REFRESH_COOLDOWN;
-  #onExhausted = 'wait';
-  #breakerUntil = 0;
-  // Signed out: a refused credential is not refreshed again until a sign-in
-  // (`authenticate`, `reauthenticate()`); the feeds a refresh still owes.
-  #signOutMode = 'anonymous';
-  #onSignOut = null;
-  #signedOut = false;
-  #awaiting = new Set();
+  // What keeps the credential good (renewal.js): the refresh hook and its
+  // schedule, the per-packet credential, the sign-out.
+  #renewal;
   // The advisory pre-check of a method's introspected `authz` (`authorize`):
   // the server checks regardless.
   #authorizeLocal = null;
-  // The per-packet credential (`credential`, since 4.0): the function, and
-  // what it last answered — read on every open, after `authenticate`, and
-  // after every refresh, so a packet takes it without waiting.
-  #credentialSource = null;
-  #credential = null;
   // Opt-in per-call retry policy (attempts, coded triggers, backoff).
   #retry = null;
   // Connection-phase headers and metadata: objects, or functions
@@ -694,41 +638,11 @@ class WrpcClient extends Emitter {
     // are re-opened and the units re-loaded — the window an 'open' listener
     // structurally cannot reach (see #afterOpen).
     if (typeof authenticate === 'function') this.#authenticate = authenticate;
-    const { refresh } = options;
-    // Single-flight credential refresh: on a refusal whose code is listed
-    // (401 by default) the handler runs ONCE for all concurrent refusals,
-    // and each refused call is re-issued exactly once. `authenticate` heals
-    // a NEW connection; `refresh` heals a LIVE one whose credential expired.
-    if (refresh !== undefined && refresh !== null) {
-      if (typeof refresh === 'function') {
-        this.#refresh = refresh;
-      } else if (typeof refresh.handler === 'function') {
-        this.#refresh = refresh.handler;
-        if (Array.isArray(refresh.on) && refresh.on.length > 0) this.#refreshCodes = [...refresh.on];
-        this.#refreshSchedule(refresh);
-      } else {
-        throw new ConfigError('WrpcClient: options.refresh must be a function or { on?, handler }');
-      }
-    }
-    const { signOut = 'anonymous', onSignOut = null } = options;
-    if (!SIGN_OUT_MODES.has(signOut)) {
-      throw new ConfigError("WrpcClient: options.signOut must be 'anonymous' or 'close'");
-    }
-    if (onSignOut !== null && typeof onSignOut !== 'function') {
-      throw new ConfigError('WrpcClient: options.onSignOut must be a function');
-    }
-    this.#signOutMode = signOut;
-    this.#onSignOut = onSignOut;
     const { authorize = null } = options;
     if (authorize !== null && typeof authorize !== 'function') {
       throw new ConfigError('WrpcClient: options.authorize must be a function');
     }
     this.#authorizeLocal = authorize;
-    const { credential } = options;
-    if (credential !== undefined && credential !== null) {
-      if (typeof credential !== 'function') throw new ConfigError('WrpcClient: options.credential must be a function');
-      this.#credentialSource = credential;
-    }
     const { retry } = options;
     // Opt-in, and NEVER buffering: a call that failed with a listed code is
     // re-issued (fresh packet id) after a jittered backoff, up to
@@ -861,6 +775,22 @@ class WrpcClient extends Emitter {
     this.url = url;
     this.#transport = transport;
     this.#options = options;
+    this.#renewal = new Renewal(options, {
+      client: this,
+      log: this.#log,
+      otel: this.#otel,
+      random: this.#random,
+      callTimeout: this.#callTimeout,
+      active: () => this.active,
+      authenticating: () => this.#authenticating,
+      within: (pending) => this.#within(pending),
+      escalate: (error, source) => this.#escalate(error, source),
+      isLive: ({ id }) => this.#subscriptions.has(id),
+      reopen: (record) => this.#openSubscription(record),
+      fail: (record, error) => {
+        if (this.#subscriptions.delete(record.id)) this.#failSubscription(record, error);
+      },
+    });
     this.#bindTransport();
   }
 
@@ -1129,8 +1059,9 @@ class WrpcClient extends Emitter {
       //
       // Lifecycle emits are async (listeners may be): a throwing listener
       // must surface through #escalate, not as an unhandled rejection.
-      if (!this.#authenticate && !this.#credentialSource) {
+      if (!this.#authenticate && !this.#renewal.carries) {
         this.emit('open').catch((error) => this.#escalate(error, 'listener.open'));
+        this.#renewal.reconnected();
         if (reconnected) this.#restore(attempts).catch((error) => this.#escalate(error, 'reconnect.restore'));
         return;
       }
@@ -1148,6 +1079,7 @@ class WrpcClient extends Emitter {
       clearTimeout(this.#stableTimer);
       this.#stableTimer = null;
       this.#stopHeartbeat();
+      this.#renewal.disconnected();
       // Settled before 'close' is announced: a listener reacting to the
       // close must find the calls already rejected and the streams ended,
       // not racing them.
@@ -1216,12 +1148,24 @@ class WrpcClient extends Emitter {
       this.#authenticating = true;
       if (this.#authenticate) await this.#within(this.#authenticate(this, { reconnected, attempts }));
       // After the hook: a sign-in it ran is what the credential reads.
-      await this.#readCredential();
+      await this.#renewal.readCredential();
+      // Every feed opens again below: none is owed a refresh any more. A
+      // sign-in that succeeded ends a sign-out, too.
+      this.#renewal.reconnected();
+      if (this.#authenticate) this.#renewal.signedIn();
     } catch (error) {
       this.#log.warn({ event: 'authenticate.failed', err: error, attempts, url: this.url });
       void this.emit('authenticate-failed', { error, attempts, reconnected }).catch((listenerError) =>
         this.#escalate(listenerError, 'listener.authenticate-failed'),
       );
+      // The credential was refused, not the moment: the next reconnect would
+      // present the same one, for ever. Signed out, on a connection that is
+      // good for public methods. A first connect rejects to its caller.
+      if (reconnected && this.#renewal.isFatal(error)) {
+        this.#renewal.reconnected();
+        this.#renewal.signOut('authenticate', error);
+        return void (await this.#announce(reconnected, attempts));
+      }
       // Same reasoning, same ordering, as the restore path below: put the
       // pre-open attempt count back BEFORE terminate() synchronously hands
       // it to the reconnect scheduler.
@@ -1232,13 +1176,11 @@ class WrpcClient extends Emitter {
     } finally {
       this.#authenticating = false;
     }
-    // A sign-in that succeeded ends a sign-out; the restore below re-opens
-    // every feed, the ones a refresh owed included.
-    if (this.#authenticate) {
-      this.#awaiting.clear();
-      this.#signedOut = false;
-      this.#breakerUntil = 0;
-    }
+    await this.#announce(reconnected, attempts);
+  }
+
+  async #announce(reconnected, attempts) {
+    if (!this.active) return;
     // 'open' now means USABLE: a listener that fires a session-gated call
     // finds the credential already presented. Still not awaited — a listener
     // is an observer, and one that throws must not take the restore with it.
@@ -1259,8 +1201,6 @@ class WrpcClient extends Emitter {
   }
 
   async #restore(attempts) {
-    // Every feed opens again below: none is owed a refresh any more.
-    this.#awaiting.clear();
     // Each subscription is re-opened from the last eventId it saw, so the
     // server can replay what was missed instead of starting over. A feed
     // that yields untracked values has no eventId and simply resumes live.
@@ -1274,6 +1214,10 @@ class WrpcClient extends Emitter {
       void this.emit('restore-failed', { error, attempts }).catch((listenerError) =>
         this.#escalate(listenerError, 'listener.restore-failed'),
       );
+      // Signed out, a unit only a session may introspect stays as it was: no
+      // reconnect would change that.
+      const denied = this.#renewal.signedOut && (error?.code === 401 || error?.code === 403);
+      if (denied) return void (await this.emit('reconnect', { units, attempts, subscriptions: subscriptions.length }));
       // The attempt counter was reset to 0 the moment the socket opened, so
       // a restore failing afterwards used to hand #scheduleReconnect a zero:
       // retry at minDelay forever, the window never growing, `retries` never
@@ -1572,6 +1516,7 @@ class WrpcClient extends Emitter {
   close() {
     this.#resetSession();
     this.#stopHeartbeat();
+    this.#renewal.disconnected();
     // Anything still queued leaves before the socket does; a call whose
     // packet never shipped would otherwise wait out its whole timeout.
     this.flush();
@@ -1888,8 +1833,7 @@ class WrpcClient extends Emitter {
     this.#forget(call, id);
     if (!packet.error) return void call.resolve(packet.result);
     const error = toWrpcError(packet.error);
-    // A revoked session is over whatever the caller does with its refusal.
-    if (isRevoked(error)) this.#signOut('revoked', error);
+    this.#renewal.refused(error, call.generation);
     call.reject(error);
   }
 
@@ -1930,35 +1874,13 @@ class WrpcClient extends Emitter {
       if (packet.eventId !== undefined) record.lastEventId = packet.eventId;
       // A delivered value proves the credential works again: the NEXT
       // expiry, hours from now, earns its own one-shot refresh.
-      if (record.refreshed) record.refreshed = false;
+      record.renewedAt = 0;
       record.onData?.(packet.data);
       record.stream?.push(packet.data);
       return;
     }
-    // The restore half of #withRefresh. After an outage longer than the
-    // credential, the reconnect's re-subscribe earns a terminal refusal
-    // while plain calls heal through refresh — a healthy-looking client
-    // whose feeds are silently dead. Keep the record, run the single-flight
-    // refresh, re-open ONCE; a second refusal takes the terminal path below
-    // (record.refreshed blocks re-entry), so there is no loop by
-    // construction. A refresh that failed for now leaves the feed owed one:
-    // it opens again when a later refresh, a sign-in or a reconnect succeeds.
-    if (packet.error && this.#renews(record, packet.error)) {
-      record.refreshed = true;
-      if (this.#breakerUntil > Date.now()) return void this.#awaiting.add(record);
-      void this.#runRefresh(toWrpcError(packet.error)).then((outcome) => {
-        if (!this.#subscriptions.has(id)) return;
-        if (outcome === 'ok') return void (this.active && this.#openSubscription(record));
-        if (outcome === 'transient') return void this.#awaiting.add(record);
-        // Signed out: deliver the refusal the feed earned. Logged like its
-        // call-side twin (`refresh.failed`): a feed dying for want of a
-        // credential looks, from the application, exactly like a feed with
-        // nothing to say.
-        this.#log.warn({ event: 'subscription.refresh', id });
-        if (this.#subscriptions.delete(id)) this.#failSubscription(record, packet.error);
-      });
-      return;
-    }
+    // A credential that ran out: renewed, and the feed opened again.
+    if (packet.error && this.#renewal.feedRefused(record, toWrpcError(packet.error))) return;
     this.#subscriptions.delete(id);
     if (!packet.error) return void this.#endSubscription(record);
     this.#failSubscription(record, packet.error);
@@ -1973,19 +1895,6 @@ class WrpcClient extends Emitter {
       .then((allowed) => {
         if (allowed !== true) throw toWrpcError(LOCAL_FORBIDDEN);
       });
-  }
-
-  // Whether a feed's refusal is one a refresh renews: a listed code, not a
-  // right the caller lacks, not a revoked session (which signs out), on a
-  // client with a refresh that is not signed out, once per refusal.
-  #renews(record, wireError) {
-    const error = toWrpcError(wireError);
-    if (isRevoked(error)) {
-      this.#signOut('revoked', error);
-      return false;
-    }
-    const listed = this.#refreshCodes.includes(error.code) && !isForbidden(error);
-    return listed && this.#refresh !== null && !this.#signedOut && !record.refreshed;
   }
 
   // Terminal error delivery for one subscription — the `end`-with-error
@@ -2318,7 +2227,8 @@ class WrpcClient extends Emitter {
    */
   sendEvent(name, data, options = null) {
     const packet = { type: 'event', name, data };
-    if (this.#credential !== null) packet.auth = this.#credential;
+    const { credential } = this.#renewal;
+    if (credential !== null) packet.auth = credential;
     // Fire-and-forget still deserves a parent: the server opens a CONSUMER
     // span for the event, and this is what links it to the caller's trace.
     this.#otel.inject(packet);
@@ -2350,198 +2260,20 @@ class WrpcClient extends Emitter {
     return this.#call(method, args, options);
   }
 
-  // One-shot retry through the injected refresh hook: on a refusal whose
-  // code the hook covers, run the (single-flight) refresh and re-issue the
-  // call ONCE — with a fresh packet id, since the once-path builds a new
-  // packet. The retry calls the once-path directly, so a second refusal
-  // surfaces as-is: no loop by construction. Never fires inside the
-  // authenticate hook (#authenticating) — the hook heals connections, and a
-  // refresh triggered by its own calls would recurse.
-  #withRefresh(issue, deadline = 0) {
-    // Captured at issue time: a call made BY the refresh handler is issued
-    // while #refreshing is set, and joining that same run would await the
-    // very promise that is awaiting this call — a permanent, client-wide
-    // wedge with no timer left to break it (the call's own timeout was
-    // cleared when the refusal arrived). Such a call surfaces its refusal
-    // instead. Calls issued before the run started see null here and join
-    // as ever, which is what keeps ten concurrent 401s at one refresh.
-    const joined = this.#refreshing;
-    return issue().catch(async (error) => {
-      if (!this.#refreshCodes.includes(error?.code) || isForbidden(error)) throw error;
-      // A revoked session is over: signed out, with nothing to renew.
-      if (isRevoked(error)) {
-        this.#signOut('revoked', error);
-        throw error;
-      }
-      if (!this.active || this.#authenticating || this.#signedOut) throw error;
-      if (this.#refreshing !== null && this.#refreshing === joined) throw error;
-      // The breaker rests the refresh after a run of failures: the refusal
-      // comes back at once, saying a renewal is pending.
-      if (this.#breakerUntil > Date.now()) throw pendingRefusal(error);
-      const outcome = await this.#awaitRefresh(error, deadline);
-      if (outcome === 'ok') return issue();
-      // The caller gets the refusal it actually received; the refresh's own
-      // failure is the hook's business, said once per run (refresh.failed).
-      throw outcome === 'pending' ? pendingRefusal(error) : error;
-    });
-  }
-
-  // A caller waits for the refresh run for as long as its own deadline
-  // allows — the run goes on without it — and hears 'ok', 'pending' (still
-  // running, or failed for now) or 'failed' (signed out).
-  #awaitRefresh(error, deadline) {
-    const settled = this.#runRefresh(error).then((outcome) => (outcome === 'transient' ? 'pending' : outcome));
-    if (!(deadline > 0)) return settled;
-    let timer = null;
-    const late = new Promise((resolve) => {
-      timer = setTimeout(() => resolve('pending'), deadline);
-    });
-    return Promise.race([settled, late]).finally(() => clearTimeout(timer));
-  }
-
-  // Ten concurrent refusals produce ONE run; everyone awaits it. The first
-  // refusal's error is the one the handler sees. The handler is invoked one
-  // microtask LATER, never synchronously: #withRefresh's joined-run capture
-  // reads #refreshing at issue time, and a handler whose synchronous prefix
-  // issues a call must find the run already assigned — or that call would
-  // join the run that is awaiting it. Settles 'ok', 'transient' or 'fatal';
-  // never rejects.
-  #runRefresh(error) {
-    if (this.#refreshing) return this.#refreshing;
-    this.#refreshing = Promise.resolve()
-      .then(() => this.#refreshRun(error))
-      .finally(() => {
-        this.#refreshing = null;
-      });
-    return this.#refreshing;
-  }
-
-  // One run: attempts a growing wait apart while the connection is up —
-  // with none, a refresh would go nowhere, and the reconnect's
-  // `authenticate` heals instead. A breaker whose rest is over lets ONE
-  // attempt through.
-  async #refreshRun(cause) {
-    const attempts = this.#breakerUntil > 0 ? 1 : this.#refreshRetry.attempts;
-    let failure = null;
-    for (let attempt = 0; attempt < attempts && this.active; attempt++) {
-      if (attempt > 0) await pause(backoffDelay({ ...this.#refreshRetry, attempt: attempt - 1, random: this.#random }));
-      if (!this.active) break;
-      try {
-        await this.#within(this.#refresh(this, cause));
-        // Read again inside the run: every call it re-issues carries the
-        // credential the refresh produced.
-        await this.#readCredential();
-        this.#otel.recordRefresh('ok');
-        this.#breakerUntil = 0;
-        this.#reopenAwaiting();
-        return 'ok';
-      } catch (error) {
-        failure = error;
-        if (this.#isFatal(error)) break;
-      }
-    }
-    const fatal = failure !== null && this.#isFatal(failure);
-    if (failure !== null) this.#refreshFailed(failure, cause, !fatal);
-    if (fatal) {
-      this.#signOut('refresh', failure);
-      return 'fatal';
-    }
-    // Disconnected: nothing was tried, or the try was cut short — the
-    // reconnect heals it, and the breaker stays as it was.
-    if (!this.active) return 'transient';
-    if (this.#refreshCooldown > 0) {
-      this.#breakerUntil = Date.now() + this.#refreshCooldown;
-      void this.emit('refresh-stalled', { error: failure, cooldown: this.#refreshCooldown }).catch((listenerError) =>
-        this.#escalate(listenerError, 'listener.refresh-stalled'),
-      );
-    }
-    if (this.#onExhausted === 'signOut') {
-      this.#signOut('refresh-unavailable', failure);
-      return 'fatal';
-    }
-    return 'transient';
-  }
-
-  // Only a refused credential signs a user out: the refresh call answered a
-  // code of `refresh.fatal` (401, 403), or the handler said so itself. A
-  // server restarting (503, a closed socket, 408) is not a reason.
-  #isFatal(error) {
-    return error?.signOut === true || this.#refreshFatal.includes(error?.code);
-  }
-
-  // Observable ONCE per run, not per joined caller — symmetric with the
-  // authenticate hook, which logs and emits on failure. A refresh dying
-  // silently left credential rot invisible: callers surface their original
-  // refusal, so nothing else says why.
-  #refreshFailed(error, cause, transient) {
-    this.#otel.recordRefresh('failed');
-    this.#log.warn({ event: 'refresh.failed', err: error, transient });
-    void this.emit('refresh-failed', { error, cause, transient }).catch((listenerError) =>
-      this.#escalate(listenerError, 'listener.refresh-failed'),
-    );
-  }
-
-  #refreshSchedule({ fatal, retry, cooldown, onExhausted }) {
-    if (fatal !== undefined) {
-      if (!Array.isArray(fatal)) throw new ConfigError('WrpcClient: options.refresh.fatal must be an array of codes');
-      this.#refreshFatal = [...fatal];
-    }
-    if (retry === false) this.#refreshRetry = { ...REFRESH_RETRY, attempts: 1 };
-    else if (retry !== undefined) {
-      const attempts = retry?.attempts ?? REFRESH_RETRY.attempts;
-      if (!(Number.isInteger(attempts) && attempts > 0)) {
-        throw new ConfigError('WrpcClient: options.refresh.retry.attempts must be a positive integer');
-      }
-      this.#refreshRetry = { ...REFRESH_RETRY, ...retry, attempts };
-    }
-    if (cooldown !== undefined) {
-      if (!(Number.isInteger(cooldown) && cooldown >= 0 && cooldown < 2 ** 31)) {
-        throw new ConfigError('WrpcClient: options.refresh.cooldown must be milliseconds (0: no breaker)');
-      }
-      this.#refreshCooldown = cooldown;
-    }
-    if (onExhausted !== undefined) {
-      if (!EXHAUSTED_MODES.has(onExhausted)) {
-        throw new ConfigError("WrpcClient: options.refresh.onExhausted must be 'wait' or 'signOut'");
-      }
-      this.#onExhausted = onExhausted;
-    }
-  }
-
   /** True once a refused credential signed this client out, until a sign-in. */
   get signedOut() {
-    return this.#signedOut;
-  }
-
-  // Signed out, once: the feeds a refresh owed will not get one, the
-  // application hears it (`onSignOut`, 'signed-out'), and under `signOut:
-  // 'close'` the client closes — 'anonymous' keeps it for public methods.
-  #signOut(reason, error) {
-    if (this.#signedOut) return;
-    this.#signedOut = true;
-    this.#log.info({ event: 'signed-out', reason });
-    const owed = Array.from(this.#awaiting);
-    this.#awaiting.clear();
-    for (let i = 0; i < owed.length; i++) {
-      if (this.#subscriptions.delete(owed[i].id)) this.#failSubscription(owed[i], error);
-    }
-    const info = { reason, error };
-    if (this.#onSignOut !== null) {
-      Promise.resolve()
-        .then(() => this.#onSignOut(this, info))
-        .catch((hookError) => this.#escalate(hookError, 'signout.hook'));
-    }
-    void this.emit('signed-out', info).catch((listenerError) => this.#escalate(listenerError, 'listener.signed-out'));
-    if (this.#signOutMode === 'close') void this.close();
+    return this.#renewal.signedOut;
   }
 
   /**
    * Signs in again on the live connection: the `authenticate` hook (when
    * there is one) and the credential, read again. What leaves the signed-out
    * state — besides a reconnect whose `authenticate` succeeds — and what
-   * re-opens the feeds a refresh still owed.
+   * re-opens the feeds a refresh still owed. A sign-out still at work is
+   * waited for: the hook must not find the credential it is about to clear.
    */
   async reauthenticate() {
+    await this.#renewal.settled();
     if (this.#authenticate) {
       this.#authenticating = true;
       try {
@@ -2550,41 +2282,23 @@ class WrpcClient extends Emitter {
         this.#authenticating = false;
       }
     }
-    await this.#readCredential();
-    this.#signedIn();
-  }
-
-  #signedIn() {
-    this.#signedOut = false;
-    this.#breakerUntil = 0;
-    this.#reopenAwaiting();
-  }
-
-  // The feeds whose refresh failed for now open again once one succeeds.
-  #reopenAwaiting() {
-    const owed = Array.from(this.#awaiting);
-    this.#awaiting.clear();
-    for (let i = 0; i < owed.length; i++) {
-      if (this.active && this.#subscriptions.has(owed[i].id)) this.#openSubscription(owed[i]);
-    }
-  }
-
-  // The credential every call, subscribe and event packet carries in `auth`
-  // until the next read; null (no field) when the function answers nothing.
-  async #readCredential() {
-    if (this.#credentialSource === null) return;
-    const value = await this.#within(this.#credentialSource(this));
-    this.#credential = typeof value === 'string' && value.length > 0 ? value : null;
+    await this.#renewal.readCredential();
+    this.#renewal.signedIn();
   }
 
   #call(target, args, options = {}) {
-    // The longest a refused call waits for a renewed credential: its own deadline.
-    const deadline = options.timeout || this.#callTimeout;
-    const issue = this.#refresh
-      ? () => this.#withRefresh(() => this.#callOnce(target, args, options), deadline)
-      : () => this.#callOnce(target, args, options);
+    const issue = this.#renewing(() => this.#callOnce(target, args, options), options);
     if (!this.#retry) return issue();
     return this.#withRetry(issue, options.signal);
+  }
+
+  // A call behind its renewal: refused for a credential that ran out, it goes
+  // out once more under the new one, and waits for it no longer than its own
+  // deadline.
+  #renewing(issue, { timeout, signal }) {
+    if (!this.#renewal.refreshes) return issue;
+    const bounds = { deadline: timeout || this.#callTimeout, signal };
+    return () => this.#renewal.guard(issue, bounds);
   }
 
   // The retry loop around one call: coded failures in `retry.on` re-issue
@@ -2614,7 +2328,8 @@ class WrpcClient extends Emitter {
     const id = this.#generateId();
     const { signal } = options;
     const packet = { type: 'call', id, method: target, args };
-    if (this.#credential !== null) packet.auth = this.#credential;
+    const { credential } = this.#renewal;
+    if (credential !== null) packet.auth = credential;
     if (options.meta !== undefined) packet.meta = options.meta;
     // The per-call deadline (CallOptions.timeout): the local timer below
     // uses it, and it RIDES THE PACKET so the server shortens the
@@ -2760,7 +2475,7 @@ class WrpcClient extends Emitter {
         release = () => signal.removeEventListener('abort', onAbort);
         signal.addEventListener('abort', onAbort, { once: true });
       }
-      const call = { resolve, reject, bucket, release };
+      const call = { resolve, reject, bucket, release, generation: this.#renewal.generation };
       this.#calls.set(id, call);
       try {
         this.send(packet);
@@ -2907,21 +2622,24 @@ class WrpcClient extends Emitter {
       onRelease: options.onRelease ?? null,
       // One-shot guard for the refresh-and-reopen path (see
       // #handleSubscriptionPacket): reset by the next delivered value.
-      refreshed: false,
+      // When a refresh last opened it again (0 once a value came), under which
+      // credential it was asked for, and the refusal a refresh still owes it.
+      renewedAt: 0,
+      generation: 0,
+      refusal: null,
     };
-    const live = this.#subscriptions;
-    live.set(id, record);
     // The pre-check of a feed is synchronous: its handle is answered now. An
-    // authorize that answers a promise leaves the feed to the server.
-    const verdict =
-      authz !== undefined && this.#authorizeLocal !== null
-        ? this.#authorizeLocal(authz, { method: target, kind: 'subscription' })
-        : true;
-    if (verdict === false) {
-      live.delete(id);
-      queueMicrotask(() => this.#failSubscription(record, LOCAL_FORBIDDEN));
-    } else {
+    // authorize that answers a promise leaves the feed to the server. Asked
+    // before the feed is anybody's: one that throws leaves nothing behind for
+    // a reconnect to open.
+    const asked = authz !== undefined && this.#authorizeLocal !== null;
+    const verdict = asked ? this.#authorizeLocal(authz, { method: target, kind: 'subscription' }) : true;
+    const live = this.#subscriptions;
+    if (verdict === true || typeof verdict?.then === 'function') {
+      live.set(id, record);
       this.#openSubscription(record);
+    } else {
+      queueMicrotask(() => this.#failSubscription(record, LOCAL_FORBIDDEN));
     }
     return {
       id,
@@ -2937,7 +2655,9 @@ class WrpcClient extends Emitter {
 
   #openSubscription(record) {
     const packet = { type: 'subscribe', id: record.id, method: record.target, args: record.args };
-    if (this.#credential !== null) packet.auth = this.#credential;
+    const { credential } = this.#renewal;
+    if (credential !== null) packet.auth = credential;
+    record.generation = this.#renewal.generation;
     if (record.lastEventId !== undefined && record.lastEventId !== null) {
       packet.lastEventId = record.lastEventId;
     }
@@ -2984,10 +2704,7 @@ class WrpcClient extends Emitter {
           fn = (args = {}, options = {}) => {
             const refused = guard(args);
             if (refused) return refused;
-            const deadline = options.timeout || this.#callTimeout;
-            const issue = this.#refresh
-              ? () => this.#withRefresh(() => this.#restCall(info.http, args, options, target), deadline)
-              : () => this.#restCall(info.http, args, options, target);
+            const issue = this.#renewing(() => this.#restCall(info.http, args, options, target), options);
             return this.#retry ? this.#withRetry(issue, options.signal) : issue();
           };
         } else {

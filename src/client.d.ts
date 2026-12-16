@@ -813,8 +813,12 @@ export interface RefreshOptions {
 
 /** Why a client signed out. */
 export interface SignOutInfo {
-  /** `'revoked'` (the server ended the session), `'refresh'` (it refused the credential), `'refresh-unavailable'` (`onExhausted: 'signOut'`). */
-  reason: 'revoked' | 'refresh' | 'refresh-unavailable';
+  /**
+   * `'revoked'` (the server ended the session), `'refresh'` (it refused the
+   * credential), `'authenticate'` (a reconnect's `authenticate` was refused),
+   * `'refresh-unavailable'` (`onExhausted: 'signOut'`).
+   */
+  reason: 'revoked' | 'refresh' | 'authenticate' | 'refresh-unavailable';
   error: unknown;
 }
 
@@ -1382,7 +1386,10 @@ export interface WrpcClientOptions {
    * `authenticate` succeeds); `'close'` closes the client.
    */
   signOut?: 'anonymous' | 'close';
-  /** Called once per sign-out, before `'signed-out'` is emitted: where a token store is cleared. */
+  /**
+   * Called once per sign-out, and done — for no longer than `callTimeout` —
+   * before `'signed-out'` is emitted: where a token store is cleared.
+   */
   onSignOut?: (client: WrpcClient<any>, info: SignOutInfo) => unknown;
   /**
    * The advisory pre-check of a method's `authz` (in introspection under the
