@@ -13,6 +13,7 @@ const { bearerTransport } = require('../../src/auth/index.js');
 // Registers the client transport the resume below runs on.
 require('../../src/sse/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { recorder } = require('../helpers/recorder.js');
 const { RemoteStore } = require('../helpers/store.js');
 
 const ticking = async function* () {
@@ -22,7 +23,7 @@ const ticking = async function* () {
   }
 };
 
-const boot = async (t, { auth = {}, rows = { t: { id: 'u1' } }, hooks, units = {} } = {}) => {
+const boot = async (t, { auth = {}, rows = { t: { id: 'u1' } }, hooks, units = {}, logger = false } = {}) => {
   const store = new RemoteStore();
   for (const token of Object.keys(rows)) store.rows.set(token, rows[token]);
   const router = defineRouter(
@@ -40,7 +41,7 @@ const boot = async (t, { auth = {}, rows = { t: { id: 'u1' } }, hooks, units = {
     },
     { hooks },
   );
-  const booted = await bootServer(t, { router, sessions: { store, transport: bearerTransport() }, auth });
+  const booted = await bootServer(t, { router, sessions: { store, transport: bearerTransport() }, auth, logger });
   return { ...booted, store };
 };
 
@@ -248,6 +249,39 @@ describe('per-call auth: a feed takes the admission of a call again', () => {
       assert.deepEqual(seen.error, [403, 'forbidden']);
     });
   }
+
+  it('should keep a feed whose authenticate threw, and say it', async (t) => {
+    let answer = (principal) => principal;
+    const log = recorder();
+    const { url } = await boot(t, {
+      auth: { revalidate: 30, authenticate: (context, { principal }) => answer(principal) },
+      logger: log.writer,
+    });
+    const seen = await open(await connectClient(t, url, { ...bearer('t'), logger: false }));
+    answer = () => {
+      throw new Error('users are away');
+    };
+    await waitFor(() => log.find('auth.watch') !== undefined);
+    assert.equal(log.find('auth.watch').method, 'p/feed');
+    await stillRuns(seen);
+  });
+
+  it('should find whose session a renewed token is once the function answers again', async (t) => {
+    let away = false;
+    const authenticate = (context, { principal }) => {
+      if (away) throw new Error('users are away');
+      return principal;
+    };
+    const { url } = await boot(t, { auth: { revalidate: 0, authenticate } });
+    const client = await connectClient(t, url, bearer('t'));
+    const seen = await open(client);
+    away = true;
+    await client.call('p/renew', { token: 't2', id: 'u2' });
+    await stillRuns(seen);
+    away = false;
+    await waitFor(() => seen.error !== null, "another user's feed ended");
+    assert.deepEqual(seen.error, [401, 'expired']);
+  });
 
   it('should ask nothing again under revalidate: 0', async (t) => {
     let asked = 0;

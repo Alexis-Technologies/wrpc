@@ -158,6 +158,75 @@ describe('client: feeds and their credential', () => {
     assert.equal(failed, null);
   });
 
+  it('should open a feed refused for the credential before under the new one, with no refresh', async (t) => {
+    const { url, good, state } = await boot(t);
+    const store = new Map();
+    const client = await connectClient(t, url, bearer(store));
+    await client.load('p');
+    good.delete(store.get('tokens').access);
+    let values = 0;
+    // Both refused for the old token: the call's refusal renews it, and the
+    // feed's, whichever comes first, does not again.
+    client.api.p.feed.subscribe({}, { onData: () => values++ });
+    await client.call('p/whoami');
+    await waitFor(() => values === 1);
+    assert.equal(state.refreshes, 1);
+  });
+
+  it('should end a feed whose session is revoked, and sign out, with no refresh', async (t) => {
+    const { server, url } = await bootServer(t, {
+      router: defineRouter({
+        p: {
+          feed: procedure({
+            handler: async function* () {
+              yield 1;
+              await new Promise(() => {});
+            },
+          }),
+        },
+      }),
+      sessions: { transport: bearerTransport() },
+      auth: {},
+    });
+    server.rpc.sessions.create('t', { id: 'u1' });
+    await timers.setImmediate();
+    let refreshes = 0;
+    const client = await connectClient(t, url, { credential: () => 't', refresh: () => void refreshes++ });
+    await client.load('p');
+    let failed = null;
+    let open = false;
+    client.api.p.feed.subscribe({}, { onData: () => (open = true), onError: (error) => (failed = error) });
+    await waitFor(() => open);
+    await server.rpc.revoke({ token: 't' });
+    await waitFor(() => failed !== null);
+    assert.deepEqual([failed.details.reason, client.signedOut, refreshes], ['revoked', true, 0]);
+  });
+
+  it('should fail the feeds a refresh owed once the client signs out', async (t) => {
+    const { url, good, state } = await boot(t);
+    const store = new Map();
+    const client = await connectClient(
+      t,
+      url,
+      bearer(store, { retry: { attempts: 1, minDelay: 5, maxDelay: 5 }, cooldown: 60 }),
+    );
+    await client.load('p');
+    good.delete(store.get('tokens').access);
+    state.down = true;
+    let failed = null;
+    client.api.p.feed.subscribe({}, { onError: (error) => (failed = error) });
+    await new Promise((resolve) => client.once('refresh-stalled', resolve));
+    // While the breaker rests, another feed is only added to the owed ones.
+    let second = null;
+    client.api.p.feed.subscribe({}, { onError: (error) => (second = error) });
+    await timers.setTimeout(20);
+    assert.deepEqual([failed, second, state.refreshes], [null, null, 1]);
+    good.clear();
+    state.down = false;
+    await waitFor(() => failed !== null && second !== null, 'both were told');
+    assert.equal(client.signedOut, true);
+  });
+
   it('should still fail a feed a new credential does not help, after one refresh', async (t) => {
     const { url } = await bootServer(t, {
       router: defineRouter({ p: { feed: procedure({ handler: async function* () {} }) } }),
