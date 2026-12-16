@@ -171,6 +171,16 @@ force everywhere until a level says `'replace'`. `enabled: false` on the server
 describes a policy without applying it: only the levels that say `auth: true`
 run it. A unit can no longer have a method named `auth` (since 4.0).
 
+### Feeds
+
+A subscription the gate admitted is not checked once and forgotten: it stays
+under watch while it runs and ends with an `end` of `401` — `expired` once
+its principal's `expiresAt` passes or a revalidation finds its row gone,
+`revoked` once its session is ended — even while its generator waits for a
+value. The client's `refresh` then renews the credential and opens the feed
+again, resuming from `lastEventId` where it was tracked. A store that fails
+keeps the feed; a feed with `auth: false` runs as in 3.1.
+
 `introspection: { authz: true }` adds each method's effective `authz` to
 introspection, for a client that checks a right before it calls; the server
 checks it regardless.

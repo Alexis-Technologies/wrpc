@@ -26,7 +26,7 @@
 // needs the same primitive to back `subscription.iterate()`, and it is no
 // more subscription-specific than Emitter is.
 const { EventStream, createEventStream } = require('../utils.js');
-const { publicErrorMessage, clip } = require('./errors.js');
+const { publicErrorMessage, wireError, clip } = require('./errors.js');
 const { ConfigError } = require('../errors.js');
 
 const TRACKED = Symbol.for('wrpc.tracked');
@@ -40,6 +40,27 @@ const isTracked = (value) => typeof value === 'object' && value !== null && valu
 
 const createEventLog = (options) => new EventLog(options);
 
+// What a gated feed's pump races its generator against: the abort, which
+// settles the race with a step that ends the loop — the per-call auth gate
+// ends such a feed while its generator may be waiting for a value, and the
+// peer must hear why at once, to renew its credential and open it again.
+const STOPPED = Object.freeze({ done: true, value: undefined });
+const noop = () => {};
+const stoppedBy = (signal) =>
+  new Promise((resolve) => {
+    if (signal.aborted) return void resolve(STOPPED);
+    signal.addEventListener('abort', () => resolve(STOPPED), { once: true });
+  });
+
+// One step of the generator; for a gated feed, the first of it and the abort.
+const stepOf = (iterator, stop) => {
+  const next = iterator.next();
+  if (stop === null) return next;
+  // Left behind when the abort wins: a rejection there must not go unhandled.
+  next.catch(noop);
+  return Promise.race([next, stop]);
+};
+
 // The pump. Drives one subscription's generator, writes a `data` packet per
 // yield, and answers with `end` exactly once — whether the generator
 // finished, threw, or was cut short by an unsubscribe or a disconnect.
@@ -50,13 +71,14 @@ const createEventLog = (options) => new EventLog(options);
 // server-side memory.
 const runSubscription = async (
   client,
-  { id, procedure, context, args, lastEventId, signal, stats = null, hooks, compiled = null },
+  { id, procedure, context, args, lastEventId, signal, stats = null, hooks, compiled = null, gated = false },
 ) => {
   const iterator = procedure.subscribe(context, args, { lastEventId, signal }, hooks, compiled);
   let terminal = { type: 'end', id };
+  const stop = gated ? stoppedBy(signal) : null;
   try {
     while (true) {
-      const { value, done } = await iterator.next();
+      const { value, done } = await stepOf(iterator, stop);
       if (done || signal.aborted) break;
       // Whole literals, one per kind: the packet used to be built field by
       // field, in two shapes, once per yielded value.
@@ -81,6 +103,10 @@ const runSubscription = async (
       client.log.debug({ err: error, event: 'subscription.aborted', id });
     }
   }
+  // An abort that carries a wire status — the gate's 401 — is the peer's
+  // answer: the `end` says it, where an unsubscribe's stays clean.
+  const reason = signal.aborted ? signal.reason : null;
+  if (typeof reason?.code === 'number') terminal = { type: 'end', id, error: wireError(reason.code, reason) };
   // Close the generator so its `finally` runs — that is where a handler
   // releases the listener or connection it opened. NOT awaited: a handler
   // that ignores its abort signal would otherwise hold the terminal packet

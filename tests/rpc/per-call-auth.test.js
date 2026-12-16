@@ -427,3 +427,138 @@ describe('per-call auth: the packet credential', () => {
     assert.equal((await client.call('profile/whoami')).id, 'u5');
   });
 });
+
+describe('per-call auth: feeds under watch', () => {
+  // A feed that says one value and then waits for good: what ends it is the gate.
+  const feedDefinition = (extra = {}) => ({
+    feed: {
+      ticks: procedure({
+        ...extra,
+        handler: async function* () {
+          yield 'first';
+          await new Promise(() => {});
+        },
+      }),
+      logout: procedure({ handler: async (context) => context.client.finalizeSession() }),
+    },
+  });
+
+  const open = async (client) => {
+    await client.load('feed');
+    const values = [];
+    const ended = new Promise((resolve) => {
+      client.api.feed.ticks.subscribe({}, { onData: (value) => values.push(value), onError: resolve });
+    });
+    await waitFor(() => values.length === 1, 'the first value');
+    return { values, ended };
+  };
+
+  it('should end a waiting feed 401 expired once its principal expires', async (t) => {
+    const { server, url } = await boot(t, { definition: feedDefinition(), server: { auth: {} } });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    const client = await connectClient(t, url, bearer(token));
+    const { ended } = await open(client);
+    const error = await ended;
+    assert.deepEqual([error.code, error.details], [401, { reason: 'expired' }]);
+  });
+
+  it('should end a feed 401 revoked when its token logs out on another connection', async (t) => {
+    const { server, url } = await boot(t, { definition: feedDefinition(), server: { auth: {} } });
+    const token = await signedIn(server);
+    const watcher = await connectClient(t, url, bearer(token));
+    const { ended } = await open(watcher);
+    const other = await connectClient(t, url, bearer(token));
+    await other.call('feed/logout');
+    const error = await ended;
+    assert.deepEqual([error.code, error.details], [401, { reason: 'revoked' }]);
+  });
+
+  it('should end a feed whose row a revalidation finds gone, and keep it through a store failure', async (t) => {
+    const store = new MemorySessionStore();
+    const { server, url } = await boot(t, {
+      definition: feedDefinition(),
+      sessions: { store },
+      server: { auth: { revalidate: 40 } },
+    });
+    const token = await signedIn(server);
+    const client = await connectClient(t, url, bearer(token));
+    const { ended } = await open(client);
+    const get = store.get.bind(store);
+    let failures = 0;
+    store.get = async () => {
+      failures++;
+      throw new Error('store down');
+    };
+    await waitFor(() => failures >= 1, 'a revalidation that failed');
+    let settled = false;
+    void ended.then(() => (settled = true));
+    await timers.setTimeout(20);
+    assert.equal(settled, false, 'a store failure keeps the feed');
+    store.get = get;
+    await store.delete(token);
+    const error = await ended;
+    assert.deepEqual([error.code, error.details], [401, { reason: 'expired' }]);
+  });
+
+  it('should take in a generator that throws after the gate ended its feed, with no unhandled rejection', async (t) => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    t.after(() => process.off('unhandledRejection', onUnhandled));
+    const definitionLate = {
+      feed: {
+        ticks: procedure({
+          handler: async function* () {
+            yield 'first';
+            await timers.setTimeout(250);
+            throw new Error('late');
+          },
+        }),
+      },
+    };
+    const { server, url } = await boot(t, { definition: definitionLate, server: { auth: {} } });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 100 });
+    const client = await connectClient(t, url, bearer(token));
+    const { ended } = await open(client);
+    assert.equal((await ended).details.reason, 'expired');
+    await timers.setTimeout(250);
+    assert.deepEqual(unhandled, []);
+  });
+
+  it('should leave a feed with auth false alone, as 3.1 did', async (t) => {
+    const { server, url } = await boot(t, { definition: feedDefinition({ auth: false }), server: { auth: {} } });
+    const token = await signedIn(server);
+    const watcher = await connectClient(t, url, bearer(token));
+    const { ended } = await open(watcher);
+    const other = await connectClient(t, url, bearer(token));
+    await other.call('feed/logout');
+    let settled = false;
+    void ended.then(() => (settled = true));
+    await timers.setTimeout(50);
+    assert.equal(settled, false);
+  });
+
+  it('should end a feed admitted by a packet credential when that credential expires', async (t) => {
+    const { server, url } = await boot(t, { definition: feedDefinition(), server: { auth: {} } });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    const client = await connectClient(t, url, { credential: () => token });
+    const { ended } = await open(client);
+    const error = await ended;
+    assert.deepEqual([error.code, error.details], [401, { reason: 'expired' }]);
+  });
+
+  it('should refresh and open the feed again with the new credential', async (t) => {
+    const { server, url } = await boot(t, { definition: feedDefinition(), server: { auth: {} } });
+    let token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    const fresh = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 60_000 });
+    const client = await connectClient(t, url, {
+      credential: () => token,
+      refresh: async () => {
+        token = fresh;
+      },
+    });
+    const { values } = await open(client);
+    await waitFor(() => values.length === 2, 'the feed opened again after the refresh');
+    assert.deepEqual(values, ['first', 'first']);
+  });
+});

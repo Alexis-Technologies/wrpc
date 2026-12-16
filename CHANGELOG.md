@@ -57,6 +57,16 @@ narrower promise — see
   but a string of at most `auth.maxCredentialBytes` (8192) characters is a
   `400`. A server older than 4.0 ignores it and hands it to its hooks: send
   it only to a 4.0 server.
+- **A feed the gate admitted stays under its watch.** It used to be checked
+  when it started and never again: a logout, an expiry, a role removed —
+  the feed went on. Now it ends with an `end` of `401` — `expired` when its
+  principal's `expiresAt` passes or a revalidation finds its row gone,
+  `revoked` when its session is ended (a logout of the same token, on any
+  connection of the instance) — even while its generator waits for a value,
+  so the client hears it at once, refreshes and opens it again (its existing
+  refresh-and-reopen). One timer per connection; a store that fails keeps
+  the feed, and `revalidate: 'call'` re-reads a feed's row at the default
+  interval (a value is not a call). A feed with `auth: false` runs as in 3.1.
 
 ### Changed (breaking)
 

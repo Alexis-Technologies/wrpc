@@ -8,7 +8,7 @@
 //
 // Browser-safe and require-light: a WebRTC PeerHost may be handed one.
 
-const { isJsonValue, normalizeAuth, resolveAuth } = require('./policy.js');
+const { DEFAULT_REVALIDATE, isJsonValue, normalizeAuth, resolveAuth } = require('./policy.js');
 const { ConfigError, WrpcError } = require('../errors.js');
 
 const DEFAULT_MAX_CREDENTIAL = 8192;
@@ -23,6 +23,8 @@ const RETRY_BASE = 1_000;
 const RETRY_MAX = 30_000;
 
 const EMPTY_LEVELS = Object.freeze([]);
+// The longest delay a timer holds.
+const MAX_TIMER = 2 ** 31 - 1;
 const ENABLED = normalizeAuth(true, 'procedure', 'auth');
 const DISABLED = normalizeAuth(false, 'procedure', 'auth');
 
@@ -89,6 +91,9 @@ class AuthGate {
   // Client -> Map(credential -> state): what each connection's packet
   // credentials stand for, read again on the policy's `revalidate`.
   #credentials = new WeakMap();
+  // Client -> { subscriptions: Map(id -> entry), timer }: the feeds this gate
+  // admitted and keeps checking for as long as they run.
+  #watches = new WeakMap();
   // A router level as written -> checked: one router or unit level stands
   // above many procedures, and is checked once.
   #patches = new WeakMap();
@@ -201,6 +206,127 @@ class AuthGate {
       return null;
     }
     return this.#admit(client, context, policy, current, revalidate);
+  }
+
+  /**
+   * Keeps an admitted subscription under the gate for as long as it runs: it
+   * is ended with a 401 — `expired` when its principal's `expiresAt` passes
+   * or a revalidation finds its row gone, `revoked` when its session is
+   * ended — checked by one timer per connection. `'call'` revalidates a feed
+   * at the default interval: a value is not a call. `unwatch` when it ends.
+   */
+  watch(client, id, controller, policy, credential, principal) {
+    let watch = this.#watches.get(client);
+    if (watch === undefined) {
+      watch = { subscriptions: new Map(), timer: null };
+      this.#watches.set(client, watch);
+    }
+    watch.subscriptions.set(id, { controller, policy, credential: credential ?? null, principal });
+    this.#arm(client, watch);
+  }
+
+  unwatch(client, id) {
+    const watch = this.#watches.get(client);
+    if (watch === undefined || !watch.subscriptions.delete(id)) return;
+    if (watch.subscriptions.size === 0) {
+      clearTimeout(watch.timer);
+      watch.timer = null;
+    }
+  }
+
+  /**
+   * The connection's session was ended — a logout on this connection or on
+   * another of the same token: the feeds it admitted end now, `revoked`.
+   * Feeds admitted by a packet credential are that credential's to answer for.
+   */
+  sessionEnded(client) {
+    const watch = this.#watches.get(client);
+    if (watch === undefined) return;
+    const entries = Array.from(watch.subscriptions.values());
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].credential === null) entries[i].controller.abort(refusal(401, 'revoked'));
+    }
+  }
+
+  // One timer per connection, at the soonest moment one of its feeds must
+  // be looked at again.
+  #arm(client, watch) {
+    clearTimeout(watch.timer);
+    watch.timer = null;
+    let at = Infinity;
+    for (const entry of watch.subscriptions.values()) at = Math.min(at, this.#dueAt(client, entry));
+    if (at === Infinity) return;
+    const delay = Math.min(MAX_TIMER, Math.max(0, at - Date.now()));
+    watch.timer = setTimeout(() => void this.#sweep(client, watch), delay);
+    if (typeof watch.timer.unref === 'function') watch.timer.unref();
+  }
+
+  #dueAt(client, entry) {
+    const state = entry.credential === null ? client.authState : this.#peek(client, entry.credential);
+    let at = Infinity;
+    const expiresAt = entry.principal?.expiresAt;
+    if (typeof expiresAt === 'number') at = expiresAt;
+    const ownExpiry = state?.principal?.expiresAt;
+    if (typeof ownExpiry === 'number') at = Math.min(at, ownExpiry);
+    const { identity, revalidate } = entry.policy;
+    const interval = revalidate === 'call' ? DEFAULT_REVALIDATE : revalidate;
+    if (state !== null && state !== undefined && identity === 'call' && interval > 0) {
+      at = Math.min(at, Math.max(state.retryAt, state.checkedAt + interval));
+    }
+    return at;
+  }
+
+  async #sweep(client, watch) {
+    watch.timer = null;
+    const entries = Array.from(watch.subscriptions.values());
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let refused = null;
+      try {
+        refused = await this.#recheck(client, entry);
+      } catch (error) {
+        // A store failure is caught where it happens (and the feed goes on);
+        // this is anything else, and the timer must outlive it.
+        client.log.error({ event: 'auth.watch', err: error });
+      }
+      if (refused !== null) entry.controller.abort(refused);
+    }
+    if (watch.subscriptions.size > 0) this.#arm(client, watch);
+  }
+
+  // Whether a running feed may go on: null, or the 401 that ends it.
+  async #recheck(client, entry) {
+    if (isExpired(entry.principal, Date.now())) return refusal(401, 'expired');
+    const due = (state) =>
+      entry.policy.identity === 'call' &&
+      revalidateDue(
+        entry.policy.revalidate === 'call' ? DEFAULT_REVALIDATE : entry.policy.revalidate,
+        state,
+        Date.now(),
+      );
+    if (entry.credential !== null) {
+      let state = this.#peek(client, entry.credential);
+      if (state === null || due(state)) state = await this.#lookup(client, entry.credential, state);
+      if (state.failed) return null;
+      if (state.session?.ended === true) return refusal(401, 'revoked');
+      if (state.session === null && state.lost !== null) return refusal(401, state.lost);
+      return isExpired(state.principal, Date.now()) ? refusal(401, 'expired') : null;
+    }
+    const session = client.session;
+    if (session === null || session === undefined) return refusal(401, client.authState?.lost ?? 'revoked');
+    if (session.ended === true) return refusal(401, 'revoked');
+    let state = client.authState;
+    if (state === null || state.session !== session) {
+      state = stateFor(session, Date.now());
+      client.authState = state;
+    }
+    if (due(state) && (await this.#revalidate(client, state)) === 'gone') return refusal(401, 'expired');
+    return isExpired(client.authState?.principal, Date.now()) ? refusal(401, 'expired') : null;
+  }
+
+  // What a credential stands for on this connection, without marking it used.
+  #peek(client, credential) {
+    return this.#credentials.get(client)?.get(credential) ?? null;
   }
 
   #checkCredential(client, context, policy, credential) {

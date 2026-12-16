@@ -499,10 +499,13 @@ const handleSubscribe = async (client, packet, router) => {
   let hooks = null;
   let compiled = null;
   let context = null;
+  // The gate's policy for this feed, when one admitted it: it keeps the feed
+  // under watch for as long as it runs.
+  let policy = null;
   try {
     if (!client.isReady) await client.ready;
     if (controller.signal.aborted) return void client.subscriptions.delete(id);
-    const policy = proc.access === 'public' ? null : policyOf(client, router, proc);
+    policy = proc.access === 'public' ? null : policyOf(client, router, proc);
     if (policy === null && !hasSession(client) && proc.access !== 'public') {
       client.subscriptions.delete(id);
       const code = refusedFor(client);
@@ -540,7 +543,19 @@ const handleSubscribe = async (client, packet, router) => {
     const code = typeof error.code === 'number' ? error.code : 500;
     return void refuse(client, id, code, publicErrorMessage(code, error), method, publicErrorDetails(code, error));
   }
-  const options = { id, procedure: proc, context, args, lastEventId, signal: controller.signal, hooks, compiled };
+  const gated = policy !== null;
+  const options = {
+    id,
+    procedure: proc,
+    context,
+    args,
+    lastEventId,
+    signal: controller.signal,
+    hooks,
+    compiled,
+    gated,
+  };
+  if (gated) client.gate.watch(client, id, controller, policy, credential, context.principal);
   // The span covers the subscription's whole life, not just its setup: the
   // interesting number is how long a feed ran and how much it yielded.
   const started = now();
@@ -558,6 +573,7 @@ const handleSubscribe = async (client, packet, router) => {
       client.otel.recordError(handle, error, code);
     } finally {
       if (client.subscriptions.get(id) === controller) client.subscriptions.delete(id);
+      if (gated) client.gate.unwatch(client, id);
     }
     // The peer is told, but nobody was: a subscription that dies server-side
     // used to leave no trace at all on this side of the wire.

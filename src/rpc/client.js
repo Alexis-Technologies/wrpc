@@ -762,6 +762,8 @@ class Client extends Emitter {
     // A save queued in this turn must not land after the delete below.
     if (typeof this.session.end === 'function') this.session.end();
     this.session = null;
+    // The feeds a per-call gate admitted under it end now, `revoked`.
+    this.gate?.sessionEnded(this);
     // The other connections of this instance that restored the same token
     // end with it: a logout in one tab used to leave the session working in
     // the others until they reconnected. Ended, not removed — a handler
@@ -770,7 +772,10 @@ class Client extends Emitter {
     const others = this.#server?.clients;
     if (others) {
       for (const other of others) {
-        if (other !== this && other.session?.token === token) other.session.end?.();
+        if (other !== this && other.session?.token === token) {
+          other.session.end?.();
+          other.gate?.sessionEnded(other);
+        }
       }
     }
     // A session that never came from a store (a peer host's link identity)
