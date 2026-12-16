@@ -78,6 +78,18 @@ missing target, a subscription target or a `prefetch` above the server's
 | `meta` | `[]` | Message headers copied into `ctx.callMeta` |
 | `args` | `JSON.parse(body)` | `(body, headers, delivery) => args` |
 
+What is not one binding's goes into the fourth argument:
+
+| Option | Default | |
+| --- | --- | --- |
+| `auto` | `true` | Bind every declared `consumes` procedure, not only the table's |
+| `onDeadLetter` | — | Called before a message is dead-lettered, for alerting |
+| `logger` | the server's | Where the binding logs; `false` silences it |
+| `tokenClients` | `128` | Clients kept per `identity.trust: 'token'` binding |
+| `tokenTtl` | `60000` | Milliseconds a cached token client is trusted before its token goes to the session store again |
+| `encryption` | off | Opens what a publisher [sealed](../encryption#brokers) |
+| `auth` | off | Puts the deliveries under the per-call gate — see [Per-call checks](#per-call-checks) |
+
 ## What a message becomes
 
 Every delivery is an ordinary call packet dispatched by the core:
@@ -246,6 +258,10 @@ expired or revoked) or a `403` (`authorize` said no) is dead-lettered with
 its code in `x-wrpc-dead-reason` — neither is in `retryOn` — and a `503` (the
 store could not be asked) is retried. `revalidate` decides how often a cached
 token client's session is read again, in place of `tokenTtl`'s fixed window.
+
+A consumer that declares an `authorize` of its own runs **unchecked** in a
+binding without `auth`: the binding says so once, with the names
+(`auth.inactive` in the [log](../logging)).
 
 ## Draining and shutdown
 

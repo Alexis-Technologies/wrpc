@@ -85,7 +85,11 @@ const INTERNAL_MEMBERS = {
   // The broadcast fan-out's shared frames.
   ServerWsTransport: ['writeWith', 'writeShared'],
   // The dispatcher's.
-  Client: ['decodePacket', 'negotiateRevision'],
+  Client: ['decodePacket', 'negotiateRevision', 'metaMax'],
+  // The router's: what it compiled the definition into.
+  Procedure: ['hooks', 'semaphore'],
+  // The server that owns it, and Broadcast.ask().
+  Cluster: ['start', 'close', 'delta', 'broadcastAsk'],
 };
 
 // The `[Unreleased]` section of the CHANGELOG, split by its `### ` headings:
@@ -398,17 +402,23 @@ describe('the hand-written types', () => {
     }
   });
 
-  it('should declare every public member of a runtime class on its d.ts class', () => {
+  it('should declare every public member of a runtime class on its d.ts class, and none it does not have', () => {
     const { EventEmitter } = require('node:events');
     const ts = require(require.resolve('@tsd/typescript', { paths: [path.dirname(require.resolve('tsd'))] }));
     const declared = new Map();
-    for (const file of ['index.d.ts', 'src/rpc.d.ts', 'src/client.d.ts']) {
+    const statics = new Set();
+    // The one class known by an interface: a gate is made by createAuthGate.
+    const isGate = (node) => ts.isInterfaceDeclaration(node) && node.name.text === 'AuthGate';
+    for (const file of ['index.d.ts', 'src/rpc.d.ts', 'src/client.d.ts', 'src/webrtc/browser.d.ts']) {
       const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true);
       const visit = (node) => {
-        if (ts.isClassDeclaration(node) && node.name) {
+        if ((ts.isClassDeclaration(node) && node.name) || isGate(node)) {
           const members = declared.get(node.name.text) ?? new Set();
           for (const member of node.members) {
-            if (member.name && ts.isIdentifier(member.name)) members.add(member.name.text);
+            if (!member.name || !ts.isIdentifier(member.name)) continue;
+            const isStatic = member.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
+            if (isStatic) statics.add(`${node.name.text}#${member.name.text}`);
+            members.add(member.name.text);
           }
           declared.set(node.name.text, members);
         }
@@ -419,7 +429,14 @@ describe('the hand-written types', () => {
     const wrpc = require(path.join(ROOT, 'index.js'));
     const { Client } = require(path.join(ROOT, 'src/rpc/client.js'));
     const { Emitter } = require(path.join(ROOT, 'src/utils.js'));
-    const { ServerTransport } = wrpc;
+    const { SessionManager } = require(path.join(ROOT, 'src/rpc/sessions.js'));
+    const { createAuthGate } = require(path.join(ROOT, 'src/auth/gate.js'));
+    const { PeerHost } = require(path.join(ROOT, 'src/webrtc/host.js'));
+    const { ServerTransport, defineRouter, procedure } = wrpc;
+    const router = defineRouter({});
+    const rpc = new wrpc.RpcServer({ router, logger: false });
+    const gate = createAuthGate(true);
+    const sessions = new SessionManager({}, false);
     const { http: HttpTransport, ws: WsTransport, event: EventTransport } = ServerTransport.transport;
     const port = () => Object.assign(new EventEmitter(), { postMessage() {}, close() {} });
     const cases = [
@@ -427,10 +444,19 @@ describe('the hand-written types', () => {
       ['ServerHttpTransport', HttpTransport, () => new HttpTransport({ headers: {}, respond() {} })],
       ['ServerWsTransport', WsTransport, () => new WsTransport(Object.assign(new EventEmitter(), { send() {} }))],
       ['ServerEventTransport', EventTransport, () => new EventTransport(port())],
-      ['Client', Client, null],
-      ['RpcServer', wrpc.RpcServer, null],
+      ['Client', Client, () => new Client(new ServerTransport('x'))],
+      ['RpcServer', wrpc.RpcServer, () => rpc],
       ['WrpcClient', wrpc.WrpcClient, null],
+      ['Router', wrpc.Router, () => router],
+      ['Procedure', wrpc.Procedure, () => procedure({ handler: async () => {} })],
+      ['Cluster', rpc.cluster.constructor, () => rpc.cluster],
+      ['AuthGate', gate.constructor, () => gate],
+      ['SessionManager', SessionManager, () => sessions],
+      ['Session', wrpc.Session, () => sessions.create('token')],
+      ['PeerHost', PeerHost, () => new PeerHost({ router })],
     ];
+    const undeclared = [];
+    const absent = [];
     for (const [name, Class, make] of cases) {
       const runtime = new Set();
       for (let proto = Class.prototype; proto !== Emitter.prototype && proto !== Object.prototype;) {
@@ -446,9 +472,18 @@ describe('the hand-written types', () => {
       const internal = INTERNAL_MEMBERS[name] ?? [];
       for (const member of runtime) {
         if (member.startsWith('_') || internal.includes(member)) continue;
-        assert.ok(types.has(member), `${name}#${member} exists at runtime but its d.ts class never declares it`);
+        if (!types.has(member)) undeclared.push(`${name}#${member}`);
+      }
+      // The other way round, where there is an instance to ask. Not the
+      // transports: theirs is a contract a subclass completes.
+      if (!make || name.startsWith('Server')) continue;
+      for (const member of types) {
+        if (runtime.has(member) || member in Emitter.prototype || statics.has(`${name}#${member}`)) continue;
+        absent.push(`${name}#${member}`);
       }
     }
+    assert.deepStrictEqual(undeclared, [], 'members at runtime that no d.ts class declares');
+    assert.deepStrictEqual(absent, [], 'members a d.ts class declares and nothing has at runtime');
   });
 
   it('should resolve every relative x.js reference inside a shipped d.ts to a shipped x.d.ts', () => {
@@ -811,6 +846,93 @@ describe('the docs', () => {
   // every row names something the source still writes: a log line added
   // without a row, or a row left behind by a rename, fails here. It is the
   // only way a catalogue of two hundred names stays one.
+  // What a page's table lists: the first cell of each row, its names in
+  // backticks (a row may hold several).
+  const tabled = (page) => {
+    const names = new Set();
+    for (const line of read(page).split('\n')) {
+      if (!line.startsWith('| `')) continue;
+      for (const match of line.split('|')[1].matchAll(/`([\w.]+)`/g)) names.add(match[1]);
+    }
+    return names;
+  };
+
+  it('should list every option of a host and of the client in a table of its guide', () => {
+    const ts = require(require.resolve('@tsd/typescript', { paths: [path.dirname(require.resolve('tsd'))] }));
+    const optionsOf = (file, name) => {
+      const found = [];
+      const visit = (node) => {
+        if (ts.isInterfaceDeclaration(node) && node.name.text === name) {
+          for (const member of node.members) if (member.name) found.push(member.name.text);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true));
+      assert.ok(found.length > 0, `${file} has no interface ${name}`);
+      return found;
+    };
+    // The options a page of their own explains: that page must name them.
+    const ELSEWHERE = {
+      RpcServerOptions: {
+        encryption: 'encryption',
+        cluster: 'cluster',
+        rooms: 'scaling',
+        querystring: 'rest',
+        codec: 'codec',
+        metaMaxBytes: 'metadata',
+        declaredHeaders: 'metadata',
+      },
+      ClusterOptions: { maxMessage: 'compression', encryption: 'encryption' },
+      WrpcClientOptions: {
+        metaFormat: 'metadata',
+        querystring: 'rest',
+        validation: 'metadata',
+        attachments: 'streams',
+        codec: 'codec',
+        link: 'webrtc',
+        channel: 'webrtc',
+        maxMessageSize: 'webrtc',
+        compression: 'compression',
+        encryption: 'encryption',
+        mode: 'brokers/rpc',
+        address: 'brokers/rpc',
+        requestTimeout: 'brokers/rpc',
+        maxMessage: 'brokers/rpc',
+      },
+    };
+    // What WrpcClientProxy hands the connection it owns.
+    const INTERNAL = new Set(['WrpcClientOptions.proxy']);
+    const missing = [];
+    for (const [file, name, page] of [
+      ['index.d.ts', 'RpcServerOptions', 'docs/guide/server.md'],
+      ['index.d.ts', 'ClusterOptions', 'docs/guide/cluster.md'],
+      ['src/broker/index.d.ts', 'AttachConsumersOptions', 'docs/guide/brokers/consumers.md'],
+      ['src/client.d.ts', 'WrpcClientOptions', 'docs/guide/client.md'],
+      ['src/client.d.ts', 'RefreshOptions', 'docs/guide/client.md'],
+    ]) {
+      const listed = tabled(page);
+      for (const option of optionsOf(file, name)) {
+        const own = ELSEWHERE[name]?.[option];
+        const told = own ? new RegExp(`\\b${option}\\b`).test(read(`docs/guide/${own}.md`)) : listed.has(option);
+        if (!told && !INTERNAL.has(`${name}.${option}`)) missing.push(`${own ?? page}: ${name}.${option}`);
+      }
+    }
+    assert.deepStrictEqual(missing, []);
+  });
+
+  it('should show every event the client emits in the client guide', () => {
+    const guide = read('docs/guide/client.md');
+    const emitted = new Set();
+    for (const file of ['src/client/core.js', 'src/client/renewal.js']) {
+      for (const match of read(file).matchAll(/(?:this\.emit|#say)\(\s*'([a-z-]+)'/g)) emitted.add(match[1]);
+    }
+    // A transport's, re-read by the class that sits beside the client.
+    emitted.delete('message');
+    assert.ok(emitted.size >= 12, `only ${emitted.size} events found — the pattern stopped matching`);
+    const missing = [...emitted].filter((name) => !guide.includes(`client.on('${name}'`));
+    assert.deepStrictEqual(missing, []);
+  });
+
   it('should catalogue in the logging guide every log event the source writes, and nothing it does not', () => {
     const { readdirSync, readFileSync } = require('node:fs');
     const walk = (dir, out = []) => {
@@ -829,6 +951,7 @@ describe('the docs', () => {
       /\bfault\(\s*'([^'\n]+)'/g, // the ws / wt engines' #fault(event, error)
       /\bescalate\(\s*\w+,\s*'([^'\n]+)'/g, // the client's #escalate(error, event)
       /\bevent = '([^'\n]+)'/g, // …and its default
+      /#say\(\s*'[^'\n]+',\s*'([^'\n]+)'/g, // the renewal's #say(name, event, payload)
       /\brunDelivery\([^)]*?'([^'\n]+)'/g, // the adapters' handler-crash tail
       /\brefuseCall\([^)\n]*?'([^'\n]+)'\)/g, // the dispatcher's refusals
       /\bevent: [^,'\n]+ \? '([^'\n]+)' : '[^'\n]+'/g, // a name chosen by a condition…

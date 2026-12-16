@@ -41,11 +41,12 @@ with every adapter; the network half belongs to the shell.
 | `router` | — | The [`Router`](./router). Required. |
 | `basePath` | `'/api'` | Where both endpoints live. `''` serves from the root. |
 | `sessions` | `{}` | [Session](./sessions) store, cookie and token generator. |
+| `auth` | off | [Per-call checks](./auth#per-call-checks): identity (`401`, with a reason) and rights (`403`) on every call, subscribe and inbound event. `true`, or the server's level of the policy. |
 | `cors` | `null` | See [CORS](#cors) below. |
 | `backplane` | `null` | Carries room events between instances — see [Scaling](./scaling). |
 | `instanceId` | a uuid | Identifies this instance on the backplane. |
 | `generateId` | uuid v4 | Every id the server mints — `instanceId`, client ids, context uuids, stream ids, REST packet ids, SSE channel ids, the cluster epoch. Bring your own (cuid/ulid). See [Identifiers](./production#identifiers). |
-| `introspection` | `true` | `system/introspect` exposure: `true` public, `'session'` gated, `false` off. |
+| `introspection` | `true` | `system/introspect` exposure: `true` public, `'session'` gated, `false` off; or `{ access, schemas, authz }` — `schemas: false` keeps the input schemas back, `authz: true` adds each method's [effective `authz`](./auth#feeds). |
 | `maxBatch` | `128` | Packets accepted in one [batch frame](./client#batching). |
 | `maxSubscriptions` | `256` | Concurrent [subscriptions](./subscriptions) per client. |
 | `maxCalls` | `1000` | In-flight calls per client; past it a call answers `429`. |

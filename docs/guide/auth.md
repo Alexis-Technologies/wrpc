@@ -79,6 +79,7 @@ with.
 | A call refused 401/403 mid-session | `refresh`, single-flight; the call re-issues once — never for a 403 `forbidden`; a 401 `revoked` signs out |
 | A **re-subscribe** refused after a long outage | the same `refresh`, then the subscription re-opens once — feeds heal exactly like calls |
 | The refresh's own call refused | surfaces its refusal (never deadlocks the run it belongs to) |
+| Two tabs renew one pair of rotating tokens | `bearerAuth` renews in turn (Web Locks), and a tab that finds the pair renewed uses it |
 | The refresh refused the credential (401, 403) | the client [signs out](./client#signing-out); `bearerAuth` clears the store, so the next connect signs in fresh |
 | The refresh failed for now (503, a closed socket) | [tried again](./client#when-a-refresh-fails) a growing wait apart, then rested by a breaker — never a sign-out, and the store keeps the pair |
 
@@ -133,10 +134,11 @@ flowchart TB
 | Answer | `details.reason` | When |
 | --- | --- | --- |
 | `401` | `missing` | no token was presented |
-| `401` | `invalid` | a token the store does not know, or an `authenticate` function returned `null` |
-| `401` | `expired` | the principal's `expiresAt` passed, or the store no longer has the row |
+| `401` | `invalid` | a token the store does not know, and no `authenticate` function vouches for, or one that returned `null` |
+| `401` | `expired` | the principal's `expiresAt` passed, the store no longer has the row, or the token was renewed elsewhere |
 | `401` | `revoked` | the session was ended — a logout of the same token, on any connection |
 | `403` | `forbidden` | an `authorize` function said anything but `true`, or threw |
+| `429` | — | this connection presented 32 credentials that were nobody's within ten seconds; the store is not asked until they passed |
 | `503` | — | the store could not be asked; retryable, and never a reason to sign out |
 
 A logout ends the session of **its own token**: another device of the same user
@@ -148,9 +150,10 @@ The connection's principal is its session's `state`, available to a handler
 as `context.principal`. An `expiresAt` there (epoch milliseconds) expires it
 without a store read. `authenticate: 'connection'` checks only that;
 `authenticate: 'call'` (the default) adds `revalidate` — the session row read
-again once the interval has passed (`'call'`: on every call, `0`: never; a
-store that throws keeps the session and is asked again after a growing wait)
-— and the `authenticate` functions, run per call:
+again once the interval has passed since the store was last asked (`'call'`: on
+every call, `0`: never) — and the `authenticate` functions, run per call. A
+store that throws, or answers nothing for five seconds, keeps the session; after
+three failures in a row it is rested for the whole host and then asked once.
 
 ```js
 auth: {
@@ -160,6 +163,22 @@ auth: {
   },
 }
 ```
+
+A token that needs no store — a JWT — is the function's to judge. It is handed
+over as `credential` whenever no session says who the caller is: the packet's
+own, or the one the connection or the HTTP request presented and the store does
+not know:
+
+```js
+auth: {
+  authenticate: async (context, { credential, principal }) =>
+    principal ?? (credential === null ? null : verifyJwt(credential)), // { id, roles, expiresAt } or null
+}
+```
+
+Such a token has no row to delete: `revoke({ token })` refuses it on the
+connections that hold it, and a new connection is the function's decision — keep
+them short-lived, or check a list of revoked ones there.
 
 ### Levels
 
@@ -187,7 +206,9 @@ principal of the one above, and every `authorize` must allow. `merge` is
 inherited too, so `merge: 'compose'` on the server keeps its `authorize` in
 force everywhere until a level says `'replace'`. `enabled: false` on the server
 describes a policy without applying it: only the levels that say `auth: true`
-run it. A unit can no longer have a method named `auth` (since 4.0).
+run it. A procedure whose own `authorize` or `authz` nothing runs for that
+reason is named once when the server is built (`auth.inactive` in the
+[log](./logging)). A unit can no longer have a method named `auth` (since 4.0).
 
 ### Revocation
 
@@ -205,11 +226,14 @@ await server.rpc.revoke({ subject: user.id });             // "sign out everywhe
 await server.rpc.revoke({ subject: user.id, except: token }); // "sign out the other devices"
 ```
 
-A subject is a principal's `id` (`session.state.id` by default). `revoke({
-subject })` ends the live sessions; their rows stay in the store, so delete
-them there too (a set of tokens per user), or a device that reconnects
-restores its session. `revocation: 'local'` keeps every revocation on its
-instance; the others then notice at their next `revalidate`.
+A subject is a principal's `id` (`session.state.id` by default). The rows go
+too, a subject's where the store [can delete by one](./sessions): `revoke`
+answers `{ rows }`, how many went, or `null` with a warning when the store
+cannot say — **a row that stays lets its holder in again** at the next HTTP
+request or reconnect. Until the rows are gone no instance restores what the
+revocation names. Each instance that ended something says `session.revoked`.
+`revocation: 'local'` keeps every revocation on its instance; the others then
+notice at their next `revalidate`.
 
 ### Surfaces
 
@@ -227,12 +251,25 @@ surface keeps what it did and opts in on its own:
 ### Feeds
 
 A subscription the gate admitted is not checked once and forgotten: it stays
-under watch while it runs and ends with an `end` of `401` — `expired` once
-its principal's `expiresAt` passes or a revalidation finds its row gone,
-`revoked` once its session is ended — even while its generator waits for a
-value. The client's `refresh` then renews the credential and opens the feed
-again, resuming from `lastEventId` where it was tracked. A store that fails
-keeps the feed; a feed with `auth: false` runs as in 3.1.
+under watch while it runs, and ends — even while its generator waits for a
+value — with an `end` of
+
+- `401` `expired`, once its principal's `expiresAt` passes or its row is gone;
+- `401` `revoked`, once its session is ended;
+- `403` `forbidden`, or the `401` of an `authenticate` that says `null`, at the
+  next `revalidate`: the feed takes the admission a call takes again, functions
+  and all. So `authorize` also runs on a timer — once per feed and interval,
+  a little spread out — and an authorizer that counts or audits sees those runs.
+  Only a definite answer ends a feed: one that threw, a `408`, a `429` or a
+  `5xx` leaves it running for the next look. Under `revalidate: 0` and
+  `authenticate: 'connection'` nothing is asked again.
+
+After a `401` the client's `refresh` renews the credential and opens the feed
+again, resuming from `lastEventId` where it was tracked; a `403` is the end of
+it. A token renewed on the live connection (`startSession` in the refresh)
+carries its feeds along: they go on under the new session when its state has the
+same `id`. A store that fails keeps the feed; a feed with `auth: false` runs as
+in 3.1.
 
 `introspection: { authz: true }` adds each method's effective `authz` to
 introspection, for a client that checks a right before it calls; the server

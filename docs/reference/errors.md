@@ -79,12 +79,13 @@ A code above `599` is reported as `500`.
 | Code | Meaning | Where it comes from |
 | --- | --- | --- |
 | `400` | Malformed packet, unparseable frame, duplicate in-flight call id, invalid arguments, `{type:'call'}` against a subscription; a [binary stream](../guide/streams#size) that went past its announced size or ended short of it — answered on the stream's id, and thrown to its reader | dispatcher, [validators](../guide/router#validators), streams |
-| `403` | No [session](../guide/sessions) for `access: 'session'`; an SSE channel presented without its cookie identity; a cross-site `GET` | core, [SSE](../guide/sse) |
+| `401` | Under [`auth`](../guide/auth#per-call-checks) only: who the caller is does not hold. `details.reason` says why — `missing`, `invalid`, `expired`, `revoked` — and is what a client acts on: a `revoked` signs out, the others are worth a refresh | the per-call gate, on a call, a feed's `end`, a [cluster ask](../guide/cluster#on-behalf-of-a-caller) |
+| `403` | No [session](../guide/sessions) for `access: 'session'` on a server without `auth`; with it, a right the caller lacks — `details.reason: 'forbidden'`, never helped by a refresh (and `local: true` when the client's own `authorize` said so); an SSE channel presented without its cookie identity; a cross-site `GET` | core, the per-call gate, [SSE](../guide/sse) |
 | `404` | No such unit, version or procedure | router lookup |
 | `408` | Procedure `timeout` elapsed, or an [ask](../guide/rooms#asking-a-room) went unanswered; a [binary stream nobody read](../guide/streams#limits) within `streamIdleTimeout`, or one whose reader took nothing of what waited for it for that long while its sender was [held back](../guide/streams#limit) — said to its sender, and thrown to its reader; a stream this end was sending to a receiver that held it back and went silent, or held it at one limit past `streamHoldTimeout` — the `error` of its writable | router, `expectAnswer`, dispatcher, client |
 | `409` | Unknown SSE channel — the server no longer holds that id | SSE |
 | `413` | A chunk for a [stream nobody reads yet](../guide/streams#limits) that takes what the connection's streams hold — read or not, where its socket can be paused — past `maxStreamBuffer`, or — where the carrier cannot pause, for a sender that asked for no [limit](../guide/streams#limit) or wrote past it — a stream too far ahead of its reader; answered on the id of the stream that went past it, and thrown to its reader | dispatcher, client |
-| `429` | `maxCalls` in flight on this connection, `maxStreams` open on it — or, thrown by `createStream()` and answered to the call whose handler asked, [`maxOutboundStreams`](../guide/streams#limits) open towards it — or `maxChannelsPerAddress` for SSE | dispatcher, `createStream()` on both ends, SSE |
+| `429` | `maxCalls` in flight on this connection, `maxStreams` open on it — or, thrown by `createStream()` and answered to the call whose handler asked, [`maxOutboundStreams`](../guide/streams#limits) open towards it — or `maxChannelsPerAddress` for SSE; a connection that presented 32 [credentials](../guide/auth#codes-and-reasons) in ten seconds that were nobody's | dispatcher, the per-call gate, `createStream()` on both ends, SSE |
 | `499` | Cancelled by the caller — `{type:'cancel'}`, or an aborted `signal`; a [binary stream its reader let go of](../guide/streams#ended-by-the-receiver) — said to the stream's sender, on the stream's id, and found on `writable.error`; a stream its **sender** terminated — thrown to its reader, which was promised more | dispatcher, client, streams |
 | `500` | Handler threw without a code; a subscription handler returned a non-iterable; an `output` validator rejected the result | router |
 | `501` | No responder registered for an [ask](../guide/rooms#asking-a-room); a binary stream attempted over [SSE](../guide/sse#what-it-cannot-do) | client, SSE |
@@ -102,6 +103,7 @@ already-rejected call silently rather than surfacing it twice — you see the
 | Code | Retry? | Broker consumer | Why |
 | --- | --- | --- | --- |
 | `400`, `403`, `404`, `501` | **No** | dead letter | The same request will fail identically. |
+| `401` | After a refresh | dead letter | The client's `refresh` renews the credential and asks again, once; `revoked` needs a sign-in. |
 | `408` | Careful | retry | Only if the operation is idempotent — it may have completed. |
 | `409` | Automatic | — | The SSE transport starts a fresh channel itself. |
 | `429`, `503` | **Yes, with backoff** | retry | Load or a rolling deploy; both are temporary by construction. |

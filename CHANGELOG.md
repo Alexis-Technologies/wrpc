@@ -30,16 +30,22 @@ narrower promise — see
   `authenticate(context, { session, credential, principal })` function
   returned — is `context.principal`; an `expiresAt` on it expires it without
   a store read, and `revalidate` (60 s by default, `'call'` for every call,
-  `0` never) reads the session row again, so a row deleted or rewritten in
-  the store is what the next call sees. A store that throws there is not a
-  missing session: the connection keeps it, a `revalidate: 'call'`
-  procedure answers `503`, and the store is asked again after a growing wait
-  (`session.revalidate`). One base shape at every level, each level adding
+  `0` never) reads the session row again, counted from when the store was last
+  asked, so a row deleted or rewritten in the store is what the next call
+  sees; a `state` write on its way is waited for, never lost to it. A store
+  that throws there, or answers nothing for 5 s, is not a missing session:
+  the connection keeps it, a `revalidate: 'call'` procedure answers `503`,
+  and three failures in a row rest the store for the whole host, until one
+  read goes through (`session.revalidate`, `session.store.recovered`). A
+  token the store does not know — a JWT on the handshake or an HTTP request —
+  is handed to the `authenticate` function as `credential`. One base shape at every level, each level adding
   only its own fields (`authz` on a unit and a procedure, `revocation`,
   `challenge` and `maxCredentialBytes` on the server); the lowest level that
   sets a field wins it, a function replaces the inherited one unless
   `merge: 'compose'` chains them, `enabled: false` describes a policy
-  without applying it, `auth: false` keeps a procedure on the 3.1 check.
+  without applying it — a procedure whose own `authorize` nothing runs for
+  that reason is named once (`auth.inactive`) — and `auth: false` keeps a
+  procedure on the 3.1 check.
   `auth.challenge` is the `WWW-Authenticate` of an HTTP `401`, on the core's
   REST and the fastify plugin's native routes alike.
   `introspection: { authz: true }` carries each method's effective `authz`.
@@ -55,18 +61,23 @@ narrower promise — see
   without it (a JWT). The field is taken off the packet before any hook,
   span or log line sees it — on a server without a gate too — and anything
   but a string of at most `auth.maxCredentialBytes` (8192) characters is a
-  `400`. A server older than 4.0 ignores it and hands it to its hooks: send
+  `400`. A connection that presented 32 in ten seconds that were nobody's is
+  answered `429`, and the store is not asked. A server older than 4.0 ignores it and hands it to its hooks: send
   it only to a 4.0 server.
 - **A feed the gate admitted stays under its watch.** It used to be checked
   when it started and never again: a logout, an expiry, a role removed —
   the feed went on. Now it ends with an `end` of `401` — `expired` when its
-  principal's `expiresAt` passes or a revalidation finds its row gone,
-  `revoked` when its session is ended (a logout of the same token, on any
-  connection of the instance) — even while its generator waits for a value,
-  so the client hears it at once, refreshes and opens it again (its existing
-  refresh-and-reopen). One timer per connection; a store that fails keeps
-  the feed, and `revalidate: 'call'` re-reads a feed's row at the default
-  interval (a value is not a call). A feed with `auth: false` runs as in 3.1.
+  principal's `expiresAt` passes or its row is gone, `revoked` when its
+  session is ended — even while its generator waits for a value, so the client
+  hears it at once, refreshes and opens it again (its existing
+  refresh-and-reopen). At each `revalidate` (the default interval under
+  `'call'`: a value is not a call) it takes the admission a call takes,
+  `authenticate` and `authorize` included: a right taken away ends it with a
+  `403`, while a function that threw leaves it for the next look. A token
+  renewed on the live connection (`startSession`) carries its feeds to the new
+  session when the state's `id` is the same, and whoever else holds the old
+  token is told `expired`, never `revoked`. One timer per connection; a feed
+  with `auth: false` runs as in 3.1.
 - **Revocation across instances: `RpcServer#revoke` and a logout that
   travels.** A logout ended its session on the connections of its own
   instance only; the others kept it until they reconnected. Under the gate's
@@ -77,7 +88,12 @@ narrower promise — see
   anywhere, every session of a user, or all but the current one. The
   backplane carries a token's SHA-256, never the token, in a new cluster
   command op (`revoke`, `Cluster#revoke`) an older instance ignores. A
-  revoked packet credential is refused `401 revoked` and its feeds end.
+  revoked packet credential is refused `401 revoked` and its feeds end. The
+  rows go too — a subject's where the store has the new, optional
+  `deleteBySubject` (`MemorySessionStore`, `createRedisSessionStore({ subjects:
+  true })`, `sealedStore` over either) — and `revoke` answers `{ rows }`:
+  `null`, with a warning, where they stayed and would let their holders in
+  again. `session.revoked` is the line an instance leaves.
   `revocation: 'local'` keeps it on the instance; without `auth`, a logout
   stays where it was made, as in 3.1.
 - **The client signs out, and only when it must.** A refusal's reason is
@@ -89,9 +105,14 @@ narrower promise — see
   connection is down, otherwise `refresh.retry.attempts` (5) times a growing
   wait apart, then rested by a breaker for `refresh.cooldown` (60 s), after
   which one attempt goes through (`'refresh-stalled'`; `onExhausted:
-  'signOut'` signs out instead). A refused caller waits no longer than its
-  own deadline and gets its refusal back with `details.refresh: 'pending'`.
-  Signing out: `onSignOut(client, { reason, error })`, `'signed-out'`,
+  'signOut'` signs out instead), by itself when feeds are waiting for it. A
+  refusal of the credential before is asked again under the new one, with no
+  second refresh. A refused caller waits no longer than its
+  own deadline, or an aborted `signal`, and gets its refusal back with
+  `details.refresh: 'pending'`. `bearerAuth` renews one client of a store at a
+  time (Web Locks across tabs), so two tabs no longer spend one rotating
+  refresh token twice. Signing out: `onSignOut(client, { reason, error })`,
+  then `'signed-out'`,
   `client.signedOut`; `signOut: 'anonymous'` (default) keeps the connection
   for public methods, `'close'` closes it; `reauthenticate()` — or a
   reconnect whose `authenticate` succeeds — signs back in. A feed whose
@@ -124,11 +145,28 @@ narrower promise — see
   `bearerAuth` cleared the token pair on any throw — a `503` of a server
   restarting signed the user out at the next reconnect. Now only a refused
   credential signs out; any other failure is tried again and rested by a
-  breaker, and `bearerAuth` clears the pair on a sign-out only.
+  breaker, and `bearerAuth` clears the pair on a sign-out, or when `refresh`
+  answers nothing to store. A reconnect whose `authenticate` is refused with a
+  code of `refresh.fatal` (`[401, 403]`) signs out too, and keeps the
+  connection for public methods, where it used to come back with the same
+  credential for ever.
 - **Breaking: `auth` is a reserved key of a unit**, beside `on`, `hooks`,
   `emits` and `consumes`: it holds the unit's level of the per-call auth
   policy. A unit with a method named `auth` is refused with a `ConfigError`
   that says so; a unit NAMED `auth` (`{ auth: { signIn } }`) is unaffected.
+
+### Fixed
+
+- **A feed resumed on an SSE channel went quiet.** The channel outlives its
+  stream, so a reconnecting client opens its feeds again under the same ids;
+  the feed each one replaced then said its `end` under that id, and the client
+  dropped the one it had just resumed. In every release that has SSE, with or
+  without `auth`.
+- **A store that was down only when a connection came** left that connection on
+  `503` for its whole life. The session is asked for again by the calls that
+  come, a growing wait apart, until the store answers.
+- A feed unsubscribed, or disconnected, while its `onSubscribe` hook was
+  awaited still started its handler.
 
 ### Upgrading from 3.1
 
@@ -137,6 +175,9 @@ narrower promise — see
   sign-out, through `onSignOut`). `refresh: { handler, retry: false,
   cooldown: 0 }` is the one attempt of 3.1; a handler that means "sign the
   user out" throws a `401`, or an error with `signOut: true`.
+- An `authenticate` hook that fails a reconnect with a `401` or a `403` signs
+  the client out now: listen to `'signed-out'`, and throw an error without
+  such a code for a failure that should be tried again.
 - Rename a method called `auth` inside a unit — `users.auth` becomes, say,
   `users.authenticate`. Its wire target (`users/auth`) changes with it, so the
   clients that call it change too.

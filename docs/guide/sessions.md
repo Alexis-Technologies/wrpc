@@ -94,6 +94,24 @@ anywhere. A logout ends the session of **its own token**: each device that
 signed in on its own holds another, and keeps it. A store with short TTLs and
 `touch()` narrows the window either way.
 
+**A renewed token is not a logout.** `startSession()` with another token on a
+connection that has a session — the usual `auth/refresh` — retires the old one
+as *expired*: with [`auth`](./auth#feeds), the connection's feeds go on under
+the new session when its state has the same `id`, and whoever else holds the
+old token is told to renew it, not that it was revoked.
+
+**Give the state an `id`.** It is the subject `revoke({ subject })` ends every
+session of, and what tells a renewed session from another user's.
+
+**Deleting by subject.** A store may have `deleteBySubject(subject,
+exceptToken)`, which answers how many rows went; `server.rpc.revoke({ subject
+})` uses it. `MemorySessionStore` has it, `createRedisSessionStore` under
+`subjects: true` (a sorted set of tokens per `id`, two more commands a write),
+and `sealedStore` over a store that does, which it tells an HMAC of the
+subject. Such a store is handed the `subject` with `set`, `touch` and `delete`.
+Without it the rows stay, `revoke` answers `{ rows: null }` and says
+`session.revoke.rows`: delete them yourself, or their holders get in again.
+
 **A store that fails is not a missing session.** When the store throws while a
 connection's token is restored (`session.restore` in the log), the connection
 goes on without a session, and a `session` procedure answers it `503` — which

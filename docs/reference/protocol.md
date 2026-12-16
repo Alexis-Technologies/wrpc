@@ -1000,9 +1000,10 @@ with these codes and reasons in `details`:
 | --- | --- | --- |
 | `401` | `missing` | no credential: neither the connection nor the packet presented one |
 | `401` | `invalid` | a credential the server does not know |
-| `401` | `expired` | it expired, or its session is gone from the store |
+| `401` | `expired` | it expired, its session is gone from the store, or the token was renewed |
 | `401` | `revoked` | its session was ended — a logout of the same token |
 | `403` | `forbidden` | the caller is known and may not do this |
+| `429` | — | too many credentials on this connection were nobody's |
 | `503` | — | the session store could not be asked; retry |
 
 A `401` asks the client to renew its credential (a refresh) unless the
@@ -1120,7 +1121,10 @@ message kind (presence hello/state/delta/bye, request `q`/answer `a`,
 command `cmd`, node event `e`). A `cmd` of op `revoke` (since 4.0) ends
 sessions on every instance — `token`, a token's SHA-256 in base64url (the
 token itself never travels), or `subject`, a principal id, with `except`,
-the hash of the one token to spare; an older instance ignores the op. These
+the hash of the one token to spare; `reason: 'expired'` says the token was
+renewed, not revoked, and `done: true` is the second word of the same
+revocation, once its rows are gone — in between no instance restores what it
+names. An older instance ignores the op. These
 envelopes are an implementation
 detail of `@alexify/wrpc`'s own cluster layer, not part of the frozen wire
 protocol clients speak — they never reach a client connection.

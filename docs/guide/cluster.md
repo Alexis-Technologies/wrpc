@@ -79,6 +79,7 @@ from "same process, merge them".
 | `rooms` | all | Which rooms replicate: an array, predicate or RegExp. See the cardinality note below. |
 | `maxFetch` | `1000` | Per-node ceiling on one `fetchClients` reply; a node over it answers its first `maxFetch` descriptors and the result carries `truncated: true` (never silent). `0` disables. |
 | `secret` | — | Opt-in HMAC-SHA256 envelope authentication, with replay protection — see [Trusting the backplane](#trusting-the-backplane). |
+| `identity` | `'node'` | Who an `ask` runs as on the node that answers it: `'node'` trusts the node that asked, `'principal'` checks the caller it asks for — see [On behalf of a caller](#on-behalf-of-a-caller). Needs `secret`; a responder may say otherwise. |
 | `replay` | `'strict'` | Under `secret`: what to do with a signed envelope that carries no counter, which is what a 1.x node sends. `'strict'` refuses it; `'accept'` lets it through during a rolling upgrade from 1.x. |
 | `maxSkew` | `30000` ms | Under `secret`: how far an envelope's clock may sit from this node's, both ways. |
 | `compression` | off | Deflate the cluster envelopes this node publishes, after signing — the same marker and two-step rollout rule as [`rooms.compression`](./scaling#compression); an unreadable envelope logs `cluster.encoded`. |
@@ -291,7 +292,10 @@ responder, or for every responder with `cluster: { identity: 'principal' }`
 an `expiresAt` that passed, the `authenticate` functions, then the
 `authorize` ones with the responder's `authz`; a refusal comes back in
 `errors` as `'401 missing'`, `'401 expired'`, `'401 invalid'` or
-`'403 forbidden'`. It needs `cluster.secret` — an unsigned principal is
+`'403 forbidden'` — the code and the reason, never the text of an error one of
+those functions threw: that stays in the answering node's log
+(`cluster.ask.refused`, `auth.authorize.failed`). `auth: false` on a responder
+keeps it on the asking node's word. It needs `cluster.secret` — an unsigned principal is
 anyone's to claim — and it moves no trust boundary: a principal is what a
 node of the fleet **says** about its caller, not a proof the caller made.
 

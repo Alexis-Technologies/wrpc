@@ -135,6 +135,10 @@ await WrpcClient.connect(url, {
 | `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
 | `authenticate` | — | Presents the connection's credential; awaited before the reconnect restore — see [Authenticating](#authenticating). |
 | `refresh` | — | Single-flight credential refresh with a one-shot retry — see [Refreshing a credential](#refreshing-a-credential). |
+| `credential` | — | A function whose answer rides every call, subscribe and event packet, for a server that checks it per call — see [A credential on every packet](#per-packet-credential). |
+| `signOut` | `'anonymous'` | What a [sign-out](#signing-out) does to the connection: `'anonymous'` keeps it for public methods, `'close'` closes the client. |
+| `onSignOut` | — | Runs once per sign-out, before `'signed-out'`: where a token store is cleared — see [Signing out](#signing-out). |
+| `authorize` | — | Refuses a call the introspected `authz` says the caller may not make, before it is sent — see [Checking a right before calling](#checking-a-right-before-calling). |
 | `headers` | — | Connection-phase headers, re-evaluated per open; validated by `schema.headers` — see [Metadata](./metadata). |
 | `meta` | — | Connection-phase metadata (unvalidated); per-call twin via `{ meta }` / `withMeta()` — see [Metadata](./metadata). |
 | `carrier` | `'auto'` | ws only — how `headers`/`meta` leave on the handshake: real headers from Node, subprotocol tokens from a browser; `'protocol'` / `'query'` force one — see [Choosing the ws carrier](./metadata#choosing-the-ws-carrier-carrier). |
@@ -344,6 +348,31 @@ deadlock). A subscription refused with a code **outside** `refresh.on`
 stays terminal — re-subscribe from the handle's `onError` if such a feed
 can outlive its session.
 
+A call refused for the credential **before** — it crossed the renewal on the
+wire — goes out again under the new one, with no second refresh. Aborting a
+call's `signal` ends its wait for a refresh at once, with a `499`.
+
+### A credential on every packet {#per-packet-credential}
+
+`headers` present a credential to the **connection**. A server with
+[per-call checks](./auth#per-call-checks) can be handed one with every packet
+instead, and checks the call by it alone:
+
+```js
+const client = await connect(url, {
+  credential: () => tokens.access, // a string, or null for none
+  refresh: async (c) => (tokens = await c.call('auth/refresh', { token: tokens.refresh })),
+});
+```
+
+It is read on every open — after `authenticate` — and again inside every
+refresh, so a packet never waits for it, and it wins over the connection's
+session for that call. `bearerAuth({ perCall: true })` from
+[`@alexify/wrpc/auth`](./auth#the-client-half-stores-and-bearerauth) wires it
+to a token store. Not on the REST leg, whose requests present `headers` each
+time. Send it only to a 4.0 server: an older one ignores the field and hands it
+to its hooks.
+
 ### When a refresh fails {#when-a-refresh-fails}
 
 Not every failure of a refresh means the user must sign in again. A server
@@ -380,7 +409,18 @@ const client = await connect(url, {
 
 `retry: false, cooldown: 0` is one attempt and no breaker — the 3.1 schedule.
 A feed whose refresh failed for now is owed one: it opens again once a later
-refresh, a sign-in or a reconnect succeeds.
+refresh, a sign-in or a reconnect succeeds, and the client tries for it by
+itself when the breaker's rest is over — a page that only listens makes no call
+that would.
+
+| `refresh.…` | Default | |
+| --- | --- | --- |
+| `handler` | — | Renews the credential; `refresh: fn` is the same with every default |
+| `on` | `[401]` | The refusal codes that run it |
+| `fatal` | `[401, 403]` | The codes of its own failure that sign out |
+| `retry` | `{ attempts: 5, minDelay: 500, maxDelay: 30000 }` | The attempts of a run; `false` for one |
+| `cooldown` | `60000` | Milliseconds the breaker rests it; `0` for no breaker (a feed is then tried for every `maxDelay`) |
+| `onExhausted` | `'wait'` | Or `'signOut'` |
 
 A server with [per-call checks](./auth#per-call-checks) says why it refused:
 a `403` with `details.reason: 'forbidden'` is a right the caller lacks and is
@@ -390,10 +430,13 @@ reason (a server without `auth`) is refreshed as before when it is listed.
 
 ### Signing out {#signing-out}
 
-A refused credential or a revoked session signs the client out — once:
-`onSignOut(client, { reason, error })` runs (where a token store is cleared:
-`bearerAuth` does it), `'signed-out'` is emitted, and `client.signedOut` is
-true. `signOut: 'anonymous'` (the default) keeps the connection for public
+A refused credential or a revoked session signs the client out — once, and so
+does a reconnect whose `authenticate` is refused with a code of
+`refresh.fatal`: the next one would present the same credential.
+`client.signedOut` is true at once, `onSignOut(client, { reason, error })` runs
+(where a token store is cleared: `bearerAuth` does it), and `'signed-out'` is
+emitted when it is done — so a listener may sign in again there. `reason` is
+`'revoked'`, `'refresh'`, `'authenticate'` or `'refresh-unavailable'`. `signOut: 'anonymous'` (the default) keeps the connection for public
 methods and refreshes nothing until a sign-in; `signOut: 'close'` closes the
 client.
 
@@ -409,8 +452,9 @@ A reconnect whose `authenticate` succeeds signs back in too.
 
 With the server's `introspection: { authz: true }`, each method carries its
 `authz`, and the client's `authorize(authz, { method, kind })` can refuse a
-call before it is sent — a `403` with `details: { reason: 'forbidden', local:
-true }`. A feed is checked by a synchronous answer only. It is advice for the
+call before it is sent — anything but `true` is a `403` with `details: {
+reason: 'forbidden', local: true }`. A feed is checked by a synchronous answer
+only: one that answers a promise is left to the server. It is advice for the
 interface — hide a button, skip a doomed round trip — and the server checks
 regardless.
 
@@ -500,7 +544,12 @@ client.on('reconnect', ({ units, attempts, subscriptions }) => {});
 client.on('reconnect-failed', ({ attempts }) => {});
 client.on('restore-failed', ({ error, attempts }) => {});
 client.on('authenticate-failed', ({ error, attempts, reconnected }) => {});
+client.on('refresh-failed', ({ error, cause, transient }) => {}); // once per run; `transient`: it is tried again
+client.on('refresh-stalled', ({ error, cooldown }) => {}); // the breaker rests the refresh
+client.on('signed-out', ({ reason, error }) => {});
 client.on('heartbeat-timeout', () => {});
+client.on('transport-fallback', ({ from, to }) => {});
+client.on('drain', () => {}); // a paced transport takes more
 client.on('unhandled-event', ({ name, data }) => {});
 client.on('error', (error) => {});
 ```
