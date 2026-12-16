@@ -309,6 +309,9 @@ class Client extends Emitter {
     // Whether the request or handshake that made this client presented a
     // token at all: a 401 then says `invalid` rather than `missing`.
     this.presentedToken = false;
+    // That token, when the store knows no session by it: for an
+    // `authenticate` function of the gate's policy to judge (a JWT).
+    this.unknownToken = null;
   }
 
   // `level` is the line's: `error` by default — a handler that threw, a
@@ -754,11 +757,19 @@ class Client extends Emitter {
 
   initializeSession(token, data = {}) {
     const sessions = this.#requireSessions('initializeSession');
-    // Re-initializing the SAME token must not finalize first: with an async
-    // store the fire-and-forget delete(token) could land after the new
-    // set(token) and silently wipe the fresh session
-    if (this.session && this.session.token !== token) void this.finalizeSession();
+    const { session } = this;
     this.holdSession(sessions.create(token, data));
+    if (!session) return true;
+    // The feeds of the session before go on under this one, once a per-call
+    // gate finds it to be the same caller's: a token renewed on a live
+    // connection is not a logout.
+    this.gate?.sessionReplaced(this);
+    // Re-initializing the SAME token must not finalize it: with an async
+    // store the fire-and-forget delete(token) could land after the new
+    // set(token) and silently wipe the fresh session. Whoever else holds the
+    // one before is told `expired`: a renewed credential helps them, where
+    // `revoked` would sign them out.
+    if (session.token !== token) void this.#retire(session, 'expired');
     return true;
   }
 
@@ -772,19 +783,28 @@ class Client extends Emitter {
     this.session = session;
     this.sessionUnavailable = false;
     this.recovery = null;
+    this.unknownToken = null;
     session.onEnd((reason) => {
       if (this.session === session) this.gate?.sessionEnded(this, reason);
     });
   }
 
   async finalizeSession() {
-    if (!this.session) return false;
-    const { token, state } = this.session;
-    // A save queued in this turn must not land after the delete below. The
-    // feeds a per-call gate admitted under it end with it, `revoked`.
-    if (typeof this.session.end === 'function') this.session.end();
+    const { session } = this;
+    if (!session) return false;
+    // The feeds a per-call gate admitted under it end with it, `revoked`.
+    if (typeof session.end === 'function') session.end();
     else this.gate?.sessionEnded(this, 'revoked');
     this.session = null;
+    await this.#retire(session, 'revoked');
+    return true;
+  }
+
+  // A session of this connection that is over, for everyone who holds it.
+  async #retire(session, reason) {
+    const { token, state } = session;
+    // A save queued in this turn must not land after the delete below.
+    session.end?.(reason);
     // The other connections that hold the token end with it: a logout in
     // one tab used to leave the session working in the others until they
     // reconnected. Ended, not removed — a handler still running there keeps
@@ -792,23 +812,21 @@ class Client extends Emitter {
     // per-call gate says it to its instance and, under `revocation:
     // 'broadcast'`, to the cluster; without one it is this instance's
     // connections, and another learns it from the store.
-    const told = this.#server?.sessionFinalized?.(token) === true;
-    if (!told) this.#endOthers(token);
+    const told = this.#server?.sessionFinalized?.(token, reason) === true;
+    if (!told) this.#endOthers(token, reason);
     // A session that never came from a store (a peer host's link identity)
     // has nothing to destroy.
-    if (!this.#sessions) return true;
+    if (!this.#sessions) return;
     await this.#sessions.destroy(token, state);
-    // Said again once the row is gone: a connection that restored it between
-    // the first word and the delete holds a session nothing else would end.
-    if (told) this.#server.sessionFinalized(token);
-    return true;
+    // Said once more when the row is gone: until then nobody restores it.
+    if (told) this.#server.sessionFinalized(token, reason, true);
   }
 
-  #endOthers(token) {
+  #endOthers(token, reason) {
     const others = this.#server?.clients;
     if (!others) return;
     for (const other of others) {
-      if (other !== this && other.session?.token === token) other.session.end?.();
+      if (other !== this && other.session?.token === token) other.session.end?.(reason);
     }
   }
 

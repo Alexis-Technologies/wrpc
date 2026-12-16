@@ -796,14 +796,6 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
   write(data: string | ArrayBufferView): boolean | void;
 }
 
-/**
- * Truncated exponential backoff with full jitter:
- * `delay = random(0, min(maxDelay, minDelay * factor ** attempt))`.
- */
-/**
- * Runs once for all concurrent refusals; receives the FIRST refusal's error.
- * A throw makes every waiting call surface its own original refusal.
- */
 /** The object form of the `refresh` option. */
 export interface RefreshOptions {
   handler: RefreshHook;
@@ -826,8 +818,16 @@ export interface SignOutInfo {
   error: unknown;
 }
 
+/**
+ * Runs once for all concurrent refusals; receives the FIRST refusal's error.
+ * A throw makes every waiting call surface its own original refusal.
+ */
 export type RefreshHook = (client: WrpcClient<any>, error: unknown) => unknown;
 
+/**
+ * Truncated exponential backoff with full jitter:
+ * `delay = random(0, min(maxDelay, minDelay * factor ** attempt))`.
+ */
 export interface ReconnectOptions {
   /** First retry window in ms; default 2000. */
   minDelay?: number;

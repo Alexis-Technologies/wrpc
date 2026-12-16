@@ -61,9 +61,10 @@ const {
 const { DEFAULT_META_MAX, declaredData } = require('./meta.js');
 const { readDeclared, normalizeDeclaredHeaders } = require('./handshake.js');
 const { AMBIENT_HEADERS } = require('./reserved.js');
+const { clip, lineLevels } = require('./errors.js');
 const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
-const { gateFor } = require('../auth/gate.js');
-const { resolveAuth } = require('../auth/policy.js');
+const { createAuthGate, gateFor } = require('../auth/gate.js');
+const { isInactive, sayInactive } = require('../auth/inactive.js');
 
 // After this long an unsettled onConnect chain logs a warning: a hook that
 // never resolves holds the client's dispatch (see #addClient), and the warn
@@ -111,14 +112,6 @@ const recoveryOf = (client, restore, log) => {
 
 // A field of `revoke()`: absent, or a non-empty string.
 const isRevokeText = (value) => value === undefined || (typeof value === 'string' && value.length > 0);
-
-// Who a connection's session stands for, as the gate last admitted it — the
-// principal a function said, else the session's state.
-const principalOf = (client) => {
-  const state = client.authState;
-  if (state !== null && state.session === client.session) return state.admitted ?? state.principal;
-  return client.session?.state ?? null;
-};
 
 const ServerHttpTransport = ServerTransport.transport.http;
 const ServerWsTransport = ServerTransport.transport.ws;
@@ -311,6 +304,9 @@ class RpcServer extends Emitter {
   // `introspection: { authz: true }`: introspection carries each method's
   // effective `auth.authz`, which the gate resolves.
   #introspectAuthz = false;
+  // The level of a line about a cluster ask refused on this node: another
+  // node can ask in a loop.
+  #askLevels = lineLevels();
 
   constructor(options = {}) {
     super({ warn: emitterWarning(options.logger) });
@@ -472,6 +468,13 @@ class RpcServer extends Emitter {
       label: 'RpcServer: options',
       sessions: this.#sessions,
     });
+    if (this.#gate !== null) {
+      const idle = [];
+      for (const { label, levels } of this.#router.authLevels()) {
+        if (isInactive(levels, this.#gate.levels)) idle.push(label);
+      }
+      sayInactive(this.#log, idle);
+    }
     // Checked now rather than on the first introspect: a policy that cannot
     // travel as JSON is a definition error, named here.
     if (this.#introspectAuthz && this.#gate !== null) this.#gate.checkAuthz(this.#router);
@@ -737,33 +740,32 @@ class RpcServer extends Emitter {
   }
 
   // A principal another node asserted, under this server's level of the auth
-  // policy and the responder's: expiry, the `authenticate` functions, then
-  // the `authorize` ones — what a call is checked by, without a session or a
-  // credential (the node vouched for the caller; its envelope is signed).
-  // The functions are handed `{ method, cluster: true, from, principal }`
-  // where a call hands its Context.
+  // policy and the responder's: the gate's own admission, whose functions are
+  // handed `{ method, cluster: true, from, principal }` where a call hands
+  // its Context. What a function threw stays in this node's log.
   async #admitPrincipal(name, principal, auth, from) {
-    const isObject = principal !== null && typeof principal === 'object' && !Array.isArray(principal);
-    if (!isObject) return { error: '401 missing', principal: null };
-    if (typeof principal.expiresAt === 'number' && principal.expiresAt <= Date.now()) {
-      return { error: '401 expired', principal: null };
+    const asserted =
+      principal !== null && typeof principal === 'object' && !Array.isArray(principal) ? principal : null;
+    const context = { method: name, cluster: true, from, principal: asserted };
+    const gate = this.#gate ?? createAuthGate(undefined);
+    let refused = null;
+    try {
+      refused = await gate.admitPrincipal(this.#log, context, asserted, auth);
+    } catch (error) {
+      this.#log.warn({ event: 'cluster.ask.refused', name: clip(name), from: clip(from), err: error, code: 500 });
+      return { error: '500 authentication failed', principal: null };
     }
-    const levels = (this.#gate?.levels ?? []).concat(auth === null ? [] : [auth]);
-    const policy = resolveAuth(levels);
-    const context = { method: name, cluster: true, from, principal };
-    let current = principal;
-    if (policy.identity === 'call') {
-      for (let i = 0; i < policy.authenticate.length; i++) {
-        current = await policy.authenticate[i](context, { session: null, credential: null, principal: current });
-        if (current === null || typeof current !== 'object') return { error: '401 invalid', principal: null };
-      }
-    }
-    for (let i = 0; i < policy.authorize.length; i++) {
-      if ((await policy.authorize[i](context, current, policy.authz)) !== true) {
-        return { error: '403 forbidden', principal: null };
-      }
-    }
-    return { error: null, principal: current };
+    if (refused === null) return { error: null, principal: context.principal };
+    const { code, message, details } = refused;
+    const level = this.#askLevels(`${code}`);
+    this.#log[level]({
+      event: 'cluster.ask.refused',
+      name: clip(name),
+      from: clip(from),
+      code,
+      reason: details?.reason,
+    });
+    return { error: `${code} ${details?.reason ?? message}`, principal: null };
   }
 
   /** Cluster-wide presence, introspection and node-to-node messaging. */
@@ -910,20 +912,21 @@ class RpcServer extends Emitter {
     if (subject !== undefined) hashed.subject = subject;
     if (except !== undefined) hashed.except = hashToken(except);
     this.#revoke(hashed);
+    // Said first, because a store that hangs must not keep a session alive,
+    // and once more when the rows are gone: in between, no instance restores
+    // what it names.
     let rows = null;
     if (subject !== undefined) rows = await this.#sessions.destroySubject(subject, except);
     else if (await this.#sessions.destroy(token)) rows = 1;
-    // Again, now that the rows are gone: a connection that restored one
-    // between the first word and the delete is ended by this one. Said first
-    // as well, because a store that hangs must not keep a session alive.
-    this.#revoke(hashed);
+    this.#revoke(hashed, true);
     return { rows };
   }
 
   // To every instance, or to this one alone (`revocation: 'local'`).
-  #revoke(hashed) {
-    if ((this.#gate?.revocation ?? 'broadcast') === 'broadcast') this.#cluster.revoke(hashed);
-    else this.#revokeHere(hashed);
+  #revoke(hashed, done = false) {
+    const spec = done ? { ...hashed, done } : hashed;
+    if ((this.#gate?.revocation ?? 'broadcast') === 'broadcast') this.#cluster.revoke(spec);
+    else this.#revokeHere(spec);
   }
 
   /**
@@ -934,27 +937,40 @@ class RpcServer extends Emitter {
    * user keeps its own. False without a per-call auth gate: a logout is then
    * the connection's own to spread over this instance, as in 3.1.
    */
-  sessionFinalized(token) {
+  sessionFinalized(token, reason = 'revoked', done = false) {
     if (this.#gate === null || typeof token !== 'string') return false;
-    this.#revoke({ token: hashToken(token) });
+    const spec = { token: hashToken(token) };
+    // A token that was renewed: whoever holds it needs the new one, and is
+    // not signed out.
+    if (reason === 'expired') spec.reason = reason;
+    this.#revoke(spec, done);
     return true;
   }
 
   // The sessions this instance holds that a revocation names, ended — the
   // connections' and the packet credentials the gate remembers.
   #revokeHere(spec) {
-    // The reads of a row in flight are held against it too.
-    this.#sessions.revoked(spec);
-    const matches = (credential, principal) => isRevoked(spec, () => hashToken(credential), principal?.id);
+    // The reads of a row are held against it too, until its rows are gone —
+    // and who holds it was told with the first word.
+    this.#sessions.revoked(spec, spec.done === true);
+    if (spec.done === true) return;
+    const reason = spec.reason === 'expired' ? 'expired' : 'revoked';
+    const names = (holder, token, id) => isRevoked(spec, () => tokenHashOf(holder, token), id);
+    let ended = 0;
     for (const client of this.#clients) {
-      const session = client.session;
-      if (session && session.ended !== true && isRevoked(spec, () => tokenHashOf(session), principalOf(client)?.id)) {
-        if (typeof session.end === 'function') session.end();
-        else client.gate?.sessionEnded(client, 'revoked');
-      }
+      const { gate, session } = client;
       // The client's own gate: a broker binding's stands in for the server's.
-      client.gate?.revokeCredentials(client, matches);
+      if (gate) ended += gate.revoke(client, names, reason);
+      else if (session && session.ended !== true && names(session, session.token, session.state?.id)) {
+        session.end?.(reason);
+        ended++;
+      }
     }
+    if (reason === 'expired') return;
+    this.#otel.recordSession('revoke', 'ok');
+    // Who was signed out, and how many holders heard it here; never a token.
+    const { subject } = spec;
+    this.#log.info({ event: 'session.revoked', by: subject === undefined ? 'token' : 'subject', subject, ended });
   }
 
   /**
@@ -1218,6 +1234,7 @@ class RpcServer extends Emitter {
     return client.restoreSession(token).then(
       (restored) => {
         this.#otel.recordSession('restore', restored ? 'hit' : 'miss');
+        if (!restored) client.unknownToken = token;
         return restored;
       },
       (error) => {
@@ -1227,6 +1244,7 @@ class RpcServer extends Emitter {
         // procedure is then refused 503 — what a broker consumer retries —
         // where a 403 sent the delivery straight to its dead-letter queue.
         client.sessionUnavailable = true;
+        client.unknownToken = token;
         // A connection outlives the outage, a request does not.
         if (client.persistent) client.recovery = recoveryOf(client, () => this.#sessions.lookup(token), this.#log);
         return false;

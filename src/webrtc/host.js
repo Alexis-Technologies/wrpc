@@ -48,7 +48,7 @@ const { ConfigError, ArgumentError } = require('../errors.js');
 const TRUST = ['link', 'assertion', 'none'];
 
 // A per-call auth gate, checked structurally: it comes from
-// `createAuthGate` of `@alexify/wrpc/auth`, which this file must not require
+// `createAuthGate` of `@alexify/wrpc/auth/gate`, which this file must not require
 // — a page that never sets `auth` does not pay for the checking.
 const isGate = (value) =>
   Boolean(value) &&
@@ -150,7 +150,9 @@ class PeerHost extends Emitter {
     // declares `auth` with none would be checked as 3.1 did — refused
     // instead, rather than looking enforced and not being.
     if (auth !== null && !isGate(auth)) {
-      throw new ConfigError('PeerHost: options.auth must be a gate — createAuthGate(policy) of @alexify/wrpc/auth');
+      throw new ConfigError(
+        'PeerHost: options.auth must be a gate — createAuthGate(policy) of @alexify/wrpc/auth/gate',
+      );
     }
     if (auth === null && this.#router.hasAuth) {
       throw new ConfigError('PeerHost: the router declares auth — pass options.auth: createAuthGate(...)');

@@ -192,6 +192,8 @@ let lifecycleOf = null;
 
 class Session {
   #lifecycle;
+  // Its token's hash, once a revocation asked (tokenHashOf).
+  tokenHash = null;
 
   static {
     lifecycleOf = (session) => session.#lifecycle;
@@ -267,17 +269,14 @@ const subjectOf = (state) => (typeof state?.id === 'string' && state.id.length >
 // the token — neither is where a credential travels.
 const hashToken = (token) => hash('sha256', token, 'base64url');
 
-// Session -> its token's hash: a revocation compares it on every connection
-// of the instance, and must not hash every token every time.
-const TOKEN_HASHES = new WeakMap();
-const tokenHashOf = (session) => {
-  if (typeof session.token !== 'string') return null;
-  let hashed = TOKEN_HASHES.get(session);
-  if (hashed === undefined) {
-    hashed = hashToken(session.token);
-    TOKEN_HASHES.set(session, hashed);
-  }
-  return hashed;
+// The hash of the token `holder` holds — a session, what the per-call gate
+// knows of a packet credential — kept in its `tokenHash` slot: a revocation
+// compares it on every connection of the instance, and must not hash every
+// token every time (bench/revocation.js). A host's pseudo-session has no slot.
+const tokenHashOf = (holder, token) => {
+  if (typeof token !== 'string') return null;
+  if (holder.tokenHash === undefined) return hashToken(token);
+  return (holder.tokenHash ??= hashToken(token));
 };
 
 // Whether a revocation — a token's hash, or a subject with the one token
@@ -404,6 +403,9 @@ class SessionManager {
   // first and numbered: a read minds those that landed after it began.
   #revocations = [];
   #revocation = 0;
+  // The revocations whose rows are still being deleted, by what they name:
+  // nothing they name is restored meanwhile, whenever its read began.
+  #open = new Map();
   // The store's health as its re-reads find it: failures in a row, until
   // when it rests, and how many rests there were (#rest).
   #failures = 0;
@@ -533,6 +535,11 @@ class SessionManager {
     const data = await this.store.get(token);
     if (!data) return null;
     const hashOf = () => hashToken(token);
+    for (const entry of this.#open) {
+      const { spec, until } = entry[1];
+      if (until <= Date.now()) this.#open.delete(entry[0]);
+      else if (isRevoked(spec, hashOf, subjectOf(data))) return null;
+    }
     const landed = this.#revocations;
     for (let i = landed.length - 1; i >= 0 && landed[i].number > since; i--) {
       if (isRevoked(landed[i].spec, hashOf, subjectOf(data))) return null;
@@ -540,9 +547,17 @@ class SessionManager {
     return data;
   }
 
-  /** A revocation (hashes, as a backplane carries them) that the reads in flight are held against. */
-  revoked(spec) {
+  /**
+   * A revocation (hashes, as a backplane carries them): no read gives back
+   * what it names — not one in flight, nor one that begins before its rows
+   * are gone, which is what `done` says. A `done` that never comes — the
+   * instance that deletes them died — is taken as said after a while.
+   */
+  revoked(spec, done = false) {
     const now = Date.now();
+    const key = `${spec.token ?? ''} ${spec.subject ?? ''} ${spec.except ?? ''}`;
+    if (done) this.#open.delete(key);
+    else this.#open.set(key, { spec, until: now + READ_DEADLINE });
     this.#revocations.push({ number: ++this.#revocation, at: now, spec });
     if (this.#revocations.length < REVOCATIONS_KEPT || this.#revocations[0].at > now - REVOCATION_AGE) return;
     let fresh = 0;

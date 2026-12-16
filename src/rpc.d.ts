@@ -326,8 +326,8 @@ export type SubscriptionProcedureOptions = Omit<ProcedureOptions, 'queue' | 'tim
 export declare class Procedure {
   handler: ProcedureHandler;
   access: string;
-  /** Its level of the auth policy, normalized and frozen; null when it set none. */
-  readonly auth: Readonly<Record<string, unknown>> | null;
+  /** Its level of the auth policy, as it was written; null when it set none. The host's gate checks it. */
+  readonly auth: ProcedureAuth | boolean | null;
   input: Validator | null;
   output: Validator | null;
   timeout: number;
@@ -450,12 +450,12 @@ export declare class Router {
     definition?: RouterDefinition,
     options?: { hooks?: RouterHooks; validation?: ValidationOptions; rest?: RestOptions; auth?: RouterAuth | boolean },
   );
-  /** One procedure's levels of the auth policy above the server's (router, unit, procedure), top first. */
-  authFor(proc: Procedure): ReadonlyArray<Readonly<Record<string, unknown>>>;
+  /** One procedure's levels of the auth policy above the server's (router, unit, procedure), as written, top first. */
+  authFor(proc: Procedure): ReadonlyArray<AuthLevel>;
   /** True when any level of this router set `auth`. */
   readonly hasAuth: boolean;
-  /** Throws a ConfigError naming the first procedure whose effective `authz` is not JSON. */
-  checkAuthz(): void;
+  /** Every procedure with a level of the auth policy: what a gate checks when a host is built. */
+  authLevels(): IterableIterator<{ readonly label: string; readonly levels: ReadonlyArray<AuthLevel> }>;
   /**
    * Adds a unit after construction (how the fastify mirror lands units
    * discovered at onReady). Refuses an already-registered unit key.
@@ -478,9 +478,10 @@ export declare class Router {
   getConsumer(unit: string, version: string | undefined, name: string): Procedure | null;
   /** Every declared queue consumer. @experimental */
   consumers(): Array<{ unitKey: string; unit: string; version: string; name: string; procedure: Procedure }>;
+  /** `authz`: what answers a procedure's effective `auth.authz` — a gate's `authzOf`, under `introspection: { authz: true }`. */
   introspect(
     units?: Array<string> | null,
-    options?: { schemas?: boolean; authz?: boolean },
+    options?: { schemas?: boolean; authz?: ((proc: Procedure) => unknown) | null },
   ): Record<string, Record<string, MethodInfo>>;
   /** True when at least one procedure declares an `http` mapping. */
   readonly hasRestRoutes: boolean;
@@ -530,9 +531,14 @@ export interface Principal {
 
 /** What an `authenticate` function is handed beside the context. */
 export interface AuthenticateInput {
-  /** The connection's session. */
+  /** The connection's session, or the one the packet's credential names. */
   session: Session | null;
-  /** The packet's own credential (its `auth` field), or null. */
+  /**
+   * The token to judge where no session of the connection says who the
+   * caller is: the packet's own credential (its `auth` field), or the token
+   * the connection or the request presented and the store does not know (a
+   * JWT). Null for a connection that has its session.
+   */
   credential: string | null;
   /** What the session, or the function before this one under `compose`, said. */
   principal: Principal | null;
@@ -601,6 +607,14 @@ export interface ClusterHandlerAuth extends AuthPolicy {
   authz?: unknown;
 }
 
+/** One level of the auth policy as a router keeps it: the value as written, checked by the host's gate. */
+export interface AuthLevel {
+  readonly level: 'router' | 'unit' | 'procedure';
+  readonly value: AuthPolicy | boolean;
+  /** What a ConfigError names. */
+  readonly label: string;
+}
+
 /** A procedure's policy with every level resolved. */
 export interface EffectiveAuthPolicy {
   readonly enabled: boolean;
@@ -624,8 +638,45 @@ export interface AuthGate {
   policyFor(router: Router, proc: Procedure): EffectiveAuthPolicy | null;
   /** The effective `authz` of `proc`, on or off. */
   authzOf(router: Router, proc: Procedure): unknown;
-  /** null when the invocation may run, else the refusal (401, 403, 503 or a function's own). */
-  check(client: Client, context: Context, policy: EffectiveAuthPolicy): Error | null | Promise<Error | null>;
+  /** Throws a ConfigError naming the first procedure whose effective `authz` is not JSON. */
+  checkAuthz(router: Router): void;
+  /**
+   * null when the invocation may run — the principal is then on the context —
+   * else the refusal (401, 403, 429, 503 or a function's own). A promise only
+   * when something had to be asked. `credential`: the packet's own.
+   */
+  check(
+    client: Client,
+    context: Context,
+    policy: EffectiveAuthPolicy,
+    credential?: string | null,
+  ): Error | null | Promise<Error | null>;
+  /** The same admission for a principal another node asserted (a cluster ask). */
+  admitPrincipal(
+    log: WrpcLogger,
+    context: { method: string; cluster: true; from: string; principal: Principal | null },
+    principal: Principal | null,
+    auth: Readonly<Record<string, unknown>> | null,
+  ): Promise<Error | null>;
+  /** Keeps an admitted feed under watch; its controller is aborted with the refusal that ends it. */
+  watch(
+    client: Client,
+    controller: AbortController,
+    policy: EffectiveAuthPolicy,
+    context: Context,
+    credential?: string | null,
+  ): void;
+  unwatch(client: Client, controller: AbortController): void;
+  /** The connection's session ended: the feeds it admitted end with it. */
+  sessionEnded(client: Client, reason?: 'revoked' | 'expired'): void;
+  /** The connection has another session (a renewed token): its feeds go on if the caller is the same. */
+  sessionReplaced(client: Client): void;
+  /** Ends what `names` names on this connection; answers how many holders that was. */
+  revoke(
+    client: Client,
+    names: (holder: object, token: string | undefined, id: string | undefined) => boolean,
+    reason?: 'revoked' | 'expired',
+  ): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +735,8 @@ export declare class Session {
   constructor(token: string, data: State, save?: (data: State) => void);
   /** True once finalized: a save still queued for it does not land. */
   readonly ended: boolean;
+  /** The hash of its token, once a revocation asked for it. */
+  tokenHash: string | null;
   /** Why it ended: `'revoked'` (a logout, a revocation) or `'expired'` (its row is gone); null while it lives. */
   readonly endReason: 'revoked' | 'expired' | null;
   /** When the store last vouched for it (epoch ms). */
@@ -757,7 +810,7 @@ declare class SessionManager {
    */
   revalidate(session: Session): Promise<boolean>;
   /** A revocation, as the token hashes a backplane carries: the reads in flight are held against it. */
-  revoked(spec: { token?: string; subject?: string; except?: string }): void;
+  revoked(spec: { token?: string; subject?: string; except?: string }, done?: boolean): void;
   /** Deletes the row; false when the store failed (logged). */
   destroy(token: string, state?: State | null): Promise<boolean>;
   /** Deletes the rows of a subject but one; null when the store cannot or failed (logged). */
@@ -978,6 +1031,8 @@ export class Client extends Emitter {
   authState: Record<string, unknown> | null;
   /** Whether the request or handshake presented a token at all (a 401 then says `invalid`). */
   presentedToken: boolean;
+  /** That token when the store knows no session by it: an `authenticate` function's to judge. */
+  unknownToken: string | null;
   /** While the store owes this connection its session (it was down at connect): what `ready` asks again through. */
   recovery: { attempt(): Promise<void> } | null;
   /** Makes `session` the connection's: its end — a logout elsewhere, a revocation, a row gone — is the connection's to hear. */

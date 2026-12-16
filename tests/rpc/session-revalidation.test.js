@@ -117,9 +117,24 @@ describe('SessionManager: a revocation against the reads in flight', () => {
   };
 
   it('should drop the answer a revoked token was read with', async () => {
-    const { sessions, session } = await inFlight({ token: hashToken('t') });
-    assert.equal(session, null);
-    // One that began later is not that revocation's: the store decides.
+    assert.equal((await inFlight({ token: hashToken('t') })).session, null);
+  });
+
+  it('should restore nothing it names until its rows are gone, and leave it to the store then', async () => {
+    const { sessions } = await inFlight({ token: hashToken('t') });
+    assert.equal(await sessions.restore('t'), null);
+    sessions.revoked({ token: hashToken('t') }, true);
+    assert.notEqual(await sessions.restore('t'), null);
+  });
+
+  it('should not wait for good for a word that never comes', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+    const store = new RemoteStore();
+    store.rows.set('t', { id: 'u1' });
+    const sessions = managed(store);
+    sessions.revoked({ subject: 'u1' });
+    assert.equal(await sessions.restore('t'), null);
+    t.mock.timers.setTime(1_000 + READ_DEADLINE);
     assert.notEqual(await sessions.restore('t'), null);
   });
 

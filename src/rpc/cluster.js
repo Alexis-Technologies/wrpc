@@ -136,8 +136,11 @@ const principalOf = (as) => {
   return principal;
 };
 
-const isRevokeSpec = ({ token, subject, except }) =>
+// `reason`: 'expired' for a token that was renewed; anything else — an older
+// peer's silence included — is a revocation.
+const isRevokeSpec = ({ token, subject, except, reason }) =>
   (token !== undefined || subject !== undefined) &&
+  isRevokeField(reason) &&
   isRevokeField(token) &&
   isRevokeField(subject) &&
   isRevokeField(except);
@@ -825,7 +828,9 @@ class Cluster extends Emitter {
     // cluster's, the rest stands under the server's level as a procedure's
     // does — `authorize` and `authz` decide the principal's right to ask.
     const auth = normalizeAuth(options.auth, 'cluster', `Cluster.respond('${name}')`);
-    const identity = auth?.clusterIdentity ?? this.#identity;
+    // `auth: false` is the responder that opts out: the asking node is
+    // trusted, as without a policy.
+    const identity = auth?.clusterIdentity ?? (auth?.enabled === false ? 'node' : this.#identity);
     if (identity === 'principal' && this.#secret === null) {
       throw new ConfigError(`Cluster.respond('${name}'): identity 'principal' needs cluster.secret`);
     }
@@ -904,6 +909,8 @@ class Cluster extends Emitter {
     if (spec.token !== undefined) args.token = spec.token;
     if (spec.subject !== undefined) args.subject = spec.subject;
     if (spec.except !== undefined) args.except = spec.except;
+    if (spec.reason === 'expired') args.reason = spec.reason;
+    if (spec.done === true) args.done = true;
     this.#command('revoke', {}, args);
   }
 
@@ -1225,7 +1232,7 @@ class Cluster extends Emitter {
       case 'q':
         return void this.#serve(envelope);
       case 'cmd': {
-        const { op, sel: selector, rooms, name, data, token, subject, except } = envelope;
+        const { op, sel: selector, rooms, name, data, token, subject, except, reason, done } = envelope;
         // Wire-shape sanity on the most powerful envelope type: op a
         // string, sel a plain object, rooms (when present) an array of
         // strings, an event's name a non-empty string — a malformed
@@ -1235,11 +1242,11 @@ class Cluster extends Emitter {
         if (selector !== undefined && !isRecord) return;
         if (rooms !== undefined && (!Array.isArray(rooms) || !isStringList(rooms))) return;
         if (op === 'event' && (typeof name !== 'string' || name.length === 0)) return;
-        if (op === 'revoke' && !isRevokeSpec({ token, subject, except })) return;
+        if (op === 'revoke' && !isRevokeSpec({ token, subject, except, reason })) return;
         try {
           // `op` arrived from a peer: an unrecognised one is ignored, the same
           // way the switch's own default ignores an unrecognised envelope type.
-          this.#applyOp(op, selector ?? {}, { rooms, name, data, token, subject, except });
+          this.#applyOp(op, selector ?? {}, { rooms, name, data, token, subject, except, reason, done });
         } catch (error) {
           this.#log.error({ err: error, event: 'cluster.command', op });
         }

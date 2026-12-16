@@ -77,7 +77,9 @@ const runSubscription = async (
   let terminal = { type: 'end', id };
   const stop = gated ? stoppedBy(signal) : null;
   try {
-    while (true) {
+    // Over before it began — an unsubscribe, a logout, a disconnect while an
+    // onSubscribe hook was awaited: the handler's body does not start.
+    while (!signal.aborted) {
       const { value, done } = await stepOf(iterator, stop);
       if (done || signal.aborted) break;
       // Whole literals, one per kind: the packet used to be built field by

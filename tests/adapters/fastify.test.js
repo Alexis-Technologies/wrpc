@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { EventEmitter } = require('node:events');
 
-const { WrpcClient, RpcServer, defineRouter, procedure } = require('../../index.js');
+const { WrpcClient, RpcServer, defineRouter, procedure, WrpcError } = require('../../index.js');
 const { wrpcFastify, findUwsApp } = require('../../src/adapters/fastify.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { ProtocolClient } = require('../websocket/protocol-client.js');
@@ -757,6 +757,60 @@ describe('delegated REST', () => {
       assert.strictEqual(admin.statusCode, 200);
       assert.deepStrictEqual(admin.json(), { id: 'a' });
       assert.deepStrictEqual(seen, ['a']);
+    },
+  );
+
+  it(
+    "should answer an application's own refusal as it was thrown, for every request",
+    { skip: noFastify },
+    async (t) => {
+      // One frozen error for every refusal, as an application may keep it.
+      const unpaid = Object.freeze(new WrpcError('No plan', { code: 402 }));
+      const read = procedure({ http: { method: 'GET', path: '/read' }, handler: async () => 'read' });
+      const app = fastify({ logger: false });
+      t.after(() => app.close());
+      await app.register(wrpcFastify, {
+        router: defineRouter({ records: { read } }),
+        logger: false,
+        sessions: { transport: bearerTransport() },
+        auth: {
+          authorize: () => {
+            throw unpaid;
+          },
+        },
+      });
+      app.wrpc.sessions.create('t', { id: 'u1' });
+      await new Promise((resolve) => setImmediate(resolve));
+      for (let i = 0; i < 2; i++) {
+        const reply = await app.inject({ url: '/api/read', headers: { authorization: 'Bearer t' } });
+        assert.deepStrictEqual([reply.statusCode, reply.json()], [402, { message: 'No plan', code: 402 }]);
+      }
+    },
+  );
+
+  it(
+    'should answer 503, not 403, on a route with auth: false while the store is down, as a packet is',
+    { skip: noFastify },
+    async (t) => {
+      const route = { method: 'GET', path: '/read' };
+      const read = procedure({ http: route, auth: false, handler: async () => 'read' });
+      const store = {
+        get: async () => {
+          throw new Error('store down');
+        },
+        set: async () => true,
+        delete: async () => {},
+      };
+      const app = fastify({ logger: false });
+      t.after(() => app.close());
+      await app.register(wrpcFastify, {
+        router: defineRouter({ records: { read } }),
+        logger: false,
+        sessions: { store, transport: bearerTransport() },
+        auth: {},
+      });
+      const reply = await app.inject({ url: '/api/read', headers: { authorization: 'Bearer t' } });
+      assert.strictEqual(reply.statusCode, 503);
     },
   );
 

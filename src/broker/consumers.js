@@ -28,6 +28,7 @@ const { handleRpc, parseTarget } = require('../rpc/dispatcher.js');
 const { TRACEPARENT, TRACESTATE, SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { createLoggerWriter } = require('../logging.js');
 const { createAuthGate } = require('../auth/gate.js');
+const { isInactive, sayInactive } = require('../auth/inactive.js');
 const { capabilityOf, brokerName } = require('./port.js');
 const { normalizeRetry, decide } = require('./retry.js');
 const { rpcOf } = require('./host.js');
@@ -277,6 +278,14 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
       const entry = pair[1];
       if (!Object.hasOwn(table, key)) plans.push({ key, entry, policy: entry.procedure.consume ?? {} });
     }
+  }
+
+  if (gate === null) {
+    const idle = [];
+    for (let i = 0; i < plans.length; i++) {
+      if (isInactive(router.authFor(plans[i].entry.procedure), null)) idle.push(plans[i].key);
+    }
+    sayInactive(log, idle, { reason: 'binding' });
   }
 
   // Bound, not started: bindConsumer only builds closures, so a binding the

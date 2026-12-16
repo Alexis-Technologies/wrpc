@@ -4,6 +4,7 @@ const { performance } = require('node:perf_hooks');
 
 const { RpcServer, rpcOptions, copyTraceHeaders } = require('../rpc/core.js');
 const { effectiveSchema } = require('../rpc/router.js');
+const { admitCall } = require('../rpc/dispatcher.js');
 const { publicErrorMessage, publicErrorDetails } = require('../transport.js');
 const { createNodeEngine, isEngine } = require('../engine/index.js');
 const { createUwsEngine } = require('./uws.js');
@@ -101,6 +102,15 @@ const argsOf = (request) => ({ params: request.params, query: request.query, bod
 // fastify's own error handler reads statusCode; wrpc's reads code. Both
 // are set so `restErrors: 'app'` keeps the status too.
 const forbidden = () => new WrpcError('Forbidden', { code: 403, expose: true, statusCode: 403 });
+
+// A refusal of the per-call gate, with the status fastify reads. An error of
+// its own around what an application's function threw: that one is the
+// application's object — shared, frozen — and is not written to.
+const withStatus = (error) => {
+  if (error.statusCode !== undefined) return error;
+  const { message, code, details, expose } = error;
+  return new WrpcError(message, { code, details, expose, statusCode: code, cause: error });
+};
 
 // The wrpc wire error shape, as a fastify route errorHandler: the code is
 // the status, the body is { message, code, details? } under the same
@@ -235,20 +245,18 @@ const registerRestRoutes = (fastify, rpc, options) => {
     // closes the onRequest phase. With a per-call auth gate on the core, the
     // route is admitted by the very gate the packet path runs.
     const gate = rpc.authGate;
-    const authPolicy = gate === null || proc.access === 'public' ? null : gate.policyFor(rpc.router, proc);
     const accessGuard = async (request, reply) => {
       const { client, context } = await contextOf(request, rpcTarget);
       if (proc.access === 'public') return;
-      if (authPolicy === null) {
+      if (gate === null) {
         if (!client.session) throw forbidden();
         return;
       }
-      let refused = gate.check(client, context, authPolicy);
+      let refused = admitCall(client, rpc.router, proc, context);
       if (refused !== null && typeof refused.then === 'function') refused = await refused;
       if (refused === null) return;
-      if (refused.statusCode === undefined) refused.statusCode = refused.code;
       if (refused.code === 401 && gate.challenge !== null) reply.header('WWW-Authenticate', gate.challenge);
-      throw refused;
+      throw withStatus(refused);
     };
     const status = http.status ?? 200;
     // With `restErrors: 'app'` the app owns the error format, so the

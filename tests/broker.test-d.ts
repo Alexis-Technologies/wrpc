@@ -132,6 +132,9 @@ expectError(broker.attachConsumers(server, memory, { q: { prefetch: 'many' } }))
 // A delivery's deadline, and how long a full prefetch may stall before `healthy` says no
 broker.attachConsumers(server, memory, { 'billing.v1/orders.created': { timeout: 30_000, stallAfter: 60_000 } });
 expectError(broker.attachConsumers(server, memory, { q: { stallAfter: 'a minute' } }));
+broker.attachConsumers(server, memory, {}, { auth: true });
+broker.attachConsumers(server, memory, {}, { auth: { revalidate: 'call' } });
+expectError(broker.attachConsumers(server, memory, {}, { auth: { authz: {} } }));
 
 // RPC over a broker.
 (async () => {

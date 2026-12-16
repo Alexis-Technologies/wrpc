@@ -1075,6 +1075,26 @@ expectAssignable<ErrorCode>(configError.code);
   expectType<wrpc.Principal | null>(({} as wrpc.Context).principal);
   expectType<wrpc.AuthGate | null>(({} as wrpc.RpcServer).authGate);
   expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
+  // The router keeps what was written and checks nothing; the gate does.
+  for (const { label, levels } of guarded.authLevels()) {
+    expectType<string>(label);
+    expectType<'router' | 'unit' | 'procedure'>(levels[0]!.level);
+  }
+  expectError(guarded.checkAuthz());
+  const gate = ({} as wrpc.RpcServer).authGate!;
+  expectType<void>(gate.checkAuthz(guarded));
+  guarded.introspect(null, { authz: (proc) => gate.authzOf(guarded, proc) });
+  expectError(guarded.introspect(null, { authz: true }));
+  expectType<wrpc.ProcedureAuth | boolean | null>(wrpc.procedure({ auth: true, handler: async () => 1 }).auth);
+  // A revocation answers how many rows went, or that the store cannot say.
+  expectType<Promise<{ rows: number | null }>>(({} as wrpc.RpcServer).revoke({ subject: 'u1', except: 'token' }));
+  expectError(({} as wrpc.RpcServer).revoke({ except: 'token' }));
+  expectAssignable<wrpc.SessionStore>({
+    get: async () => null,
+    set: async (_token, _data, options) => void options?.subject,
+    delete: async () => {},
+    deleteBySubject: async (subject: string, exceptToken?: string) => (subject === exceptToken ? 0 : 1),
+  });
 }
 
 // The client's half of per-call auth: refresh outcomes, sign-out, the advisory pre-check

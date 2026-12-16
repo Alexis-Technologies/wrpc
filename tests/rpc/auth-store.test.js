@@ -61,14 +61,14 @@ describe('per-call auth: a revocation races the store', () => {
     });
   }
 
-  it('should end a connection that restored the session between the first word and the delete', async (t) => {
+  it('should let nobody restore the session between the first word and the delete', async (t) => {
     const { server, url, store } = await boot(t);
     store.deleteDelay = 80;
     const revoked = server.rpc.revoke({ token: 't' });
     const client = await connectClient(t, url, bearer('t'));
-    assert.equal(await client.call('profile/whoami'), 'u1');
+    assert.deepEqual(await refusal(client.call('profile/whoami')), [401, 'invalid']);
     assert.deepEqual(await revoked, { rows: 1 });
-    assert.deepEqual(await refusal(client.call('profile/whoami')), [401, 'revoked']);
+    assert.deepEqual(await refusal(client.call('profile/whoami')), [401, 'invalid']);
   });
 
   it('should delete the rows of a subject where the store can, so nothing lets them in again', async (t) => {

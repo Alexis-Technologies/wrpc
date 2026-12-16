@@ -321,8 +321,10 @@ export declare class Cluster extends Emitter {
    * token's SHA-256 (base64url) — never the token — and `{ subject, except }`
    * a principal id, but the session of the token hash `except` names. What
    * `RpcServer#revoke` and a logout under the per-call auth gate send.
+   * `reason: 'expired'` is a token that was renewed, `done` the second word:
+   * the rows are gone.
    */
-  revoke(spec: { token?: string; subject?: string; except?: string }): void;
+  revoke(spec: { token?: string; subject?: string; except?: string; reason?: 'expired'; done?: boolean }): void;
   /**
    * One event to ONE client by id — an addressed command, so only the
    * instance its id names hears it. `room` narrows delivery to a client
@@ -337,8 +339,7 @@ export declare class Cluster extends Emitter {
    * Asks every other node and collects their answers — each node answers
    * through its `cluster.respond(name, fn)` responder, or contributes an
    * error when it has none.
-   */
-  /**
+   *
    * `as`: the caller this node asks for — a principal (a JSON object of at
    * most 4096 characters) or the Context of a call (its `principal`) — read
    * by a responder whose identity is 'principal'; a 401 or 403 there comes
@@ -349,12 +350,14 @@ export declare class Cluster extends Emitter {
     data?: unknown,
     options?: { timeout?: number; as?: Principal | { principal: Principal | null; client: unknown } | null },
   ): Promise<ClusterAskResult>;
-  /** One responder per name; a duplicate registration throws. */
   /**
+   * One responder per name; a duplicate registration throws.
+   *
    * `auth`: the handler's level of the auth policy — `identity: 'principal'`
    * checks the principal an ask carries by this server's gate (`authorize`,
    * `authz`) before the handler runs, and hands it over; 'node' (the
-   * cluster's default) trusts the asking node, as 3.1 did.
+   * cluster's default) trusts the asking node, as 3.1 did, and so does
+   * `auth: false`.
    */
   respond(
     name: string,
@@ -620,25 +623,28 @@ export declare class RpcServer extends Emitter {
   readonly sse: import('./src/sse/index.js').SseChannels | null;
   readonly clients: Set<Client>;
   /**
+   * Ends sessions here and (under `auth.revocation: 'broadcast'`, the
+   * default) on every instance: `{ token }`, or `{ subject, except? }` —
+   * every session whose principal `id` is `subject` but the one of the token
+   * `except`. A live connection of an ended session is answered `401
+   * revoked` from its next call, and its feeds end. The rows are deleted
+   * too, a subject's only by a store with `deleteBySubject`: `rows` is how
+   * many went, and null when the store cannot say — whoever holds a token
+   * whose row stayed gets in again at the next request or reconnect.
+   */
+  revoke(spec: { token: string } | { subject: string; except?: string }): Promise<{ rows: number | null }>;
+  /**
+   * What `Client#finalizeSession` tells its host of a logout, and a renewed
+   * token (`'expired'`) with it: every other holder of that token — that
+   * token only — ends, on every instance under `revocation: 'broadcast'`.
+   * Said again with `done` once its row is gone. False without a gate.
+   */
+  sessionFinalized(token: string, reason?: 'revoked' | 'expired', done?: boolean): boolean;
+  /**
    * A host-delegated REST route runs its procedure outside handleHttpCall:
    * the host owns routing/validation/serialization, wrpc the session and
    * client lifecycle. Call `release()` when the response closes.
    */
-  /**
-   * Ends sessions here and (under `auth.revocation: 'broadcast'`, the
-   * default) on every instance: `{ token }` — its row is deleted from the
-   * store too — or `{ subject, except? }`, every session whose principal
-   * `id` is `subject` but the one of the token `except` (those rows stay:
-   * delete them in the store). A live connection of an ended session is
-   * answered `401 revoked` from its next call, and its feeds end.
-   */
-  revoke(spec: { token: string } | { subject: string; except?: string }): Promise<{ rows: number | null }>;
-  /**
-   * What `Client#finalizeSession` tells its host of a logout: under a gate
-   * with `revocation: 'broadcast'`, the other instances end that token's
-   * session too — that token's only.
-   */
-  sessionFinalized(token: string): void;
   delegatedContext(
     request?: { method?: string; headers?: Record<string, string | undefined>; remoteAddress?: string; url?: string },
     target?: { method?: string; procedure?: Procedure } | null,

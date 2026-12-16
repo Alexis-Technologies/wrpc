@@ -360,12 +360,12 @@ describe('per-call auth: the packet credential', () => {
   it('should take the credential off the packet before any hook sees it, with or without a gate', async (t) => {
     for (const auth of [{}, undefined]) {
       const seen = [];
-      const onRequest = async (context, packet) => seen.push(Object.hasOwn(packet, 'auth'));
+      const onRequest = async (context, packet) => seen.push(packet.auth);
       const { server, url } = await boot(t, { routerOptions: { hooks: { onRequest } }, server: { auth } });
       const token = await signedIn(server);
       const client = await connectClient(t, url, { ...bearer(token), credential: () => token });
       await client.call('profile/whoami');
-      assert.deepEqual(seen, [false]);
+      assert.deepEqual(seen, [undefined]);
     }
   });
 

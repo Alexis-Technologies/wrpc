@@ -185,27 +185,27 @@ const policyOf = (client, router, proc) => {
   return gate ? gate.policyFor(router, proc) : null;
 };
 
-// The gate's verdict, awaited only when it is a promise: a cached principal
-// and no functions decide synchronously, with no microtask added.
-const admit = (client, context, policy, credential) => client.gate.check(client, context, policy, credential);
-
 // The packet's own credential (`auth`, since 4.0), taken off it before
 // anything else reads the packet — an onRequest hook, a span, a log line
 // never see it. Taken whether or not a gate runs: on a host without one it
 // is read by nothing, and must not reach the application's hooks either.
+// Emptied, not deleted: a deleted key costs the packet its shape, a quarter
+// of a call's dispatch (bench/auth-gate.js).
 const takeCredential = (packet) => {
   const credential = packet.auth;
   if (credential === undefined) return undefined;
-  delete packet.auth;
+  packet.auth = undefined;
   return credential;
 };
 
 // A call on a host with a gate: the gate's verdict under the procedure's
 // policy, or — where the policy is off for it — the 3.1 check, as a refusal
-// of the same shape (403, or 503 when the store could not be asked).
-const admitCall = (client, router, proc, context, credential) => {
+// of the same shape (403, or 503 when the store could not be asked). A
+// promise only when something had to be asked: an identity read lately and
+// functions that answer at once decide with no microtask added.
+const admitCall = (client, router, proc, context, credential = null) => {
   const policy = client.gate.policyFor(router, proc);
-  if (policy !== null) return admit(client, context, policy, credential);
+  if (policy !== null) return client.gate.check(client, context, policy, credential);
   if (hasSession(client)) return null;
   const code = refusedFor(client);
   return new WrpcError(code === 503 ? 'Session store unavailable' : 'Forbidden', { code });
@@ -452,8 +452,16 @@ const handleCancel = (client, packet) => {
   client.error(CANCELLED, { id, error: new WrpcError('Cancelled by the caller', { code: CANCELLED }) });
 };
 
+// What a refused identity or right is, as a log line's kind.
+const refusedKind = (code) => {
+  if (code === 401) return 'unauthenticated';
+  return code === 403 ? 'forbidden' : 'refused';
+};
+
 // A subscription's terminal packet is `end`, refusals included: answering
 // with a `callback` would make the client look for a call it never made.
+// A 401 and a 403 are what a token that ran out looks like on every feed of
+// every connection: one warning in ten seconds, the rest at debug.
 const refuse = (client, id, code, message, target, details) => {
   const error = { message, code };
   if (details !== undefined) error.details = details;
@@ -461,8 +469,25 @@ const refuse = (client, id, code, message, target, details) => {
   // The id is the peer's: bounded to 255 by the packet rule, bounded again
   // for a log line, as every peer-supplied text in one is.
   const clipped = clip(id);
-  client.warn(`SUBSCRIBE\t${clipped}\t${code}\t${message}`, { event: 'subscribe.refused', id: clipped, code });
+  const level = code === 401 || code === 403 ? levelFor(client, `subscribe.${refusedKind(code)}`) : 'warn';
+  client.log[level](
+    { event: 'subscribe.refused', id: clipped, code, reason: details?.reason },
+    `${client.source}\tSUBSCRIBE\t${clipped}\t${code}\t${message}`,
+  );
   client.otel.recordCall(target, 'error', code);
+};
+
+// Whether the id of a feed is another feed's now: the peer opened it again
+// while this one was being set up or ended (a resume).
+const isReplaced = (client, id, controller) => {
+  const holder = client.subscriptions.get(id);
+  return holder !== undefined && holder !== controller;
+};
+
+// The feed's slot and its watch, given back on a way out before the pump.
+const abandon = (client, id, controller) => {
+  if (client.subscriptions.get(id) === controller) client.subscriptions.delete(id);
+  client.gate?.unwatch(client, controller);
 };
 
 const handleSubscribe = async (client, packet, router) => {
@@ -500,14 +525,15 @@ const handleSubscribe = async (client, packet, router) => {
   let compiled = null;
   let context = null;
   // The gate's policy for this feed, when one admitted it: it keeps the feed
-  // under watch for as long as it runs.
+  // under watch for as long as it runs — from the verdict on, so a logout
+  // that lands while an onSubscribe hook is awaited ends it too.
   let policy = null;
   try {
     if (!client.isReady) await client.ready;
-    if (controller.signal.aborted) return void client.subscriptions.delete(id);
+    if (controller.signal.aborted) return void abandon(client, id, controller);
     policy = proc.access === 'public' ? null : policyOf(client, router, proc);
     if (policy === null && !hasSession(client) && proc.access !== 'public') {
-      client.subscriptions.delete(id);
+      abandon(client, id, controller);
       const code = refusedFor(client);
       return void refuse(client, id, code, code === 503 ? 'Session store unavailable' : 'Forbidden', method);
     }
@@ -521,11 +547,11 @@ const handleSubscribe = async (client, packet, router) => {
     // The gate takes the context: its functions read the call, and the
     // principal it admits rides on it into the handler.
     if (policy !== null) {
-      let refused = admit(client, context, policy, credential);
+      let refused = client.gate.check(client, context, policy, credential);
       if (isPending(refused)) refused = await refused;
-      if (controller.signal.aborted) return void client.subscriptions.delete(id);
+      if (controller.signal.aborted) return void abandon(client, id, controller);
       if (refused !== null) {
-        client.subscriptions.delete(id);
+        abandon(client, id, controller);
         const code = refused.code;
         return void refuse(
           client,
@@ -536,10 +562,14 @@ const handleSubscribe = async (client, packet, router) => {
           publicErrorDetails(code, refused),
         );
       }
+      client.gate.watch(client, controller, policy, context, credential);
     }
     if (hooks.onSubscribe.length > 0) await runHooks(hooks.onSubscribe, context, packet);
   } catch (error) {
-    if (client.subscriptions.get(id) === controller) client.subscriptions.delete(id);
+    const replaced = isReplaced(client, id, controller);
+    abandon(client, id, controller);
+    // The id is another feed's: an `end` under it would be taken for its.
+    if (replaced) return;
     const code = typeof error.code === 'number' ? error.code : 500;
     return void refuse(client, id, code, publicErrorMessage(code, error), method, publicErrorDetails(code, error));
   }
@@ -555,7 +585,6 @@ const handleSubscribe = async (client, packet, router) => {
     compiled,
     gated,
   };
-  if (gated) client.gate.watch(client, id, controller, policy, credential, context.principal);
   // The span covers the subscription's whole life, not just its setup: the
   // interesting number is how long a feed ran and how much it yielded.
   const started = now();
@@ -572,14 +601,19 @@ const handleSubscribe = async (client, packet, router) => {
       terminal = { type: 'end', id, error: wireError(code, error) };
       client.otel.recordError(handle, error, code);
     } finally {
-      if (client.subscriptions.get(id) === controller) client.subscriptions.delete(id);
-      if (gated) client.gate.unwatch(client, id);
+      abandon(client, id, controller);
     }
     // The peer is told, but nobody was: a subscription that dies server-side
     // used to leave no trace at all on this side of the wire.
     const clipped = clip(id);
-    const entry = { event: 'subscribe.end', id: clipped, method: clip(method), code: terminal.error?.code };
-    if (terminal.error) client.log.warn(entry, `${client.source}\tSUBSCRIBE\t${clipped}\t${terminal.error.code}`);
+    const code = terminal.error?.code;
+    const reason = terminal.error?.details?.reason;
+    const entry = { event: 'subscribe.end', id: clipped, method: clip(method), code, reason };
+    // A feed the gate ended is a credential that ran out, or was taken back:
+    // the peer's to renew, and said at the level a peer-driven line gets.
+    const ended = gated && (code === 401 || code === 403);
+    const level = ended ? levelFor(client, `subscribe.end.${refusedKind(code)}`) : 'warn';
+    if (terminal.error) client.log[level](entry, `${client.source}\tSUBSCRIBE\t${clipped}\t${code}`);
     else client.log.debug(entry);
     let outcome = 'complete';
     if (terminal.error) outcome = 'error';
@@ -598,7 +632,10 @@ const handleSubscribe = async (client, packet, router) => {
       'rpc.wrpc.status_code': terminal.error?.code,
     });
     client.otel.recordCall(method, outcome === 'error' ? 'error' : 'ok', terminal.error?.code, now() - started);
-    client.send(terminal);
+    // One `end` per feed, under an id that is still this feed's: a resume
+    // opened another under it, and the peer took this `end` for that one's —
+    // an SSE client dropped every feed it had just resumed.
+    if (!isReplaced(client, id, controller)) client.send(terminal);
   });
 };
 
@@ -866,14 +903,17 @@ const handleEvent = async (client, packet, router) => {
   if (policy !== null) {
     let refused = null;
     try {
-      refused = admit(client, context, policy, credential);
+      refused = client.gate.check(client, context, policy, credential);
       if (isPending(refused)) refused = await refused;
     } catch (error) {
       return void client.warn(`EVENT\t${clip(target)}\t${error.stack ?? error.message}`);
     }
     if (refused !== null) {
-      const kind = refused.code === 401 ? 'event.unauthenticated' : 'event.forbidden';
-      return void said(client, kind, `EVENT\t${clip(target)}\t${refused.code}\t${refused.details?.reason ?? ''}`);
+      return void said(
+        client,
+        `event.${refusedKind(refused.code)}`,
+        `EVENT\t${clip(target)}\t${refused.code}\t${refused.details?.reason ?? ''}`,
+      );
     }
   }
   const run = async (handle) => {
@@ -1098,6 +1138,7 @@ module.exports = {
   split,
   parseParams,
   parseTarget,
+  admitCall,
   handleRpc,
   handleCancel,
   handleSubscribe,

@@ -6,6 +6,11 @@
 // level of the policy was set; without one, the dispatcher keeps the 3.1
 // check (`hasSession`, 403 / 503) byte for byte.
 //
+// One admission for everything that asks: a call, a feed at its start and
+// again while it runs, a cluster ask on behalf of a caller. What differs is
+// whose identity is asked about — the STATE: the connection's session, the
+// connection's token a store does not know, a packet's own credential.
+//
 // Browser-safe and require-light: a WebRTC PeerHost may be handed one.
 
 const { DEFAULT_REVALIDATE, isJsonValue, normalizeAuth, resolveAuth } = require('./policy.js');
@@ -14,13 +19,24 @@ const { ConfigError, WrpcError } = require('../errors.js');
 const DEFAULT_MAX_CREDENTIAL = 8192;
 // The packet credentials one connection's gate remembers at once: a page
 // presents one, a worker proxy one per page behind it. Past it, the oldest
-// is looked up again when it comes back.
+// that no feed runs on is looked up again when it comes back.
 const MAX_CREDENTIALS = 16;
-// A store that failed a revalidation is asked again after a growing wait,
-// not on the next call: a store that is down is not hammered by every
-// connection at once.
+// The credentials one connection may present that turn out to be nobody's,
+// in a window, and how many of them are asked about at once: each is a read
+// of the store, or a signature to verify, that anyone could drive.
+const MAX_REFUSED = 32;
+const REFUSED_WINDOW = 10_000;
+const MAX_LOOKUPS = 32;
+// A credential the store did not know is asked about again after this long:
+// the row of a sign-in made a moment ago may have been on its way.
+const MISS_AGE = 1_000;
+// A store that failed is asked again after a growing wait, not on the next
+// call: a store that is down is not hammered by every connection at once.
 const RETRY_BASE = 1_000;
 const RETRY_MAX = 30_000;
+// How long one feed's second look may take before the sweep goes on without
+// it: a function that hangs must not keep the feeds behind it unchecked.
+const RECHECK_DEADLINE = 5_000;
 
 const EMPTY_LEVELS = Object.freeze([]);
 // The longest delay a timer holds.
@@ -28,62 +44,103 @@ const MAX_TIMER = 2 ** 31 - 1;
 const ENABLED = normalizeAuth(true, 'procedure', 'auth');
 const DISABLED = normalizeAuth(false, 'procedure', 'auth');
 
-const refusal = (code, reason) => {
+const refusal = (code, reason, cause = undefined) => {
   const message = code === 401 ? 'Unauthenticated' : 'Forbidden';
-  return new WrpcError(message, { code, details: { reason }, expose: true });
+  const options = { code, details: { reason }, expose: true };
+  if (cause !== undefined) options.cause = cause;
+  return new WrpcError(message, options);
 };
 
 // The store could not be asked: retryable, and the server's doing, not the
 // caller's — never a 401 that would make a client refresh or sign out.
 const unavailable = () => new WrpcError('Session store unavailable', { code: 503, expose: true });
 
+const isThenable = (value) => value !== null && typeof value === 'object' && typeof value.then === 'function';
+
 const isExpired = (principal, now) => {
   const expiresAt = principal?.expiresAt;
   return typeof expiresAt === 'number' && expiresAt <= now;
 };
 
-// What the gate remembers of one connection's session: the principal it
-// stands for, when the store last vouched for it, and a store failure's
-// backoff. Replaced whenever the connection's session object changes (a
-// sign-in, a refresh, a revalidation that read a fresher row).
-const createState = (session, principal, now) => ({
+// Whose identity an invocation runs under, and what the gate knows of it.
+// One per connection session (replaced with the session object: a sign-in, a
+// renewal) and one per credential a connection presented.
+const createState = (session, credential, checkedAt) => ({
+  // The token itself where no session of the connection says who it is: a
+  // packet's credential, or a connection token the store does not know.
+  credential,
   session,
-  principal,
-  checkedAt: now,
+  // Who it stands for: the session's state — the live object, so a fresher
+  // row is a fresher principal — or null until a function says.
+  principal: session?.state ?? null,
+  // What the gate last admitted for it — a function's principal, where one
+  // runs: what a revocation by subject matches beside the session's own.
+  admitted: null,
+  // Why it is nobody's any more on this connection, for good: 'revoked', or
+  // 'expired' for a token that was renewed; null while nothing said so.
+  lost: null,
+  // When the store last vouched for it; 0 when it was never asked.
+  checkedAt,
+  // The last store read failed, how many did in a row, and when the next is.
+  failed: false,
   failures: 0,
   retryAt: 0,
+  // The read in flight, shared by every call that needs it.
   pending: null,
-  // Why the connection has no session any more, when the gate saw it go.
-  lost: null,
-  // Whether the last store read failed (the backoff runs meanwhile).
-  failed: false,
-  // What the gate last admitted for it — a function's principal, where one
-  // runs: what a revocation by subject matches.
-  admitted: null,
+  // The feeds that run on it: it is not forgotten while there are any.
+  feeds: 0,
+  // Its token's hash, once a revocation asked (`tokenHashOf`).
+  tokenHash: null,
 });
 
-// The connection principal is the session's state unless a function says
-// otherwise per call. Vouched for when the store was read for it, not when
-// the first gated call came: a session restored hours ago is due at once.
-const stateFor = (session, now) => createState(session, session.state ?? null, session.readAt ?? now);
+// What the gate remembers of one connection, on the connection itself
+// (`Client#authState`): a revocation walks every one an instance has, and a
+// call reads it every time (bench/revocation.js, bench/auth-gate.js).
+const createMemory = () => ({
+  // The state of the connection's own session, or of the token it came with.
+  own: null,
+  // The packet credentials it presented, freshest last (the map is the LRU),
+  // and the one presented last.
+  states: null,
+  latest: null,
+  // The credentials that were nobody's in this window, and the ones being
+  // asked about now.
+  refused: 0,
+  since: 0,
+  lookups: null,
+  // The feeds the gate admitted, by the controller each runs under — never
+  // by id: a feed opened again under the id of one that is still ending is
+  // another feed — and the timer of their next look.
+  feeds: null,
+  timer: null,
+});
 
-// Why a session is over: its own word (a logout and a revocation say
-// 'revoked', a row that is gone 'expired').
-const endReasonOf = (session) => session.endReason ?? 'revoked';
+// Vouched for when the store was read for it, not when the first gated call
+// came: a session restored hours ago is due at once.
+const sessionState = (session) => createState(session, null, session.readAt ?? Date.now());
 
-// Why a connection with no session is refused: what the gate saw happen to
-// it (a row gone at a revalidation), a session it held and that ended — a
-// logout on this very connection — or a token that named none.
-const missingReason = (client, state) => {
-  if (state?.lost) return state.lost;
-  if (state?.session?.ended === true) return endReasonOf(state.session);
-  return client.presentedToken === true ? 'invalid' : 'missing';
+// Why an identity may not go on, whatever the policy: it was revoked, its
+// session ended (its own word says how), or it expired.
+const overOf = (state, now) => {
+  if (state.lost !== null) return state.lost;
+  if (state.session?.ended === true) return state.session.endReason ?? 'revoked';
+  return isExpired(state.principal, now) ? 'expired' : null;
 };
 
-const revalidateDue = (revalidate, state, now) => {
-  if (now < state.retryAt) return false;
-  if (revalidate === 'call') return true;
-  return revalidate > 0 && now - state.checkedAt >= revalidate;
+// Why a connection with no session is refused: one it held and that ended, a
+// token that was revoked, or one that named nobody.
+const missingReason = (client, state) => {
+  const over = state === null ? null : overOf(state, 0);
+  return over ?? (client.presentedToken === true ? 'invalid' : 'missing');
+};
+
+const hasFunctions = (policy) => policy.identity === 'call' && policy.authenticate.length > 0;
+
+// What of `revalidate` a feed lives by: a value is not a call, so `'call'`
+// is the default interval there.
+const intervalOf = (policy) => {
+  if (policy.identity !== 'call') return 0;
+  return policy.revalidate === 'call' ? DEFAULT_REVALIDATE : policy.revalidate;
 };
 
 // A packet credential is a string a header could carry: what the store is
@@ -92,6 +149,7 @@ const revalidateDue = (revalidate, state, now) => {
 const isCredential = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max;
 
 const badCredential = () => new WrpcError('Invalid credential', { code: 400, expose: true });
+const tooManyRefused = () => new WrpcError('Too many refused credentials', { code: 429, expose: true });
 
 // A thrown error with a wrpc status is the function's own answer; anything
 // else is a bug or an outage of the application's, and goes up as one.
@@ -100,17 +158,29 @@ const codedOrThrow = (error) => {
   throw error;
 };
 
+// Whether a second look at a running feed settled it. Only a definite answer
+// ends one — the client does not open it again after a 403 — so a function
+// that threw (a 403 with its cause), a 408, a 429 and a 5xx leave it running
+// for the next look.
+const isFinal = ({ code, cause }) => cause === undefined && code >= 400 && code < 500 && code !== 408 && code !== 429;
+
+const LATE = Symbol('late');
+
+// Settles with `promise`, or with LATE once `ms` passed.
+const within = (promise, ms) => {
+  let timer = null;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms, LATE);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
+
 class AuthGate {
   #levels;
   // Router -> Procedure -> effective policy, or null where it is disabled:
   // resolved once per procedure, read once per call.
   #policies = new WeakMap();
-  // Client -> Map(credential -> state): what each connection's packet
-  // credentials stand for, read again on the policy's `revalidate`.
-  #credentials = new WeakMap();
-  // Client -> { subscriptions: Map(id -> entry), timer }: the feeds this gate
-  // admitted and keeps checking for as long as they run.
-  #watches = new WeakMap();
   // A router level as written -> checked: one router or unit level stands
   // above many procedures, and is checked once.
   #patches = new WeakMap();
@@ -200,400 +270,498 @@ class AuthGate {
 
   /**
    * Admits one invocation under `policy`: null when it may run, else the
-   * refusal to answer with (401 / 403 / 503, or a function's own coded
-   * error). Synchronous while nothing needs waiting for — a cached
-   * principal and no functions — a promise of the same otherwise.
+   * refusal to answer with (401 / 403 / 429 / 503, or a function's own coded
+   * error). Synchronous while nothing needs waiting for — an identity read
+   * lately, and functions that answer at once — a promise of the same
+   * otherwise. A packet that brought its own credential is checked by it
+   * alone: the connection's session is not this call's.
    */
   check(client, context, policy, credential = null) {
-    // A packet that brought its own credential is checked by it alone: the
-    // connection's session is not this call's.
     if (credential !== null && credential !== undefined) {
+      if (!isCredential(credential, this.maxCredentialBytes)) return badCredential();
       return this.#checkCredential(client, context, policy, credential);
     }
-    const session = client.session;
-    const state = client.authState;
-    if (session === null || session === undefined) {
+    const state = this.#connectionState(client);
+    if (!client.session && !(state !== null && state.credential !== null && hasFunctions(policy))) {
       if (client.sessionUnavailable === true) return unavailable();
       return refusal(401, missingReason(client, state));
     }
-    if (session.ended === true) return refusal(401, endReasonOf(session));
-    const now = Date.now();
-    const current = state !== null && state.session === session ? state : stateFor(session, now);
-    if (current !== state) client.authState = current;
-    if (isExpired(current.principal, now)) return refusal(401, 'expired');
-    const byCall = policy.identity === 'call';
-    // A request's session was read from the store for this very request.
-    const revalidate = byCall && client.transportKind !== 'http' && this.#due(policy.revalidate, current, now);
-    if (!revalidate && byCall && this.#owed(client, policy, current, now)) return unavailable();
-    const authenticate = byCall && policy.authenticate.length > 0;
-    if (!revalidate && !authenticate && policy.authorize.length === 0) {
-      context.principal = current.principal;
-      return null;
-    }
-    return this.#admit(client, context, policy, current, revalidate);
-  }
-
-  // Whether a session is to be read again: never while the store is being
-  // rested after a run of failures, whoever's they were.
-  #due(revalidate, state, now) {
-    return now >= (this.#sessions?.retryAt ?? 0) && revalidateDue(revalidate, state, now);
-  }
-
-  // A call that asks for a fresh row while the store cannot be asked.
-  #owed(client, policy, state, now) {
-    if (policy.revalidate !== 'call' || client.transportKind === 'http') return false;
-    return now < Math.max(state.retryAt, this.#sessions?.retryAt ?? 0);
+    return this.#admit(client, context, policy, state);
   }
 
   /**
-   * Keeps an admitted subscription under the gate for as long as it runs: it
-   * is ended with a 401 — `expired` when its principal's `expiresAt` passes
-   * or a revalidation finds its row gone, `revoked` when its session is
-   * ended — checked by one timer per connection. `'call'` revalidates a feed
-   * at the default interval: a value is not a call. `unwatch` when it ends.
+   * The same admission for a principal another node of the cluster asserted
+   * (an ask `{ as }`), under this gate's levels and the responder's: its
+   * `expiresAt`, the `authenticate` functions — handed neither a session nor
+   * a credential: the node vouched for the caller, and its envelope is
+   * signed — then the `authorize` ones. Settles with the refusal, or null
+   * and the principal on `context.principal`.
    */
-  watch(client, id, controller, policy, credential, principal) {
-    let watch = this.#watches.get(client);
-    if (watch === undefined) {
-      watch = { subscriptions: new Map(), timer: null };
-      this.#watches.set(client, watch);
-    }
-    watch.subscriptions.set(id, { controller, policy, credential: credential ?? null, principal });
-    this.#arm(client, watch);
+  async admitPrincipal(log, context, principal, auth) {
+    const policy = resolveAuth(auth === null ? this.#levels : this.#levels.concat(auth));
+    if (principal === null || typeof principal !== 'object') return refusal(401, 'missing');
+    const state = createState(null, null, Date.now());
+    state.principal = principal;
+    return await this.#admit({ log, transportKind: 'cluster' }, context, policy, state);
   }
 
-  unwatch(client, id) {
-    const watch = this.#watches.get(client);
-    if (watch === undefined || !watch.subscriptions.delete(id)) return;
-    if (watch.subscriptions.size === 0) {
-      clearTimeout(watch.timer);
-      watch.timer = null;
+  // The state of the connection itself: its session's — made again when the
+  // session object is another one (a sign-in, a renewal) — or that of the
+  // token it presented and the store does not know, for a function to judge.
+  #connectionState(client) {
+    const memory = (client.authState ??= createMemory());
+    const { session } = client;
+    const state = memory.own;
+    if (session !== null && session !== undefined) {
+      if (state !== null && state.session === session) return state;
+      memory.own = sessionState(session);
+    } else if (client.unknownToken !== null && client.unknownToken !== undefined) {
+      if (state !== null && state.credential !== null) return state;
+      memory.own = createState(null, client.unknownToken, Date.now());
     }
+    return memory.own;
   }
 
-  /**
-   * The connection's session was ended — a logout on this connection or on
-   * another of the same token, or a row that is gone: the feeds it admitted
-   * end now, with that reason.
-   * Feeds admitted by a packet credential are that credential's to answer for.
-   */
-  sessionEnded(client, reason = 'revoked') {
-    const watch = this.#watches.get(client);
-    if (watch === undefined) return;
-    const entries = Array.from(watch.subscriptions.values());
-    for (let i = 0; i < entries.length; i++) {
-      if (entries[i].credential === null) entries[i].controller.abort(refusal(401, reason));
+  // Whether the store is to be read before this invocation: 'now', 'owed'
+  // when the policy asks for a fresh row and the store cannot be asked, or
+  // null. What a request presented was read from the store for this very
+  // request, so it is never read twice.
+  #readDue(client, policy, state, now) {
+    if (this.#sessions === null) return null;
+    const { session, credential } = state;
+    if (session === null) {
+      // A principal another node asserted, and a connection token the store
+      // does not know — asked about when the connection came.
+      if (credential === null || state === client.authState.own) return null;
+      if (state.failed) return now >= state.retryAt ? 'now' : null;
+      return now - state.checkedAt >= MISS_AGE ? 'now' : null;
     }
+    // A session the store never held (a host's pseudo-session, a peer link's
+    // identity: no `end`) has nothing to read.
+    if (typeof session.end !== 'function') return null;
+    if (policy.identity !== 'call' || client.transportKind === 'http') return null;
+    const rested = Math.max(state.retryAt, this.#sessions.retryAt);
+    const { revalidate } = policy;
+    if (revalidate === 'call') return now >= rested ? 'now' : 'owed';
+    if (!(revalidate > 0) || now < rested) return null;
+    return state.failed || now - state.checkedAt >= revalidate ? 'now' : null;
   }
 
-  // One timer per connection, at the soonest moment one of its feeds must
-  // be looked at again.
-  #arm(client, watch) {
-    clearTimeout(watch.timer);
-    watch.timer = null;
-    let at = Infinity;
-    for (const entry of watch.subscriptions.values()) at = Math.min(at, this.#dueAt(client, entry));
-    if (at === Infinity) return;
-    const delay = Math.min(MAX_TIMER, Math.max(0, at - Date.now()));
-    watch.timer = setTimeout(() => void this.#sweep(client, watch), delay);
-    if (typeof watch.timer.unref === 'function') watch.timer.unref();
-  }
-
-  #dueAt(client, entry) {
-    const state = entry.credential === null ? client.authState : this.#peek(client, entry.credential);
-    let at = Infinity;
-    const expiresAt = entry.principal?.expiresAt;
-    if (typeof expiresAt === 'number') at = expiresAt;
-    const ownExpiry = state?.principal?.expiresAt;
-    if (typeof ownExpiry === 'number') at = Math.min(at, ownExpiry);
-    const { identity, revalidate } = entry.policy;
-    const interval = revalidate === 'call' ? DEFAULT_REVALIDATE : revalidate;
-    if (state !== null && state !== undefined && identity === 'call' && interval > 0) {
-      at = Math.min(at, Math.max(state.retryAt, this.#sessions?.retryAt ?? 0, state.checkedAt + interval));
-    }
-    return at;
-  }
-
-  async #sweep(client, watch) {
-    watch.timer = null;
-    const entries = Array.from(watch.subscriptions.values());
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      let refused = null;
-      try {
-        refused = await this.#recheck(client, entry);
-      } catch (error) {
-        // A store failure is caught where it happens (and the feed goes on);
-        // this is anything else, and the timer must outlive it.
-        client.log.error({ event: 'auth.watch', err: error });
-      }
-      if (refused !== null) entry.controller.abort(refused);
-    }
-    if (watch.subscriptions.size > 0) this.#arm(client, watch);
-  }
-
-  // Whether a running feed may go on: null, or the 401 that ends it.
-  async #recheck(client, entry) {
-    if (isExpired(entry.principal, Date.now())) return refusal(401, 'expired');
-    const due = (state) =>
-      entry.policy.identity === 'call' &&
-      this.#due(entry.policy.revalidate === 'call' ? DEFAULT_REVALIDATE : entry.policy.revalidate, state, Date.now());
-    if (entry.credential !== null) {
-      let state = this.#peek(client, entry.credential);
-      if (state === null || due(state)) state = await this.#lookup(client, entry.credential, state);
-      if (state.lost === 'revoked' || state.session?.ended === true) return refusal(401, 'revoked');
-      if (state.failed) return null;
-      if (state.session === null && state.lost !== null) return refusal(401, state.lost);
-      return isExpired(state.principal, Date.now()) ? refusal(401, 'expired') : null;
-    }
-    const session = client.session;
-    if (session === null || session === undefined) return refusal(401, client.authState?.lost ?? 'revoked');
-    if (session.ended === true) return refusal(401, endReasonOf(session));
-    let state = client.authState;
-    if (state === null || state.session !== session) {
-      state = stateFor(session, Date.now());
-      client.authState = state;
-    }
-    if (due(state) && (await this.#revalidate(client, state)) === 'gone') return refusal(401, endReasonOf(session));
-    return isExpired(client.authState?.principal, Date.now()) ? refusal(401, 'expired') : null;
-  }
-
-  // What a credential stands for on this connection, without marking it used.
-  #peek(client, credential) {
-    return this.#credentials.get(client)?.get(credential) ?? null;
-  }
-
-  /**
-   * Ends the packet credentials of this connection that `match(credential,
-   * principal)` names — a revocation: refused `401 revoked` from now on on
-   * this connection (whatever a later store read or function says), and the
-   * feeds they admitted end.
-   */
-  revokeCredentials(client, match) {
-    const states = this.#credentials.get(client);
-    if (states === undefined) return;
-    const revoked = new Set();
-    for (const entry of states) {
-      const state = entry[1];
-      if (state.lost === 'revoked' || !match(entry[0], state.admitted ?? state.principal)) continue;
-      state.session?.end?.('revoked');
-      state.lost = 'revoked';
-      revoked.add(entry[0]);
-    }
-    const watch = this.#watches.get(client);
-    if (revoked.size === 0 || watch === undefined) return;
-    const entries = Array.from(watch.subscriptions.values());
-    for (let i = 0; i < entries.length; i++) {
-      if (revoked.has(entries[i].credential)) entries[i].controller.abort(refusal(401, 'revoked'));
-    }
-  }
-
-  #checkCredential(client, context, policy, credential) {
-    if (!isCredential(credential, this.maxCredentialBytes)) return badCredential();
-    const state = this.#cached(client, credential);
+  // The admission: identity, then rights.
+  #admit(client, context, policy, state) {
     const now = Date.now();
-    const settled =
-      state !== null &&
-      state.pending === null &&
-      !state.failed &&
-      state.lost === null &&
-      state.principal !== null &&
-      state.session?.ended !== true &&
-      !isExpired(state.principal, now);
-    const byCall = policy.identity === 'call';
-    const due = byCall && (policy.authenticate.length > 0 || (settled && revalidateDue(policy.revalidate, state, now)));
-    if (settled && !due && policy.authorize.length === 0) {
-      context.principal = state.principal;
-      return null;
+    const over = overOf(state, now);
+    if (over !== null) return refusal(401, over);
+    const due = this.#readDue(client, policy, state, now);
+    if (due === 'owed') return unavailable();
+    // Nobody is known behind a credential whose read failed: said as such.
+    const blind = state.failed && state.session === null;
+    if (due === 'now' || blind || hasFunctions(policy)) {
+      return this.#identify(client, context, policy, state, due === 'now');
     }
-    return this.#admitCredential(client, context, policy, credential);
+    return this.#named(client, context, policy, state, state.principal);
   }
 
-  async #admitCredential(client, context, policy, credential) {
-    let state = this.#cached(client, credential);
-    if (state?.lost === 'revoked') return refusal(401, 'revoked');
-    const byCall = policy.identity === 'call';
-    const now = Date.now();
-    // A read that failed is tried again once its wait is over, whatever the
-    // policy's interval — `revalidate: 0` included, or a credential first
-    // met during an outage would be answered 503 for good.
-    const retry = state !== null && state.failed && now >= state.retryAt;
-    if (state === null || retry || (byCall && revalidateDue(policy.revalidate, state, now))) {
-      state = await this.#lookup(client, credential, state);
+  async #identify(client, context, policy, state, read) {
+    if (read) {
+      await this.#read(client, state);
+      const over = overOf(state, Date.now());
+      if (over !== null) return refusal(401, over);
     }
-    const functions = byCall && policy.authenticate.length > 0;
+    const functions = hasFunctions(policy) ? policy.authenticate : EMPTY_LEVELS;
     // A store that could not be asked is the server's to answer for — unless
     // a function decides who the credential is without it (a JWT).
     const blind = state.session === null || policy.revalidate === 'call';
-    if (state.failed && blind && !functions) return unavailable();
-    if (state.session?.ended === true) return refusal(401, 'revoked');
-    let principal = state.principal;
-    if (functions) {
-      const session = state.session;
-      try {
-        for (let i = 0; i < policy.authenticate.length; i++) {
-          principal = await policy.authenticate[i](context, { session, credential, principal });
-          if (principal === null || typeof principal !== 'object') return refusal(401, 'invalid');
-        }
-      } catch (error) {
-        return codedOrThrow(error);
+    if (state.failed && blind && !(state.credential !== null && functions.length > 0)) return unavailable();
+    let { principal } = state;
+    const { session, credential } = state;
+    try {
+      for (let i = 0; i < functions.length; i++) {
+        principal = await functions[i](context, { session, credential, principal });
+        if (principal === null || typeof principal !== 'object') return refusal(401, 'invalid');
       }
+    } catch (error) {
+      return codedOrThrow(error);
     }
-    if (principal === null) return refusal(401, state.lost ?? 'invalid');
-    if (isExpired(principal, Date.now())) return refusal(401, 'expired');
+    // Revoked, or ended, while a function was asked.
+    const over = isExpired(principal, Date.now()) ? 'expired' : overOf(state, Date.now());
+    if (over !== null) return refusal(401, over);
+    return this.#named(client, context, policy, state, principal);
+  }
+
+  #named(client, context, policy, state, principal) {
+    // A host's session with no state is somebody, if nobody in particular.
+    if (principal === null && state.session === null) return refusal(401, 'invalid');
     state.admitted = principal;
     context.principal = principal;
-    return this.#authorize(client, context, policy, principal);
+    return this.#authorize(client, context, policy, state, 0);
   }
 
-  // What a packet credential stood for when this connection last presented
-  // it, freshest last (the map is the LRU), or null.
-  #cached(client, credential) {
-    const states = this.#credentials.get(client);
-    const state = states?.get(credential);
-    if (state === undefined) return null;
-    states.delete(credential);
-    states.set(credential, state);
-    return state;
-  }
-
-  #remember(client, credential, state) {
-    let states = this.#credentials.get(client);
-    if (states === undefined) {
-      states = new Map();
-      this.#credentials.set(client, states);
-    }
-    states.set(credential, state);
-    if (states.size > MAX_CREDENTIALS) states.delete(states.keys().next().value);
-    return state;
-  }
-
-  // Asks the store what a packet credential is — once per connection at a
-  // time, every call that finds it due waiting for that one read. A store
-  // that throws leaves what the credential stood for, and is asked again
-  // after the same growing wait a connection's revalidation takes.
-  #lookup(client, credential, state) {
-    const current = state ?? this.#remember(client, credential, createState(null, null, 0));
-    if (current.pending !== null) return current.pending;
-    const known = state !== null && state.session !== null;
-    current.pending = this.#restore(credential).then(
-      (session) => {
-        current.pending = null;
-        current.session = session;
-        current.principal = session?.state ?? null;
-        current.checkedAt = Date.now();
-        current.failures = 0;
-        current.retryAt = 0;
-        current.failed = false;
-        // A row that was there and is gone expired; one that never was is
-        // invalid; one this connection saw revoked stays so.
-        if (current.lost !== 'revoked') current.lost = known && session === null ? 'expired' : null;
-        return current;
-      },
-      (error) => {
-        current.pending = null;
-        this.#failed(client, current, error);
-        current.failed = true;
-        return current;
-      },
-    );
-    return current.pending;
-  }
-
-  #restore(credential) {
-    if (this.#sessions === null) return Promise.resolve(null);
-    return Promise.resolve().then(() => this.#sessions.lookup(credential));
-  }
-
-  // One failed store read: the next one for this state waits longer.
-  #wait(state) {
-    state.failures++;
-    const wait = Math.min(RETRY_MAX, RETRY_BASE * 2 ** (state.failures - 1));
-    state.retryAt = Date.now() + wait;
-    return wait;
-  }
-
-  // A packet credential's read that failed: said at the first of a run (the
-  // re-reads of sessions the store has answered for are SessionManager's to
-  // count and to say).
-  #failed(client, state, error) {
-    const retryIn = this.#wait(state);
-    const level = state.failures === 1 ? 'warn' : 'debug';
-    client.log[level]({ event: 'session.revalidate', err: error, failures: state.failures, retryIn });
-  }
-
-  async #admit(client, context, policy, state, revalidate) {
-    let current = state;
-    if (revalidate) {
-      const outcome = await this.#revalidate(client, current);
-      if (outcome === 'gone') return refusal(401, endReasonOf(state.session));
-      if (outcome === 'failed' && policy.revalidate === 'call') return unavailable();
-      current = client.authState;
-    }
-    let principal = current.principal;
-    if (policy.identity === 'call' && policy.authenticate.length > 0) {
-      const session = client.session;
-      try {
-        for (let i = 0; i < policy.authenticate.length; i++) {
-          principal = await policy.authenticate[i](context, { session, credential: null, principal });
-          if (principal === null || typeof principal !== 'object') return refusal(401, 'invalid');
-        }
-      } catch (error) {
-        return codedOrThrow(error);
-      }
-      if (isExpired(principal, Date.now())) return refusal(401, 'expired');
-    }
-    current.admitted = principal;
-    context.principal = principal;
-    return this.#authorize(client, context, policy, principal);
-  }
-
-  async #authorize(client, context, policy, principal) {
-    for (let i = 0; i < policy.authorize.length; i++) {
+  // Every authorizer in turn, with no promise for the ones that answer at
+  // once: a synchronous `authorize` costs its own call and nothing else
+  // (bench/auth-gate.js). Anything but `true` denies: a policy that forgot
+  // to return has not allowed either.
+  #authorize(client, context, policy, state, from) {
+    const { authorize, authz } = policy;
+    for (let i = from; i < authorize.length; i++) {
       let allowed = false;
       try {
-        allowed = await policy.authorize[i](context, principal, policy.authz);
+        allowed = authorize[i](context, context.principal, authz);
       } catch (error) {
-        if (typeof error?.code === 'number') return error;
-        // Fail closed: a policy that could not decide has not allowed.
-        client.log.warn({ event: 'auth.authorize.failed', err: error, method: context.method });
-        return refusal(403, 'forbidden');
+        return this.#denied(client, context, error);
       }
-      // Anything but `true` denies: a policy that forgot to return has not allowed either.
+      if (isThenable(allowed)) return this.#authorized(client, context, policy, state, allowed, i);
       if (allowed !== true) return refusal(403, 'forbidden');
     }
     return null;
   }
 
-  // Asks the store again for the connection's session — one read per
-  // connection at a time, every call that finds it due meanwhile waiting for
-  // that one: 'alive' with the fresher state in the session's own object (a
-  // role an administrator removed is gone from the next call on), 'gone'
-  // once its row is — which ended it — and 'failed' for a store that could
-  // not be asked. A session the store never held (a host's pseudo-session, a
-  // peer link's identity: no `end`) has nothing to read.
-  #revalidate(client, state) {
-    if (state.pending !== null) return state.pending;
-    const { session } = state;
-    if (this.#sessions === null || typeof session?.end !== 'function') {
-      state.checkedAt = Date.now();
-      return Promise.resolve('alive');
+  async #authorized(client, context, policy, state, pending, index) {
+    try {
+      if ((await pending) !== true) return refusal(403, 'forbidden');
+    } catch (error) {
+      return this.#denied(client, context, error);
     }
-    state.pending = this.#sessions.revalidate(session).then(
-      (alive) => {
-        state.pending = null;
-        state.checkedAt = session.readAt;
-        state.failures = 0;
-        state.retryAt = 0;
-        return alive ? 'alive' : 'gone';
-      },
+    const over = overOf(state, Date.now());
+    if (over !== null) return refusal(401, over);
+    return this.#authorize(client, context, policy, state, index + 1);
+  }
+
+  #denied(client, context, error) {
+    if (typeof error?.code === 'number') return error;
+    // Fail closed: a policy that could not decide has not allowed.
+    client.log.warn({ event: 'auth.authorize.failed', err: error, method: context.method });
+    return refusal(403, 'forbidden', error);
+  }
+
+  // Asks the store about a state — one read at a time, every call that finds
+  // it due meanwhile waiting for that one. A session it has answered for is
+  // read again in place; a credential is looked up. A store that could not
+  // be asked leaves what is known, and is asked again after a growing wait.
+  #read(client, state) {
+    state.pending ??= (state.session === null ? this.#lookup(client, state) : this.#reread(state)).then(
       () => {
         state.pending = null;
-        this.#wait(state);
-        return 'failed';
+        state.failed = false;
+        state.failures = 0;
+        state.retryAt = 0;
+      },
+      (error) => {
+        state.pending = null;
+        state.failed = true;
+        state.failures++;
+        const retryIn = Math.min(RETRY_MAX, RETRY_BASE * 2 ** (state.failures - 1));
+        state.retryAt = Date.now() + retryIn;
+        // A re-read that failed is the session manager's to count and say.
+        if (state.session !== null) return;
+        const level = state.failures === 1 ? 'warn' : 'debug';
+        client.log[level]({ event: 'session.revalidate', err: error, failures: state.failures, retryIn });
       },
     );
     return state.pending;
+  }
+
+  async #reread(state) {
+    await this.#sessions.revalidate(state.session);
+    state.checkedAt = state.session.readAt;
+  }
+
+  async #lookup(client, state) {
+    const session = await this.#sessions.lookup(state.credential);
+    state.checkedAt = Date.now();
+    if (session === null) return;
+    // Revoked while the store was asked: its answer is from before.
+    if (state.lost !== null) return void session.end(state.lost);
+    state.session = session;
+    state.principal = session.state;
+    state.checkedAt = session.readAt;
+    session.onEnd((reason) => this.#endFeeds(client, state, reason));
+  }
+
+  // Packet credentials
+
+  // What a credential stands for on this connection. The one presented last
+  // is found without touching the map: a connection sends one credential with
+  // every packet.
+  #stateOf(client, credential) {
+    const memory = (client.authState ??= createMemory());
+    if (memory.latest !== null && memory.latest.credential === credential) return memory.latest;
+    const states = (memory.states ??= new Map());
+    let state = states.get(credential);
+    if (state === undefined) state = createState(null, credential, this.#sessions === null ? Date.now() : 0);
+    else states.delete(credential);
+    states.set(credential, state);
+    memory.latest = state;
+    if (states.size > MAX_CREDENTIALS) this.#forget(states);
+    return state;
+  }
+
+  // The oldest credential that is nobody's, else the oldest no feed runs on:
+  // one that has a feed is what the gate watches it by, and a revocation
+  // finds it here — and what is made up must not push out what is known.
+  #forget(states) {
+    let oldest = null;
+    for (const entry of states) {
+      const state = entry[1];
+      if (state.feeds > 0 || state.pending !== null) continue;
+      if (state.session === null && state.admitted === null && state.checkedAt > 0) {
+        oldest = entry[0];
+        break;
+      }
+      oldest ??= entry[0];
+    }
+    if (oldest !== null) states.delete(oldest);
+  }
+
+  #checkCredential(client, context, policy, credential) {
+    const state = this.#stateOf(client, credential);
+    // Known to be somebody's: nothing to guard.
+    if (state.admitted !== null || state.session !== null) return this.#admit(client, context, policy, state);
+    return this.#introduce(client, context, policy, client.authState, state);
+  }
+
+  // A credential nobody has vouched for yet: a read of the store, or a
+  // signature to verify, that whoever opened the connection can drive — so
+  // only so many at once, and only so many that turn out to be nobody's.
+  async #introduce(client, context, policy, memory, state) {
+    const lookups = (memory.lookups ??= new Set());
+    while (lookups.size >= MAX_LOOKUPS) await Promise.race(lookups);
+    const now = Date.now();
+    if (now - memory.since >= REFUSED_WINDOW) {
+      memory.since = now;
+      memory.refused = 0;
+    }
+    if (memory.refused >= MAX_REFUSED) return tooManyRefused();
+    const admission = Promise.resolve(this.#admit(client, context, policy, state));
+    const settled = admission.then(
+      () => void lookups.delete(settled),
+      () => void lookups.delete(settled),
+    );
+    lookups.add(settled);
+    const refused = await admission;
+    if (refused !== null && refused.code === 401) memory.refused++;
+    return refused;
+  }
+
+  // Feeds
+
+  /**
+   * Keeps an admitted subscription under the gate for as long as it runs: it
+   * is ended with a 401 — `expired` when its principal's `expiresAt` passes
+   * or its row is gone, `revoked` when its session is ended — and once per
+   * `revalidate` it takes the admission a call takes, which a right taken
+   * away ends with a 403. One timer per connection. `credential` is the
+   * packet's, as `check` was given it. `unwatch` when the feed is over.
+   */
+  watch(client, controller, policy, context, credential = null) {
+    const own = credential === null || credential === undefined;
+    const state = own ? this.#connectionState(client) : this.#stateOf(client, credential);
+    const memory = client.authState;
+    const entry = { controller, policy, context, principal: context.principal, state, dueAt: 0, subject: undefined };
+    const interval = intervalOf(policy);
+    entry.dueAt = interval > 0 ? state.checkedAt + this.#spread(interval) : Infinity;
+    state.feeds++;
+    memory.feeds ??= new Map();
+    memory.feeds.set(controller, entry);
+    // Over already: whatever ended it came between the verdict and here.
+    const over = overOf(state, Date.now());
+    if (over !== null) return void this.#end(memory, entry, refusal(401, over));
+    this.#arm(client, memory);
+  }
+
+  unwatch(client, controller) {
+    const entry = client.authState?.feeds?.get(controller);
+    if (entry !== undefined) this.#drop(client.authState, entry);
+  }
+
+  /**
+   * The connection's session was ended — a logout on this connection or on
+   * another of the same token, or a row that is gone: the feeds it admitted
+   * end now, with that reason. Feeds admitted by a packet credential are
+   * that credential's to answer for.
+   */
+  sessionEnded(client, reason = 'revoked') {
+    this.#endFeeds(client, null, reason);
+  }
+
+  /**
+   * The connection has another session now — its token was renewed, or
+   * somebody signed in on it: the feeds of the one before go on under it once
+   * it is found to be the same caller's, and end `expired` otherwise.
+   */
+  sessionReplaced(client) {
+    const memory = client.authState;
+    if (memory === null || memory.feeds === null || memory.feeds.size === 0) return;
+    const next = this.#connectionState(client);
+    for (const entry of memory.feeds.values()) {
+      const { state } = entry;
+      if (state.session === null || state.credential !== null || state === next) continue;
+      state.feeds--;
+      next.feeds++;
+      entry.state = next;
+      entry.subject = entry.principal?.id ?? null;
+      entry.dueAt = 0;
+    }
+    void this.#sweep(client, memory);
+  }
+
+  // Ends the feeds of one state; of the connection's session with `state` null.
+  #endFeeds(client, state, reason) {
+    const memory = client.authState;
+    if (memory === null || memory.feeds === null) return;
+    const entries = Array.from(memory.feeds.values());
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (state === null ? entry.state.credential === null : entry.state === state) {
+        this.#end(memory, entry, refusal(401, reason));
+      }
+    }
+  }
+
+  // Dropped before it is told: a hook of the feed's that never settles must
+  // not keep an ended feed, and its connection, under watch.
+  #end(memory, entry, refused) {
+    this.#drop(memory, entry);
+    entry.controller.abort(refused);
+  }
+
+  #drop(memory, entry) {
+    if (!memory.feeds.delete(entry.controller)) return;
+    entry.state.feeds--;
+    if (memory.feeds.size > 0) return;
+    clearTimeout(memory.timer);
+    memory.timer = null;
+  }
+
+  // An interval a little short of its length: the feeds of a thousand
+  // connections that came back together do not ask the store together.
+  #spread(interval) {
+    return interval * (0.8 + Math.random() * 0.2);
+  }
+
+  // One timer per connection, at the soonest moment one of its feeds must
+  // be looked at again.
+  #arm(client, memory) {
+    clearTimeout(memory.timer);
+    memory.timer = null;
+    let at = Infinity;
+    for (const { principal, state, dueAt, subject } of memory.feeds.values()) {
+      // One on its way to another session has outlived the principal it had.
+      const own = subject === undefined ? principal?.expiresAt : undefined;
+      const held = state.principal?.expiresAt;
+      at = Math.min(at, dueAt, typeof own === 'number' ? own : at, typeof held === 'number' ? held : at);
+    }
+    if (at === Infinity) return;
+    const delay = Math.min(MAX_TIMER, Math.max(0, at - Date.now()));
+    memory.timer = setTimeout(() => void this.#sweep(client, memory), delay);
+    if (typeof memory.timer.unref === 'function') memory.timer.unref();
+  }
+
+  // What passed ends first, and the next timer is armed, before anything is
+  // asked: a store or a function that hangs holds up the second looks, never
+  // an `expiresAt`.
+  async #sweep(client, memory) {
+    const now = Date.now();
+    const due = [];
+    for (const entry of Array.from(memory.feeds.values())) {
+      // A feed on its way to another session is asked about below.
+      const moving = entry.subject !== undefined;
+      const over = overOf(entry.state, now) ?? (!moving && isExpired(entry.principal, now) ? 'expired' : null);
+      if (over !== null) {
+        this.#end(memory, entry, refusal(401, over));
+      } else if (entry.dueAt <= now) {
+        const interval = intervalOf(entry.policy);
+        entry.dueAt = interval > 0 ? now + this.#spread(interval) : Infinity;
+        due.push(entry);
+      }
+    }
+    this.#arm(client, memory);
+    // One at a time: a connection's feeds share its store read, and an
+    // application's functions are asked as one caller would ask them.
+    for (let i = 0; i < due.length; i++) {
+      if (memory.feeds.has(due[i].controller)) await this.#recheck(client, memory, due[i]);
+    }
+  }
+
+  // The admission a call takes, for a feed that runs; a row read for this
+  // connection within half the interval needs no second read.
+  async #recheck(client, memory, entry) {
+    const { context, policy, state, subject } = entry;
+    const before = context.principal;
+    const look = { ...policy, revalidate: intervalOf(policy) / 2 };
+    let refused = LATE;
+    try {
+      refused = await within(Promise.resolve(this.#admit(client, context, look, state)), RECHECK_DEADLINE);
+    } catch (error) {
+      // An `authenticate` that threw: who the caller is could not be asked,
+      // and the feed goes on until it can.
+      client.log.error({ event: 'auth.watch', err: error, method: context.method });
+    }
+    if (!memory.feeds.has(entry.controller)) return;
+    if (refused !== null) {
+      context.principal = before;
+      if (refused !== LATE && isFinal(refused)) return void this.#end(memory, entry, refused);
+      // Whose session this is now is still to be told: soon, not at the next
+      // interval — there may be none.
+      if (subject === undefined) return;
+      entry.dueAt = Date.now() + RETRY_BASE;
+      return void this.#arm(client, memory);
+    }
+    entry.principal = context.principal;
+    entry.subject = undefined;
+    // Another caller's session, or one that cannot say whose it is.
+    const moved = subject !== undefined && (subject === null || entry.principal?.id !== subject);
+    if (moved) this.#end(memory, entry, refusal(401, 'expired'));
+    else this.#arm(client, memory);
+  }
+
+  /**
+   * Ends what `names(holder, token, id)` names on this connection — its
+   * session, the token it presented, the packet credentials — and the feeds
+   * they admitted: refused with `reason` from now on on this connection,
+   * whatever a later store read or function says. Answers how many it ended.
+   */
+  revoke(client, names, reason = 'revoked') {
+    // Asked twice only of an identity that has two names: the principal a
+    // function gave it, and its session's own.
+    const named = (holder, token, state) => {
+      const admitted = state?.admitted ?? null;
+      const principal = state?.principal ?? null;
+      if (names(holder, token, principal?.id)) return true;
+      return admitted !== null && admitted !== principal && names(holder, token, admitted.id);
+    };
+    let ended = 0;
+    const { session } = client;
+    const own = this.#connectionState(client);
+    if (session && session.ended !== true) {
+      if (named(session, session.token, own)) {
+        if (typeof session.end === 'function') session.end(reason);
+        else this.sessionEnded(client, reason);
+        ended++;
+      }
+    }
+    if (!session && own !== null && own.credential !== null) ended += this.#lose(client, own, named, reason);
+    const { states, feeds } = client.authState;
+    if (states !== null) {
+      for (const state of states.values()) ended += this.#lose(client, state, named, reason);
+    }
+    // A feed admitted under a policy of its own may run as somebody its
+    // state does not name.
+    if (feeds === null || feeds.size === 0) return ended;
+    for (const entry of Array.from(feeds.values())) {
+      const holder = entry.state.session ?? entry.state;
+      const token = entry.state.credential ?? entry.state.session?.token;
+      if (names(holder, token, entry.principal?.id)) this.#end(client.authState, entry, refusal(401, reason));
+    }
+    return ended;
+  }
+
+  #lose(client, state, named, reason) {
+    if (state.lost === 'revoked' || !named(state, state.credential, state)) return 0;
+    state.lost = reason;
+    this.#endFeeds(client, state, reason);
+    state.session?.end(reason);
+    return 1;
   }
 }
 

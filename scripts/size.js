@@ -276,9 +276,12 @@ const ENTRIES = [
   { label: 'auth strategies (@alexify/wrpc/auth)', entry: 'src/auth/index.js', platform: 'browser', budget: 3 },
   // The per-call auth gate (src/auth/gate.js + its policy), a subpath of its
   // own: a host that is handed one — a WebRTC PeerHost in a page — imports
-  // it, and the token stores of `./auth` do not carry its 4 KB. Measured
-  // 2026-12-17.
-  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 5 },
+  // it, and the token stores of `./auth` do not carry its 4 KB. 5 -> 6 for
+  // what review 7 found missing: a feed takes a call's admission again at each
+  // `revalidate`, its watch goes by controller and survives a renewed token,
+  // and a connection that presents made-up credentials is held off. Measured
+  // 5,596 B against 5,120.
+  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 6 },
   // The pure-JS DEFLATE codec: inflate (stored, fixed, dynamic) and a
   // fixed-Huffman encoder against a preset dictionary — browser-reachable
   // by design, and deliberately OUTSIDE every other entry so only a page
@@ -443,7 +446,12 @@ const ENTRIES = [
   // the gate ends at once (the dispatcher's watch, the pump's race) and the
   // client's half the main entry's 35 -> 37 lists. Measured 70,349 B against
   // 69,632.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 69 },
+  // 69 -> 70 for what review 7 found in the feed and session paths a peer
+  // host shares (2026-12-16): a feed opened again under one id keeps its
+  // `end` and its watch to itself, a renewed token is not a logout, and a
+  // refused feed says why at a level a peer cannot flood. Measured 70,780 B
+  // against 70,656.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 70 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never
