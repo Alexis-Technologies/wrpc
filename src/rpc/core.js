@@ -1,5 +1,7 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
+
 const { Emitter, jsonParse, isCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { ServerTransport, buildHeaders, isOriginAllowed, readsFrames } = require('../transport.js');
 const { hasTransportShape, isInboundTransport } = require('./server-transport.js');
@@ -68,6 +70,34 @@ const { gateFor } = require('../auth/gate.js');
 // never resolves holds the client's dispatch (see #addClient), and the warn
 // is the only trace that hang would leave.
 const ONCONNECT_STALL_MS = 5_000;
+
+// What a backplane carries of a token that a logout or `revoke()` ends: its
+// SHA-256, never the token — a backplane is not where a credential travels.
+const hashToken = (token) => createHash('sha256').update(token).digest('base64url');
+
+// Session -> its token's hash: a revocation compares it on every connection
+// of the instance, and must not hash every token every time.
+const TOKEN_HASHES = new WeakMap();
+const tokenHashOf = (session) => {
+  if (typeof session.token !== 'string') return null;
+  let hash = TOKEN_HASHES.get(session);
+  if (hash === undefined) {
+    hash = hashToken(session.token);
+    TOKEN_HASHES.set(session, hash);
+  }
+  return hash;
+};
+
+// A field of `revoke()`: absent, or a non-empty string.
+const isRevokeText = (value) => value === undefined || (typeof value === 'string' && value.length > 0);
+
+// Who a connection's session stands for, as the gate last admitted it — the
+// principal a function said, else the session's state.
+const principalOf = (client) => {
+  const state = client.authState;
+  if (state !== null && state.session === client.session) return state.admitted ?? state.principal;
+  return client.session?.state ?? null;
+};
 
 const ServerHttpTransport = ServerTransport.transport.http;
 const ServerWsTransport = ServerTransport.transport.ws;
@@ -660,6 +690,9 @@ class RpcServer extends Emitter {
         const selected = select(selector);
         for (let i = 0; i < selected.length; i++) selected[i].close();
       },
+      // The local leg of a revocation (Cluster#revoke): the hashes and the
+      // subject it names, ended on this instance's connections.
+      revoke: (spec) => this.#revokeHere(spec),
       // The local leg of Cluster.send / RpcServer.sendTo: a per-request HTTP
       // client cannot receive one, and is skipped the way Broadcast skips it.
       event: (selector, name, data) => {
@@ -798,6 +831,62 @@ class RpcServer extends Emitter {
   // option is the intended use.
   get log() {
     return this.#log;
+  }
+
+  /**
+   * Ends sessions on this instance and — under `auth.revocation: 'broadcast'`
+   * (the default), over the cluster — on every other: `{ token }` the
+   * sessions of that token, whose row is deleted from the store too (a
+   * logout made from elsewhere: an administrator's, a stolen device's);
+   * `{ subject, except }` every session whose principal `id` is `subject`
+   * ("sign out everywhere"), but the one of the token `except` ("sign out
+   * the other devices") — those rows stay: delete them in the store, or a
+   * device that reconnects restores its session. A live connection of an
+   * ended session is answered `401 revoked` from its next call, and its
+   * feeds end; a packet credential that matches is refused the same way.
+   */
+  async revoke(spec = {}) {
+    const { token, subject, except } = spec;
+    const named = (token === undefined) !== (subject === undefined);
+    if (!named || !isRevokeText(token) || !isRevokeText(subject) || !isRevokeText(except)) {
+      throw new ArgumentError('RpcServer.revoke: { token } or { subject, except? }, as non-empty strings');
+    }
+    const hashed = {};
+    if (token !== undefined) hashed.token = hashToken(token);
+    if (subject !== undefined) hashed.subject = subject;
+    if (except !== undefined) hashed.except = hashToken(except);
+    if ((this.#gate?.revocation ?? 'broadcast') === 'broadcast') this.#cluster.revoke(hashed);
+    else this.#revokeHere(hashed);
+    if (token !== undefined) await this.#sessions.destroy(token);
+  }
+
+  /**
+   * What `Client#finalizeSession` tells its host of a logout: the instances
+   * of the cluster end the session of that token too — and only of that
+   * token: another device of the same user keeps its own. Under a per-call
+   * auth gate with `revocation: 'broadcast'`; without one, a logout stays on
+   * this instance, as in 3.1.
+   */
+  sessionFinalized(token) {
+    if (this.#gate === null || this.#gate.revocation !== 'broadcast' || typeof token !== 'string') return;
+    this.#cluster.revoke({ token: hashToken(token) });
+  }
+
+  // The sessions this instance holds that a revocation names, ended — the
+  // connections' and the packet credentials the gate remembers.
+  #revokeHere({ token, subject, except }) {
+    const matches = (hash, principal) => {
+      if (token !== undefined) return hash === token;
+      return hash !== except && principal?.id === subject;
+    };
+    for (const client of this.#clients) {
+      const session = client.session;
+      if (session && session.ended !== true && matches(tokenHashOf(session), principalOf(client))) {
+        session.end?.();
+        client.gate?.sessionEnded(client);
+      }
+      this.#gate?.revokeCredentials(client, (credential, principal) => matches(hashToken(credential), principal));
+    }
   }
 
   /**

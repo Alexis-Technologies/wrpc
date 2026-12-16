@@ -113,6 +113,17 @@ const isStringList = (list) => {
   return true;
 };
 
+// The fields of a `revoke` command: absent, or a bounded non-empty string —
+// a token's hash, a subject.
+const MAX_REVOKE_FIELD = 1024;
+const isRevokeField = (value) =>
+  value === undefined || (typeof value === 'string' && value.length > 0 && value.length <= MAX_REVOKE_FIELD);
+const isRevokeSpec = ({ token, subject, except }) =>
+  (token !== undefined || subject !== undefined) &&
+  isRevokeField(token) &&
+  isRevokeField(subject) &&
+  isRevokeField(except);
+
 // The instance a prefixed client id belongs to: everything before the first
 // dot. A standalone Client's id has no dot and no instance — not addressable.
 const instanceOfClientId = (id) => {
@@ -169,6 +180,7 @@ class Cluster extends Emitter {
    *   join(selector, rooms) / leave(selector, rooms) / disconnect(selector)
    *   event(selector, name, data)   — deliver one event to the selected client(s)
    *   ask(rooms, name, data, timeout, onCount) -> Promise<{answers, errors}>
+   *   revoke({ token?, subject?, except? }) — end the matching sessions here
    */
   constructor({
     backplane = null,
@@ -835,6 +847,23 @@ class Cluster extends Emitter {
   }
 
   /**
+   * Ends sessions on every instance — this one too: `{ token }` the sessions
+   * of a token's HASH (never the token itself: a backplane is not where a
+   * credential travels), `{ subject, except }` those of a principal id but
+   * the one token hash `except` names. The per-call auth gate's revocation
+   * (`RpcServer#revoke`, a logout under `auth.revocation: 'broadcast'`).
+   * Fire-and-forget; an instance older than 4.0 ignores the op.
+   */
+  revoke(spec) {
+    if (!isRevokeSpec(spec)) throw new ArgumentError('Cluster.revoke: a token hash or a subject, as strings');
+    const args = {};
+    if (spec.token !== undefined) args.token = spec.token;
+    if (spec.subject !== undefined) args.subject = spec.subject;
+    if (spec.except !== undefined) args.except = spec.except;
+    this.#command('revoke', {}, args);
+  }
+
+  /**
    * One event to ONE client, wherever it is connected: the id names the
    * instance, so this is an addressed command — one publish, one receiver
    * — never a broadcast-and-filter. `room` narrows delivery to a client
@@ -865,6 +894,7 @@ class Cluster extends Emitter {
     else if (op === 'leave') this.#local.leave(selector, args.rooms);
     else if (op === 'disconnect') this.#local.disconnect(selector);
     else if (op === 'event') this.#local.event(selector, args.name, args.data);
+    else if (op === 'revoke') this.#local.revoke(args);
     else return false;
     return true;
   }
@@ -1143,7 +1173,7 @@ class Cluster extends Emitter {
       case 'q':
         return void this.#serve(envelope);
       case 'cmd': {
-        const { op, sel: selector, rooms, name, data } = envelope;
+        const { op, sel: selector, rooms, name, data, token, subject, except } = envelope;
         // Wire-shape sanity on the most powerful envelope type: op a
         // string, sel a plain object, rooms (when present) an array of
         // strings, an event's name a non-empty string — a malformed
@@ -1153,10 +1183,11 @@ class Cluster extends Emitter {
         if (selector !== undefined && !isRecord) return;
         if (rooms !== undefined && (!Array.isArray(rooms) || !isStringList(rooms))) return;
         if (op === 'event' && (typeof name !== 'string' || name.length === 0)) return;
+        if (op === 'revoke' && !isRevokeSpec({ token, subject, except })) return;
         try {
           // `op` arrived from a peer: an unrecognised one is ignored, the same
           // way the switch's own default ignores an unrecognised envelope type.
-          this.#applyOp(op, selector ?? {}, { rooms, name, data });
+          this.#applyOp(op, selector ?? {}, { rooms, name, data, token, subject, except });
         } catch (error) {
           this.#log.error({ err: error, event: 'cluster.command', op });
         }

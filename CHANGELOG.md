@@ -67,6 +67,19 @@ narrower promise — see
   refresh-and-reopen). One timer per connection; a store that fails keeps
   the feed, and `revalidate: 'call'` re-reads a feed's row at the default
   interval (a value is not a call). A feed with `auth: false` runs as in 3.1.
+- **Revocation across instances: `RpcServer#revoke` and a logout that
+  travels.** A logout ended its session on the connections of its own
+  instance only; the others kept it until they reconnected. Under the gate's
+  `auth.revocation: 'broadcast'` (the default) a logout now ends that
+  token's session on every instance of the cluster — that token's only:
+  another device of the same user keeps its own — and `revoke({ token })`,
+  `revoke({ subject })` and `revoke({ subject, except })` end a session from
+  anywhere, every session of a user, or all but the current one. The
+  backplane carries a token's SHA-256, never the token, in a new cluster
+  command op (`revoke`, `Cluster#revoke`) an older instance ignores. A
+  revoked packet credential is refused `401 revoked` and its feeds end.
+  `revocation: 'local'` keeps it on the instance; without `auth`, a logout
+  stays where it was made, as in 3.1.
 
 ### Changed (breaking)
 

@@ -1117,7 +1117,11 @@ addressed commands. Its envelopes are `{ v, from, epoch, t, … }`, where
 `from` is the publisher (self-messages are dropped), `epoch` is the boot
 marker that distinguishes a restart from a live node, and `t` selects the
 message kind (presence hello/state/delta/bye, request `q`/answer `a`,
-command `cmd`, node event `e`). These envelopes are an implementation
+command `cmd`, node event `e`). A `cmd` of op `revoke` (since 4.0) ends
+sessions on every instance — `token`, a token's SHA-256 in base64url (the
+token itself never travels), or `subject`, a principal id, with `except`,
+the hash of the one token to spare; an older instance ignores the op. These
+envelopes are an implementation
 detail of `@alexify/wrpc`'s own cluster layer, not part of the frozen wire
 protocol clients speak — they never reach a client connection.
 

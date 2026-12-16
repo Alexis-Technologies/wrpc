@@ -778,6 +778,9 @@ class Client extends Emitter {
         }
       }
     }
+    // The other instances of a cluster hear of it from the host (a gate's
+    // `revocation: 'broadcast'`): the token's session ends there too.
+    this.#server?.sessionFinalized?.(token);
     // A session that never came from a store (a peer host's link identity)
     // has nothing to destroy.
     if (this.#sessions) await this.#sessions.destroy(token);

@@ -57,6 +57,9 @@ const createState = (session, principal, now) => ({
   lost: null,
   // Whether the last store read failed (the backoff runs meanwhile).
   failed: false,
+  // What the gate last admitted for it — a function's principal, where one
+  // runs: what a revocation by subject matches.
+  admitted: null,
 });
 
 // The connection principal is the session's state unless a function says
@@ -307,8 +310,8 @@ class AuthGate {
     if (entry.credential !== null) {
       let state = this.#peek(client, entry.credential);
       if (state === null || due(state)) state = await this.#lookup(client, entry.credential, state);
+      if (state.lost === 'revoked' || state.session?.ended === true) return refusal(401, 'revoked');
       if (state.failed) return null;
-      if (state.session?.ended === true) return refusal(401, 'revoked');
       if (state.session === null && state.lost !== null) return refusal(401, state.lost);
       return isExpired(state.principal, Date.now()) ? refusal(401, 'expired') : null;
     }
@@ -329,6 +332,31 @@ class AuthGate {
     return this.#credentials.get(client)?.get(credential) ?? null;
   }
 
+  /**
+   * Ends the packet credentials of this connection that `match(credential,
+   * principal)` names — a revocation: refused `401 revoked` from now on on
+   * this connection (whatever a later store read or function says), and the
+   * feeds they admitted end.
+   */
+  revokeCredentials(client, match) {
+    const states = this.#credentials.get(client);
+    if (states === undefined) return;
+    const revoked = new Set();
+    for (const entry of states) {
+      const state = entry[1];
+      if (state.lost === 'revoked' || !match(entry[0], state.admitted ?? state.principal)) continue;
+      state.session?.end?.();
+      state.lost = 'revoked';
+      revoked.add(entry[0]);
+    }
+    const watch = this.#watches.get(client);
+    if (revoked.size === 0 || watch === undefined) return;
+    const entries = Array.from(watch.subscriptions.values());
+    for (let i = 0; i < entries.length; i++) {
+      if (revoked.has(entries[i].credential)) entries[i].controller.abort(refusal(401, 'revoked'));
+    }
+  }
+
   #checkCredential(client, context, policy, credential) {
     if (!isCredential(credential, this.maxCredentialBytes)) return badCredential();
     const state = this.#cached(client, credential);
@@ -337,6 +365,7 @@ class AuthGate {
       state !== null &&
       state.pending === null &&
       !state.failed &&
+      state.lost === null &&
       state.principal !== null &&
       state.session?.ended !== true &&
       !isExpired(state.principal, now);
@@ -351,6 +380,7 @@ class AuthGate {
 
   async #admitCredential(client, context, policy, credential) {
     let state = this.#cached(client, credential);
+    if (state?.lost === 'revoked') return refusal(401, 'revoked');
     const byCall = policy.identity === 'call';
     const now = Date.now();
     // A read that failed is tried again once its wait is over, whatever the
@@ -380,6 +410,7 @@ class AuthGate {
     }
     if (principal === null) return refusal(401, state.lost ?? 'invalid');
     if (isExpired(principal, Date.now())) return refusal(401, 'expired');
+    state.admitted = principal;
     context.principal = principal;
     return this.#authorize(client, context, policy, principal);
   }
@@ -423,8 +454,9 @@ class AuthGate {
         current.failures = 0;
         current.retryAt = 0;
         current.failed = false;
-        // A row that was there and is gone expired; one that never was is invalid.
-        current.lost = known && session === null ? 'expired' : null;
+        // A row that was there and is gone expired; one that never was is
+        // invalid; one this connection saw revoked stays so.
+        if (current.lost !== 'revoked') current.lost = known && session === null ? 'expired' : null;
         return current;
       },
       (error) => {
@@ -473,6 +505,7 @@ class AuthGate {
       }
       if (isExpired(principal, Date.now())) return refusal(401, 'expired');
     }
+    current.admitted = principal;
     context.principal = principal;
     return this.#authorize(client, context, policy, principal);
   }

@@ -171,6 +171,28 @@ force everywhere until a level says `'replace'`. `enabled: false` on the server
 describes a policy without applying it: only the levels that say `auth: true`
 run it. A unit can no longer have a method named `auth` (since 4.0).
 
+### Revocation
+
+A logout (`context.client.finalizeSession()`) ends the session of **its own
+token** on every connection of the instance — and, under the gate's
+`revocation: 'broadcast'` (the default), over the cluster on every other
+instance: the backplane carries the token's SHA-256, never the token. A
+device that signed in on its own holds another token and keeps working.
+
+To end more than one session, ask the server:
+
+```js
+await server.rpc.revoke({ token });                        // that session, row and all
+await server.rpc.revoke({ subject: user.id });             // "sign out everywhere"
+await server.rpc.revoke({ subject: user.id, except: token }); // "sign out the other devices"
+```
+
+A subject is a principal's `id` (`session.state.id` by default). `revoke({
+subject })` ends the live sessions; their rows stay in the store, so delete
+them there too (a set of tokens per user), or a device that reconnects
+restores its session. `revocation: 'local'` keeps every revocation on its
+instance; the others then notice at their next `revalidate`.
+
 ### Feeds
 
 A subscription the gate admitted is not checked once and forgotten: it stays

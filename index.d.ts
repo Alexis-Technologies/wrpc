@@ -307,6 +307,13 @@ export declare class Cluster extends Emitter {
   leave(target: string | ClusterSelector, ...rooms: Array<string>): void;
   disconnect(target: string | ClusterSelector): void;
   /**
+   * Ends sessions on every instance, this one too: `{ token }` names a
+   * token's SHA-256 (base64url) — never the token — and `{ subject, except }`
+   * a principal id, but the session of the token hash `except` names. What
+   * `RpcServer#revoke` and a logout under the per-call auth gate send.
+   */
+  revoke(spec: { token?: string; subject?: string; except?: string }): void;
+  /**
    * One event to ONE client by id — an addressed command, so only the
    * instance its id names hears it. `room` narrows delivery to a client
    * still in that room. Fire-and-forget, at-most-once.
@@ -587,6 +594,21 @@ export declare class RpcServer extends Emitter {
    * the host owns routing/validation/serialization, wrpc the session and
    * client lifecycle. Call `release()` when the response closes.
    */
+  /**
+   * Ends sessions here and (under `auth.revocation: 'broadcast'`, the
+   * default) on every instance: `{ token }` — its row is deleted from the
+   * store too — or `{ subject, except? }`, every session whose principal
+   * `id` is `subject` but the one of the token `except` (those rows stay:
+   * delete them in the store). A live connection of an ended session is
+   * answered `401 revoked` from its next call, and its feeds end.
+   */
+  revoke(spec: { token: string } | { subject: string; except?: string }): Promise<void>;
+  /**
+   * What `Client#finalizeSession` tells its host of a logout: under a gate
+   * with `revocation: 'broadcast'`, the other instances end that token's
+   * session too — that token's only.
+   */
+  sessionFinalized(token: string): void;
   delegatedContext(
     request?: { method?: string; headers?: Record<string, string | undefined>; remoteAddress?: string; url?: string },
     target?: { method?: string; procedure?: Procedure } | null,

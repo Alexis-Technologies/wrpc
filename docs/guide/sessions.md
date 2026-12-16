@@ -84,10 +84,15 @@ bearer token — holds its own copy of the session; `finalizeSession()` on one
 marks the others ended, so their next call to a `session` procedure is a
 `403`, as on the connection that logged out (a handler already running there
 finishes with its `context.session`). **Another instance** has its copies in
-its own memory and does not hear of it: a connection there keeps the session
-until it reconnects — the restore then finds no row — or until your
-application tells it, over the [cluster](./scaling) or the rooms backplane. A
-store with short TTLs and `touch()` narrows that window.
+its own memory: without [`auth`](./auth#revocation) it does not hear of it,
+and a connection there keeps the session until it reconnects — the restore
+then finds no row — or until your application tells it, over the
+[cluster](./scaling) or the rooms backplane. With `auth`, a logout travels
+over the cluster to every instance (the token's hash, never the token), and
+`server.rpc.revoke()` ends a session — or every session of a user — from
+anywhere. A logout ends the session of **its own token**: each device that
+signed in on its own holds another, and keeps it. A store with short TTLs and
+`touch()` narrows the window either way.
 
 **A store that fails is not a missing session.** When the store throws while a
 connection's token is restored (`session.restore` in the log), the connection
