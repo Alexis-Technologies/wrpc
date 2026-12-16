@@ -66,6 +66,15 @@ const createState = (session, principal, now) => ({
 // otherwise per call.
 const stateFor = (session, now) => createState(session, session.state ?? null, now);
 
+// Why a connection with no session is refused: what the gate saw happen to
+// it (a row gone at a revalidation), a session it held and that ended — a
+// logout on this very connection — or a token that named none.
+const missingReason = (client, state) => {
+  if (state?.lost) return state.lost;
+  if (state?.session?.ended === true) return 'revoked';
+  return client.presentedToken === true ? 'invalid' : 'missing';
+};
+
 const revalidateDue = (revalidate, state, now) => {
   if (now < state.retryAt) return false;
   if (revalidate === 'call') return true;
@@ -200,8 +209,7 @@ class AuthGate {
     const state = client.authState;
     if (session === null || session === undefined) {
       if (client.sessionUnavailable === true) return unavailable();
-      const reason = state?.lost ?? (client.presentedToken === true ? 'invalid' : 'missing');
-      return refusal(401, reason);
+      return refusal(401, missingReason(client, state));
     }
     if (session.ended === true) return refusal(401, 'revoked');
     const now = Date.now();

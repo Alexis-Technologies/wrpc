@@ -101,6 +101,17 @@ describe('per-call auth: identity on a socket', () => {
     assert.deepEqual(error.details, { reason: 'revoked' });
   });
 
+  it('should refuse 401 revoked after a logout on the same connection', async (t) => {
+    const definitionWithLogout = definition();
+    definitionWithLogout.profile.logout = procedure({ handler: async (context) => context.client.finalizeSession() });
+    const { server, url } = await boot(t, { definition: definitionWithLogout, server: { auth: {} } });
+    const client = await connectClient(t, url, bearer(await signedIn(server)));
+    await client.call('profile/whoami');
+    await client.call('profile/logout');
+    const error = await refusal(client.call('profile/whoami'));
+    assert.deepEqual([error.code, error.details], [401, { reason: 'revoked' }]);
+  });
+
   it('should leave the session of another token alone on a logout', async (t) => {
     const definitionWithLogout = definition();
     definitionWithLogout.profile.logout = procedure({ handler: async (context) => context.client.finalizeSession() });

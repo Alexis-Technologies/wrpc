@@ -112,6 +112,22 @@ const server = new Server({
 Without `auth` on the server and on every level of the router, nothing changes:
 the `403` / `503` of the session check is the one 3.1 answered.
 
+```mermaid
+flowchart TB
+  P{"access: 'public'?"} -->|yes| H["handler"]
+  P -->|no| E{"policy enabled?"}
+  E -->|no| L["3.1 check: a session or 403 / 503"]
+  E -->|yes| C{"a packet credential?"}
+  C -->|yes| K["the credential's session or an authenticate function"]
+  C -->|no| S["the connection's session"]
+  K --> I{"identity holds?"}
+  S --> I
+  I -->|"missing, invalid, expired, revoked"| U["401 with the reason"]
+  I -->|yes| A{"authorize allows?"}
+  A -->|no| F["403 forbidden"]
+  A -->|yes| H
+```
+
 ### Codes and reasons
 
 | Answer | `details.reason` | When |
