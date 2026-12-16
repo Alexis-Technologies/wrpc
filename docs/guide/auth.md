@@ -179,6 +179,8 @@ auth: {
 Such a token has no row to delete: `revoke({ token })` refuses it on the
 connections that hold it, and a new connection is the function's decision — keep
 them short-lived, or check a list of revoked ones there.
+A procedure under `authenticate: 'connection'` runs no function, so it takes a
+session and nothing else: a JWT alone is `401` `invalid` there.
 
 ### Levels
 
