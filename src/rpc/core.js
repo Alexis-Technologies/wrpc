@@ -1,11 +1,9 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
-
 const { Emitter, jsonParse, isCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { ServerTransport, buildHeaders, isOriginAllowed, readsFrames } = require('../transport.js');
 const { hasTransportShape, isInboundTransport } = require('./server-transport.js');
-const { SessionManager } = require('./sessions.js');
+const { SessionManager, hashToken, tokenHashOf, isRevoked } = require('./sessions.js');
 const { defineRouter, procedure, runHooksSafe } = require('./router.js');
 const { RoomRegistry, Broadcast, RoomsBackplane, BROADCAST_CHANNEL } = require('./rooms.js');
 const { Cluster, instanceOfClientId } = require('./cluster.js');
@@ -72,21 +70,43 @@ const { resolveAuth } = require('../auth/policy.js');
 // is the only trace that hang would leave.
 const ONCONNECT_STALL_MS = 5_000;
 
-// What a backplane carries of a token that a logout or `revoke()` ends: its
-// SHA-256, never the token — a backplane is not where a credential travels.
-const hashToken = (token) => createHash('sha256').update(token).digest('base64url');
+// A store that was down when a connection came is asked for its session again
+// by the calls that come, a growing wait apart.
+const RECOVERY_BASE = 1_000;
+const RECOVERY_MAX = 30_000;
 
-// Session -> its token's hash: a revocation compares it on every connection
-// of the instance, and must not hash every token every time.
-const TOKEN_HASHES = new WeakMap();
-const tokenHashOf = (session) => {
-  if (typeof session.token !== 'string') return null;
-  let hash = TOKEN_HASHES.get(session);
-  if (hash === undefined) {
-    hash = hashToken(session.token);
-    TOKEN_HASHES.set(session, hash);
-  }
-  return hash;
+// What a connection whose session restore FAILED holds (`Client#recovery`)
+// until the store answers: a session procedure is refused 503 meanwhile. It
+// used to be 503 for as long as the connection lived, however soon the store
+// was back. One attempt at a time, whoever asks; a sign-in made meanwhile
+// stands.
+const recoveryOf = (client, restore, log) => {
+  let failures = 1;
+  let retryAt = Date.now() + RECOVERY_BASE;
+  let pending = null;
+  const recovery = {
+    attempt() {
+      if (pending !== null) return pending;
+      if (Date.now() < retryAt) return Promise.resolve();
+      pending = restore().then(
+        (session) => {
+          if (client.recovery !== recovery) return;
+          if (session !== null) return void client.holdSession(session);
+          client.recovery = null;
+          client.sessionUnavailable = false;
+        },
+        (error) => {
+          pending = null;
+          const retryIn = Math.min(RECOVERY_MAX, RECOVERY_BASE * 2 ** failures);
+          failures++;
+          retryAt = Date.now() + retryIn;
+          log.debug({ err: error, event: 'session.restore', failures, retryIn });
+        },
+      );
+      return pending;
+    },
+  };
+  return recovery;
 };
 
 // A field of `revoke()`: absent, or a non-empty string.
@@ -889,38 +909,51 @@ class RpcServer extends Emitter {
     if (token !== undefined) hashed.token = hashToken(token);
     if (subject !== undefined) hashed.subject = subject;
     if (except !== undefined) hashed.except = hashToken(except);
+    this.#revoke(hashed);
+    let rows = null;
+    if (subject !== undefined) rows = await this.#sessions.destroySubject(subject, except);
+    else if (await this.#sessions.destroy(token)) rows = 1;
+    // Again, now that the rows are gone: a connection that restored one
+    // between the first word and the delete is ended by this one. Said first
+    // as well, because a store that hangs must not keep a session alive.
+    this.#revoke(hashed);
+    return { rows };
+  }
+
+  // To every instance, or to this one alone (`revocation: 'local'`).
+  #revoke(hashed) {
     if ((this.#gate?.revocation ?? 'broadcast') === 'broadcast') this.#cluster.revoke(hashed);
     else this.#revokeHere(hashed);
-    if (token !== undefined) await this.#sessions.destroy(token);
   }
 
   /**
-   * What `Client#finalizeSession` tells its host of a logout: the instances
-   * of the cluster end the session of that token too — and only of that
-   * token: another device of the same user keeps its own. Under a per-call
-   * auth gate with `revocation: 'broadcast'`; without one, a logout stays on
-   * this instance, as in 3.1.
+   * What `Client#finalizeSession` tells its host of a logout: every other
+   * holder of that token ends with it — the connections, the packet
+   * credentials, and under `revocation: 'broadcast'` those of the cluster's
+   * other instances — and only of that token: another device of the same
+   * user keeps its own. False without a per-call auth gate: a logout is then
+   * the connection's own to spread over this instance, as in 3.1.
    */
   sessionFinalized(token) {
-    if (this.#gate === null || this.#gate.revocation !== 'broadcast' || typeof token !== 'string') return;
-    this.#cluster.revoke({ token: hashToken(token) });
+    if (this.#gate === null || typeof token !== 'string') return false;
+    this.#revoke({ token: hashToken(token) });
+    return true;
   }
 
   // The sessions this instance holds that a revocation names, ended — the
   // connections' and the packet credentials the gate remembers.
-  #revokeHere({ token, subject, except }) {
-    const matches = (hash, principal) => {
-      if (token !== undefined) return hash === token;
-      return hash !== except && principal?.id === subject;
-    };
+  #revokeHere(spec) {
+    // The reads of a row in flight are held against it too.
+    this.#sessions.revoked(spec);
+    const matches = (credential, principal) => isRevoked(spec, () => hashToken(credential), principal?.id);
     for (const client of this.#clients) {
       const session = client.session;
-      if (session && session.ended !== true && matches(tokenHashOf(session), principalOf(client))) {
-        session.end?.();
-        client.gate?.sessionEnded(client);
+      if (session && session.ended !== true && isRevoked(spec, () => tokenHashOf(session), principalOf(client)?.id)) {
+        if (typeof session.end === 'function') session.end();
+        else client.gate?.sessionEnded(client, 'revoked');
       }
       // The client's own gate: a broker binding's stands in for the server's.
-      client.gate?.revokeCredentials(client, (credential, principal) => matches(hashToken(credential), principal));
+      client.gate?.revokeCredentials(client, matches);
     }
   }
 
@@ -1194,6 +1227,8 @@ class RpcServer extends Emitter {
         // procedure is then refused 503 — what a broker consumer retries —
         // where a 403 sent the delivery straight to its dead-letter queue.
         client.sessionUnavailable = true;
+        // A connection outlives the outage, a request does not.
+        if (client.persistent) client.recovery = recoveryOf(client, () => this.#sessions.lookup(token), this.#log);
         return false;
       },
     );

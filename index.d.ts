@@ -632,7 +632,7 @@ export declare class RpcServer extends Emitter {
    * delete them in the store). A live connection of an ended session is
    * answered `401 revoked` from its next call, and its feeds end.
    */
-  revoke(spec: { token: string } | { subject: string; except?: string }): Promise<void>;
+  revoke(spec: { token: string } | { subject: string; except?: string }): Promise<{ rows: number | null }>;
   /**
    * What `Client#finalizeSession` tells its host of a logout: under a gate
    * with `revocation: 'broadcast'`, the other instances end that token's

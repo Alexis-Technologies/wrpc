@@ -233,8 +233,8 @@ nothing is `<unknown>`).
 | `wrpc.stream.direction`, `wrpc.stream.outcome` | `wrpc.server.stream.bytes` (direction only), `wrpc.server.streams` | the table below |
 | `wrpc.channel.kind` | `wrpc.server.backplane.gaps` | `room`, `broadcast` |
 | `wrpc.compression.carrier`, `wrpc.compression.direction` | `wrpc.compression.failures` | the carrier; `encode`, `decode` |
-| `wrpc.session.op` | `wrpc.server.sessions` | `create`, `restore`, `touch`, `destroy`, `evict`, `expire` |
-| `wrpc.session.result` | `wrpc.server.sessions` | `ok`, `error`; for a `restore`, `hit`, `miss`, `error` |
+| `wrpc.session.op` | `wrpc.server.sessions` | `create`, `restore`, `revalidate`, `touch`, `destroy`, `evict`, `expire` |
+| `wrpc.session.result` | `wrpc.server.sessions` | `ok`, `error`; for a `restore` and a `revalidate`, `hit`, `miss`, `error` |
 | `wrpc.sse.event` | `wrpc.server.sse.events` | `open`, `reattach`, `replay`, `gap`, `expired` |
 | `wrpc.kind`, `wrpc.outcome` | `wrpc.server.encryption` | `ws`, `wt`, `http`; `established` or the refusal's reason |
 | `wrpc.cluster.type` | `wrpc.cluster.messages` | the envelope's type — `hello`, `state`, `digest`, `sync`, `delta`, `bye` (presence), `e`, `q`, `a`, `cmd` (events, asks, answers, commands) — or `<unknown>` for anything else published to the channel |

@@ -302,6 +302,10 @@ class Client extends Emitter {
     // The gate's memory of this connection's session (principal, last
     // revalidation, store backoff) — the gate's to read and replace.
     this.authState = null;
+    // While the store owes this connection its session — it was down when the
+    // connection came — what asks it again (recoveryOf in core.js): the
+    // dispatcher waits for `ready`, and `ready` goes through it.
+    this.recovery = null;
     // Whether the request or handshake that made this client presented a
     // token at all: a 401 then says `invalid` rather than `missing`.
     this.presentedToken = false;
@@ -328,7 +332,9 @@ class Client extends Emitter {
   // Follows `sessionReady` until #addClient diverges them, so a standalone
   // Client that assigns sessionReady by hand keeps the gate it expects.
   get ready() {
-    return this.#ready ?? this.sessionReady;
+    const ready = this.#ready ?? this.sessionReady;
+    const { recovery } = this;
+    return recovery === null ? ready : ready.then(() => recovery.attempt());
   }
 
   set ready(value) {
@@ -348,7 +354,7 @@ class Client extends Emitter {
 
   /** True once `ready` has resolved — the dispatcher's cue to skip the await. */
   get isReady() {
-    return this.#isReady;
+    return this.#isReady && this.recovery === null;
   }
 
   /** The connection-scoped writer, reached by the dispatcher and handlers. */
@@ -752,39 +758,58 @@ class Client extends Emitter {
     // store the fire-and-forget delete(token) could land after the new
     // set(token) and silently wipe the fresh session
     if (this.session && this.session.token !== token) void this.finalizeSession();
-    this.session = sessions.create(token, data);
+    this.holdSession(sessions.create(token, data));
     return true;
+  }
+
+  /**
+   * The connection's session from here on, as its SessionManager made it.
+   * Whatever ends it — a logout on another connection of its token, a
+   * revocation, a row that is gone — the feeds a per-call gate admitted
+   * under it end with it.
+   */
+  holdSession(session) {
+    this.session = session;
+    this.sessionUnavailable = false;
+    this.recovery = null;
+    session.onEnd((reason) => {
+      if (this.session === session) this.gate?.sessionEnded(this, reason);
+    });
   }
 
   async finalizeSession() {
     if (!this.session) return false;
-    const { token } = this.session;
-    // A save queued in this turn must not land after the delete below.
+    const { token, state } = this.session;
+    // A save queued in this turn must not land after the delete below. The
+    // feeds a per-call gate admitted under it end with it, `revoked`.
     if (typeof this.session.end === 'function') this.session.end();
+    else this.gate?.sessionEnded(this, 'revoked');
     this.session = null;
-    // The feeds a per-call gate admitted under it end now, `revoked`.
-    this.gate?.sessionEnded(this);
-    // The other connections of this instance that restored the same token
-    // end with it: a logout in one tab used to leave the session working in
-    // the others until they reconnected. Ended, not removed — a handler
-    // still running there keeps its context — and refused from the next
-    // call on. Another instance learns it from the store, on its next restore.
-    const others = this.#server?.clients;
-    if (others) {
-      for (const other of others) {
-        if (other !== this && other.session?.token === token) {
-          other.session.end?.();
-          other.gate?.sessionEnded(other);
-        }
-      }
-    }
-    // The other instances of a cluster hear of it from the host (a gate's
-    // `revocation: 'broadcast'`): the token's session ends there too.
-    this.#server?.sessionFinalized?.(token);
+    // The other connections that hold the token end with it: a logout in
+    // one tab used to leave the session working in the others until they
+    // reconnected. Ended, not removed — a handler still running there keeps
+    // its context — and refused from the next call on. A host with a
+    // per-call gate says it to its instance and, under `revocation:
+    // 'broadcast'`, to the cluster; without one it is this instance's
+    // connections, and another learns it from the store.
+    const told = this.#server?.sessionFinalized?.(token) === true;
+    if (!told) this.#endOthers(token);
     // A session that never came from a store (a peer host's link identity)
     // has nothing to destroy.
-    if (this.#sessions) await this.#sessions.destroy(token);
+    if (!this.#sessions) return true;
+    await this.#sessions.destroy(token, state);
+    // Said again once the row is gone: a connection that restored it between
+    // the first word and the delete holds a session nothing else would end.
+    if (told) this.#server.sessionFinalized(token);
     return true;
+  }
+
+  #endOthers(token) {
+    const others = this.#server?.clients;
+    if (!others) return;
+    for (const other of others) {
+      if (other !== this && other.session?.token === token) other.session.end?.();
+    }
   }
 
   startSession(token, data = {}) {
@@ -802,7 +827,7 @@ class Client extends Emitter {
   async restoreSession(token) {
     const session = await this.#requireSessions('restoreSession').restore(token);
     if (!session) return false;
-    this.session = session;
+    this.holdSession(session);
     return true;
   }
 

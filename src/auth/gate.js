@@ -63,15 +63,20 @@ const createState = (session, principal, now) => ({
 });
 
 // The connection principal is the session's state unless a function says
-// otherwise per call.
-const stateFor = (session, now) => createState(session, session.state ?? null, now);
+// otherwise per call. Vouched for when the store was read for it, not when
+// the first gated call came: a session restored hours ago is due at once.
+const stateFor = (session, now) => createState(session, session.state ?? null, session.readAt ?? now);
+
+// Why a session is over: its own word (a logout and a revocation say
+// 'revoked', a row that is gone 'expired').
+const endReasonOf = (session) => session.endReason ?? 'revoked';
 
 // Why a connection with no session is refused: what the gate saw happen to
 // it (a row gone at a revalidation), a session it held and that ended — a
 // logout on this very connection — or a token that named none.
 const missingReason = (client, state) => {
   if (state?.lost) return state.lost;
-  if (state?.session?.ended === true) return 'revoked';
+  if (state?.session?.ended === true) return endReasonOf(state.session);
   return client.presentedToken === true ? 'invalid' : 'missing';
 };
 
@@ -211,20 +216,33 @@ class AuthGate {
       if (client.sessionUnavailable === true) return unavailable();
       return refusal(401, missingReason(client, state));
     }
-    if (session.ended === true) return refusal(401, 'revoked');
+    if (session.ended === true) return refusal(401, endReasonOf(session));
     const now = Date.now();
     const current = state !== null && state.session === session ? state : stateFor(session, now);
     if (current !== state) client.authState = current;
     if (isExpired(current.principal, now)) return refusal(401, 'expired');
     const byCall = policy.identity === 'call';
-    if (byCall && policy.revalidate === 'call' && now < current.retryAt) return unavailable();
-    const revalidate = byCall && revalidateDue(policy.revalidate, current, now);
+    // A request's session was read from the store for this very request.
+    const revalidate = byCall && client.transportKind !== 'http' && this.#due(policy.revalidate, current, now);
+    if (!revalidate && byCall && this.#owed(client, policy, current, now)) return unavailable();
     const authenticate = byCall && policy.authenticate.length > 0;
     if (!revalidate && !authenticate && policy.authorize.length === 0) {
       context.principal = current.principal;
       return null;
     }
     return this.#admit(client, context, policy, current, revalidate);
+  }
+
+  // Whether a session is to be read again: never while the store is being
+  // rested after a run of failures, whoever's they were.
+  #due(revalidate, state, now) {
+    return now >= (this.#sessions?.retryAt ?? 0) && revalidateDue(revalidate, state, now);
+  }
+
+  // A call that asks for a fresh row while the store cannot be asked.
+  #owed(client, policy, state, now) {
+    if (policy.revalidate !== 'call' || client.transportKind === 'http') return false;
+    return now < Math.max(state.retryAt, this.#sessions?.retryAt ?? 0);
   }
 
   /**
@@ -255,15 +273,16 @@ class AuthGate {
 
   /**
    * The connection's session was ended — a logout on this connection or on
-   * another of the same token: the feeds it admitted end now, `revoked`.
+   * another of the same token, or a row that is gone: the feeds it admitted
+   * end now, with that reason.
    * Feeds admitted by a packet credential are that credential's to answer for.
    */
-  sessionEnded(client) {
+  sessionEnded(client, reason = 'revoked') {
     const watch = this.#watches.get(client);
     if (watch === undefined) return;
     const entries = Array.from(watch.subscriptions.values());
     for (let i = 0; i < entries.length; i++) {
-      if (entries[i].credential === null) entries[i].controller.abort(refusal(401, 'revoked'));
+      if (entries[i].credential === null) entries[i].controller.abort(refusal(401, reason));
     }
   }
 
@@ -290,7 +309,7 @@ class AuthGate {
     const { identity, revalidate } = entry.policy;
     const interval = revalidate === 'call' ? DEFAULT_REVALIDATE : revalidate;
     if (state !== null && state !== undefined && identity === 'call' && interval > 0) {
-      at = Math.min(at, Math.max(state.retryAt, state.checkedAt + interval));
+      at = Math.min(at, Math.max(state.retryAt, this.#sessions?.retryAt ?? 0, state.checkedAt + interval));
     }
     return at;
   }
@@ -318,11 +337,7 @@ class AuthGate {
     if (isExpired(entry.principal, Date.now())) return refusal(401, 'expired');
     const due = (state) =>
       entry.policy.identity === 'call' &&
-      revalidateDue(
-        entry.policy.revalidate === 'call' ? DEFAULT_REVALIDATE : entry.policy.revalidate,
-        state,
-        Date.now(),
-      );
+      this.#due(entry.policy.revalidate === 'call' ? DEFAULT_REVALIDATE : entry.policy.revalidate, state, Date.now());
     if (entry.credential !== null) {
       let state = this.#peek(client, entry.credential);
       if (state === null || due(state)) state = await this.#lookup(client, entry.credential, state);
@@ -333,13 +348,13 @@ class AuthGate {
     }
     const session = client.session;
     if (session === null || session === undefined) return refusal(401, client.authState?.lost ?? 'revoked');
-    if (session.ended === true) return refusal(401, 'revoked');
+    if (session.ended === true) return refusal(401, endReasonOf(session));
     let state = client.authState;
     if (state === null || state.session !== session) {
       state = stateFor(session, Date.now());
       client.authState = state;
     }
-    if (due(state) && (await this.#revalidate(client, state)) === 'gone') return refusal(401, 'expired');
+    if (due(state) && (await this.#revalidate(client, state)) === 'gone') return refusal(401, endReasonOf(session));
     return isExpired(client.authState?.principal, Date.now()) ? refusal(401, 'expired') : null;
   }
 
@@ -361,7 +376,7 @@ class AuthGate {
     for (const entry of states) {
       const state = entry[1];
       if (state.lost === 'revoked' || !match(entry[0], state.admitted ?? state.principal)) continue;
-      state.session?.end?.();
+      state.session?.end?.('revoked');
       state.lost = 'revoked';
       revoked.add(entry[0]);
     }
@@ -487,24 +502,31 @@ class AuthGate {
 
   #restore(credential) {
     if (this.#sessions === null) return Promise.resolve(null);
-    return Promise.resolve().then(() => this.#sessions.restore(credential));
+    return Promise.resolve().then(() => this.#sessions.lookup(credential));
   }
 
-  // One failed store read: the next one waits longer, and the first of a run
-  // is a warning.
-  #failed(client, state, error) {
+  // One failed store read: the next one for this state waits longer.
+  #wait(state) {
     state.failures++;
     const wait = Math.min(RETRY_MAX, RETRY_BASE * 2 ** (state.failures - 1));
     state.retryAt = Date.now() + wait;
+    return wait;
+  }
+
+  // A packet credential's read that failed: said at the first of a run (the
+  // re-reads of sessions the store has answered for are SessionManager's to
+  // count and to say).
+  #failed(client, state, error) {
+    const retryIn = this.#wait(state);
     const level = state.failures === 1 ? 'warn' : 'debug';
-    client.log[level]({ event: 'session.revalidate', err: error, failures: state.failures, retryIn: wait });
+    client.log[level]({ event: 'session.revalidate', err: error, failures: state.failures, retryIn });
   }
 
   async #admit(client, context, policy, state, revalidate) {
     let current = state;
     if (revalidate) {
       const outcome = await this.#revalidate(client, current);
-      if (outcome === 'gone') return refusal(401, 'expired');
+      if (outcome === 'gone') return refusal(401, endReasonOf(state.session));
       if (outcome === 'failed' && policy.revalidate === 'call') return unavailable();
       current = client.authState;
     }
@@ -543,47 +565,31 @@ class AuthGate {
     return null;
   }
 
-  // Asks the store again for the connection's session: true while it is
-  // there — the fresher row then stands for the connection — false once it
-  // is gone, which ends it here too. A session the store never held (a
-  // host's pseudo-session, a peer link's identity: no `end`) has nothing to
-  // re-read. A store that fails rejects.
-  async #reread(client) {
-    const session = client.session;
-    if (this.#sessions === null || typeof session?.end !== 'function') return true;
-    const fresh = await this.#sessions.restore(session.token);
-    // A sign-in, a refresh or a logout landed while the store was asked:
-    // the connection's session is theirs to say now.
-    if (client.session !== session) return true;
-    client.session = fresh;
-    return fresh !== null;
-  }
-
-  // One store read per connection at a time: every call that finds the
-  // revalidation due while one is in flight waits for that one.
+  // Asks the store again for the connection's session — one read per
+  // connection at a time, every call that finds it due meanwhile waiting for
+  // that one: 'alive' with the fresher state in the session's own object (a
+  // role an administrator removed is gone from the next call on), 'gone'
+  // once its row is — which ended it — and 'failed' for a store that could
+  // not be asked. A session the store never held (a host's pseudo-session, a
+  // peer link's identity: no `end`) has nothing to read.
   #revalidate(client, state) {
     if (state.pending !== null) return state.pending;
-    state.pending = this.#reread(client).then(
+    const { session } = state;
+    if (this.#sessions === null || typeof session?.end !== 'function') {
+      state.checkedAt = Date.now();
+      return Promise.resolve('alive');
+    }
+    state.pending = this.#sessions.revalidate(session).then(
       (alive) => {
         state.pending = null;
-        const now = Date.now();
-        if (!alive) {
-          // The row is gone (expired, evicted, deleted): the session went
-          // with it, and the calls after this one hear why.
-          const gone = createState(null, null, now);
-          gone.lost = 'expired';
-          client.authState = gone;
-          return 'gone';
-        }
-        // What the store holds now is what the connection stands for: a
-        // role an administrator removed is gone from the next call on.
-        const session = client.session;
-        if (session !== null && session !== undefined) client.authState = stateFor(session, now);
-        return 'alive';
+        state.checkedAt = session.readAt;
+        state.failures = 0;
+        state.retryAt = 0;
+        return alive ? 'alive' : 'gone';
       },
-      (error) => {
+      () => {
         state.pending = null;
-        this.#failed(client, state, error);
+        this.#wait(state);
         return 'failed';
       },
     );
