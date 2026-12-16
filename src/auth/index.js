@@ -95,7 +95,11 @@ const cookieStorage = (doc, { prefix = 'wrpc:', maxAge = 31536000, path = '/', s
 //   authenticate awaited before the reconnect restore; signs in when the
 //                store holds nothing.
 //   refresh      single-flight, one-shot retry; the handler receives the
-//                stored tokens, stores what it returns, clears on failure.
+//                stored tokens and stores what it returns. A refresh that
+//                failed for now (a server restarting) keeps them: the client
+//                tries again.
+//   onSignOut    clears them — once the client signed out (a refresh the
+//                server refused, a revoked session).
 //   credential   with `perCall: true`: the stored access token rides every
 //                call, subscribe and event packet (`auth`), checked per
 //                call by a server's `auth` gate — read on every open and
@@ -143,21 +147,20 @@ const bearerAuth = ({ store, signIn, refresh, key = 'tokens', on, perCall = fals
       on: Array.isArray(on) && on.length > 0 ? on : [401, 403],
       handler: async (client, error) => {
         const tokens = await store.get(key);
-        let next = null;
-        try {
-          next = await refresh(client, tokens, error);
-        } catch (refreshError) {
-          // A THROWING refresh clears the store too: the pair it holds just
-          // proved dead, and leaving it in place would make the next
-          // reconnect's authenticate short-circuit on a corpse forever.
-          await store.delete(key);
-          throw refreshError;
-        }
+        // A throw leaves the pair: whether it is dead is the client's to tell
+        // (a refused credential signs out — onSignOut below — a 503 of a
+        // server restarting does not, and must not cost the user the pair).
+        const next = await refresh(client, tokens, error);
         if (next) await store.set(key, next);
         else await store.delete(key);
       },
     };
   }
+  // Signed out: the pair proved dead, and leaving it stored would make the
+  // next reconnect's authenticate short-circuit on a corpse forever.
+  options.onSignOut = async () => {
+    await store.delete(key);
+  };
   return options;
 };
 // ^ Mirrors the server's metaMaxBytes DEFAULT, for the raw fallbacks below

@@ -344,6 +344,76 @@ deadlock). A subscription refused with a code **outside** `refresh.on`
 stays terminal — re-subscribe from the handle's `onError` if such a feed
 can outlive its session.
 
+### When a refresh fails {#when-a-refresh-fails}
+
+Not every failure of a refresh means the user must sign in again. A server
+restarting answers the refresh call `503`, or closes the socket under it —
+signing the user out for that would be wrong. So the client tells them apart:
+
+| The refresh failed with | Means | What happens |
+| --- | --- | --- |
+| a code of `refresh.fatal` (default `[401, 403]`), or an error with `signOut: true` | the credential was refused | the client [signs out](#signing-out) |
+| anything else — `408`, `429`, `5xx`, a closed socket, an error without a code | the server's moment | tried again |
+
+Tried again how: never while the connection is down — the reconnect's
+`authenticate` heals that — and otherwise `refresh.retry.attempts` times (5)
+a growing wait apart (500 ms doubling, up to 30 s, with jitter), one run for
+every caller. A run that still fails rests the refresh for
+`refresh.cooldown` ms (60 s; `0` turns the breaker off): a refused call
+meanwhile comes back at once, and the next refusal after the rest lets ONE
+attempt through. `refresh.onExhausted: 'signOut'` signs out instead of
+waiting. A caller waits for a run no longer than its own deadline
+(`timeout`, `callTimeout`) and then gets its refusal back with
+`details.refresh: 'pending'`; the run goes on.
+
+```js
+const client = await connect(url, {
+  refresh: {
+    handler: async (c) => (tokens = await c.call('auth/refresh', { token: tokens.refresh })),
+    fatal: [401, 403],
+    retry: { attempts: 5, minDelay: 500, maxDelay: 30_000 },
+    cooldown: 60_000,
+    onExhausted: 'wait',
+  },
+});
+```
+
+`retry: false, cooldown: 0` is one attempt and no breaker — the 3.1 schedule.
+A feed whose refresh failed for now is owed one: it opens again once a later
+refresh, a sign-in or a reconnect succeeds.
+
+A server with [per-call checks](./auth#per-call-checks) says why it refused:
+a `403` with `details.reason: 'forbidden'` is a right the caller lacks and is
+never refreshed, even with `403` in `refresh.on`; a `401` with `revoked` is a
+session that was ended, and signs out without a refresh. A `403` without a
+reason (a server without `auth`) is refreshed as before when it is listed.
+
+### Signing out {#signing-out}
+
+A refused credential or a revoked session signs the client out — once:
+`onSignOut(client, { reason, error })` runs (where a token store is cleared:
+`bearerAuth` does it), `'signed-out'` is emitted, and `client.signedOut` is
+true. `signOut: 'anonymous'` (the default) keeps the connection for public
+methods and refreshes nothing until a sign-in; `signOut: 'close'` closes the
+client.
+
+```js
+client.on('signed-out', ({ reason }) => router.push('/login'));
+// … after the user signed in again:
+await client.reauthenticate(); // runs `authenticate` on the live connection, reads the credential again
+```
+
+A reconnect whose `authenticate` succeeds signs back in too.
+
+### Checking a right before calling
+
+With the server's `introspection: { authz: true }`, each method carries its
+`authz`, and the client's `authorize(authz, { method, kind })` can refuse a
+call before it is sent — a `403` with `details: { reason: 'forbidden', local:
+true }`. A feed is checked by a synchronous answer only. It is advice for the
+interface — hide a button, skip a doomed round trip — and the server checks
+regardless.
+
 ## Transport fallback
 
 `transport` also accepts an **ordered list** of candidates:

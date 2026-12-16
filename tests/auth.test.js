@@ -239,19 +239,23 @@ describe('bearerAuth end to end', () => {
     assert.strictEqual(state.signIns, 1, 'refresh healed the session without a second signIn');
   });
 
-  it('should clear the store on a THROWING refresh like on a falsy return', async () => {
+  it('should keep the pair on a THROWING refresh, and clear it once the client signs out', async () => {
     const store = memoryStore();
     store.set('tokens', { access: 'dead', refresh: 'revoked' });
     const options = bearerAuth({
       store,
       signIn: () => null,
       refresh: () => {
-        throw new Error('refresh token revoked');
+        throw new Error('server restarting');
       },
     });
-    await assert.rejects(options.refresh.handler({}, new Error('401')), /refresh token revoked/);
-    // The pair just proved dead: leaving it stored would make every later
-    // reconnect's authenticate short-circuit on a corpse forever.
+    await assert.rejects(options.refresh.handler({}, new Error('401')), /server restarting/);
+    // Whether the pair is dead is the client's to tell: a 503 of a server
+    // restarting must not cost the user the pair.
+    assert.deepStrictEqual(store.get('tokens'), { access: 'dead', refresh: 'revoked' });
+    // Signed out — the credential was refused: the pair goes, or every later
+    // reconnect's authenticate would short-circuit on a corpse.
+    await options.onSignOut();
     assert.strictEqual(store.get('tokens'), undefined);
   });
 });

@@ -76,9 +76,11 @@ with.
 | --- | --- |
 | First connect, nothing stored | `authenticate` → `signIn` |
 | Reconnect with a live stored token | the carrier restores the session before the re-subscribe — no hook code runs |
-| A call refused 401/403 mid-session | `refresh`, single-flight; the call re-issues once |
+| A call refused 401/403 mid-session | `refresh`, single-flight; the call re-issues once — never for a 403 `forbidden`; a 401 `revoked` signs out |
 | A **re-subscribe** refused after a long outage | the same `refresh`, then the subscription re-opens once — feeds heal exactly like calls |
-| The refresh's own call refused | surfaces its refusal (never deadlocks the run it belongs to); a **throwing** refresh clears the store, so the next connect signs in fresh |
+| The refresh's own call refused | surfaces its refusal (never deadlocks the run it belongs to) |
+| The refresh refused the credential (401, 403) | the client [signs out](./client#signing-out); `bearerAuth` clears the store, so the next connect signs in fresh |
+| The refresh failed for now (503, a closed socket) | [tried again](./client#when-a-refresh-fails) a growing wait apart, then rested by a breaker — never a sign-out, and the store keeps the pair |
 
 Observability: a failing run logs `refresh.failed`, emits `'refresh-failed'`
 and counts on `wrpc.client.refreshes` — see [Telemetry](./telemetry).

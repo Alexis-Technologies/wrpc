@@ -80,9 +80,35 @@ narrower promise — see
   revoked packet credential is refused `401 revoked` and its feeds end.
   `revocation: 'local'` keeps it on the instance; without `auth`, a logout
   stays where it was made, as in 3.1.
+- **The client signs out, and only when it must.** A refusal's reason is
+  read: a `403` `forbidden` is never refreshed (even with `403` in
+  `refresh.on`), a `401` `revoked` signs out without one. A refresh that
+  failed is told apart — a code of `refresh.fatal` (`[401, 403]`) or an
+  error with `signOut: true` is a refused credential and signs out; anything
+  else is the server's moment and is tried again — never while the
+  connection is down, otherwise `refresh.retry.attempts` (5) times a growing
+  wait apart, then rested by a breaker for `refresh.cooldown` (60 s), after
+  which one attempt goes through (`'refresh-stalled'`; `onExhausted:
+  'signOut'` signs out instead). A refused caller waits no longer than its
+  own deadline and gets its refusal back with `details.refresh: 'pending'`.
+  Signing out: `onSignOut(client, { reason, error })`, `'signed-out'`,
+  `client.signedOut`; `signOut: 'anonymous'` (default) keeps the connection
+  for public methods, `'close'` closes it; `reauthenticate()` — or a
+  reconnect whose `authenticate` succeeds — signs back in. A feed whose
+  refresh failed for now opens again once one succeeds.
+- **`authorize` on the client**: the advisory pre-check of a method's
+  introspected `authz` — refused locally with a `403` `{ reason:
+  'forbidden', local: true }`, nothing on the wire; a feed by a synchronous
+  answer only. The server checks regardless.
 
 ### Changed (breaking)
 
+- **Breaking: a refresh that failed is told apart.** It used to give the
+  caller its refusal back and be run again by the next one, and
+  `bearerAuth` cleared the token pair on any throw — a `503` of a server
+  restarting signed the user out at the next reconnect. Now only a refused
+  credential signs out; any other failure is tried again and rested by a
+  breaker, and `bearerAuth` clears the pair on a sign-out only.
 - **Breaking: `auth` is a reserved key of a unit**, beside `on`, `hooks`,
   `emits` and `consumes`: it holds the unit's level of the per-call auth
   policy. A unit with a method named `auth` is refused with a `ConfigError`
@@ -90,6 +116,11 @@ narrower promise — see
 
 ### Upgrading from 3.1
 
+- A refresh that failed without a code of `refresh.fatal` is tried again
+  now, and `bearerAuth` keeps the token pair on it (it clears the pair on a
+  sign-out, through `onSignOut`). `refresh: { handler, retry: false,
+  cooldown: 0 }` is the one attempt of 3.1; a handler that means "sign the
+  user out" throws a `401`, or an error with `signOut: true`.
 - Rename a method called `auth` inside a unit — `users.auth` becomes, say,
   `users.authenticate`. Its wire target (`users/auth`) changes with it, so the
   clients that call it change too.

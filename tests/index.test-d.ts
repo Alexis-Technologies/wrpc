@@ -1076,3 +1076,24 @@ expectAssignable<ErrorCode>(configError.code);
   expectType<wrpc.AuthGate | null>(({} as wrpc.RpcServer).authGate);
   expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
 }
+
+// The client's half of per-call auth: refresh outcomes, sign-out, the advisory pre-check
+{
+  expectAssignable<wrpc.WrpcClientOptions>({
+    refresh: {
+      handler: async () => {},
+      fatal: [401],
+      retry: { attempts: 3, minDelay: 100 },
+      cooldown: 0,
+      onExhausted: 'signOut',
+    },
+    signOut: 'close',
+    onSignOut: async (client: WrpcClient, info: wrpc.SignOutInfo) => void info.reason,
+    authorize: (authz: unknown, info: { method: string; kind: 'call' | 'subscription' }) =>
+      info.kind === 'call' && authz !== null,
+  });
+  expectAssignable<wrpc.WrpcClientOptions>({ refresh: { handler: async () => {}, retry: false } });
+  expectError<wrpc.WrpcClientOptions>({ signOut: 'logout' });
+  expectType<boolean>(({} as WrpcClient).signedOut);
+  expectType<Promise<void>>(({} as WrpcClient).reauthenticate());
+}

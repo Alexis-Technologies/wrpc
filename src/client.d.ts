@@ -712,6 +712,14 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    */
   api: TypedApi<Api>;
   readonly active: boolean;
+  /** True once a refused credential signed this client out, until a sign-in. */
+  readonly signedOut: boolean;
+  /**
+   * Signs in again on the live connection — the `authenticate` hook, the
+   * credential read again — leaving the signed-out state and re-opening the
+   * feeds a refresh still owed.
+   */
+  reauthenticate(): Promise<void>;
   /** @experimental The facts of this connection's encrypted session, or null when it is not one. */
   readonly encryption: EncryptionInfo | null;
   /**
@@ -796,6 +804,28 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
  * Runs once for all concurrent refusals; receives the FIRST refusal's error.
  * A throw makes every waiting call surface its own original refusal.
  */
+/** The object form of the `refresh` option. */
+export interface RefreshOptions {
+  handler: RefreshHook;
+  /** The refusal codes that run it; default `[401]`. */
+  on?: Array<number>;
+  /** The codes of the refresh's own failure that sign out; default `[401, 403]`. */
+  fatal?: Array<number>;
+  /** Attempts of a run and their growing wait; `false` is one attempt. Default 5, 500 ms to 30 s. */
+  retry?: false | { attempts?: number; minDelay?: number; maxDelay?: number; factor?: number; jitter?: boolean };
+  /** How long the breaker rests the refresh after a run that failed for now; default 60000, 0 none. */
+  cooldown?: number;
+  /** What a run that failed for now ends in: `'wait'` (default) or `'signOut'`. */
+  onExhausted?: 'wait' | 'signOut';
+}
+
+/** Why a client signed out. */
+export interface SignOutInfo {
+  /** `'revoked'` (the server ended the session), `'refresh'` (it refused the credential), `'refresh-unavailable'` (`onExhausted: 'signOut'`). */
+  reason: 'revoked' | 'refresh' | 'refresh-unavailable';
+  error: unknown;
+}
+
 export type RefreshHook = (client: WrpcClient<any>, error: unknown) => unknown;
 
 export interface ReconnectOptions {
@@ -1329,9 +1359,39 @@ export interface WrpcClientOptions {
    * the packet and the REST leg. If the refresh itself fails — or the retry
    * is refused again — the ORIGINAL error surfaces. Never fires for calls
    * made inside the `authenticate` hook. Note: wrpc's own "no session"
-   * refusal is 403; list it via `on` to cover it.
+   * refusal is 403 on a server without `auth`; list it via `on` to cover it.
+   * A 403 with `details.reason: 'forbidden'` (a right the caller lacks) is
+   * never refreshed, and a 401 `revoked` signs out instead.
+   *
+   * A refresh that fails is told apart: a code of `fatal` (default
+   * `[401, 403]`) — or an error with `signOut: true` — is a refused
+   * credential, and signs the user out; anything else (408, 429, 5xx, a
+   * closed socket, an error without a code) is the server's moment, tried
+   * again `retry.attempts` times a growing wait apart while the connection
+   * is up, then rested by a breaker for `cooldown` ms (0: no breaker), after
+   * which one attempt goes through; `onExhausted: 'signOut'` signs out
+   * instead of waiting. A refused caller waits no longer than its own
+   * deadline (`timeout`, `callTimeout`), and then gets its refusal back with
+   * `details.refresh: 'pending'`.
    */
-  refresh?: RefreshHook | { on?: Array<number>; handler: RefreshHook };
+  refresh?: RefreshHook | RefreshOptions;
+  /**
+   * What a sign-out does — a refused credential, a revoked session:
+   * `'anonymous'` (default) keeps the connection for public methods and
+   * refreshes nothing until a sign-in (`reauthenticate()`, a reconnect whose
+   * `authenticate` succeeds); `'close'` closes the client.
+   */
+  signOut?: 'anonymous' | 'close';
+  /** Called once per sign-out, before `'signed-out'` is emitted: where a token store is cleared. */
+  onSignOut?: (client: WrpcClient<any>, info: SignOutInfo) => unknown;
+  /**
+   * The advisory pre-check of a method's `authz` (in introspection under the
+   * server's `introspection: { authz: true }`): anything but `true` refuses
+   * the call locally — a 403 with `details: { reason: 'forbidden', local:
+   * true }`, nothing on the wire. A feed is checked only by a synchronous
+   * answer. The server checks regardless.
+   */
+  authorize?: (authz: unknown, info: { method: string; kind: 'call' | 'subscription' }) => boolean | Promise<boolean>;
   /**
    * Connection-phase headers, re-evaluated on every open (function form
    * included) so a reconnect presents fresh values. They ride as REAL

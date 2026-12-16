@@ -319,13 +319,14 @@ They are what a "connection that works but is missing something" looks like:
 | `handshake.ambiguous` | warn | A browser client that offered `wrpc.v1` alone (`attachments: false`, or its own `protocols`) carried `headers`/`meta` as subprotocol tokens and was answered `wrpc.v1`: a 2.0+ server read them, a 1.0 server did not, and the answer is the same — so there was no redial. Once per transport. Against a 1.0 server set `carrier: 'query'` |
 | `handshake.fallback` | warn | The Node WebSocket constructor refused the headers init bag (`reason` is the error's name, never the message: undici repeats a header value in it); the browser carriers were used instead |
 | `transport.fallback` | warn | A transport of the list could not connect; the next one was tried |
-| `authenticate.failed`, `refresh.failed`, `restore.failed` | warn | The `authenticate` hook, the `refresh` hook, or the re-`load()`/re-subscribe after a reconnect failed |
+| `authenticate.failed`, `refresh.failed`, `restore.failed` | warn | The `authenticate` hook, the `refresh` hook, or the re-`load()`/re-subscribe after a reconnect failed. `refresh.failed` is said once per run, with `transient`: `true` when the failure was the server's moment (tried again, rested by the breaker), `false` when the credential was refused (the client signs out) |
+| `signed-out` | info | The client [signed out](./client#signing-out) (`reason`: `revoked`, `refresh`, `refresh-unavailable`) — a refused credential, a revoked session — once per sign-out |
 | `reconnecting`, `reconnect.failed` | info/warn | A reconnect attempt (`attempt`, `delay`), and the one that gave up |
 | `open`, `reconnected` | info | The connection opened (`url`) — for the first time, or again after `attempts` reconnect attempts |
 | `close` | info | The connection ended (`url`); a reconnect, if any, follows as `reconnecting` |
 | `sse.gap` | warn | The server said this channel's replay buffer no longer holds what was missed: event loss, not a routine reconnection |
 | `heartbeat.timeout` | warn | No `pong` within the heartbeat window; the connection is terminated and reconnects |
-| `subscription.refresh` | warn | The credential `refresh` run for a subscription's retry failed (`id`, `err`): the subscription ends with the refusal the feed earned — the twin of `refresh.failed` on the call side |
+| `subscription.refresh` | warn | The credential `refresh` run for a subscription's retry signed the client out (`id`): the subscription ends with the refusal the feed earned — the twin of `refresh.failed` on the call side. A run that failed for now leaves the feed owed one instead |
 | `encryption.failed` | warn | The session handshake did not complete, or a frame did not open; the connection is closed — never a fallback to plaintext |
 
 An error the client has no caller to hand to is **escalated**: logged at
@@ -348,7 +349,8 @@ An error the client has no caller to hand to is **escalated**: logged at
 | `stream.capacity`, `stream.buffer` | Not an `'error'`: the client's own debug lines when it refuses a stream its server announced past `maxStreams` (`429`, `direction: 'receive'`) or one of its own past `maxOutboundStreams` (`direction: 'send'` — `createStream()` throws), or fails one past `maxStreamBuffer` (`413`) — the server's rows of the same names, for the other direction |
 | `subscription.error` | A subscription ended with an error and had no `onError` to tell |
 | `subscription.listener` | A subscription's own `onEnd`/release callback threw |
-| `listener.error`, `listener.open`, `listener.close`, `listener.drain`, `listener.reconnecting`, `listener.reconnect-failed`, `listener.heartbeat-timeout`, `listener.authenticate-failed`, `listener.refresh-failed`, `listener.restore-failed`, `listener.transport-fallback` | A listener of yours for that client event threw |
+| `listener.error`, `listener.open`, `listener.close`, `listener.drain`, `listener.reconnecting`, `listener.reconnect-failed`, `listener.heartbeat-timeout`, `listener.authenticate-failed`, `listener.refresh-failed`, `listener.refresh-stalled`, `listener.signed-out`, `listener.restore-failed`, `listener.transport-fallback` | A listener of yours for that client event threw |
+| `signout.hook` | Your `onSignOut` hook threw |
 | `client.error` | An escalated error with no more specific origin |
 
 ### Why some refusals are `debug`

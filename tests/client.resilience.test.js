@@ -1455,9 +1455,15 @@ describe('refresh', () => {
       heartbeat: false,
       logger: false,
       reconnect: false,
-      refresh: () => {
-        refreshes++;
-        throw new Error('refresh broke');
+      // One attempt and no breaker: the 3.1 schedule. A refresh that throws
+      // without a code fails for now, and is otherwise tried again.
+      refresh: {
+        retry: false,
+        cooldown: 0,
+        handler: () => {
+          refreshes++;
+          throw new Error('refresh broke');
+        },
       },
     });
     t.after(() => void client.close());

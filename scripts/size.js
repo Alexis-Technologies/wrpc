@@ -164,7 +164,16 @@ const ENTRIES = [
   // worker, a pacing pong that says so, and a ws mark that comes back once
   // the page's timers are on time, each move said at debug. Measured
   // 34,890 B against 34,816.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 35 },
+  // 35 -> 37 for the client's half of per-call auth (2026-12-17): the
+  // per-packet `credential`, a refusal's reason read (a 403 `forbidden` is
+  // never refreshed, a 401 `revoked` signs out), a refresh that failed told
+  // apart — a refused credential signs the user out, a server restarting is
+  // tried again a growing wait apart and rested by a breaker, a caller waits
+  // no longer than its own deadline — `signOut`, `onSignOut`,
+  // `reauthenticate()`, the feeds a refresh still owes, and the advisory
+  // `authorize` pre-check of an introspected `authz`. Measured 37,138 B
+  // against 35,840.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 37 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -252,7 +261,9 @@ const ENTRIES = [
   // and a page that follows a ServiceWorker that was replaced — it dialled
   // the dead worker at every reconnect, for good. Measured 37,038 B against
   // 36,864; the main entry stands at 35,666 B of its 35,840.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 37 },
+  // 37 -> 38 for the client's half of per-call auth (2026-12-17), what the
+  // main entry's 35 -> 37 lists. Measured 38,526 B against 37,888.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 38 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -423,7 +434,11 @@ const ENTRIES = [
   // dispatcher takes a packet's `auth` credential off it and asks the gate,
   // and the client reads its `credential` and puts it on every packet.
   // Measured 68,820 B against 68,608 (3.1 stood at 67,704).
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 68 },
+  // 68 -> 69 for the rest of per-call auth on both ends (2026-12-17): a feed
+  // the gate ends at once (the dispatcher's watch, the pump's race) and the
+  // client's half the main entry's 35 -> 37 lists. Measured 70,349 B against
+  // 69,632.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 69 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

@@ -64,7 +64,7 @@ export interface BearerAuthOptions {
  */
 export declare function bearerAuth(options: BearerAuthOptions): Pick<
   WrpcClientOptions,
-  'headers' | 'authenticate' | 'credential'
+  'headers' | 'authenticate' | 'credential' | 'onSignOut'
 > & {
   refresh?: { on: Array<number>; handler: RefreshHook };
 };
