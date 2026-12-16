@@ -45,6 +45,18 @@ narrower promise — see
   `introspection: { authz: true }` carries each method's effective `authz`.
   Without `auth` anywhere, nothing changes: the `403` / `503` of 3.1, on the
   same path (`bench/auth-gate.js`).
+- **A credential per packet: `auth` on `call`, `subscribe` and `event`.**
+  The client's `credential` option — a function read on every open, after
+  `authenticate`, and again inside every refresh — puts its answer on every
+  packet; `bearerAuth({ perCall: true })` sends the stored access token
+  that way. A server's gate checks that invocation by it instead of the
+  connection's session: the store says what the token is (once per
+  connection, again at `revalidate`), or an `authenticate` function decides
+  without it (a JWT). The field is taken off the packet before any hook,
+  span or log line sees it — on a server without a gate too — and anything
+  but a string of at most `auth.maxCredentialBytes` (8192) characters is a
+  `400`. A server older than 4.0 ignores it and hands it to its hooks: send
+  it only to a 4.0 server.
 
 ### Changed (breaking)
 

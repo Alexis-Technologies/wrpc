@@ -187,14 +187,25 @@ const policyOf = (client, router, proc) => {
 
 // The gate's verdict, awaited only when it is a promise: a cached principal
 // and no functions decide synchronously, with no microtask added.
-const admit = (client, context, policy) => client.gate.check(client, context, policy);
+const admit = (client, context, policy, credential) => client.gate.check(client, context, policy, credential);
+
+// The packet's own credential (`auth`, since 4.0), taken off it before
+// anything else reads the packet — an onRequest hook, a span, a log line
+// never see it. Taken whether or not a gate runs: on a host without one it
+// is read by nothing, and must not reach the application's hooks either.
+const takeCredential = (packet) => {
+  const credential = packet.auth;
+  if (credential === undefined) return undefined;
+  delete packet.auth;
+  return credential;
+};
 
 // A call on a host with a gate: the gate's verdict under the procedure's
 // policy, or — where the policy is off for it — the 3.1 check, as a refusal
 // of the same shape (403, or 503 when the store could not be asked).
-const admitCall = (client, router, proc, context) => {
+const admitCall = (client, router, proc, context, credential) => {
   const policy = client.gate.policyFor(router, proc);
-  if (policy !== null) return admit(client, context, policy);
+  if (policy !== null) return admit(client, context, policy, credential);
   if (hasSession(client)) return null;
   const code = refusedFor(client);
   return new WrpcError(code === 503 ? 'Session store unavailable' : 'Forbidden', { code });
@@ -236,6 +247,7 @@ const release = (client, id, controller) => {
 };
 
 const handleRpc = async (client, packet, router) => {
+  const credential = takeCredential(packet);
   const { id, method, args } = packet;
   const { unit, version, name: methodName } = parseTarget(method);
   const proc = router.getProcedure(unit, version, methodName);
@@ -317,7 +329,7 @@ const handleRpc = async (client, packet, router) => {
         // one read in front of it (bench/auth-gate.js); the gate's verdict
         // is awaited only when it is a promise.
         if (client.gate && proc.access !== 'public') {
-          let refused = admitCall(client, router, proc, context);
+          let refused = admitCall(client, router, proc, context, credential);
           if (isPending(refused)) refused = await refused;
           if (controller.signal.aborted) return void (status = 'cancelled');
           if (refused !== null) {
@@ -454,6 +466,7 @@ const refuse = (client, id, code, message, target, details) => {
 };
 
 const handleSubscribe = async (client, packet, router) => {
+  const credential = takeCredential(packet);
   const { id, method, args, lastEventId } = packet;
   const { unit, version, name: methodName } = parseTarget(method);
   const proc = router.getProcedure(unit, version, methodName);
@@ -505,7 +518,7 @@ const handleSubscribe = async (client, packet, router) => {
     // The gate takes the context: its functions read the call, and the
     // principal it admits rides on it into the handler.
     if (policy !== null) {
-      let refused = admit(client, context, policy);
+      let refused = admit(client, context, policy, credential);
       if (isPending(refused)) refused = await refused;
       if (controller.signal.aborted) return void client.subscriptions.delete(id);
       if (refused !== null) {
@@ -806,6 +819,7 @@ const handleBinary = async (client, data, router = null, options = EMPTY_OPTIONS
 // peer-controlled text, and a span per random string is a cardinality bomb.
 // The log line keeps the raw target — logs are not aggregated by name.
 const handleEvent = async (client, packet, router) => {
+  const credential = takeCredential(packet);
   const { name: target, data } = packet;
   // Request/response transports cannot carry events. Without this the
   // handler would run and the HTTP request would never be answered — the
@@ -836,7 +850,7 @@ const handleEvent = async (client, packet, router) => {
   if (policy !== null) {
     let refused = null;
     try {
-      refused = admit(client, context, policy);
+      refused = admit(client, context, policy, credential);
       if (isPending(refused)) refused = await refused;
     } catch (error) {
       return void client.warn(`EVENT\t${clip(target)}\t${error.stack ?? error.message}`);

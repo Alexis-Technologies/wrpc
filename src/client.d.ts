@@ -1312,6 +1312,16 @@ export interface WrpcClientOptions {
    */
   authenticate?: (client: WrpcClient<any>, info: { reconnected: boolean; attempts: number }) => unknown;
   /**
+   * The per-packet credential: what it answers rides every call, subscribe
+   * and event packet as `auth`, for a server whose `auth` gate checks it on
+   * every call (it wins over the connection's session for that call). Read
+   * on every open — after `authenticate` — and after every refresh, held to
+   * `connectTimeout`; `null` or `''` sends none. Not on the REST leg, whose
+   * requests present the connection's `headers` each time. A server older
+   * than 4.0 ignores the field — and its hooks see it.
+   */
+  credential?: (client: WrpcClient<any>) => string | null | undefined | Promise<string | null | undefined>;
+  /**
    * Single-flight credential refresh for a LIVE connection (`authenticate`
    * heals a NEW one). When a call is refused with a listed code (default
    * `[401]`), the handler runs once for ALL concurrent refusals and each

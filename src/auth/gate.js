@@ -12,6 +12,10 @@ const { isJsonValue, normalizeAuth, resolveAuth } = require('./policy.js');
 const { ConfigError, WrpcError } = require('../errors.js');
 
 const DEFAULT_MAX_CREDENTIAL = 8192;
+// The packet credentials one connection's gate remembers at once: a page
+// presents one, a worker proxy one per page behind it. Past it, the oldest
+// is looked up again when it comes back.
+const MAX_CREDENTIALS = 16;
 // A store that failed a revalidation is asked again after a growing wait,
 // not on the next call: a store that is down is not hammered by every
 // connection at once.
@@ -49,6 +53,8 @@ const createState = (session, principal, now) => ({
   pending: null,
   // Why the connection has no session any more, when the gate saw it go.
   lost: null,
+  // Whether the last store read failed (the backoff runs meanwhile).
+  failed: false,
 });
 
 // The connection principal is the session's state unless a function says
@@ -60,6 +66,13 @@ const revalidateDue = (revalidate, state, now) => {
   if (revalidate === 'call') return true;
   return revalidate > 0 && now - state.checkedAt >= revalidate;
 };
+
+// A packet credential is a string a header could carry: what the store is
+// asked with, and what a function verifies. Counted in characters — a
+// token is ASCII.
+const isCredential = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max;
+
+const badCredential = () => new WrpcError('Invalid credential', { code: 400, expose: true });
 
 // A thrown error with a wrpc status is the function's own answer; anything
 // else is a bug or an outage of the application's, and goes up as one.
@@ -73,6 +86,9 @@ class AuthGate {
   // Router -> Procedure -> effective policy, or null where it is disabled:
   // resolved once per procedure, read once per call.
   #policies = new WeakMap();
+  // Client -> Map(credential -> state): what each connection's packet
+  // credentials stand for, read again on the policy's `revalidate`.
+  #credentials = new WeakMap();
   // A router level as written -> checked: one router or unit level stands
   // above many procedures, and is checked once.
   #patches = new WeakMap();
@@ -158,7 +174,12 @@ class AuthGate {
    * error). Synchronous while nothing needs waiting for — a cached
    * principal and no functions — a promise of the same otherwise.
    */
-  check(client, context, policy) {
+  check(client, context, policy, credential = null) {
+    // A packet that brought its own credential is checked by it alone: the
+    // connection's session is not this call's.
+    if (credential !== null && credential !== undefined) {
+      return this.#checkCredential(client, context, policy, credential);
+    }
     const session = client.session;
     const state = client.authState;
     if (session === null || session === undefined) {
@@ -180,6 +201,129 @@ class AuthGate {
       return null;
     }
     return this.#admit(client, context, policy, current, revalidate);
+  }
+
+  #checkCredential(client, context, policy, credential) {
+    if (!isCredential(credential, this.maxCredentialBytes)) return badCredential();
+    const state = this.#cached(client, credential);
+    const now = Date.now();
+    const settled =
+      state !== null &&
+      state.pending === null &&
+      !state.failed &&
+      state.principal !== null &&
+      state.session?.ended !== true &&
+      !isExpired(state.principal, now);
+    const byCall = policy.identity === 'call';
+    const due = byCall && (policy.authenticate.length > 0 || (settled && revalidateDue(policy.revalidate, state, now)));
+    if (settled && !due && policy.authorize.length === 0) {
+      context.principal = state.principal;
+      return null;
+    }
+    return this.#admitCredential(client, context, policy, credential);
+  }
+
+  async #admitCredential(client, context, policy, credential) {
+    let state = this.#cached(client, credential);
+    const byCall = policy.identity === 'call';
+    const now = Date.now();
+    // A read that failed is tried again once its wait is over, whatever the
+    // policy's interval — `revalidate: 0` included, or a credential first
+    // met during an outage would be answered 503 for good.
+    const retry = state !== null && state.failed && now >= state.retryAt;
+    if (state === null || retry || (byCall && revalidateDue(policy.revalidate, state, now))) {
+      state = await this.#lookup(client, credential, state);
+    }
+    const functions = byCall && policy.authenticate.length > 0;
+    // A store that could not be asked is the server's to answer for — unless
+    // a function decides who the credential is without it (a JWT).
+    const blind = state.session === null || policy.revalidate === 'call';
+    if (state.failed && blind && !functions) return unavailable();
+    if (state.session?.ended === true) return refusal(401, 'revoked');
+    let principal = state.principal;
+    if (functions) {
+      const session = state.session;
+      try {
+        for (let i = 0; i < policy.authenticate.length; i++) {
+          principal = await policy.authenticate[i](context, { session, credential, principal });
+          if (principal === null || typeof principal !== 'object') return refusal(401, 'invalid');
+        }
+      } catch (error) {
+        return codedOrThrow(error);
+      }
+    }
+    if (principal === null) return refusal(401, state.lost ?? 'invalid');
+    if (isExpired(principal, Date.now())) return refusal(401, 'expired');
+    context.principal = principal;
+    return this.#authorize(client, context, policy, principal);
+  }
+
+  // What a packet credential stood for when this connection last presented
+  // it, freshest last (the map is the LRU), or null.
+  #cached(client, credential) {
+    const states = this.#credentials.get(client);
+    const state = states?.get(credential);
+    if (state === undefined) return null;
+    states.delete(credential);
+    states.set(credential, state);
+    return state;
+  }
+
+  #remember(client, credential, state) {
+    let states = this.#credentials.get(client);
+    if (states === undefined) {
+      states = new Map();
+      this.#credentials.set(client, states);
+    }
+    states.set(credential, state);
+    if (states.size > MAX_CREDENTIALS) states.delete(states.keys().next().value);
+    return state;
+  }
+
+  // Asks the store what a packet credential is — once per connection at a
+  // time, every call that finds it due waiting for that one read. A store
+  // that throws leaves what the credential stood for, and is asked again
+  // after the same growing wait a connection's revalidation takes.
+  #lookup(client, credential, state) {
+    const current = state ?? this.#remember(client, credential, createState(null, null, 0));
+    if (current.pending !== null) return current.pending;
+    const known = state !== null && state.session !== null;
+    current.pending = this.#restore(credential).then(
+      (session) => {
+        current.pending = null;
+        current.session = session;
+        current.principal = session?.state ?? null;
+        current.checkedAt = Date.now();
+        current.failures = 0;
+        current.retryAt = 0;
+        current.failed = false;
+        // A row that was there and is gone expired; one that never was is invalid.
+        current.lost = known && session === null ? 'expired' : null;
+        return current;
+      },
+      (error) => {
+        current.pending = null;
+        this.#failed(client, current, error);
+        current.failed = true;
+        return current;
+      },
+    );
+    return current.pending;
+  }
+
+  #restore(credential) {
+    if (this.#sessions === null) return Promise.resolve(null);
+    return Promise.resolve().then(() => this.#sessions.restore(credential));
+  }
+
+  // One failed store read: the next one waits longer, and the first of a run
+  // is a warning.
+  #failed(client, state, error) {
+    state.failures++;
+    const wait = Math.min(RETRY_MAX, RETRY_BASE * 2 ** (state.failures - 1));
+    state.retryAt = Date.now() + wait;
+    const level = state.failures === 1 ? 'warn' : 'debug';
+    client.log[level]({ event: 'session.revalidate', err: error, failures: state.failures, retryIn: wait });
   }
 
   async #admit(client, context, policy, state, revalidate) {
@@ -264,11 +408,7 @@ class AuthGate {
       },
       (error) => {
         state.pending = null;
-        state.failures++;
-        const wait = Math.min(RETRY_MAX, RETRY_BASE * 2 ** (state.failures - 1));
-        state.retryAt = Date.now() + wait;
-        const level = state.failures === 1 ? 'warn' : 'debug';
-        client.log[level]({ event: 'session.revalidate', err: error, failures: state.failures, retryIn: wait });
+        this.#failed(client, state, error);
         return 'failed';
       },
     );

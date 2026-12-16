@@ -209,6 +209,7 @@ has the upgrade order.
 | **`pace`** on a `stream` announcement, and the `stream` packet of status **`limit`** it asks for — how far the sender may send, said by a receiver that cannot hold its carrier back — in both directions (since 3.1); and `pace` on a worker port's first `pong` | [Flow control](#stream-flow-control) | Opt-in per stream. A 1.0, 2.x or 3.0 sender never sets the field, so it is never told a limit: it is paced by its carrier alone, and where that carrier cannot be paused a reader that falls behind still ends in `413`, as before. A 1.0, 2.x or 3.0 receiver ignores the field and never says a limit: a newer sender facing it is held by nothing but its transport. An older worker answers a `pong` without `pace`, and the page behind it neither sets the field nor says a limit. | nothing |
 | `pace` on a **`ping`** — what a worker's port paces its posts by: its `pong` is the port's drain | [`ping` / `pong`](#ping-pong-both-directions) | Additive: every end answers a ping, whatever it carries. An end from 3.1 answers this one with a `pong` that says `pace` too — what tells it from the answer to a heartbeat asked meanwhile — and a worker holds that answer while its own socket is full; a server a port is attached to answers at once. An older end answers at once with a plain `pong`, which a page takes for the answer where the far end never said `pace` on its first — the page is then paced by the far end's message loop alone, as nothing paced it before. An older page sends no such ping. | nothing |
 | `headers` and `cache` on a procedure's `http` descriptor in **introspection** | [Introspection](#introspection) | Additive: unknown keys of a descriptor are ignored. | nothing |
+| **Per-call auth** (since 4.0): `401` with `details.reason` and `403` with `reason: 'forbidden'` from a server with `auth`; the **`auth`** credential on `call`, `subscribe` and `event`; `authz` in **introspection** under `introspection: { authz: true }` | [Sessions](#sessions), [`call`](#call-client-server) | Opt-in on the server. An older client is answered `401` where it was answered `403`, and refreshes if `401` is in its `refresh.on` (the default); it never sends `auth`. An older server answers `403` without a reason, and a 4.0 client treats that as before — a refresh when `403` is listed. A 4.0 client that sends `auth` to an older server is checked by its connection's session, and that server's hooks see the field. | send `auth` only to a 4.0 server |
 | **WebRTC**: the data-channel framing, the signaling messages, the trust assertions | [WebRTC](#webrtc) | A new carrier: a 1.0 peer has no WebRTC transport and never meets it. | nothing |
 | The **compression rule** — `enc` lists, a sender compresses with the first codec of its own list the peer announced | [Compression](#compression) | Governs only what two 2.0 ends negotiate. | nothing |
 | **WebTransport**, the **broker binding**, **session encryption** with **sealed requests** and **broker sealing** — experimental | [WebTransport](#webtransport), [Broker binding](#broker-binding), [Session encryption](#session-encryption) | New carriers and formats, opt-in on both ends; a 1.0 peer never meets them. | nothing |
@@ -405,6 +406,23 @@ that understands it uses it to *shorten* the procedure's own time budget
 (never to widen it — the caller's budget is a courtesy, the procedure's
 timeout is the server's protection); one that does not ignores it, and only
 the caller's local timer applies. Additive, absent unless set.
+
+`call`, `subscribe` and `event` packets may carry an optional **`auth`**
+field (since 4.0) — the caller's credential for this one invocation, a
+string of at most `auth.maxCredentialBytes` characters (8192 by default):
+
+```json
+{ "type": "call", "id": "b1f0…", "method": "orders/create", "args": { … }, "auth": "eyJhbGciOi…" }
+```
+
+A server with a per-call [auth gate](#sessions) takes it off the packet
+before anything else reads it — a hook, a span, a log line never see it —
+and checks the invocation by it instead of the connection's session: the
+session store is asked what the token is (once per connection, again at the
+policy's `revalidate`), and an `authenticate` function may decide on its own
+(a JWT). A value that is not such a string is answered `400`. A server
+without a gate drops the field; a server older than 4.0 ignores it like any
+unknown field — and passes the packet, field and all, to its hooks.
 
 ### `callback` — server → client {#callback-server-client}
 
@@ -970,6 +988,29 @@ Because a `SameSite=Lax` cookie rides along on cross-site *navigation*,
 when the request proves same-origin intent through `Sec-Fetch-Site`.
 Otherwise they run as public — ambient-authority dispatch would be a CSRF
 hole.
+
+### Per-call checks {#per-call-checks}
+
+A server with `auth` (since 4.0) checks every `call`, `subscribe` and inbound
+`event` of a procedure whose policy is on: identity, then rights. A refusal
+is answered as any error is — a `callback`, or the `end` of a subscription —
+with these codes and reasons in `details`:
+
+| `code` | `details.reason` | Means |
+| --- | --- | --- |
+| `401` | `missing` | no credential: neither the connection nor the packet presented one |
+| `401` | `invalid` | a credential the server does not know |
+| `401` | `expired` | it expired, or its session is gone from the store |
+| `401` | `revoked` | its session was ended — a logout of the same token |
+| `403` | `forbidden` | the caller is known and may not do this |
+| `503` | — | the session store could not be asked; retry |
+
+A `401` asks the client to renew its credential (a refresh) unless the
+reason is `revoked`; a `403` with `forbidden` is never helped by one. Over
+HTTP a `401` carries `WWW-Authenticate` when the server sets
+`auth.challenge`. A procedure whose policy is off, and every procedure of a
+server without `auth`, is checked as before: `403` without a reason when
+there is no session, `503` when the store could not be asked.
 
 ## Rooms
 

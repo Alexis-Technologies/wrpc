@@ -96,6 +96,10 @@ const cookieStorage = (doc, { prefix = 'wrpc:', maxAge = 31536000, path = '/', s
 //                store holds nothing.
 //   refresh      single-flight, one-shot retry; the handler receives the
 //                stored tokens, stores what it returns, clears on failure.
+//   credential   with `perCall: true`: the stored access token rides every
+//                call, subscribe and event packet (`auth`), checked per
+//                call by a server's `auth` gate — read on every open and
+//                after every refresh.
 //
 //   const client = await connect(url, bearerAuth({
 //     store: webStorage(localStorage),
@@ -108,7 +112,7 @@ const cookieStorage = (doc, { prefix = 'wrpc:', maxAge = 31536000, path = '/', s
 // falsy value to store nothing. Mid-socket renewal is the server handler's
 // half: an auth/refresh procedure that calls context.client.startSession
 // re-binds the LIVE connection while the stored pair covers the next one.
-const bearerAuth = ({ store, signIn, refresh, key = 'tokens', on }) => {
+const bearerAuth = ({ store, signIn, refresh, key = 'tokens', on, perCall = false }) => {
   if (!isTokenStore(store)) {
     throw new ConfigError('bearerAuth: store must provide get/set/delete (a Map qualifies)');
   }
@@ -127,6 +131,12 @@ const bearerAuth = ({ store, signIn, refresh, key = 'tokens', on }) => {
       if (fresh) await store.set(key, fresh);
     },
   };
+  if (perCall === true) {
+    options.credential = async () => {
+      const tokens = await store.get(key);
+      return tokens?.access ?? null;
+    };
+  }
   if (typeof refresh === 'function') {
     options.refresh = {
       // wrpc's own "no session" refusal is 403; app handlers usually 401.

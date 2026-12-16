@@ -335,3 +335,95 @@ describe('per-call auth: introspection', () => {
     assert.deepEqual(described.doc.read.authz, { action: 'read' });
   });
 });
+
+describe('per-call auth: the packet credential', () => {
+  it('should admit a call by the credential its packet carries, on an anonymous connection', async (t) => {
+    const { server, url } = await boot(t, { sessions: { transport: undefined }, server: { auth: {} } });
+    const token = await signedIn(server, { id: 'u7' });
+    const client = await connectClient(t, url, { credential: () => token });
+    assert.equal((await client.call('profile/whoami')).id, 'u7');
+    const bare = await connectClient(t, url);
+    assert.deepEqual((await refusal(bare.call('profile/whoami'))).details, { reason: 'missing' });
+  });
+
+  it('should take the credential off the packet before any hook sees it, with or without a gate', async (t) => {
+    for (const auth of [{}, undefined]) {
+      const seen = [];
+      const onRequest = async (context, packet) => seen.push(Object.hasOwn(packet, 'auth'));
+      const { server, url } = await boot(t, { routerOptions: { hooks: { onRequest } }, server: { auth } });
+      const token = await signedIn(server);
+      const client = await connectClient(t, url, { ...bearer(token), credential: () => token });
+      await client.call('profile/whoami');
+      assert.deepEqual(seen, [false]);
+    }
+  });
+
+  it('should let the credential win over the connection session for that call', async (t) => {
+    const { server, url } = await boot(t, { server: { auth: {} } });
+    const connection = await signedIn(server, { id: 'connection' });
+    const packet = await signedIn(server, { id: 'packet' });
+    const client = await connectClient(t, url, { ...bearer(connection), credential: () => packet });
+    assert.equal((await client.call('profile/whoami')).id, 'packet');
+  });
+
+  it('should refuse an unknown credential 401 invalid and a malformed one 400', async (t) => {
+    const { server, url, origin } = await boot(t, { server: { auth: {} } });
+    const client = await connectClient(t, url, { credential: () => 'nobody' });
+    assert.deepEqual((await refusal(client.call('profile/whoami'))).details, { reason: 'invalid' });
+    const response = await fetch(`${origin}${server.rpc.basePath}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'call', id: 'c1', method: 'profile/whoami', args: {}, auth: 42 }),
+    });
+    const answer = await response.json();
+    assert.equal(answer.error.code, 400);
+  });
+
+  it('should let an authenticate function decide a credential the store does not hold (a JWT)', async (t) => {
+    const authenticate = async (context, { credential, principal }) =>
+      principal ?? (credential.startsWith('jwt:') ? { id: credential.slice(4), expiresAt: Date.now() + 60_000 } : null);
+    const { url } = await boot(t, { server: { auth: { authenticate } } });
+    const client = await connectClient(t, url, { credential: () => 'jwt:u9' });
+    assert.equal((await client.call('profile/whoami')).id, 'u9');
+    const forged = await connectClient(t, url, { credential: () => 'forged' });
+    assert.deepEqual((await refusal(forged.call('profile/whoami'))).details, { reason: 'invalid' });
+  });
+
+  it("should notice a credential's row gone from the store under revalidate 'call'", async (t) => {
+    const store = new MemorySessionStore();
+    const { server, url } = await boot(t, { sessions: { store }, server: { auth: { revalidate: 'call' } } });
+    const token = await signedIn(server);
+    const client = await connectClient(t, url, { credential: () => token });
+    assert.equal((await client.call('profile/whoami')).id, 'u1');
+    await store.delete(token);
+    assert.deepEqual((await refusal(client.call('profile/whoami'))).details, { reason: 'expired' });
+  });
+
+  it('should read the credential again after a refresh, and retry with it', async (t) => {
+    const { server, url } = await boot(t, { server: { auth: {} } });
+    let token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 100 });
+    const fresh = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 60_000 });
+    const refreshed = [];
+    const client = await connectClient(t, url, {
+      credential: () => token,
+      refresh: async (self, error) => {
+        refreshed.push(error.details.reason);
+        token = fresh;
+      },
+    });
+    assert.equal((await client.call('profile/whoami')).id, 'u1');
+    await timers.setTimeout(150);
+    assert.equal((await client.call('profile/whoami')).id, 'u1');
+    assert.deepEqual(refreshed, ['expired']);
+  });
+
+  it('should send the stored access token per packet with bearerAuth({ perCall: true })', async (t) => {
+    const { bearerAuth, memoryStore } = require('../../src/auth/index.js');
+    // The cookie carrier: the Authorization header bearerAuth also sends restores nothing here.
+    const { server, url } = await boot(t, { sessions: { transport: undefined }, server: { auth: {} } });
+    const store = memoryStore();
+    store.set('tokens', { access: await signedIn(server, { id: 'u5' }) });
+    const client = await connectClient(t, url, bearerAuth({ store, signIn: async () => null, perCall: true }));
+    assert.equal((await client.call('profile/whoami')).id, 'u5');
+  });
+});

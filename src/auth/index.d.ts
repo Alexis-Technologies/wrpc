@@ -49,6 +49,11 @@ export interface BearerAuthOptions {
   key?: string;
   /** Refresh trigger codes; default [401, 403]. */
   on?: Array<number>;
+  /**
+   * Also send the stored access token in every call, subscribe and event
+   * packet (`credential`), for a server whose `auth` gate checks it per call.
+   */
+  perCall?: boolean;
 }
 
 /**
@@ -57,9 +62,12 @@ export interface BearerAuthOptions {
  * reconnect restore) and single-flight `refresh` — ready to spread into
  * `connect(url, bearerAuth({ ... }))`.
  */
-export declare function bearerAuth(
-  options: BearerAuthOptions,
-): Pick<WrpcClientOptions, 'headers' | 'authenticate'> & { refresh?: { on: Array<number>; handler: RefreshHook } };
+export declare function bearerAuth(options: BearerAuthOptions): Pick<
+  WrpcClientOptions,
+  'headers' | 'authenticate' | 'credential'
+> & {
+  refresh?: { on: Array<number>; handler: RefreshHook };
+};
 
 /**
  * The server half (`sessions.transport`): token in

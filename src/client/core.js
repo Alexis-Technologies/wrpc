@@ -582,6 +582,11 @@ class WrpcClient extends Emitter {
   #refresh = null;
   #refreshCodes = [401];
   #refreshing = null;
+  // The per-packet credential (`credential`, since 4.0): the function, and
+  // what it last answered — read on every open, after `authenticate`, and
+  // after every refresh, so a packet takes it without waiting.
+  #credentialSource = null;
+  #credential = null;
   // Opt-in per-call retry policy (attempts, coded triggers, backoff).
   #retry = null;
   // Connection-phase headers and metadata: objects, or functions
@@ -658,6 +663,11 @@ class WrpcClient extends Emitter {
       } else {
         throw new ConfigError('WrpcClient: options.refresh must be a function or { on?, handler }');
       }
+    }
+    const { credential } = options;
+    if (credential !== undefined && credential !== null) {
+      if (typeof credential !== 'function') throw new ConfigError('WrpcClient: options.credential must be a function');
+      this.#credentialSource = credential;
     }
     const { retry } = options;
     // Opt-in, and NEVER buffering: a call that failed with a listed code is
@@ -1059,7 +1069,7 @@ class WrpcClient extends Emitter {
       //
       // Lifecycle emits are async (listeners may be): a throwing listener
       // must surface through #escalate, not as an unhandled rejection.
-      if (!this.#authenticate) {
+      if (!this.#authenticate && !this.#credentialSource) {
         this.emit('open').catch((error) => this.#escalate(error, 'listener.open'));
         if (reconnected) this.#restore(attempts).catch((error) => this.#escalate(error, 'reconnect.restore'));
         return;
@@ -1144,7 +1154,9 @@ class WrpcClient extends Emitter {
       // The guard keeps a refresh from running inside the hook that would
       // itself be re-run by it (see #maybeRefresh).
       this.#authenticating = true;
-      await this.#within(this.#authenticate(this, { reconnected, attempts }));
+      if (this.#authenticate) await this.#within(this.#authenticate(this, { reconnected, attempts }));
+      // After the hook: a sign-in it ran is what the credential reads.
+      await this.#readCredential();
     } catch (error) {
       this.#log.warn({ event: 'authenticate.failed', err: error, attempts, url: this.url });
       void this.emit('authenticate-failed', { error, attempts, reconnected }).catch((listenerError) =>
@@ -2209,6 +2221,7 @@ class WrpcClient extends Emitter {
    */
   sendEvent(name, data, options = null) {
     const packet = { type: 'event', name, data };
+    if (this.#credential !== null) packet.auth = this.#credential;
     // Fire-and-forget still deserves a parent: the server opens a CONSUMER
     // span for the event, and this is what links it to the caller's trace.
     this.#otel.inject(packet);
@@ -2280,6 +2293,12 @@ class WrpcClient extends Emitter {
     if (this.#refreshing) return this.#refreshing;
     this.#refreshing = Promise.resolve()
       .then(() => this.#within(this.#refresh(this, error)))
+      // Read again inside the run: every call it re-issues carries the
+      // credential the refresh produced.
+      .then(async (value) => {
+        await this.#readCredential();
+        return value;
+      })
       .then(
         (value) => {
           this.#otel.recordRefresh('ok');
@@ -2302,6 +2321,14 @@ class WrpcClient extends Emitter {
         this.#refreshing = null;
       });
     return this.#refreshing;
+  }
+
+  // The credential every call, subscribe and event packet carries in `auth`
+  // until the next read; null (no field) when the function answers nothing.
+  async #readCredential() {
+    if (this.#credentialSource === null) return;
+    const value = await this.#within(this.#credentialSource(this));
+    this.#credential = typeof value === 'string' && value.length > 0 ? value : null;
   }
 
   #call(target, args, options = {}) {
@@ -2339,6 +2366,7 @@ class WrpcClient extends Emitter {
     const id = this.#generateId();
     const { signal } = options;
     const packet = { type: 'call', id, method: target, args };
+    if (this.#credential !== null) packet.auth = this.#credential;
     if (options.meta !== undefined) packet.meta = options.meta;
     // The per-call deadline (CallOptions.timeout): the local timer below
     // uses it, and it RIDES THE PACKET so the server shortens the
@@ -2650,6 +2678,7 @@ class WrpcClient extends Emitter {
 
   #openSubscription(record) {
     const packet = { type: 'subscribe', id: record.id, method: record.target, args: record.args };
+    if (this.#credential !== null) packet.auth = this.#credential;
     if (record.lastEventId !== undefined && record.lastEventId !== null) {
       packet.lastEventId = record.lastEventId;
     }

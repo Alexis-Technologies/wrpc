@@ -417,7 +417,13 @@ const ENTRIES = [
   // counted, backlog and all), and `maxOutboundStreams`, the cap on what a
   // handler opens. Measured 67,704 B against 67,584: the first two fitted,
   // the third is 120 B over.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 67 },
+  // 67 -> 68 for per-call auth (2026-12-17), which both ends of a link
+  // carry: the router keeps each level of `auth` as written (the checking
+  // stays out, in src/auth/gate.js — inside the router it cost 2.1 KB), the
+  // dispatcher takes a packet's `auth` credential off it and asks the gate,
+  // and the client reads its `credential` and puts it on every packet.
+  // Measured 68,820 B against 68,608 (3.1 stood at 67,704).
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 68 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never
