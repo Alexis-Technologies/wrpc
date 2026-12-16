@@ -105,13 +105,21 @@ class AuthGate {
   // without a store (a peer host), where there is nothing to re-read.
   #sessions = null;
 
-  constructor(options, { level = 'server', label = 'auth', sessions = null } = {}) {
+  // `parent`: the gate of the server a host level stands under (a broker
+  // binding): its level goes on top of this one, and its server fields hold.
+  constructor(options, { level = 'server', label = 'auth', sessions = null, parent = null } = {}) {
     this.#sessions = sessions;
     const patch = normalizeAuth(options, level, label);
-    this.#levels = patch === null ? EMPTY_LEVELS : Object.freeze([patch]);
-    this.challenge = patch?.challenge ?? null;
-    this.revocation = patch?.revocation ?? 'broadcast';
-    this.maxCredentialBytes = patch?.maxCredentialBytes ?? DEFAULT_MAX_CREDENTIAL;
+    const own = patch === null ? EMPTY_LEVELS : [patch];
+    this.#levels = Object.freeze(parent === null ? own : parent.levels.concat(own));
+    this.challenge = patch?.challenge ?? parent?.challenge ?? null;
+    this.revocation = patch?.revocation ?? parent?.revocation ?? 'broadcast';
+    this.maxCredentialBytes = patch?.maxCredentialBytes ?? parent?.maxCredentialBytes ?? DEFAULT_MAX_CREDENTIAL;
+  }
+
+  /** The levels this gate puts on top of a router's, top first. */
+  get levels() {
+    return this.#levels;
   }
 
   /**

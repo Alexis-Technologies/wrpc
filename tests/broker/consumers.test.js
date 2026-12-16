@@ -837,3 +837,73 @@ describe('attachConsumers', () => {
     );
   });
 });
+
+describe('attachConsumers: per-call auth', () => {
+  const world = (t, serverAuth) => {
+    const seen = [];
+    const rpc = new RpcServer({
+      router: defineRouter({
+        acct: {
+          consumes: {
+            work: procedure({
+              auth: { authz: { action: 'work' } },
+              consume: { identity: { trust: 'token' }, retry: false, deadLetter: 'work.dead' },
+              handler: async (ctx) => void seen.push(ctx.principal?.user ?? ctx.session.state.user),
+            }),
+          },
+        },
+      }),
+      logger: quiet,
+      sse: false,
+      sessions: { transport: bearerTransport() },
+      auth: serverAuth,
+    });
+    const broker = new MemoryBroker({ logger: quiet });
+    t.after(async () => {
+      await rpc.close();
+      broker.close();
+    });
+    return { rpc, broker, seen };
+  };
+
+  it("should leave a binding without auth on the 3.1 check, whatever the server's auth", async (t) => {
+    const { rpc, broker, seen } = world(t, { authorize: async () => false });
+    const dead = await drain(t, broker, 'work.dead');
+    const ada = rpc.sessions.create(undefined, { user: 'ada' });
+    await timers.setTimeout(5);
+    await attachConsumers(rpc, broker);
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${ada.token}` } });
+    await waitFor(() => seen.length === 1);
+    await broker.queue.produce('work', '{}');
+    await waitFor(() => dead.length === 1);
+    assert.match(dead[0].headers['x-wrpc-dead-reason'], /^403/);
+    assert.deepStrictEqual(seen, ['ada']);
+  });
+
+  it('should check every delivery of a binding with auth: 401 and 403 are dead-lettered with their reason', async (t) => {
+    const authorize = async (ctx, principal, authz) => principal.user === 'ada' && authz.action === 'work';
+    const { rpc, broker, seen } = world(t, { authorize });
+    const dead = await drain(t, broker, 'work.dead');
+    const ada = rpc.sessions.create(undefined, { user: 'ada' });
+    const bob = rpc.sessions.create(undefined, { user: 'bob' });
+    await timers.setTimeout(5);
+    await attachConsumers(rpc, broker, {}, { auth: true });
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${ada.token}` } });
+    await waitFor(() => seen.length === 1);
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${bob.token}` } });
+    await broker.queue.produce('work', '{}');
+    await waitFor(() => dead.length === 2);
+    const reasons = dead.map((delivery) => delivery.headers['x-wrpc-dead-reason']).sort();
+    assert.match(reasons[0], /^401/);
+    assert.match(reasons[1], /^403/);
+    assert.deepStrictEqual(seen, ['ada']);
+  });
+
+  it('should refuse a binding level that sets a field of another level', async (t) => {
+    const { rpc, broker } = world(t, undefined);
+    await assert.rejects(
+      attachConsumers(rpc, broker, {}, { auth: { authz: {} } }),
+      /auth\.authz is not an option of the host level/,
+    );
+  });
+});

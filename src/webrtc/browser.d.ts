@@ -14,7 +14,7 @@ import {
   WrpcTelemetryOptions,
   WrpcWritable,
 } from '../client.js';
-import { AskOptions, AskResult, Broadcast, Client, ClientHost, RoomRegistry, Router } from '../rpc.js';
+import { AskOptions, AskResult, AuthGate, Broadcast, Client, ClientHost, RoomRegistry, Router } from '../rpc.js';
 
 // A browser peer defines its router with these, which the main browser
 // entry deliberately leaves out (its byte budget); they are the same
@@ -405,6 +405,14 @@ export interface PeerHostOptions {
    * assertion claims (`session.data.claims`). 'none' leaves `session` null.
    */
   trust?: PeerTrust;
+  /**
+   * The per-call auth gate, injected: `createAuthGate(policy, { level:
+   * 'host' })` of `@alexify/wrpc/auth/gate`. Its principal is the link's
+   * facts (`session.state`: the peer, the room, an assertion's claims). A
+   * router that declares `auth` needs one. Without it, calls are checked by
+   * the link as before.
+   */
+  auth?: AuthGate | null;
   instanceId?: string | null;
   /** The same injection RpcServer takes: spans for answered calls, the connection gauge, the rtc instruments. */
   telemetry?: WrpcTelemetryOptions | null;

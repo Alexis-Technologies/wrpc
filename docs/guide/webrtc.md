@@ -218,6 +218,24 @@ makes the verified claims the session (`context.session.data.claims`). The
 model, the server and peer options and the wire format are on their own
 page: [WebRTC: identity and trust](./webrtc-trust).
 
+Per-call checks run on a peer host too, when it is handed a gate — built by
+`createAuthGate` of `@alexify/wrpc/auth/gate`, so a page that never checks
+anything does not carry the code:
+
+```js
+import { createAuthGate } from '@alexify/wrpc/auth/gate';
+
+const host = new PeerHost({
+  router,
+  trust: 'assertion',
+  auth: createAuthGate({ authorize: (context, principal, authz) => principal.claims?.role === 'editor' }, { level: 'host' }),
+});
+```
+
+The principal is the link's facts (`peer`, `room`, `claims`). A router that
+declares `auth` is refused without a gate, rather than looking enforced and
+not being. See [per-call checks](./auth#per-call-checks).
+
 ## Signaling
 
 ### The built-in unit

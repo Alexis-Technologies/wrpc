@@ -274,6 +274,11 @@ const ENTRIES = [
   // which this entry loads for its one ConfigError. Measured 2,083 B against
   // 2,048 — 35 B over a budget that had 11 B left.
   { label: 'auth strategies (@alexify/wrpc/auth)', entry: 'src/auth/index.js', platform: 'browser', budget: 3 },
+  // The per-call auth gate (src/auth/gate.js + its policy), a subpath of its
+  // own: a host that is handed one — a WebRTC PeerHost in a page — imports
+  // it, and the token stores of `./auth` do not carry its 4 KB. Measured
+  // 2026-12-17.
+  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 5 },
   // The pure-JS DEFLATE codec: inflate (stored, fixed, dynamic) and a
   // fixed-Huffman encoder against a preset dictionary — browser-reachable
   // by design, and deliberately OUTSIDE every other entry so only a page

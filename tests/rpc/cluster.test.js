@@ -1318,3 +1318,68 @@ describe('cluster: commands, events and bytes', () => {
     assert.strictEqual(b.cluster.count('chat:1'), 4);
   });
 });
+
+describe('cluster: asks on behalf of a caller', () => {
+  const pair = async (t, { b: bOptions = {}, secret = 's3cr3t' } = {}) => {
+    const backplane = new MemoryBackplane();
+    t.after(() => backplane.close());
+    const a = boot(t, backplane, { instanceId: 'a', cluster: { secret } });
+    const b = boot(t, backplane, { instanceId: 'b', cluster: { secret }, ...bOptions });
+    await settle();
+    return { a, b };
+  };
+
+  it("should keep identity 'node' by default: the principal rides along and is not read", async (t) => {
+    const { a, b } = await pair(t);
+    const seen = [];
+    b.cluster.respond('report', async (data, from, { principal }) => {
+      seen.push(principal);
+      return 'ok';
+    });
+    const { answers } = await a.cluster.ask('report', {}, { as: { id: 'u1' }, timeout: 2_000 });
+    assert.deepStrictEqual(answers, ['ok']);
+    assert.deepStrictEqual(seen, [null]);
+  });
+
+  it("should check the caller's principal under identity 'principal', by the answering node's gate", async (t) => {
+    const authorize = async (context, principal, authz) => principal.role === 'admin' && authz.action === 'report';
+    const { a, b } = await pair(t, { b: { auth: { authorize } } });
+    const seen = [];
+    b.cluster.respond('report', async (data, from, { principal }) => seen.push(principal.id), {
+      auth: { identity: 'principal', authz: { action: 'report' } },
+    });
+    const admin = await a.cluster.ask('report', {}, { as: { id: 'u1', role: 'admin' }, timeout: 2_000 });
+    assert.deepStrictEqual(admin.answers, [1]);
+    const reader = await a.cluster.ask('report', {}, { as: { id: 'u2', role: 'reader' }, timeout: 2_000 });
+    assert.deepStrictEqual(reader.errors, ['403 forbidden']);
+    const nobody = await a.cluster.ask('report', {}, { timeout: 2_000 });
+    assert.deepStrictEqual(nobody.errors, ['401 missing']);
+    const stale = await a.cluster.ask('report', {}, { as: { id: 'u1', role: 'admin', expiresAt: 1 }, timeout: 2_000 });
+    assert.deepStrictEqual(stale.errors, ['401 expired']);
+    assert.deepStrictEqual(seen, ['u1']);
+  });
+
+  it("should take the principal of a call's context as `as`", async (t) => {
+    const { a, b } = await pair(t, { b: { cluster: { secret: 's3cr3t', identity: 'principal' } } });
+    b.cluster.respond('whoami', async (data, from, { principal }) => principal.id);
+    const context = { client: {}, principal: { id: 'u7' } };
+    const { answers } = await a.cluster.ask('whoami', {}, { as: context, timeout: 2_000 });
+    assert.deepStrictEqual(answers, ['u7']);
+  });
+
+  it("should refuse identity 'principal' without a secret, and an `as` that is not a small JSON object", async (t) => {
+    assert.throws(
+      () => new RpcServer({ router: router(), logger: quiet, cluster: { identity: 'principal' } }),
+      /needs options\.secret/,
+    );
+    const rpc = boot(t, null);
+    assert.throws(
+      () => rpc.cluster.respond('x', async () => {}, { auth: { identity: 'principal' } }),
+      /needs cluster\.secret/,
+    );
+    assert.throws(
+      () => rpc.cluster.ask('x', {}, { as: { id: 'x'.repeat(5000) } }),
+      /options\.as must be a JSON object/,
+    );
+  });
+});

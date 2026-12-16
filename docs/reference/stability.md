@@ -8,7 +8,7 @@ holds for contributors.
 
 **The `exports` subpaths are the public API.** Everything reachable through
 `@alexify/wrpc` and its subpaths (`/ws`, `/engine`, `/uws`, `/fastify`,
-`/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/deflate`, `/webrtc`,
+`/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/auth/gate`, `/deflate`, `/webrtc`,
 `/wt`, `/encryption`, `/broker`, `/broker/redis`, `/broker/nats`,
 `/broker/amqp`, `/broker/kafka`), as typed by the hand-maintained `.d.ts`
 beside each entry, is stable under semver — except where a subpath is listed

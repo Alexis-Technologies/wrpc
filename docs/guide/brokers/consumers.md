@@ -229,6 +229,24 @@ which is what a logout handler calls. A restore that did not happen (the store
 was down, the token names no session) is never cached as "anonymous": the next
 message under that token tries the store again.
 
+### Per-call checks
+
+A server's [`auth`](../auth#per-call-checks) does not reach a binding that did
+not ask for it: its deliveries are checked as above. `attachConsumers(server,
+broker, table, { auth })` puts the binding under the gate — its level stands
+between the server's and the router's, `true` for the server's policy as it
+is:
+
+```js
+await attachConsumers(server, broker, {}, { auth: { revalidate: 'call' } });
+```
+
+Every delivery then runs the gate: a `401` (the token is missing, unknown,
+expired or revoked) or a `403` (`authorize` said no) is dead-lettered with
+its code in `x-wrpc-dead-reason` — neither is in `retryOn` — and a `503` (the
+store could not be asked) is retried. `revalidate` decides how often a cached
+token client's session is read again, in place of `tokenTtl`'s fixed window.
+
 ## Draining and shutdown
 
 A server that starts [draining](../production#graceful-shutdown) emits

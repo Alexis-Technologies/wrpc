@@ -8,4 +8,6 @@ Node-only, in `index.js` only: `assertion-issuer.js` (`createAssertionIssuer`/`g
 
 Two support leaves exist for the browser bundle's sake: `src/status.js` (the frozen `STATUS_CODES` table, replacing `node:http` wherever only a status line was wanted) and `src/rpc/errors.js` (`publicErrorMessage`/`wireError`, re-exported by `src/transport.js`); `ServerTransport` itself lives in `src/rpc/server-transport.js`, re-exported by `src/transport.js`, so a browser peer host never drags the HTTP/WS subclasses in.
 
+A `PeerHost` runs per-call auth only with a gate it is HANDED (`auth`, checked structurally by `isGate` in `src/webrtc/host.js`): `createAuthGate` lives in `src/auth/gate.js`, behind its own subpath `@alexify/wrpc/auth/gate`, and this folder never requires it — the browser bundle carries none of the checking until a page asks. A router that declares `auth` without a gate is a ConfigError; the link's pseudo-session has `state` (the link's facts) for the gate's principal.
+
 The signaling unit's lookups in flight are counted per connection as well as per unit (`MAX_LOOKUPS` in `src/webrtc/signaling.js`), so one client with stuck lookups cannot starve the others; a `PeerLink` with no `connectTimeout` uses the link's default (30 s), not zero.

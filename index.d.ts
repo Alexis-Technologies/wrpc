@@ -6,6 +6,8 @@ import type { EnvelopeEncryptionOptions, ServerEncryptionOptions } from './src/e
 import type {
   AuthGate,
   Broadcast,
+  ClusterHandlerAuth,
+  Principal,
   Client,
   ClientMeta,
   Context,
@@ -169,6 +171,14 @@ export interface ClusterOptions {
    */
   secret?: string;
   /**
+   * Who a node-to-node ask runs as on the node that answers it: 'node' (the
+   * default) trusts the asking node; 'principal' checks the caller it asks
+   * for (`cluster.ask(name, data, { as })`) by that node's auth gate. Needs
+   * `secret`: an unsigned principal is anyone's to claim. A responder may
+   * say otherwise (`respond(name, handler, { auth: { identity } })`).
+   */
+  identity?: 'node' | 'principal';
+  /**
    * What a node under `secret` does with a signed envelope that carries no
    * counter — the one a 1.x node sends. `'strict'` (the default) refuses
    * it, logged as `cluster.replay`; `'accept'` lets it through for the
@@ -328,9 +338,29 @@ export declare class Cluster extends Emitter {
    * through its `cluster.respond(name, fn)` responder, or contributes an
    * error when it has none.
    */
-  ask(name: string, data?: unknown, options?: { timeout?: number }): Promise<ClusterAskResult>;
+  /**
+   * `as`: the caller this node asks for — a principal (a JSON object of at
+   * most 4096 characters) or the Context of a call (its `principal`) — read
+   * by a responder whose identity is 'principal'; a 401 or 403 there comes
+   * back in `errors` as `'<code> <reason>'`.
+   */
+  ask(
+    name: string,
+    data?: unknown,
+    options?: { timeout?: number; as?: Principal | { principal: Principal | null; client: unknown } | null },
+  ): Promise<ClusterAskResult>;
   /** One responder per name; a duplicate registration throws. */
-  respond(name: string, handler: (data: unknown, from: string) => unknown): void;
+  /**
+   * `auth`: the handler's level of the auth policy — `identity: 'principal'`
+   * checks the principal an ask carries by this server's gate (`authorize`,
+   * `authz`) before the handler runs, and hands it over; 'node' (the
+   * cluster's default) trusts the asking node, as 3.1 did.
+   */
+  respond(
+    name: string,
+    handler: (data: unknown, from: string, info: { principal: Principal | null }) => unknown,
+    options?: { auth?: ClusterHandlerAuth },
+  ): void;
   unrespond(name: string): boolean;
 }
 

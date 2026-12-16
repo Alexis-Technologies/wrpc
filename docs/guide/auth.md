@@ -195,6 +195,19 @@ them there too (a set of tokens per user), or a device that reconnects
 restores its session. `revocation: 'local'` keeps every revocation on its
 instance; the others then notice at their next `revalidate`.
 
+### Surfaces
+
+`auth` on the server checks the calls of its own connections — WebSocket,
+HTTP and REST, SSE, WebTransport, worker ports, the fastify plugin's native
+routes, and a broker's RPC binding, which is a client transport. Each other
+surface keeps what it did and opts in on its own:
+
+| Surface | Without opting in | Opting in |
+| --- | --- | --- |
+| Broker consumers | `identity.trust` and `tokenTtl`, as before | `attachConsumers(…, { auth })` — [per delivery](./brokers/consumers#per-call-checks) |
+| Cluster asks | the asking node is trusted | `respond(name, handler, { auth: { identity: 'principal' } })` or `cluster: { identity: 'principal' }` — [on behalf of a caller](./cluster#on-behalf-of-a-caller) |
+| WebRTC peers | the link's pseudo-session | `PeerHost({ auth: createAuthGate(…) })` — [per call](./webrtc#trust) |
+
 ### Feeds
 
 A subscription the gate admitted is not checked once and forgotten: it stays

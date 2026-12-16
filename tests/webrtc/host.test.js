@@ -387,3 +387,51 @@ describe('peer host', () => {
     assert.throws(() => new PeerHost({ router: serializing, codec, logger: quiet }), /mutually exclusive/);
   });
 });
+
+describe('PeerHost: per-call auth', () => {
+  const { createAuthGate } = require('../../src/auth/gate.js');
+
+  const guarded = () =>
+    defineRouter({
+      doc: {
+        read: procedure({ auth: { authz: { action: 'read' } }, handler: async (context) => context.principal.peer }),
+        write: procedure({ auth: { authz: { action: 'write' } }, handler: async () => 'written' }),
+      },
+    });
+
+  it('should refuse a router that declares auth without a gate, and a gate that is none', () => {
+    assert.throws(() => new PeerHost({ router: guarded(), logger: quiet }), /declares auth/);
+    assert.throws(() => new PeerHost({ router: guarded(), logger: quiet, auth: {} }), /must be a gate/);
+  });
+
+  it("should check every call with the injected gate, the link's facts for the principal", async () => {
+    const authorize = async (context, principal, authz) => authz.action === 'read' || principal.room === 'editors';
+    const host = new PeerHost({
+      router: guarded(),
+      logger: quiet,
+      auth: createAuthGate({ authorize }, { level: 'host', label: 'PeerHost' }),
+    });
+    const transport = new FakePeerTransport('them');
+    host.attach(transport, { peer: 'them', room: 'readers' });
+    transport.packet({ type: 'call', id: 'r1', method: 'doc/read', args: {} });
+    transport.packet({ type: 'call', id: 'w1', method: 'doc/write', args: {} });
+    await waitFor(() => transport.sent.length === 2, 'both answered');
+    const byId = Object.fromEntries(transport.sent.map((packet) => [packet.id, packet]));
+    assert.equal(byId.r1.result, 'them');
+    assert.equal(byId.w1.error.code, 403);
+  });
+
+  it("should answer 401 on a link without a session under trust: 'none'", async () => {
+    const host = new PeerHost({
+      router: guarded(),
+      logger: quiet,
+      trust: 'none',
+      auth: createAuthGate(true, { level: 'host' }),
+    });
+    const transport = new FakePeerTransport('them');
+    host.attach(transport, { peer: 'them' });
+    transport.packet({ type: 'call', id: 'r1', method: 'doc/read', args: {} });
+    await waitFor(() => transport.sent.length === 1, 'answered');
+    assert.equal(transport.sent[0].error.code, 401);
+  });
+});

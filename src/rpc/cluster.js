@@ -9,6 +9,7 @@ const { DISABLED, SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { hasBytes, encodeAttachments, ENVELOPE_DEPTH } = require('../attachments.js');
 const { ReplayWindow, DEFAULT_REPLAY_WINDOW } = require('../encryption/envelope.js');
 const { ConfigError, ArgumentError, ProtocolError } = require('../errors.js');
+const { isJsonValue, normalizeAuth } = require('../auth/policy.js');
 
 // Cluster: presence, introspection and node-to-node messaging across every
 // wrpc instance sharing a backplane. Built ON TOP of the pub/sub contract
@@ -118,6 +119,23 @@ const isStringList = (list) => {
 const MAX_REVOKE_FIELD = 1024;
 const isRevokeField = (value) =>
   value === undefined || (typeof value === 'string' && value.length > 0 && value.length <= MAX_REVOKE_FIELD);
+// The principal an ask carries on behalf of a caller (`{ as }`): a JSON
+// object, bounded — it rides every envelope of the question.
+const MAX_PRINCIPAL = 4096;
+const CLUSTER_IDENTITIES = new Set(['node', 'principal']);
+
+// `as` is a principal, or the Context of a call (its `principal`).
+const principalOf = (as) => {
+  if (as === undefined || as === null) return null;
+  const principal = Object.hasOwn(as, 'client') && Object.hasOwn(as, 'principal') ? as.principal : as;
+  if (principal === null) return null;
+  const isPlain = typeof principal === 'object' && !Array.isArray(principal) && isJsonValue(principal);
+  if (!isPlain || JSON.stringify(principal).length > MAX_PRINCIPAL) {
+    throw new ArgumentError(`Cluster.ask: options.as must be a JSON object of at most ${MAX_PRINCIPAL} characters`);
+  }
+  return principal;
+};
+
 const isRevokeSpec = ({ token, subject, except }) =>
   (token !== undefined || subject !== undefined) &&
   isRevokeField(token) &&
@@ -166,6 +184,7 @@ class Cluster extends Emitter {
   // requestId -> { missing: Set<instance>, answers, errors, expected, timer, resolve }
   #requests = new Map();
   #responders = new Map();
+  #identity = 'node';
   #unsubscribes = [];
   #timer = null;
   #closed = false;
@@ -219,6 +238,21 @@ class Cluster extends Emitter {
     // AND holds the shared secret". Node-only by construction (node:crypto)
     // — this file never ships to a browser.
     this.#secret = typeof options.secret === 'string' && options.secret.length > 0 ? options.secret : null;
+    // Who an ask runs as on the node that answers it: 'node' (the default,
+    // 3.1's) — the asking node is trusted, and nothing else is said; or
+    // 'principal' — the caller it asks for, checked by the answering node's
+    // auth gate. Signed envelopes are what make a principal worth reading:
+    // without `secret`, anything on the backplane could claim to be anyone.
+    const { identity = 'node' } = options;
+    if (!CLUSTER_IDENTITIES.has(identity)) {
+      throw new ConfigError("Cluster: options.identity must be 'node' or 'principal'");
+    }
+    if (identity === 'principal' && this.#secret === null) {
+      throw new ConfigError(
+        "Cluster: options.identity 'principal' needs options.secret — an unsigned principal is anyone's to claim",
+      );
+    }
+    this.#identity = identity;
     // What a signature alone does not say: WHEN and WHERE. `replay` is new
     // in 2.0, so a value that is not one of its two is a TypeError rather
     // than the lenient fallback the 1.0 options above keep.
@@ -760,32 +794,42 @@ class Cluster extends Emitter {
     if (typeof name !== 'string' || name.length === 0) {
       throw new ArgumentError('Event name must be a non-empty string');
     }
-    return this.#request('emit', { name, data }, options.timeout ?? this.#requestTimeout).then(
-      ({ payloads, incomplete }) => {
-        const answers = [];
-        const errors = [];
-        for (let i = 0; i < payloads.length; i++) {
-          const payload = payloads[i];
-          if (payload && typeof payload === 'object' && 'error' in payload) errors.push(payload.error);
-          else answers.push(payload?.value);
-        }
-        return { answers, errors, incomplete };
-      },
-    );
+    // On behalf of a caller: its principal rides the question, for a node
+    // whose responder runs as one (`identity: 'principal'`).
+    const principal = principalOf(options.as);
+    const args = principal === null ? { name, data } : { name, data, principal };
+    return this.#request('emit', args, options.timeout ?? this.#requestTimeout).then(({ payloads, incomplete }) => {
+      const answers = [];
+      const errors = [];
+      for (let i = 0; i < payloads.length; i++) {
+        const payload = payloads[i];
+        if (payload && typeof payload === 'object' && 'error' in payload) errors.push(payload.error);
+        else answers.push(payload?.value);
+      }
+      return { answers, errors, incomplete };
+    });
   }
 
   /**
    * Registers this node's answer to `cluster.ask(name)` from other nodes.
    * One responder per name: two answers to one question are ambiguous.
    */
-  respond(name, handler) {
+  respond(name, handler, options = {}) {
     if (typeof handler !== 'function') {
       throw new ArgumentError('Cluster.respond: handler must be a function');
     }
     if (this.#responders.has(name)) {
       throw new ArgumentError(`Duplicate responder for '${name}'`);
     }
-    this.#responders.set(name, handler);
+    // The handler's level of the auth policy: `identity` overrides the
+    // cluster's, the rest stands under the server's level as a procedure's
+    // does — `authorize` and `authz` decide the principal's right to ask.
+    const auth = normalizeAuth(options.auth, 'cluster', `Cluster.respond('${name}')`);
+    const identity = auth?.clusterIdentity ?? this.#identity;
+    if (identity === 'principal' && this.#secret === null) {
+      throw new ConfigError(`Cluster.respond('${name}'): identity 'principal' needs cluster.secret`);
+    }
+    this.#responders.set(name, { handler, auth, identity });
   }
 
   unrespond(name) {
@@ -1076,8 +1120,16 @@ class Cluster extends Emitter {
   async #respondTo(args, from) {
     const responder = this.#responders.get(args.name);
     if (!responder) return { error: `No responder for '${args.name}'` };
+    let principal = null;
     try {
-      return { value: await responder(args.data, from) };
+      // On behalf of a caller: the answering node's gate decides — a 401 or
+      // 403 comes back as the error, said as `<code> <reason>`.
+      if (responder.identity === 'principal') {
+        const verdict = await this.#local.admit(args.name, args.principal ?? null, responder.auth, from);
+        if (verdict.error !== null) return { error: verdict.error };
+        principal = verdict.principal;
+      }
+      return { value: await responder.handler(args.data, from, { principal }) };
     } catch (error) {
       return { error: error?.message ?? 'Responder failed' };
     }

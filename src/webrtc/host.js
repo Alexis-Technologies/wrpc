@@ -46,11 +46,21 @@ const { isInboundTransport } = require('../rpc/server-transport.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
 
 const TRUST = ['link', 'assertion', 'none'];
+
+// A per-call auth gate, checked structurally: it comes from
+// `createAuthGate` of `@alexify/wrpc/auth`, which this file must not require
+// — a page that never sets `auth` does not pay for the checking.
+const isGate = (value) =>
+  Boolean(value) &&
+  typeof value.check === 'function' &&
+  typeof value.policyFor === 'function' &&
+  typeof value.prepare === 'function';
 const ONCONNECT_STALL_MS = 5000;
 
 class PeerHost extends Emitter {
   #otel;
   #router;
+  #gate = null;
   #codec;
   #log;
   #roomsLog;
@@ -83,6 +93,7 @@ class PeerHost extends Emitter {
     instanceId = null,
     telemetry = null,
     attachments = true,
+    auth = null,
   } = {}) {
     // `logger` is false unless given, so a host's listener warning is too.
     super({ warn: emitterWarning(logger) });
@@ -135,6 +146,16 @@ class PeerHost extends Emitter {
     if (this.#codec && this.#router.hasSerializers) {
       throw new ConfigError('PeerHost: options.codec and compiled response serializers are mutually exclusive');
     }
+    // The per-call auth gate: injected, never built here. A router that
+    // declares `auth` with none would be checked as 3.1 did — refused
+    // instead, rather than looking enforced and not being.
+    if (auth !== null && !isGate(auth)) {
+      throw new ConfigError('PeerHost: options.auth must be a gate — createAuthGate(policy) of @alexify/wrpc/auth');
+    }
+    if (auth === null && this.#router.hasAuth) {
+      throw new ConfigError('PeerHost: the router declares auth — pass options.auth: createAuthGate(...)');
+    }
+    this.#gate = auth === null ? null : auth.prepare(this.#router);
   }
 
   get router() {
@@ -223,8 +244,11 @@ class PeerHost extends Emitter {
       generateId: this.#generateId,
       meta: buildMeta({ data: about, remoteAddress: peer }),
       metaMax: this.#metaMax,
+      gate: this.#gate,
     });
-    if (this.#trust !== 'none') client.session = Object.freeze({ token: peer, data: about });
+    // `state` is what a per-call gate takes for the principal: the link's
+    // facts — the peer, the room, an assertion's claims.
+    if (this.#trust !== 'none') client.session = Object.freeze({ token: peer, data: about, state: about });
     this.#clients.add(client);
     this.#byId.set(client.id, client);
     this.#otel.recordConnection(1, transport.kind, transport.revision);

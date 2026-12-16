@@ -265,6 +265,36 @@ As everywhere in wRPC, `emit` is the local `Emitter` emit and the wire send is
 ambiguous, so a duplicate `respond()` throws. A node **without** a responder
 contributes an entry in `errors`, not silence.
 
+### On behalf of a caller
+
+By default an ask runs as the **node** that sent it: the answering node
+trusts its fleet (and, under `cluster.secret`, verifies that the envelope
+came from it). An ask can carry the caller it is made for instead, and a
+responder can insist on it:
+
+```js
+// the asking node, inside a handler
+const { answers, errors } = await context.server.cluster.ask('reports/export', { month }, { as: context });
+
+// the answering node
+server.cluster.respond(
+  'reports/export',
+  async (data, from, { principal }) => exportFor(principal.id, data.month),
+  { auth: { identity: 'principal', authz: { resource: 'report', action: 'export' } } },
+);
+```
+
+`as` is the call's Context (its `principal`) or a principal object (a JSON
+object of at most 4096 characters). Under `identity: 'principal'` — on the
+responder, or for every responder with `cluster: { identity: 'principal' }`
+— the answering node checks it with its own [auth gate](./auth#per-call-checks):
+an `expiresAt` that passed, the `authenticate` functions, then the
+`authorize` ones with the responder's `authz`; a refusal comes back in
+`errors` as `'401 missing'`, `'401 expired'`, `'401 invalid'` or
+`'403 forbidden'`. It needs `cluster.secret` — an unsigned principal is
+anyone's to claim — and it moves no trust boundary: a principal is what a
+node of the fleet **says** about its caller, not a proof the caller made.
+
 ## Acks: asking clients
 
 The cluster asks nodes; `ask()` on a room or a client asks the **peers**. On

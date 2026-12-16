@@ -27,6 +27,7 @@ const { Emitter } = require('../utils.js');
 const { handleRpc, parseTarget } = require('../rpc/dispatcher.js');
 const { TRACEPARENT, TRACESTATE, SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { createLoggerWriter } = require('../logging.js');
+const { createAuthGate } = require('../auth/gate.js');
 const { capabilityOf, brokerName } = require('./port.js');
 const { normalizeRetry, decide } = require('./retry.js');
 const { rpcOf } = require('./host.js');
@@ -184,7 +185,20 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
     tokenClients = DEFAULT_TOKEN_CLIENTS,
     tokenTtl = DEFAULT_TOKEN_TTL,
     encryption = null,
+    auth = null,
   } = options;
+  // The binding's level of the per-call auth policy, under the server's: its
+  // deliveries are checked by it. Without one they are checked as before —
+  // the server's `auth` does not reach a binding that did not ask for it.
+  const gate =
+    auth === null
+      ? null
+      : createAuthGate(auth, {
+          level: 'host',
+          label: 'attachConsumers: options',
+          parent: rpc.authGate,
+          sessions: rpc.sessions,
+        }).prepare(rpc.router);
   // The consuming half of a publisher's `encryption`: a delivery is opened
   // before anything reads it — its headers carry the credential a binding
   // may restore a session from — bound to the queue it was produced to. No
@@ -284,7 +298,9 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
       procedure: entry.procedure,
       policy,
     };
-    handles.push(bindConsumer({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing }));
+    handles.push(
+      bindConsumer({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing, gate }),
+    );
   }
 
   try {
@@ -337,7 +353,7 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
 };
 
 // One binding: its clients, its broker consumer, the per-delivery dispatch.
-const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing }) => {
+const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing, gate }) => {
   const { policy, procedure, method } = binding;
   const router = rpc.router;
   // The one-procedure router view handleRpc dispatches against.
@@ -345,6 +361,7 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
     getProcedure: () => procedure,
     hooksFor: (proc) => router.hooksFor(proc),
     compiledFor: (proc) => router.compiledFor(proc),
+    authFor: (proc) => router.authFor(proc),
   };
   const spanAttributes = {
     'messaging.system': system,
@@ -361,6 +378,7 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
     // opens every delivery before it dispatches (a plaintext one under
     // `required` is dead-lettered below), so its clients are encrypted ones.
     const client = rpc.attach(transport, { persistent: false, encrypted: sealing !== null, ...identity });
+    client.gate = gate;
     client.spanKind = SPAN_KIND_CONSUMER;
     client.spanAttributes = spanAttributes;
     return { client, transport };

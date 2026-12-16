@@ -100,6 +100,22 @@ narrower promise — see
   introspected `authz` — refused locally with a `403` `{ reason:
   'forbidden', local: true }`, nothing on the wire; a feed by a synchronous
   answer only. The server checks regardless.
+- **Per-call auth on the other surfaces, each opted into on its own** — none
+  of them changes until it asks. A broker binding:
+  `attachConsumers(server, broker, table, { auth })`, its level between the
+  server's and the router's — every delivery through the gate, `401` / `403`
+  dead-lettered with the code, `503` retried. A cluster ask:
+  `cluster.ask(name, data, { as })` carries the caller's principal (or a
+  Context's), and a responder with `identity: 'principal'`
+  (`respond(name, handler, { auth })`, or `cluster: { identity }`) has its
+  node's gate check it — `expiresAt`, `authenticate`, `authorize` with the
+  responder's `authz` — and is handed it; a refusal is an `errors` entry
+  (`'403 forbidden'`). It needs `cluster.secret`. A WebRTC peer host:
+  `PeerHost({ auth })` takes a gate built by `createAuthGate` of the new
+  subpath **`@alexify/wrpc/auth/gate`** (5 KB budget), so a page that checks
+  nothing does not carry it; its principal is the link's facts, now also its
+  pseudo-session's `state`, and a router that declares `auth` without a gate
+  is refused.
 
 ### Changed (breaking)
 

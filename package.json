@@ -63,6 +63,9 @@
       "auth": [
         "./src/auth/index.d.ts"
       ],
+      "auth/gate": [
+        "./src/auth/gate.d.ts"
+      ],
       "deflate": [
         "./src/deflate/index.d.ts"
       ],
@@ -145,6 +148,10 @@
     "./auth": {
       "types": "./src/auth/index.d.ts",
       "default": "./src/auth/index.js"
+    },
+    "./auth/gate": {
+      "types": "./src/auth/gate.d.ts",
+      "default": "./src/auth/gate.js"
     },
     "./deflate": {
       "types": "./src/deflate/index.d.ts",

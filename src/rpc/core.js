@@ -65,6 +65,7 @@ const { readDeclared, normalizeDeclaredHeaders } = require('./handshake.js');
 const { AMBIENT_HEADERS } = require('./reserved.js');
 const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 const { gateFor } = require('../auth/gate.js');
+const { resolveAuth } = require('../auth/policy.js');
 
 // After this long an unsettled onConnect chain logs a warning: a hook that
 // never resolves holds the client's dispatch (see #addClient), and the warn
@@ -709,7 +710,40 @@ class RpcServer extends Emitter {
         const target = Array.isArray(rooms) ? this.#target().to(...rooms) : this.#target();
         return target.local().ask(name, data, { timeout, onCount });
       },
+      // On behalf of a caller (Cluster#respond under identity 'principal'):
+      // the principal an ask carried, checked by this instance's gate.
+      admit: (name, principal, auth, from) => this.#admitPrincipal(name, principal, auth, from),
     };
+  }
+
+  // A principal another node asserted, under this server's level of the auth
+  // policy and the responder's: expiry, the `authenticate` functions, then
+  // the `authorize` ones — what a call is checked by, without a session or a
+  // credential (the node vouched for the caller; its envelope is signed).
+  // The functions are handed `{ method, cluster: true, from, principal }`
+  // where a call hands its Context.
+  async #admitPrincipal(name, principal, auth, from) {
+    const isObject = principal !== null && typeof principal === 'object' && !Array.isArray(principal);
+    if (!isObject) return { error: '401 missing', principal: null };
+    if (typeof principal.expiresAt === 'number' && principal.expiresAt <= Date.now()) {
+      return { error: '401 expired', principal: null };
+    }
+    const levels = (this.#gate?.levels ?? []).concat(auth === null ? [] : [auth]);
+    const policy = resolveAuth(levels);
+    const context = { method: name, cluster: true, from, principal };
+    let current = principal;
+    if (policy.identity === 'call') {
+      for (let i = 0; i < policy.authenticate.length; i++) {
+        current = await policy.authenticate[i](context, { session: null, credential: null, principal: current });
+        if (current === null || typeof current !== 'object') return { error: '401 invalid', principal: null };
+      }
+    }
+    for (let i = 0; i < policy.authorize.length; i++) {
+      if ((await policy.authorize[i](context, current, policy.authz)) !== true) {
+        return { error: '403 forbidden', principal: null };
+      }
+    }
+    return { error: null, principal: current };
   }
 
   /** Cluster-wide presence, introspection and node-to-node messaging. */
@@ -885,7 +919,8 @@ class RpcServer extends Emitter {
         session.end?.();
         client.gate?.sessionEnded(client);
       }
-      this.#gate?.revokeCredentials(client, (credential, principal) => matches(hashToken(credential), principal));
+      // The client's own gate: a broker binding's stands in for the server's.
+      client.gate?.revokeCredentials(client, (credential, principal) => matches(hashToken(credential), principal));
     }
   }
 

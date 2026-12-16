@@ -593,6 +593,14 @@ export interface ProcedureAuth extends AuthPolicy {
   authz?: unknown;
 }
 
+/** A cluster responder's level (`cluster.respond(name, handler, { auth })`). */
+export interface ClusterHandlerAuth extends AuthPolicy {
+  /** 'principal': the caller an ask carries is checked before the handler; 'node': the asking node is trusted. */
+  identity?: 'node' | 'principal';
+  /** Opaque to wrpc: the third argument of `authorize`. */
+  authz?: unknown;
+}
+
 /** A procedure's policy with every level resolved. */
 export interface EffectiveAuthPolicy {
   readonly enabled: boolean;
@@ -603,13 +611,19 @@ export interface EffectiveAuthPolicy {
   readonly authz: unknown;
 }
 
-/** The per-call gate a host runs (`@alexify/wrpc/auth`'s createAuthGate). */
+/** The per-call gate a host runs (`@alexify/wrpc/auth/gate`'s createAuthGate). */
 export interface AuthGate {
+  /** The levels it puts on top of a router's, top first. */
+  readonly levels: ReadonlyArray<Readonly<Record<string, unknown>>>;
   readonly challenge: string | null;
   readonly revocation: 'broadcast' | 'local';
   readonly maxCredentialBytes: number;
+  /** Checks every level of `router` up front (a ConfigError names a bad one); returns the gate. */
+  prepare(router: Router): this;
   /** The effective policy of `proc`, or null where it is off. */
   policyFor(router: Router, proc: Procedure): EffectiveAuthPolicy | null;
+  /** The effective `authz` of `proc`, on or off. */
+  authzOf(router: Router, proc: Procedure): unknown;
   /** null when the invocation may run, else the refusal (401, 403, 503 or a function's own). */
   check(client: Client, context: Context, policy: EffectiveAuthPolicy): Error | null | Promise<Error | null>;
 }
