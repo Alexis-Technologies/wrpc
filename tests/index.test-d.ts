@@ -1047,3 +1047,32 @@ expectType<'ALX_ERR_CONFIG'>(configError.code);
 expectAssignable<TypeError>(configError);
 expectType<'ALX_ERR_ARGUMENT'>(new ArgumentError('x', { cause: configError }).code);
 expectAssignable<ErrorCode>(configError.code);
+
+// Per-call auth: one base policy, each level extending it with its own fields
+{
+  const authorize: wrpc.AuthorizeFunction = async (context, principal, authz) => principal.id === 'a' && authz !== null;
+  const authenticate: wrpc.AuthenticateFunction = async (context, { principal }) =>
+    principal ? { ...principal, expiresAt: Date.now() + 1000 } : null;
+  const guarded = wrpc.defineRouter(
+    {
+      patient: {
+        auth: { authz: { resource: 'patient' }, merge: 'compose' },
+        update: wrpc.procedure({ auth: { authz: { action: 'update' }, authorize }, handler: async () => 'ok' }),
+        ping: wrpc.procedure({ auth: false, handler: async () => 'pong' }),
+      },
+    },
+    { auth: { authenticate, revalidate: 'call' } },
+  );
+  expectAssignable<wrpc.RpcServerOptions>({
+    router: guarded,
+    auth: { authorize, revalidate: 30_000, revocation: 'broadcast', challenge: 'Bearer', maxCredentialBytes: 4096 },
+    introspection: { authz: true },
+  });
+  expectAssignable<wrpc.RpcServerOptions>({ router: guarded, auth: true });
+  // A field of another level is not part of that level's type.
+  expectError(wrpc.procedure({ auth: { revocation: 'local' }, handler: async () => 'x' }));
+  expectError<wrpc.ServerAuth>({ authz: { action: 'read' } });
+  expectType<wrpc.Principal | null>(({} as wrpc.Context).principal);
+  expectType<wrpc.AuthGate | null>(({} as wrpc.RpcServer).authGate);
+  expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
+}

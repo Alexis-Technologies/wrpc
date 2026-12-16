@@ -82,3 +82,95 @@ with.
 
 Observability: a failing run logs `refresh.failed`, emits `'refresh-failed'`
 and counts on `wrpc.client.refreshes` — see [Telemetry](./telemetry).
+
+## Per-call checks {#per-call-checks}
+
+By default a session is a fact about the **connection**: restored once, from
+the token the handshake (or the HTTP request) presented, and an
+`access: 'session'` procedure only asks whether it is still there — `403`
+when it is not. On a socket that lives for hours, a token that expired, a
+role an administrator removed or a logout made through another instance goes
+unnoticed until the client reconnects.
+
+The `auth` option turns that into a check on **every** call, subscribe and
+inbound event: identity first (`401`), then rights (`403`).
+
+```js
+const server = new Server({
+  router,
+  sessions: { transport: bearerTransport() },
+  auth: {
+    authorize: (context, principal, authz) => kerberos.isAllowed({ principal, ...authz }),
+    revalidate: 30_000, // re-read the session row every 30 s per connection
+    challenge: 'Bearer', // the WWW-Authenticate of an HTTP 401
+  },
+});
+```
+
+Without `auth` on the server and on every level of the router, nothing changes:
+the `403` / `503` of the session check is the one 3.1 answered.
+
+### Codes and reasons
+
+| Answer | `details.reason` | When |
+| --- | --- | --- |
+| `401` | `missing` | no token was presented |
+| `401` | `invalid` | a token the store does not know, or an `authenticate` function returned `null` |
+| `401` | `expired` | the principal's `expiresAt` passed, or the store no longer has the row |
+| `401` | `revoked` | the session was ended — a logout of the same token, on any connection |
+| `403` | `forbidden` | an `authorize` function said anything but `true`, or threw |
+| `503` | — | the store could not be asked; retryable, and never a reason to sign out |
+
+A logout ends the session of **its own token**: another device of the same user
+holds another token and keeps working.
+
+### Who the caller is
+
+The connection's principal is its session's `state`, available to a handler
+as `context.principal`. An `expiresAt` there (epoch milliseconds) expires it
+without a store read. `authenticate: 'connection'` checks only that;
+`authenticate: 'call'` (the default) adds `revalidate` — the session row read
+again once the interval has passed (`'call'`: on every call, `0`: never; a
+store that throws keeps the session and is asked again after a growing wait)
+— and the `authenticate` functions, run per call:
+
+```js
+auth: {
+  authenticate: async (context, { principal }) => {
+    const user = await users.findById(principal.id); // fresh roles, on every call
+    return user && !user.blocked ? { id: user.id, roles: user.roles, expiresAt: principal.expiresAt } : null;
+  },
+}
+```
+
+### Levels
+
+The policy has one shape at every level — server, router
+(`defineRouter(units, { auth })`), unit (its reserved `auth` key) and procedure
+(`procedure({ auth })`) — and each level adds only its own fields (`authz` on a
+unit or a procedure; `revocation`, `challenge`, `maxCredentialBytes` on the
+server). The lowest level that sets a field wins it; `true` and `false` are
+the `{ enabled }` shorthands.
+
+```js
+const router = defineRouter({
+  patient: {
+    auth: { authz: { resource: 'patient' } },
+    update: procedure({ auth: { authz: { action: 'update' } }, handler }), // authz { resource, action }
+    stats: procedure({ auth: { authenticate: 'connection', authorize: false }, handler }), // no I/O
+    ping: procedure({ auth: false, handler }), // the 3.1 session check
+  },
+});
+```
+
+A function a level brings **replaces** the inherited one by default;
+`merge: 'compose'` chains it instead — an `authenticate` receives the
+principal of the one above, and every `authorize` must allow. `merge` is
+inherited too, so `merge: 'compose'` on the server keeps its `authorize` in
+force everywhere until a level says `'replace'`. `enabled: false` on the server
+describes a policy without applying it: only the levels that say `auth: true`
+run it. A unit can no longer have a method named `auth` (since 4.0).
+
+`introspection: { authz: true }` adds each method's effective `authz` to
+introspection, for a client that checks a right before it calls; the server
+checks it regardless.

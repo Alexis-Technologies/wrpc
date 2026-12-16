@@ -62,6 +62,7 @@ const { DEFAULT_META_MAX, declaredData } = require('./meta.js');
 const { readDeclared, normalizeDeclaredHeaders } = require('./handshake.js');
 const { AMBIENT_HEADERS } = require('./reserved.js');
 const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
+const { gateFor } = require('../auth/gate.js');
 
 // After this long an unsettled onConnect chain logs a warning: a hook that
 // never resolves holds the client's dispatch (see #addClient), and the warn
@@ -121,6 +122,7 @@ const RPC_OPTION_KEYS = [
   'metaMaxBytes',
   'declaredHeaders',
   'encryption',
+  'auth',
 ];
 
 // The transport a socket attached with `meta.kind` gets: a registered
@@ -252,6 +254,12 @@ class RpcServer extends Emitter {
   #draining = false;
   #clients = new Set();
   #byId = new Map();
+  // The per-call auth gate (src/auth/gate.js): built when `auth` or any level
+  // of the router's policy was set, null otherwise — the 3.1 path.
+  #gate = null;
+  // `introspection: { authz: true }`: introspection carries each method's
+  // effective `auth.authz`, which the gate resolves.
+  #introspectAuthz = false;
 
   constructor(options = {}) {
     super({ warn: emitterWarning(options.logger) });
@@ -286,6 +294,7 @@ class RpcServer extends Emitter {
       metaMaxBytes = DEFAULT_META_MAX,
       declaredHeaders = null,
       encryption,
+      auth,
     } = options;
     // The cap on peer-declared metadata (the ws wrpc_h query parameter and
     // the per-packet meta field), measured on the encoded input.
@@ -407,6 +416,14 @@ class RpcServer extends Emitter {
     };
     this.#maxMessage = maxMessageOf(maxMessage, 'RpcServer');
     this.#router = this.#withIntrospection(router, introspection);
+    this.#gate = gateFor(auth, this.#router, {
+      level: 'server',
+      label: 'RpcServer: options',
+      sessions: this.#sessions,
+    });
+    // Checked now rather than on the first introspect: a policy that cannot
+    // travel as JSON is a definition error, named here.
+    if (this.#introspectAuthz && this.#gate !== null) this.#gate.checkAuthz(this.#router);
     // A compiled fjs serializer emits JSON; a packet codec re-frames the
     // whole wire. Both at once would mean the serializer's output is thrown
     // away (or worse, double-encoded) — refusal beats a silent precedence.
@@ -784,6 +801,15 @@ class RpcServer extends Emitter {
   }
 
   /**
+   * The per-call auth gate (`auth`), or null where none runs and a session
+   * is checked the way 3.1 did. What a host-delegated route (the fastify
+   * adapter's native routes) asks before its procedure runs.
+   */
+  get authGate() {
+    return this.#gate;
+  }
+
+  /**
    * A host-delegated REST route (the fastify adapter's native routes) runs
    * its procedure outside handleHttpCall: the host owns routing, validation
    * and serialization; wrpc still owns the session, the rooms and the
@@ -860,14 +886,15 @@ class RpcServer extends Emitter {
   // controls whether input schema parts travel to clients.
   #withIntrospection(router, mode) {
     const config = mode !== null && typeof mode === 'object' ? mode : { access: mode };
-    const { access = true, schemas = true } = config;
+    const { access = true, schemas = true, authz = false } = config;
     if (access === false || mode === false) return router;
     if (router.getProcedure('system', '*', 'introspect')) return router;
+    this.#introspectAuthz = authz === true;
     const system = defineRouter({
       system: {
         introspect: procedure({
           access: access === 'session' ? 'session' : 'public',
-          handler: async (_context, units) => this.#router.introspect(units, { schemas }),
+          handler: async (_context, units) => this.#router.introspect(units, { schemas, authz: this.#authzResolver() }),
         }),
       },
     });
@@ -880,6 +907,13 @@ class RpcServer extends Emitter {
   // new.
   #speakRevision1(transport) {
     transport.setRevision(1);
+  }
+
+  // What introspection asks for each method's `authz` — the gate resolves a
+  // procedure's levels — or null when it is not to carry them.
+  #authzResolver() {
+    if (!this.#introspectAuthz || this.#gate === null) return null;
+    return (proc) => this.#gate.authzOf(this.#router, proc);
   }
 
   #addClient(transport, restore = null, meta = null) {
@@ -905,7 +939,10 @@ class RpcServer extends Emitter {
       generateId: this.#generateId,
       meta,
       metaMax: this.#metaMax,
+      gate: this.#gate,
     };
+    // A 401 over HTTP names the scheme to answer it with (RFC 9110 §15.5.2).
+    if (this.#gate?.challenge && transport.kind === 'http') transport.challenge = this.#gate.challenge;
     const client = new Client(transport, options);
     this.#clients.add(client);
     this.#byId.set(client.id, client);
@@ -1020,6 +1057,7 @@ class RpcServer extends Emitter {
   #restoreToken(client, request) {
     const token = this.#sessions.transport.read(request);
     if (!token) return Promise.resolve(false);
+    client.presentedToken = true;
     return client.restoreSession(token).then(
       (restored) => {
         this.#otel.recordSession('restore', restored ? 'hit' : 'miss');

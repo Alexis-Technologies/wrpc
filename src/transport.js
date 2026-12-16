@@ -237,6 +237,9 @@ class ServerHttpTransport extends ServerTransport {
   #rest = null;
 
   #status = null;
+  // The scheme a 401 names in WWW-Authenticate — the host's `auth.challenge`,
+  // set by the core on the transports of a host with a per-call gate.
+  challenge = null;
   // The normalized `http.compression` option (content-encoding.js), or null:
   // the core hands it to the transports it builds for real answers.
   #compression = null;
@@ -419,6 +422,7 @@ class ServerHttpTransport extends ServerTransport {
     this.#responded = true;
     const body = bodyBytes(data);
     const headers = { ...this.headers };
+    if (httpCode === 401 && this.challenge !== null) headers['WWW-Authenticate'] = this.challenge;
     // An attachments frame is bytes, and says so — a client reads the body
     // as bytes only under this type.
     if (typeof data !== 'string' && isAttachmentsFrame(body)) headers['Content-Type'] = 'application/octet-stream';

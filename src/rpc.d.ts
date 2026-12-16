@@ -250,6 +250,8 @@ export interface ProcedureSchema {
 export interface ProcedureOptions {
   handler: ProcedureHandler;
   access?: 'public' | 'session';
+  /** This procedure's level of the per-call auth policy; refused on a public one. */
+  auth?: ProcedureAuth | boolean;
   input?: Validator;
   output?: Validator;
   /** Maps this procedure onto a real REST endpoint. Calls only. */
@@ -324,6 +326,8 @@ export type SubscriptionProcedureOptions = Omit<ProcedureOptions, 'queue' | 'tim
 export declare class Procedure {
   handler: ProcedureHandler;
   access: string;
+  /** Its level of the auth policy, normalized and frozen; null when it set none. */
+  readonly auth: Readonly<Record<string, unknown>> | null;
   input: Validator | null;
   output: Validator | null;
   timeout: number;
@@ -381,13 +385,15 @@ export type EventsDefinition = Record<string, MethodDefinition>;
 export interface UnitDefinition {
   on?: EventsDefinition;
   hooks?: UnitHooks;
+  /** The unit's level of the per-call auth policy — reserved since 4.0, no longer a method name. */
+  auth?: UnitAuth | boolean;
   /**
    * Queue consumers: procedures a broker binding invokes per delivered
    * message, keyed by source queue. Unreachable by a call packet, and not
    * part of introspection. @experimental
    */
   consumes?: EventsDefinition;
-  [method: string]: MethodDefinition | EventsDefinition | UnitHooks | undefined;
+  [method: string]: MethodDefinition | EventsDefinition | UnitHooks | UnitAuth | boolean | undefined;
 }
 
 /**
@@ -406,6 +412,8 @@ export interface MethodInfo {
   http?: HttpRoute;
   /** Input schema parts (params/querystring/body) for client pre-validation. */
   schema?: { params?: object; querystring?: object; body?: object };
+  /** The effective `auth.authz`, only under `introspection: { authz: true }`. */
+  authz?: unknown;
 }
 
 /**
@@ -440,8 +448,14 @@ export interface RestOptions {
 export declare class Router {
   constructor(
     definition?: RouterDefinition,
-    options?: { hooks?: RouterHooks; validation?: ValidationOptions; rest?: RestOptions },
+    options?: { hooks?: RouterHooks; validation?: ValidationOptions; rest?: RestOptions; auth?: RouterAuth | boolean },
   );
+  /** One procedure's levels of the auth policy above the server's (router, unit, procedure), top first. */
+  authFor(proc: Procedure): ReadonlyArray<Readonly<Record<string, unknown>>>;
+  /** True when any level of this router set `auth`. */
+  readonly hasAuth: boolean;
+  /** Throws a ConfigError naming the first procedure whose effective `authz` is not JSON. */
+  checkAuthz(): void;
   /**
    * Adds a unit after construction (how the fastify mirror lands units
    * discovered at onReady). Refuses an already-registered unit key.
@@ -464,7 +478,10 @@ export declare class Router {
   getConsumer(unit: string, version: string | undefined, name: string): Procedure | null;
   /** Every declared queue consumer. @experimental */
   consumers(): Array<{ unitKey: string; unit: string; version: string; name: string; procedure: Procedure }>;
-  introspect(units?: Array<string> | null, options?: { schemas?: boolean }): Record<string, Record<string, MethodInfo>>;
+  introspect(
+    units?: Array<string> | null,
+    options?: { schemas?: boolean; authz?: boolean },
+  ): Record<string, Record<string, MethodInfo>>;
   /** True when at least one procedure declares an `http` mapping. */
   readonly hasRestRoutes: boolean;
   /**
@@ -494,8 +511,108 @@ export declare function effectiveSchema(proc: Procedure): ProcedureSchema;
 
 export declare function defineRouter(
   definition: RouterDefinition,
-  options?: { hooks?: RouterHooks; validation?: ValidationOptions; rest?: RestOptions },
+  options?: { hooks?: RouterHooks; validation?: ValidationOptions; rest?: RestOptions; auth?: RouterAuth | boolean },
 ): Router;
+
+// ---------------------------------------------------------------------------
+// Per-call authentication and authorization (`auth`)
+
+/**
+ * Who an invocation runs as: by default the connection session's state, or
+ * what an `authenticate` function returned. `expiresAt` (epoch ms) makes it
+ * expire without a store read; `id` is the subject `revoke({ subject })` names.
+ */
+export interface Principal {
+  id?: string;
+  expiresAt?: number;
+  [key: string]: unknown;
+}
+
+/** What an `authenticate` function is handed beside the context. */
+export interface AuthenticateInput {
+  /** The connection's session. */
+  session: Session | null;
+  /** The packet's own credential (its `auth` field), or null. */
+  credential: string | null;
+  /** What the session, or the function before this one under `compose`, said. */
+  principal: Principal | null;
+}
+
+/** Resolves who the caller is, per call; null refuses with 401 `invalid`. */
+export type AuthenticateFunction = (
+  context: Context,
+  input: AuthenticateInput,
+) => Principal | null | Promise<Principal | null>;
+
+/** Decides a right, per call; anything but `true` refuses with 403 `forbidden`. */
+export type AuthorizeFunction = (context: Context, principal: Principal, authz: unknown) => boolean | Promise<boolean>;
+
+/**
+ * The per-call auth policy, shared by every level — server or host, router,
+ * unit, procedure. Each level adds only its own fields (ServerAuth,
+ * UnitAuth, ProcedureAuth). `true` / `false` are the `{ enabled }`
+ * shorthands. Without `auth` anywhere, a session is checked as 3.1 did.
+ */
+export interface AuthPolicy {
+  /** false: this level and the ones below keep the 3.1 check until a lower level enables it. */
+  enabled?: boolean;
+  /** 'connection': the cached principal only; 'call' (default): plus functions and `revalidate`. */
+  authenticate?: 'connection' | 'call' | AuthenticateFunction;
+  /** false drops every inherited authorizer. */
+  authorize?: false | AuthorizeFunction;
+  /** Milliseconds between store reads of a connection's session (default 60000); 0 never; 'call' every call. */
+  revalidate?: number | 'call';
+  /** How this level's functions join the inherited ones; inherited itself, default 'replace'. */
+  merge?: 'replace' | 'compose';
+}
+
+/** The server's level: the policy plus what only a server has. */
+export interface ServerAuth extends AuthPolicy {
+  /** How a logout or `revoke()` reaches the other instances; default 'broadcast'. */
+  revocation?: 'broadcast' | 'local';
+  /** The WWW-Authenticate value of an HTTP 401, such as 'Bearer'. */
+  challenge?: string;
+  /** The longest per-packet credential accepted; default 8192. */
+  maxCredentialBytes?: number;
+}
+
+/** A host's level (PeerHost, a broker binding): the policy alone. */
+export type HostAuth = AuthPolicy;
+/** A router's level (`defineRouter(units, { auth })`). */
+export type RouterAuth = AuthPolicy;
+
+/** A unit's level (its reserved `auth` key, since 4.0). */
+export interface UnitAuth extends AuthPolicy {
+  /** The default a procedure's `authz` object is merged over. */
+  authz?: Record<string, unknown>;
+}
+
+/** A procedure's level (also an inbound event handler's). */
+export interface ProcedureAuth extends AuthPolicy {
+  /** Opaque to wrpc: the third argument of `authorize`. */
+  authz?: unknown;
+}
+
+/** A procedure's policy with every level resolved. */
+export interface EffectiveAuthPolicy {
+  readonly enabled: boolean;
+  readonly identity: 'connection' | 'call';
+  readonly revalidate: number | 'call';
+  readonly authenticate: ReadonlyArray<AuthenticateFunction>;
+  readonly authorize: ReadonlyArray<AuthorizeFunction>;
+  readonly authz: unknown;
+}
+
+/** The per-call gate a host runs (`@alexify/wrpc/auth`'s createAuthGate). */
+export interface AuthGate {
+  readonly challenge: string | null;
+  readonly revocation: 'broadcast' | 'local';
+  readonly maxCredentialBytes: number;
+  /** The effective policy of `proc`, or null where it is off. */
+  policyFor(router: Router, proc: Procedure): EffectiveAuthPolicy | null;
+  /** null when the invocation may run, else the refusal (401, 403, 503 or a function's own). */
+  check(client: Client, context: Context, policy: EffectiveAuthPolicy): Error | null | Promise<Error | null>;
+}
 
 // ---------------------------------------------------------------------------
 // Sessions
@@ -789,6 +906,8 @@ export declare class Context {
    * schema validation; a label, never an authorization input.
    */
   readonly callMeta: Readonly<Record<string, unknown>>;
+  /** Who the invocation runs as once a per-call gate admitted it; null where none runs. */
+  principal: Principal | null;
   constructor(
     client: Client,
     signal?: AbortSignal | null,
@@ -810,6 +929,12 @@ export class Client extends Emitter {
   data: Record<string, unknown>;
   source: string;
   session: Session | null;
+  /** The host's per-call auth gate, or null (the 3.1 session check). */
+  gate: AuthGate | null;
+  /** The gate's memory of this connection's session; the gate's to read and replace. */
+  authState: Record<string, unknown> | null;
+  /** Whether the request or handshake presented a token at all (a 401 then says `invalid`). */
+  presentedToken: boolean;
   /** True for transports that stay open (WebSocket, worker port). */
   readonly persistent: boolean;
   /**

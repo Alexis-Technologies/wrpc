@@ -7,6 +7,7 @@ const { EventEmitter } = require('node:events');
 
 const { WrpcClient, RpcServer, defineRouter, procedure } = require('../../index.js');
 const { wrpcFastify, findUwsApp } = require('../../src/adapters/fastify.js');
+const { bearerTransport } = require('../../src/auth/index.js');
 const { ProtocolClient } = require('../websocket/protocol-client.js');
 const { optional, quiet, requireUws } = require('./boots.js');
 const { waitFor } = require('../helpers/wait.js');
@@ -703,6 +704,61 @@ describe('delegated REST', () => {
       for (const code of ['201', '400', '429', '500', '503']) assert.ok(seen[0].response[code], `response ${code}`);
     });
   });
+
+  it(
+    'should run the per-call gate on a native route: 401 with its challenge, 403, then the handler',
+    {
+      skip: noFastify,
+    },
+    async (t) => {
+      const seen = [];
+      const router = defineRouter({
+        records: {
+          read: procedure({
+            http: { method: 'GET', path: '/records/:id' },
+            auth: { authz: { action: 'read' } },
+            handler: async (context) => {
+              seen.push(context.principal.id);
+              return { id: context.principal.id };
+            },
+          }),
+        },
+      });
+      const authorize = async (context, principal, authz) => principal.role === 'admin' && authz.action === 'read';
+      const app = fastify({ logger: false });
+      t.after(() => app.close());
+      await app.register(wrpcFastify, {
+        router,
+        logger: false,
+        sessions: { transport: bearerTransport() },
+        auth: { authorize, challenge: 'Bearer' },
+      });
+      await app.ready();
+      const anonymous = await app.inject({ method: 'GET', url: '/api/records/1' });
+      assert.strictEqual(anonymous.statusCode, 401);
+      assert.strictEqual(anonymous.headers['www-authenticate'], 'Bearer');
+      assert.deepStrictEqual(anonymous.json().details, { reason: 'missing' });
+      const { sessions } = app.wrpc;
+      sessions.create('reader', { id: 'r', role: 'reader' });
+      sessions.create('admin', { id: 'a', role: 'admin' });
+      await new Promise((resolve) => setImmediate(resolve));
+      const reader = await app.inject({
+        method: 'GET',
+        url: '/api/records/1',
+        headers: { authorization: 'Bearer reader' },
+      });
+      assert.strictEqual(reader.statusCode, 403);
+      assert.deepStrictEqual(reader.json().details, { reason: 'forbidden' });
+      const admin = await app.inject({
+        method: 'GET',
+        url: '/api/records/1',
+        headers: { authorization: 'Bearer admin' },
+      });
+      assert.strictEqual(admin.statusCode, 200);
+      assert.deepStrictEqual(admin.json(), { id: 'a' });
+      assert.deepStrictEqual(seen, ['a']);
+    },
+  );
 
   it('should carry its call identity in the context', { skip: noFastify }, async (t) => {
     const seen = [];

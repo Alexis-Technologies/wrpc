@@ -4,6 +4,7 @@ import type { Engine, EngineConnectionSource, WrpcSocket, EngineAttachOptions } 
 import type { Backplane } from './src/scaling/index.js';
 import type { EnvelopeEncryptionOptions, ServerEncryptionOptions } from './src/encryption/index.js';
 import type {
+  AuthGate,
   Broadcast,
   Client,
   ClientMeta,
@@ -14,6 +15,7 @@ import type {
   RoomRegistry,
   Router,
   SessionManager,
+  ServerAuth,
   SessionsOptions,
   procedure,
 } from './src/rpc.js';
@@ -431,7 +433,14 @@ export interface RpcServerOptions {
    * `'session'` gates it behind a session, `false` leaves the API surface
    * unadvertised. A router defining its own introspect always wins.
    */
-  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean };
+  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean; authz?: boolean };
+  /**
+   * The server's level of the per-call auth policy: identity (401 with a
+   * reason) and rights (403) on every call, subscribe and inbound event.
+   * Without it, and without `auth` on any router level, a session is
+   * checked the way 3.1 did (403 / 503).
+   */
+  auth?: ServerAuth | boolean;
   /** Packets accepted in one batch frame; default 128. */
   maxBatch?: number;
   /** Concurrent subscriptions per client; default 256. */
@@ -560,6 +569,8 @@ export interface RpcServerOptions {
 
 export declare class RpcServer extends Emitter {
   readonly router: Router;
+  /** The per-call auth gate, or null where none runs. */
+  readonly authGate: AuthGate | null;
   readonly sessions: SessionManager;
   readonly rooms: RoomRegistry;
   readonly instanceId: string;
@@ -936,6 +947,8 @@ declare class ServerHttpTransport extends ServerTransport {
   call: HttpCall;
   headers: Record<string, string>;
   readonly responded: boolean;
+  /** The WWW-Authenticate value a 401 carries (the host's `auth.challenge`), or null. */
+  challenge: string | null;
   constructor(call: HttpCall, options?: TransportOptions);
   write(data: string | Buffer, httpCode?: number): boolean;
   /** True when this transport collects a batch frame's answers. */

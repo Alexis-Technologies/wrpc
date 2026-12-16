@@ -11,7 +11,53 @@ narrower promise — see
 
 ## [Unreleased]
 
+### Added
+
+- **Per-call authentication and authorization: `auth`.** A session used to
+  be a fact about the connection: restored once from the handshake's token,
+  and an `access: 'session'` procedure only asked whether it was still
+  there — so on a live socket a token that expired, a role an administrator
+  removed or a logout made through another instance went unnoticed until a
+  reconnect, and every refusal was a `403`. With `auth` on the server
+  (`RpcServer`, `Server`, the adapters), on a router
+  (`defineRouter(units, { auth })`), on a unit (its `auth` key) or on a
+  procedure (`procedure({ auth })`), every call, subscribe and inbound event
+  is checked: identity first — `401` with `details.reason` `missing`,
+  `invalid`, `expired` or `revoked` — then rights, a `403` with `reason:
+  'forbidden'` when an `authorize(context, principal, authz)` says anything
+  but `true` (or throws: it fails closed, said as `auth.authorize.failed`).
+  The principal — the session's state, or what an
+  `authenticate(context, { session, credential, principal })` function
+  returned — is `context.principal`; an `expiresAt` on it expires it without
+  a store read, and `revalidate` (60 s by default, `'call'` for every call,
+  `0` never) reads the session row again, so a row deleted or rewritten in
+  the store is what the next call sees. A store that throws there is not a
+  missing session: the connection keeps it, a `revalidate: 'call'`
+  procedure answers `503`, and the store is asked again after a growing wait
+  (`session.revalidate`). One base shape at every level, each level adding
+  only its own fields (`authz` on a unit and a procedure, `revocation`,
+  `challenge` and `maxCredentialBytes` on the server); the lowest level that
+  sets a field wins it, a function replaces the inherited one unless
+  `merge: 'compose'` chains them, `enabled: false` describes a policy
+  without applying it, `auth: false` keeps a procedure on the 3.1 check.
+  `auth.challenge` is the `WWW-Authenticate` of an HTTP `401`, on the core's
+  REST and the fastify plugin's native routes alike.
+  `introspection: { authz: true }` carries each method's effective `authz`.
+  Without `auth` anywhere, nothing changes: the `403` / `503` of 3.1, on the
+  same path (`bench/auth-gate.js`).
+
 ### Changed (breaking)
+
+- **Breaking: `auth` is a reserved key of a unit**, beside `on`, `hooks`,
+  `emits` and `consumes`: it holds the unit's level of the per-call auth
+  policy. A unit with a method named `auth` is refused with a `ConfigError`
+  that says so; a unit NAMED `auth` (`{ auth: { signIn } }`) is unaffected.
+
+### Upgrading from 3.1
+
+- Rename a method called `auth` inside a unit — `users.auth` becomes, say,
+  `users.authenticate`. Its wire target (`users/auth`) changes with it, so the
+  clients that call it change too.
 
 ## [3.1.0] - 2026-12-12
 

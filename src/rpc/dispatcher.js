@@ -177,6 +177,41 @@ const hasSession = (client) => {
 // not the 403 of a token that is not one.
 const refusedFor = (client) => (client.sessionUnavailable === true ? 503 : 403);
 
+// The effective auth policy of `proc` on this connection, or null where
+// none runs — no gate on the host, or a policy that is off for this
+// procedure — and the 3.1 session check applies instead.
+const policyOf = (client, router, proc) => {
+  const gate = client.gate;
+  return gate ? gate.policyFor(router, proc) : null;
+};
+
+// The gate's verdict, awaited only when it is a promise: a cached principal
+// and no functions decide synchronously, with no microtask added.
+const admit = (client, context, policy) => client.gate.check(client, context, policy);
+
+// A call on a host with a gate: the gate's verdict under the procedure's
+// policy, or — where the policy is off for it — the 3.1 check, as a refusal
+// of the same shape (403, or 503 when the store could not be asked).
+const admitCall = (client, router, proc, context) => {
+  const policy = client.gate.policyFor(router, proc);
+  if (policy !== null) return admit(client, context, policy);
+  if (hasSession(client)) return null;
+  const code = refusedFor(client);
+  return new WrpcError(code === 503 ? 'Session store unavailable' : 'Forbidden', { code });
+};
+
+const isPending = (value) => value !== null && typeof value.then === 'function';
+
+// What the gate refused is the peer's doing — a missing or stale credential,
+// a right it does not have — and said at the level a peer-driven line gets;
+// a store that could not be asked (503) is this side's, and stays an error.
+const refusalLevel = (client, code, kind) => {
+  if (code === 401) return levelFor(client, `${kind}.unauthenticated`);
+  if (code === 403) return levelFor(client, `${kind}.forbidden`);
+  if (code === 503) return 'error';
+  return levelFor(client, `${kind}.refused`);
+};
+
 const refuseCall = (client, id, code, method, event) => {
   let level = 'warn';
   if (code === 429) level = 'debug';
@@ -278,7 +313,20 @@ const handleRpc = async (client, packet, router) => {
         // which is every call after the first (bench/bench.js).
         if (!client.isReady) await client.ready;
         if (controller.signal.aborted) return void (status = 'cancelled');
-        if (!hasSession(client) && proc.access !== 'public') {
+        // The 3.1 check stays the first thing a host without `auth` runs,
+        // one read in front of it (bench/auth-gate.js); the gate's verdict
+        // is awaited only when it is a promise.
+        if (client.gate && proc.access !== 'public') {
+          let refused = admitCall(client, router, proc, context);
+          if (isPending(refused)) refused = await refused;
+          if (controller.signal.aborted) return void (status = 'cancelled');
+          if (refused !== null) {
+            status = 'error';
+            code = refused.code;
+            release(client, id, controller);
+            return void client.error(code, { id, error: refused, level: refusalLevel(client, code, 'call') });
+          }
+        } else if (!hasSession(client) && proc.access !== 'public') {
           status = 'error';
           code = refusedFor(client);
           release(client, id, controller);
@@ -441,7 +489,8 @@ const handleSubscribe = async (client, packet, router) => {
   try {
     if (!client.isReady) await client.ready;
     if (controller.signal.aborted) return void client.subscriptions.delete(id);
-    if (!hasSession(client) && proc.access !== 'public') {
+    const policy = proc.access === 'public' ? null : policyOf(client, router, proc);
+    if (policy === null && !hasSession(client) && proc.access !== 'public') {
       client.subscriptions.delete(id);
       const code = refusedFor(client);
       return void refuse(client, id, code, code === 503 ? 'Session store unavailable' : 'Forbidden', method);
@@ -453,6 +502,25 @@ const handleSubscribe = async (client, packet, router) => {
       procedure: proc,
       callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
     });
+    // The gate takes the context: its functions read the call, and the
+    // principal it admits rides on it into the handler.
+    if (policy !== null) {
+      let refused = admit(client, context, policy);
+      if (isPending(refused)) refused = await refused;
+      if (controller.signal.aborted) return void client.subscriptions.delete(id);
+      if (refused !== null) {
+        client.subscriptions.delete(id);
+        const code = refused.code;
+        return void refuse(
+          client,
+          id,
+          code,
+          publicErrorMessage(code, refused),
+          method,
+          publicErrorDetails(code, refused),
+        );
+      }
+    }
     if (hooks.onSubscribe.length > 0) await runHooks(hooks.onSubscribe, context, packet);
   } catch (error) {
     if (client.subscriptions.get(id) === controller) client.subscriptions.delete(id);
@@ -751,7 +819,8 @@ const handleEvent = async (client, packet, router) => {
   const handler = router.getEventHandler(unit, version, name);
   if (!handler) return void said(client, 'event.unknown', `EVENT\t${clip(target)}\tno handler`);
   if (!client.isReady) await client.ready;
-  if (!hasSession(client) && handler.access !== 'public') {
+  const policy = handler.access === 'public' ? null : policyOf(client, router, handler);
+  if (policy === null && !hasSession(client) && handler.access !== 'public') {
     return void said(client, 'event.forbidden', `EVENT\t${clip(target)}\tsession required`);
   }
   // Events run the invocation phases (preValidation/preHandler/onError);
@@ -763,6 +832,20 @@ const handleEvent = async (client, packet, router) => {
     procedure: handler,
     callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
   });
+  // An event carries no id to answer on: a refusal is a line, as the 3.1 one was.
+  if (policy !== null) {
+    let refused = null;
+    try {
+      refused = admit(client, context, policy);
+      if (isPending(refused)) refused = await refused;
+    } catch (error) {
+      return void client.warn(`EVENT\t${clip(target)}\t${error.stack ?? error.message}`);
+    }
+    if (refused !== null) {
+      const kind = refused.code === 401 ? 'event.unauthenticated' : 'event.forbidden';
+      return void said(client, kind, `EVENT\t${clip(target)}\t${refused.code}\t${refused.details?.reason ?? ''}`);
+    }
+  }
   const run = async (handle) => {
     try {
       await handler.invoke(context, data, hooks, compiled);

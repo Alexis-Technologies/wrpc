@@ -1,0 +1,297 @@
+'use strict';
+
+// The per-call gate: what a host runs on every call, subscribe and inbound
+// event of a procedure whose effective auth policy is enabled — identity
+// (401, with a reason) and then rights (403). A host builds one when any
+// level of the policy was set; without one, the dispatcher keeps the 3.1
+// check (`hasSession`, 403 / 503) byte for byte.
+//
+// Browser-safe and require-light: a WebRTC PeerHost may be handed one.
+
+const { isJsonValue, normalizeAuth, resolveAuth } = require('./policy.js');
+const { ConfigError, WrpcError } = require('../errors.js');
+
+const DEFAULT_MAX_CREDENTIAL = 8192;
+// A store that failed a revalidation is asked again after a growing wait,
+// not on the next call: a store that is down is not hammered by every
+// connection at once.
+const RETRY_BASE = 1_000;
+const RETRY_MAX = 30_000;
+
+const EMPTY_LEVELS = Object.freeze([]);
+const ENABLED = normalizeAuth(true, 'procedure', 'auth');
+const DISABLED = normalizeAuth(false, 'procedure', 'auth');
+
+const refusal = (code, reason) => {
+  const message = code === 401 ? 'Unauthenticated' : 'Forbidden';
+  return new WrpcError(message, { code, details: { reason }, expose: true });
+};
+
+// The store could not be asked: retryable, and the server's doing, not the
+// caller's — never a 401 that would make a client refresh or sign out.
+const unavailable = () => new WrpcError('Session store unavailable', { code: 503, expose: true });
+
+const isExpired = (principal, now) => {
+  const expiresAt = principal?.expiresAt;
+  return typeof expiresAt === 'number' && expiresAt <= now;
+};
+
+// What the gate remembers of one connection's session: the principal it
+// stands for, when the store last vouched for it, and a store failure's
+// backoff. Replaced whenever the connection's session object changes (a
+// sign-in, a refresh, a revalidation that read a fresher row).
+const createState = (session, principal, now) => ({
+  session,
+  principal,
+  checkedAt: now,
+  failures: 0,
+  retryAt: 0,
+  pending: null,
+  // Why the connection has no session any more, when the gate saw it go.
+  lost: null,
+});
+
+// The connection principal is the session's state unless a function says
+// otherwise per call.
+const stateFor = (session, now) => createState(session, session.state ?? null, now);
+
+const revalidateDue = (revalidate, state, now) => {
+  if (now < state.retryAt) return false;
+  if (revalidate === 'call') return true;
+  return revalidate > 0 && now - state.checkedAt >= revalidate;
+};
+
+// A thrown error with a wrpc status is the function's own answer; anything
+// else is a bug or an outage of the application's, and goes up as one.
+const codedOrThrow = (error) => {
+  if (typeof error?.code === 'number') return error;
+  throw error;
+};
+
+class AuthGate {
+  #levels;
+  // Router -> Procedure -> effective policy, or null where it is disabled:
+  // resolved once per procedure, read once per call.
+  #policies = new WeakMap();
+  // A router level as written -> checked: one router or unit level stands
+  // above many procedures, and is checked once.
+  #patches = new WeakMap();
+
+  // The host's SessionManager, what `revalidate` asks; null on a host
+  // without a store (a peer host), where there is nothing to re-read.
+  #sessions = null;
+
+  constructor(options, { level = 'server', label = 'auth', sessions = null } = {}) {
+    this.#sessions = sessions;
+    const patch = normalizeAuth(options, level, label);
+    this.#levels = patch === null ? EMPTY_LEVELS : Object.freeze([patch]);
+    this.challenge = patch?.challenge ?? null;
+    this.revocation = patch?.revocation ?? 'broadcast';
+    this.maxCredentialBytes = patch?.maxCredentialBytes ?? DEFAULT_MAX_CREDENTIAL;
+  }
+
+  /**
+   * Checks every level `router` holds, up front: a bad `auth` anywhere is a
+   * ConfigError when the host is built, not on the first call to it.
+   */
+  prepare(router) {
+    for (const entry of router.authLevels()) {
+      for (let i = 0; i < entry.levels.length; i++) this.#patch(entry.levels[i]);
+    }
+    return this;
+  }
+
+  /** The effective policy of `proc` in `router` with this host's level on top, or null when it is off. */
+  policyFor(router, proc) {
+    let byProc = this.#policies.get(router);
+    if (byProc === undefined) {
+      byProc = new WeakMap();
+      this.#policies.set(router, byProc);
+    }
+    const cached = byProc.get(proc);
+    if (cached !== undefined) return cached;
+    const effective = this.#resolve(router, proc);
+    const policy = effective.enabled ? effective : null;
+    byProc.set(proc, policy);
+    return policy;
+  }
+
+  /** The effective `auth.authz` of `proc`, on or off: what introspection carries under `authz: true`. */
+  authzOf(router, proc) {
+    return this.#resolve(router, proc).authz;
+  }
+
+  /** Refuses an effective `authz` introspection could not send as JSON, naming the procedure. */
+  checkAuthz(router) {
+    for (const entry of router.authLevels()) {
+      const { authz } = resolveAuth(this.#patchesOf(entry.levels));
+      if (authz !== undefined && !isJsonValue(authz)) {
+        throw new ConfigError(`Router: ${entry.label} auth.authz must be JSON to travel through introspection`);
+      }
+    }
+  }
+
+  #resolve(router, proc) {
+    return resolveAuth(this.#levels.concat(this.#patchesOf(router.authFor(proc))));
+  }
+
+  #patchesOf(levels) {
+    const patches = [];
+    for (let i = 0; i < levels.length; i++) patches.push(this.#patch(levels[i]));
+    return patches;
+  }
+
+  #patch(entry) {
+    if (entry.value === true) return ENABLED;
+    if (entry.value === false) return DISABLED;
+    let patch = this.#patches.get(entry);
+    if (patch === undefined) {
+      patch = normalizeAuth(entry.value, entry.level, entry.label);
+      this.#patches.set(entry, patch);
+    }
+    return patch;
+  }
+
+  /**
+   * Admits one invocation under `policy`: null when it may run, else the
+   * refusal to answer with (401 / 403 / 503, or a function's own coded
+   * error). Synchronous while nothing needs waiting for — a cached
+   * principal and no functions — a promise of the same otherwise.
+   */
+  check(client, context, policy) {
+    const session = client.session;
+    const state = client.authState;
+    if (session === null || session === undefined) {
+      if (client.sessionUnavailable === true) return unavailable();
+      const reason = state?.lost ?? (client.presentedToken === true ? 'invalid' : 'missing');
+      return refusal(401, reason);
+    }
+    if (session.ended === true) return refusal(401, 'revoked');
+    const now = Date.now();
+    const current = state !== null && state.session === session ? state : stateFor(session, now);
+    if (current !== state) client.authState = current;
+    if (isExpired(current.principal, now)) return refusal(401, 'expired');
+    const byCall = policy.identity === 'call';
+    if (byCall && policy.revalidate === 'call' && now < current.retryAt) return unavailable();
+    const revalidate = byCall && revalidateDue(policy.revalidate, current, now);
+    const authenticate = byCall && policy.authenticate.length > 0;
+    if (!revalidate && !authenticate && policy.authorize.length === 0) {
+      context.principal = current.principal;
+      return null;
+    }
+    return this.#admit(client, context, policy, current, revalidate);
+  }
+
+  async #admit(client, context, policy, state, revalidate) {
+    let current = state;
+    if (revalidate) {
+      const outcome = await this.#revalidate(client, current);
+      if (outcome === 'gone') return refusal(401, 'expired');
+      if (outcome === 'failed' && policy.revalidate === 'call') return unavailable();
+      current = client.authState;
+    }
+    let principal = current.principal;
+    if (policy.identity === 'call' && policy.authenticate.length > 0) {
+      const session = client.session;
+      try {
+        for (let i = 0; i < policy.authenticate.length; i++) {
+          principal = await policy.authenticate[i](context, { session, credential: null, principal });
+          if (principal === null || typeof principal !== 'object') return refusal(401, 'invalid');
+        }
+      } catch (error) {
+        return codedOrThrow(error);
+      }
+      if (isExpired(principal, Date.now())) return refusal(401, 'expired');
+    }
+    context.principal = principal;
+    return this.#authorize(client, context, policy, principal);
+  }
+
+  async #authorize(client, context, policy, principal) {
+    for (let i = 0; i < policy.authorize.length; i++) {
+      let allowed = false;
+      try {
+        allowed = await policy.authorize[i](context, principal, policy.authz);
+      } catch (error) {
+        if (typeof error?.code === 'number') return error;
+        // Fail closed: a policy that could not decide has not allowed.
+        client.log.warn({ event: 'auth.authorize.failed', err: error, method: context.method });
+        return refusal(403, 'forbidden');
+      }
+      // Anything but `true` denies: a policy that forgot to return has not allowed either.
+      if (allowed !== true) return refusal(403, 'forbidden');
+    }
+    return null;
+  }
+
+  // Asks the store again for the connection's session: true while it is
+  // there — the fresher row then stands for the connection — false once it
+  // is gone, which ends it here too. A session the store never held (a
+  // host's pseudo-session, a peer link's identity: no `end`) has nothing to
+  // re-read. A store that fails rejects.
+  async #reread(client) {
+    const session = client.session;
+    if (this.#sessions === null || typeof session?.end !== 'function') return true;
+    const fresh = await this.#sessions.restore(session.token);
+    // A sign-in, a refresh or a logout landed while the store was asked:
+    // the connection's session is theirs to say now.
+    if (client.session !== session) return true;
+    client.session = fresh;
+    return fresh !== null;
+  }
+
+  // One store read per connection at a time: every call that finds the
+  // revalidation due while one is in flight waits for that one.
+  #revalidate(client, state) {
+    if (state.pending !== null) return state.pending;
+    state.pending = this.#reread(client).then(
+      (alive) => {
+        state.pending = null;
+        const now = Date.now();
+        if (!alive) {
+          // The row is gone (expired, evicted, deleted): the session went
+          // with it, and the calls after this one hear why.
+          const gone = createState(null, null, now);
+          gone.lost = 'expired';
+          client.authState = gone;
+          return 'gone';
+        }
+        // What the store holds now is what the connection stands for: a
+        // role an administrator removed is gone from the next call on.
+        const session = client.session;
+        if (session !== null && session !== undefined) client.authState = stateFor(session, now);
+        return 'alive';
+      },
+      (error) => {
+        state.pending = null;
+        state.failures++;
+        const wait = Math.min(RETRY_MAX, RETRY_BASE * 2 ** (state.failures - 1));
+        state.retryAt = Date.now() + wait;
+        const level = state.failures === 1 ? 'warn' : 'debug';
+        client.log[level]({ event: 'session.revalidate', err: error, failures: state.failures, retryIn: wait });
+        return 'failed';
+      },
+    );
+    return state.pending;
+  }
+}
+
+/** A gate from a host's `auth` option (`true`, `false` or an object of its level). */
+const createAuthGate = (options, settings = {}) => new AuthGate(options, settings);
+
+const isAuthGate = (value) =>
+  Boolean(value) &&
+  typeof value.check === 'function' &&
+  typeof value.policyFor === 'function' &&
+  typeof value.prepare === 'function';
+
+// What a host does with its `auth` option and its router: a gate when any
+// level said something, none when nothing did — the 3.1 path stays. Every
+// level of the router is checked here, when the host is built.
+const gateFor = (auth, router, settings) => {
+  if (isAuthGate(auth)) return auth.prepare(router);
+  if ((auth === undefined || auth === null) && router.hasAuth !== true) return null;
+  return createAuthGate(auth, settings).prepare(router);
+};
+
+module.exports = { createAuthGate, isAuthGate, gateFor };

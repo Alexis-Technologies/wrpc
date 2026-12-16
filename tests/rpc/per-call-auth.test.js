@@ -1,0 +1,337 @@
+'use strict';
+
+const timers = require('node:timers/promises');
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+
+const { defineRouter, procedure, WrpcError, MemorySessionStore } = require('../../index.js');
+const { bearerTransport } = require('../../src/auth/index.js');
+const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+
+const whoami = procedure({ handler: async (context) => context.principal });
+
+const definition = () => ({
+  auth: { signIn: procedure({ access: 'public', handler: async () => 'ok' }) },
+  profile: { whoami },
+});
+
+// A server whose sessions ride a bearer header, so a Node client can present
+// one on the ws handshake and on every HTTP request alike.
+const boot = (t, options = {}) =>
+  bootServer(t, {
+    router: defineRouter(options.definition ?? definition(), options.routerOptions),
+    sessions: { transport: bearerTransport(), ...options.sessions },
+    ...options.server,
+  });
+
+const signedIn = async (server, state = { id: 'u1' }, token = `t-${Math.random()}`) => {
+  server.rpc.sessions.create(token, state);
+  // create() persists through the store on its own turn
+  await timers.setImmediate();
+  return token;
+};
+
+const bearer = (token) => ({ headers: { authorization: `Bearer ${token}` } });
+
+const refusal = async (promise) => {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  assert.fail('the call was not refused');
+};
+
+describe('per-call auth: without auth anywhere', () => {
+  it('should refuse a session procedure 403 as 3.1 did', async (t) => {
+    const { url } = await boot(t);
+    const client = await connectClient(t, url);
+    const error = await refusal(client.call('profile/whoami'));
+    assert.equal(error.code, 403);
+    assert.equal(error.details, undefined);
+  });
+});
+
+describe('per-call auth: identity on a socket', () => {
+  it('should refuse a caller with no token 401 missing', async (t) => {
+    const { url } = await boot(t, { server: { auth: {} } });
+    const client = await connectClient(t, url);
+    const error = await refusal(client.call('profile/whoami'));
+    assert.ok(error instanceof WrpcError);
+    assert.equal(error.code, 401);
+    assert.deepEqual(error.details, { reason: 'missing' });
+  });
+
+  it('should refuse a token the store does not know 401 invalid', async (t) => {
+    const { url } = await boot(t, { server: { auth: {} } });
+    const client = await connectClient(t, url, bearer('nobody'));
+    const error = await refusal(client.call('profile/whoami'));
+    assert.equal(error.code, 401);
+    assert.deepEqual(error.details, { reason: 'invalid' });
+  });
+
+  it('should admit a live session and hand the handler its principal', async (t) => {
+    const { server, url } = await boot(t, { server: { auth: {} } });
+    const token = await signedIn(server, { id: 'u1', role: 'reader' });
+    const client = await connectClient(t, url, bearer(token));
+    assert.deepEqual(await client.call('profile/whoami'), { id: 'u1', role: 'reader' });
+  });
+
+  it('should refuse a principal past its expiresAt on the live socket', async (t) => {
+    const { server, url } = await boot(t, { server: { auth: {} } });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    const client = await connectClient(t, url, bearer(token));
+    assert.equal((await client.call('profile/whoami')).id, 'u1');
+    await timers.setTimeout(200);
+    const error = await refusal(client.call('profile/whoami'));
+    assert.equal(error.code, 401);
+    assert.deepEqual(error.details, { reason: 'expired' });
+  });
+
+  it('should refuse 401 revoked once the same token logged out on another connection', async (t) => {
+    const definitionWithLogout = definition();
+    definitionWithLogout.profile.logout = procedure({ handler: async (context) => context.client.finalizeSession() });
+    const { server, url } = await boot(t, { definition: definitionWithLogout, server: { auth: {} } });
+    const token = await signedIn(server);
+    const first = await connectClient(t, url, bearer(token));
+    const second = await connectClient(t, url, bearer(token));
+    await first.call('profile/logout');
+    const error = await refusal(second.call('profile/whoami'));
+    assert.equal(error.code, 401);
+    assert.deepEqual(error.details, { reason: 'revoked' });
+  });
+
+  it('should leave the session of another token alone on a logout', async (t) => {
+    const definitionWithLogout = definition();
+    definitionWithLogout.profile.logout = procedure({ handler: async (context) => context.client.finalizeSession() });
+    const { server, url } = await boot(t, { definition: definitionWithLogout, server: { auth: {} } });
+    const phone = await connectClient(t, url, bearer(await signedIn(server, { id: 'u1' })));
+    const laptop = await connectClient(t, url, bearer(await signedIn(server, { id: 'u1' })));
+    await phone.call('profile/logout');
+    assert.equal((await laptop.call('profile/whoami')).id, 'u1');
+  });
+});
+
+describe('per-call auth: revalidation', () => {
+  it("should notice a row deleted from the store under 'call'", async (t) => {
+    const store = new MemorySessionStore();
+    const { server, url } = await boot(t, { sessions: { store }, server: { auth: { revalidate: 'call' } } });
+    const token = await signedIn(server);
+    const client = await connectClient(t, url, bearer(token));
+    assert.equal((await client.call('profile/whoami')).id, 'u1');
+    await store.delete(token);
+    const first = await refusal(client.call('profile/whoami'));
+    assert.deepEqual([first.code, first.details], [401, { reason: 'expired' }]);
+    const second = await refusal(client.call('profile/whoami'));
+    assert.deepEqual([second.code, second.details], [401, { reason: 'expired' }]);
+  });
+
+  it('should read a fresher row: a role removed in the store is gone from the next revalidation', async (t) => {
+    const store = new MemorySessionStore();
+    const { server, url } = await boot(t, { sessions: { store }, server: { auth: { revalidate: 'call' } } });
+    const token = await signedIn(server, { id: 'u1', role: 'admin' });
+    const client = await connectClient(t, url, bearer(token));
+    assert.equal((await client.call('profile/whoami')).role, 'admin');
+    await store.set(token, { id: 'u1', role: 'reader' }, { create: false });
+    assert.equal((await client.call('profile/whoami')).role, 'reader');
+  });
+
+  it("should answer 503 under 'call' while the store fails, and keep the session under an interval", async (t) => {
+    const store = new MemorySessionStore();
+    const definitionWithLoose = definition();
+    definitionWithLoose.profile.loose = procedure({
+      auth: { revalidate: 1 },
+      handler: async (context) => context.principal.id,
+    });
+    const { server, url } = await boot(t, {
+      definition: definitionWithLoose,
+      sessions: { store },
+      server: { auth: { revalidate: 'call' } },
+    });
+    const token = await signedIn(server);
+    const client = await connectClient(t, url, bearer(token));
+    assert.equal((await client.call('profile/whoami')).id, 'u1');
+    store.get = async () => {
+      throw new Error('store down');
+    };
+    const error = await refusal(client.call('profile/whoami'));
+    assert.equal(error.code, 503);
+    await timers.setTimeout(5);
+    assert.equal(await client.call('profile/loose'), 'u1');
+  });
+});
+
+describe('per-call auth: functions', () => {
+  it('should hand the handler what authenticate resolved, and refuse 401 invalid on null', async (t) => {
+    const authenticate = async (context, { principal }) => (principal.id === 'u1' ? { ...principal, via: 'fn' } : null);
+    const { server, url } = await boot(t, { server: { auth: { authenticate } } });
+    const good = await connectClient(t, url, bearer(await signedIn(server, { id: 'u1' })));
+    assert.deepEqual(await good.call('profile/whoami'), { id: 'u1', via: 'fn' });
+    const bad = await connectClient(t, url, bearer(await signedIn(server, { id: 'u2' })));
+    const error = await refusal(bad.call('profile/whoami'));
+    assert.deepEqual([error.code, error.details], [401, { reason: 'invalid' }]);
+  });
+
+  it('should refuse 403 forbidden when authorize says no, with the merged authz', async (t) => {
+    const seen = [];
+    const authorize = async (context, principal, authz) => {
+      seen.push(authz);
+      return principal.role === 'admin';
+    };
+    const { server, url } = await boot(t, {
+      definition: {
+        patient: {
+          auth: { authz: { resource: 'patient' } },
+          update: procedure({ auth: { authz: { action: 'update' } }, handler: async () => 'updated' }),
+        },
+      },
+      server: { auth: { authorize } },
+    });
+    const admin = await connectClient(t, url, bearer(await signedIn(server, { id: 'a', role: 'admin' })));
+    assert.equal(await admin.call('patient/update'), 'updated');
+    const reader = await connectClient(t, url, bearer(await signedIn(server, { id: 'r', role: 'reader' })));
+    const error = await refusal(reader.call('patient/update'));
+    assert.deepEqual([error.code, error.details], [403, { reason: 'forbidden' }]);
+    assert.deepEqual(seen[0], { resource: 'patient', action: 'update' });
+  });
+
+  it('should fail closed when authorize throws, and keep a coded error of its own', async (t) => {
+    const authorize = async (context) => {
+      if (context.method === 'profile/whoami') throw new Error('policy store down');
+      throw new WrpcError('Too many', { code: 429 });
+    };
+    const definitionWithOther = definition();
+    definitionWithOther.profile.other = procedure({ handler: async () => 'never' });
+    const { server, url } = await boot(t, { definition: definitionWithOther, server: { auth: { authorize } } });
+    const client = await connectClient(t, url, bearer(await signedIn(server)));
+    assert.equal((await refusal(client.call('profile/whoami'))).code, 403);
+    assert.equal((await refusal(client.call('profile/other'))).code, 429);
+  });
+
+  it('should compose the server authorizer with a procedure one', async (t) => {
+    const calls = [];
+    const server = async () => {
+      calls.push('server');
+      return true;
+    };
+    const own = async () => {
+      calls.push('own');
+      return false;
+    };
+    const { server: host, url } = await boot(t, {
+      definition: { doc: { write: procedure({ auth: { authorize: own }, handler: async () => 'written' }) } },
+      server: { auth: { authorize: server, merge: 'compose' } },
+    });
+    const client = await connectClient(t, url, bearer(await signedIn(host)));
+    assert.equal((await refusal(client.call('doc/write'))).code, 403);
+    assert.deepEqual(calls, ['server', 'own']);
+  });
+});
+
+describe('per-call auth: levels', () => {
+  it('should keep the 3.1 check on a procedure with auth false', async (t) => {
+    const definitionWithLegacy = definition();
+    definitionWithLegacy.profile.legacy = procedure({ auth: false, handler: async () => 'legacy' });
+    const { url } = await boot(t, { definition: definitionWithLegacy, server: { auth: {} } });
+    const client = await connectClient(t, url);
+    const error = await refusal(client.call('profile/legacy'));
+    assert.equal(error.code, 403);
+    assert.equal(error.details, undefined);
+  });
+
+  it('should enable a procedure under an opt-in server', async (t) => {
+    const definitionOptIn = definition();
+    definitionOptIn.profile.strict = procedure({ auth: true, handler: async () => 'strict' });
+    const { url } = await boot(t, { definition: definitionOptIn, server: { auth: { enabled: false } } });
+    const client = await connectClient(t, url);
+    assert.equal((await refusal(client.call('profile/whoami'))).code, 403);
+    assert.equal((await refusal(client.call('profile/strict'))).code, 401);
+  });
+
+  it('should run the router level with no server auth at all', async (t) => {
+    const { url } = await boot(t, { routerOptions: { auth: true } });
+    const client = await connectClient(t, url);
+    assert.equal((await refusal(client.call('profile/whoami'))).code, 401);
+  });
+
+  it('should not check a public procedure', async (t) => {
+    const { url } = await boot(t, { server: { auth: { authorize: async () => false } } });
+    const client = await connectClient(t, url);
+    assert.equal(await client.call('auth/signIn'), 'ok');
+  });
+});
+
+describe('per-call auth: subscriptions and events', () => {
+  it('should end a refused subscription with the 401 and its reason', async (t) => {
+    const { url } = await boot(t, {
+      definition: {
+        feed: {
+          ticks: async function* () {
+            yield 1;
+          },
+        },
+      },
+      server: { auth: {} },
+    });
+    const client = await connectClient(t, url);
+    await client.load('feed');
+    const error = await new Promise((resolve) => client.api.feed.ticks.subscribe({}, { onError: resolve }));
+    assert.deepEqual([error.code, error.details], [401, { reason: 'missing' }]);
+  });
+
+  it('should not run an inbound event handler the gate refused', async (t) => {
+    const seen = [];
+    const { server, url } = await boot(t, {
+      definition: {
+        cursor: {
+          on: { moved: procedure({ handler: async (context, data) => seen.push(data) }) },
+          ping: procedure({ access: 'public', handler: async () => 'pong' }),
+        },
+      },
+      server: { auth: {} },
+    });
+    const anonymous = await connectClient(t, url);
+    anonymous.sendEvent('cursor/moved', { x: 1 });
+    await anonymous.call('cursor/ping');
+    const signed = await connectClient(t, url, bearer(await signedIn(server)));
+    signed.sendEvent('cursor/moved', { x: 2 });
+    await waitFor(() => seen.length === 1, 'the admitted event ran');
+    assert.deepEqual(seen, [{ x: 2 }]);
+  });
+});
+
+describe('per-call auth: HTTP', () => {
+  it('should answer a REST call 401 with WWW-Authenticate from auth.challenge', async (t) => {
+    const definitionWithRest = {
+      profile: {
+        me: procedure({ http: { method: 'GET', path: '/me' }, handler: async (context) => context.principal }),
+      },
+    };
+    const { server, origin } = await boot(t, {
+      definition: definitionWithRest,
+      server: { auth: { challenge: 'Bearer realm="api"' } },
+    });
+    const base = `${origin}${server.rpc.basePath}`;
+    const anonymous = await fetch(`${base}/me`);
+    assert.equal(anonymous.status, 401);
+    assert.equal(anonymous.headers.get('www-authenticate'), 'Bearer realm="api"');
+    assert.deepEqual((await anonymous.json()).details, { reason: 'missing' });
+    const token = await signedIn(server, { id: 'u1' });
+    const signed = await fetch(`${base}/me`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(signed.status, 200);
+    assert.deepEqual(await signed.json(), { id: 'u1' });
+  });
+});
+
+describe('per-call auth: introspection', () => {
+  it('should carry authz only under introspection.authz', async (t) => {
+    const read = procedure({ auth: { authz: { action: 'read' } }, handler: async () => 'doc' });
+    const { url } = await boot(t, {
+      definition: { doc: { read } },
+      server: { auth: { enabled: false }, introspection: { authz: true } },
+    });
+    const client = await connectClient(t, url);
+    const described = await client.call('system/introspect', null);
+    assert.deepEqual(described.doc.read.authz, { action: 'read' });
+  });
+});

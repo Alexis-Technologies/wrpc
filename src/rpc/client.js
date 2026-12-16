@@ -114,6 +114,9 @@ class Context {
     // field, sanitized) — a frozen empty object rather than null, so a
     // cross-cutting hook reads context.callMeta.idem without `?.`.
     this.callMeta = target?.callMeta ?? FROZEN_EMPTY;
+    // Who this invocation runs as, once the per-call gate admitted it (the
+    // host's `auth`); null where no gate runs — read `session` there.
+    this.principal = null;
   }
 
   get session() {
@@ -218,6 +221,7 @@ class Client extends Emitter {
       codec = null,
       meta = null,
       metaMax = DEFAULT_META_MAX,
+      gate = null,
     } = options;
     // The dispatcher's cap on the per-packet `meta` field (sanitizeMeta).
     this.metaMax = metaMax;
@@ -290,6 +294,17 @@ class Client extends Emitter {
     // The application's bag, carried by cluster descriptors — what
     // socket.data is in socket.io. wrpc itself never reads it.
     this.data = {};
+    // Last, so the fields the call path reads keep the slots they had
+    // (bench/auth-gate.js). The host's per-call auth gate
+    // (src/auth/gate.js), or null: then the dispatcher checks a session the
+    // way 3.1 did.
+    this.gate = gate;
+    // The gate's memory of this connection's session (principal, last
+    // revalidation, store backoff) — the gate's to read and replace.
+    this.authState = null;
+    // Whether the request or handshake that made this client presented a
+    // token at all: a 401 then says `invalid` rather than `missing`.
+    this.presentedToken = false;
   }
 
   // `level` is the line's: `error` by default — a handler that threw, a

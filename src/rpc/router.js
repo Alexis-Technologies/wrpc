@@ -83,6 +83,9 @@ const SCHEMA_PARTS = ['params', 'querystring', 'body', 'headers', 'response'];
 // `hooks` is reserved too: the unit's slice of the lifecycle pipeline.
 const EVENTS_KEY = 'on';
 const HOOKS_KEY = 'hooks';
+// `auth` is reserved since 4.0: the unit's level of the per-call
+// authentication policy (src/auth/policy.js), not a method named 'auth'.
+const AUTH_KEY = 'auth';
 // Declaration-only: the unit's OUTBOUND (server -> client) events, as
 // `signature`-style descriptors ({ data, returns? }). No runtime behavior —
 // the map travels through introspection so `wrpc types` can generate the
@@ -457,6 +460,43 @@ const effectiveSchema = (proc) => {
 
 const defineRouter = (definition, options) => new Router(definition, options);
 
+// Opt-in: a policy's resources and actions say something about the system
+// to whoever may introspect it. A client pre-checks with it.
+const describeAuthz = (info, value) => {
+  if (value !== undefined) info.authz = value;
+};
+
+// One level's word on the auth policy, as it was written: the router keeps
+// it and labels it, and the host's gate checks it (src/auth/policy.js) —
+// the router is bundled for the browser through PeerHost, and a page that
+// never sets `auth` must not pay for the checking.
+const authLevel = (level, value, label) => Object.freeze({ level, value, label });
+
+// A procedure's levels of the auth policy above the server's: its router's,
+// its unit's, its own — top first, the ones that said nothing left out —
+// under the procedure's own label, for the gate's messages.
+const levelsOf = (routerAuth, unitAuth, proc, label) => {
+  const levels = [];
+  if (routerAuth !== null) levels.push(routerAuth);
+  if (unitAuth !== null) levels.push(unitAuth);
+  if (proc.auth !== null) levels.push(authLevel('procedure', proc.auth, label));
+  return levels.length === 0 ? null : Object.freeze({ label, levels: Object.freeze(levels) });
+};
+
+// The unit's `auth` key is its policy since 4.0. A method that was named
+// `auth` reads as one — a procedure, a handler, an options object with a
+// handler — and is refused by name rather than taken for a policy.
+const unitAuthOf = (unitKey, value) => {
+  const isMethod = value instanceof Procedure || typeof value === 'function' || typeof value?.handler === 'function';
+  if (isMethod) {
+    throw new ConfigError(
+      `Router definition ${unitKey}.auth is the unit's auth policy since 4.0 — rename the method ` +
+        `(its wire target ${unitKey}/auth changes for clients too)`,
+    );
+  }
+  return value === undefined || value === null ? null : authLevel('unit', value, `${unitKey}.auth`);
+};
+
 class Procedure {
   constructor(options = {}) {
     const {
@@ -476,6 +516,7 @@ class Procedure {
       preSerialization = null,
       onError = null,
       consume = null,
+      auth = null,
     } = options;
     if (typeof handler !== 'function') {
       throw new ConfigError('procedure() requires a handler function');
@@ -505,6 +546,15 @@ class Procedure {
     );
     this.handler = handler;
     this.access = access;
+    // The procedure's level of the per-call auth policy, as written; the
+    // router puts the unit's and its own in front of it, the host the
+    // server's, and the host's gate checks every level when it is built.
+    this.auth = auth ?? null;
+    // A public procedure is checked by nothing, so a policy on one would be
+    // a requirement that quietly does not hold.
+    if (access === 'public' && this.auth !== null) {
+      throw new ConfigError("procedure() auth cannot be set on an access: 'public' procedure");
+    }
     this.input = input;
     this.output = output;
     // Milliseconds a timer can hold, or 0 for none: anything else became a
@@ -785,9 +835,19 @@ class Router {
   #compiled = new Map();
   // The rest.version strategy; `#rest` is taken by the trie above.
   #restOptions = null;
+  // The router's level of the auth policy, and per procedure the levels
+  // above the server's (levelsOf). Per-router like #chains: merge() shares
+  // Procedure instances, and each keeps the levels of the router it was
+  // defined in.
+  #auth = null;
+  #levels = new Map();
+  #hasAuth = false;
 
   constructor(definition = {}, options = {}) {
     this.#hooks = normalizeHooks(options.hooks, ROUTER_PHASES, 'defineRouter');
+    const auth = options.auth ?? null;
+    this.#auth = auth === null ? null : authLevel('router', auth, 'defineRouter');
+    this.#hasAuth = this.#auth !== null;
     this.#validation = normalizeValidation(options.validation);
     this.#restOptions = normalizeRestOptions(options.rest);
     const unitKeys = Object.keys(definition);
@@ -831,6 +891,28 @@ class Router {
   /** The compiled { input?, output?, serialize? } for one procedure. */
   compiledFor(proc) {
     return this.#compiled.get(proc) ?? null;
+  }
+
+  /** One procedure's levels of the auth policy above the server's, top first. */
+  authFor(proc) {
+    return this.#levels.get(proc)?.levels ?? EMPTY_LIST;
+  }
+
+  /** True when any level of this router — its own, a unit's, a procedure's — set `auth`. */
+  get hasAuth() {
+    return this.#hasAuth;
+  }
+
+  /** Every procedure with a level of the auth policy: `{ label, levels }` each — what a gate checks up front. */
+  authLevels() {
+    return this.#levels.values();
+  }
+
+  #setLevels(proc, unitAuth, label) {
+    const levels = levelsOf(this.#auth, unitAuth, proc, label);
+    if (levels === null) return;
+    this.#levels.set(proc, levels);
+    this.#hasAuth = true;
   }
 
   /** True when any procedure compiled a response serializer. */
@@ -961,16 +1043,20 @@ class Router {
       entry = { methods: new Map(), events: new Map(), consumes: new Map(), emits: null, hooks: null };
       versions.set(version, entry);
     }
+    // Read before the methods: their levels include it, whatever order the
+    // definition lists its keys in.
+    const unitAuth = Object.hasOwn(definition, AUTH_KEY) ? unitAuthOf(unitKey, definition[AUTH_KEY]) : null;
     const names = Object.keys(definition);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
       const value = definition[name];
+      if (name === AUTH_KEY) continue;
       if (name === EVENTS_KEY) {
-        this.#addEvents(unitKey, entry.events, value);
+        this.#addEvents(unitKey, entry.events, value, unitAuth);
         continue;
       }
       if (name === CONSUMES_KEY) {
-        this.#addConsumers(unitKey, entry.consumes, value);
+        this.#addConsumers(unitKey, entry.consumes, value, unitAuth);
         continue;
       }
       if (name === EMITS_KEY) {
@@ -985,11 +1071,14 @@ class Router {
         entry.hooks = entry.hooks ? concatHooks(entry.hooks, unitHooks, INVOCATION_PHASES) : unitHooks;
         continue;
       }
-      entry.methods.set(name, rejectConsume(toProcedure(value, unitKey, name), `${unitKey}/${name}`));
+      const label = `${unitKey}/${name}`;
+      const proc = rejectConsume(toProcedure(value, unitKey, name), label);
+      entry.methods.set(name, proc);
+      this.#setLevels(proc, unitAuth, label);
     }
   }
 
-  #addConsumers(unitKey, consumes, definition) {
+  #addConsumers(unitKey, consumes, definition, unitAuth) {
     if (typeof definition !== 'object' || definition === null || Array.isArray(definition)) {
       throw new ConfigError(`Router definition ${unitKey}.consumes must be an object of consumer procedures`);
     }
@@ -1001,19 +1090,23 @@ class Router {
         throw new ConfigError(`Router definition ${unitKey}.consumes.${name} cannot be a subscription`);
       }
       consumes.set(name, proc);
+      this.#setLevels(proc, unitAuth, `${unitKey}/consumes.${name}`);
     }
   }
 
   // Event handlers reuse Procedure: an inbound event is a call that never
   // answers, so access control, input validation and queueing come for free.
-  #addEvents(unitKey, events, definition) {
+  #addEvents(unitKey, events, definition, unitAuth) {
     if (typeof definition !== 'object' || definition === null) {
       throw new ConfigError(`Router definition ${unitKey}.on must be an object of event handlers`);
     }
     const names = Object.keys(definition);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
-      events.set(name, rejectConsume(toProcedure(definition[name], unitKey, `on.${name}`), `${unitKey}/on.${name}`));
+      const label = `${unitKey}/on.${name}`;
+      const proc = rejectConsume(toProcedure(definition[name], unitKey, `on.${name}`), label);
+      events.set(name, proc);
+      this.#setLevels(proc, unitAuth, label);
     }
   }
 
@@ -1074,7 +1167,9 @@ class Router {
     // The input schema parts travel by default: they are what a client's
     // injected ajv pre-validates against, saving the round trip a doomed
     // call would make. `schemas: false` strips them (they can be sizable).
-    const { schemas = true } = options;
+    // `authz`: the host's resolver of a procedure's effective `auth.authz`
+    // (its gate's), handed in under `introspection: { authz: true }`.
+    const { schemas = true, authz = null } = options;
     const result = {};
     for (const { version, unitKey, entry } of unitVersions(this.#units)) {
       if (filter && !filter.has(unitKey)) continue;
@@ -1091,6 +1186,7 @@ class Router {
         // tooling) can address the same procedure as a plain endpoint —
         // effective, so a client's REST leg calls the versioned URL.
         if (proc.http) info.http = publicHttp(effectiveHttp(proc.http, version, this.#restOptions));
+        if (authz !== null) describeAuthz(info, authz(proc));
         if (schemas && proc.schema) {
           const parts = {};
           if (proc.schema.params !== undefined) parts.params = proc.schema.params;
@@ -1109,6 +1205,7 @@ class Router {
         for (const event of entry.events) {
           const eventInfo = { access: event[1].access };
           if (event[1].signature) eventInfo.signature = event[1].signature;
+          if (authz !== null) describeAuthz(eventInfo, authz(event[1]));
           assignKey(inbound, event[0], eventInfo);
         }
         assignKey(methodsInfo, EVENTS_KEY, inbound);
@@ -1146,6 +1243,9 @@ class Router {
     return merged;
   }
 
+  // Each procedure keeps the auth levels of the router it came from: a
+  // policy is not a list to concatenate the way router-level hooks are, and
+  // the router that declared it is the one whose units it was written for.
   #addUnitsTo(target) {
     for (const { unitKey, entry } of unitVersions(this.#units)) {
       const definition = Object.fromEntries(entry.methods);
@@ -1154,7 +1254,17 @@ class Router {
       if (entry.emits) definition[EMITS_KEY] = entry.emits;
       if (entry.hooks) definition[HOOKS_KEY] = entry.hooks;
       target.#addUnit(unitKey, definition);
+      for (const proc of entry.methods.values()) this.#carryLevels(target, proc);
+      for (const proc of entry.events.values()) this.#carryLevels(target, proc);
+      for (const proc of entry.consumes.values()) this.#carryLevels(target, proc);
     }
+  }
+
+  #carryLevels(target, proc) {
+    const levels = this.#levels.get(proc);
+    if (levels === undefined) return;
+    target.#levels.set(proc, levels);
+    target.#hasAuth = true;
   }
 }
 

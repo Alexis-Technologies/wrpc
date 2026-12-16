@@ -232,10 +232,23 @@ const registerRestRoutes = (fastify, rpc, options) => {
     };
     // wrpc order: onRequest -> session restore -> ACCESS -> preValidation.
     // The session is restored inside delegatedContext (init), so the gate
-    // closes the onRequest phase.
-    const accessGuard = async (request) => {
-      const { client } = await contextOf(request, rpcTarget);
-      if (proc.access !== 'public' && !client.session) throw forbidden();
+    // closes the onRequest phase. With a per-call auth gate on the core, the
+    // route is admitted by the very gate the packet path runs.
+    const gate = rpc.authGate;
+    const authPolicy = gate === null || proc.access === 'public' ? null : gate.policyFor(rpc.router, proc);
+    const accessGuard = async (request, reply) => {
+      const { client, context } = await contextOf(request, rpcTarget);
+      if (proc.access === 'public') return;
+      if (authPolicy === null) {
+        if (!client.session) throw forbidden();
+        return;
+      }
+      let refused = gate.check(client, context, authPolicy);
+      if (refused !== null && typeof refused.then === 'function') refused = await refused;
+      if (refused === null) return;
+      if (refused.statusCode === undefined) refused.statusCode = refused.code;
+      if (refused.code === 401 && gate.challenge !== null) reply.header('WWW-Authenticate', gate.challenge);
+      throw refused;
     };
     const status = http.status ?? 200;
     // With `restErrors: 'app'` the app owns the error format, so the
