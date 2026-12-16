@@ -637,16 +637,23 @@ export interface SessionStore {
    * Optional sliding expiry: called on restore, because restoring IS active
    * use. A store without it keeps absolute TTLs — a valid policy too.
    */
-  touch?(token: string): Promise<void> | void;
+  touch?(token: string, options?: { subject?: string }): Promise<unknown> | unknown;
   get(token: string): Promise<State | null>;
   /**
    * `create` is true for the write that makes the row and false for every
    * write after it; a store MAY answer `false` to an update of a row that
    * is gone, which ends the session instead of resurrecting it. A store
-   * that ignores the option writes as before.
+   * that ignores the option writes as before. `subject` is the state's `id`,
+   * said only to a store with `deleteBySubject`.
    */
-  set(token: string, data: State, options?: { create: boolean }): Promise<void | boolean>;
-  delete(token: string): Promise<void>;
+  set(token: string, data: State, options?: { create: boolean; subject?: string }): Promise<void | boolean>;
+  delete(token: string, options?: { subject?: string }): Promise<void>;
+  /**
+   * Optional (since 4.0): deletes every row of a subject but the one of
+   * `exceptToken`, and answers how many — what makes `RpcServer#revoke({
+   * subject })` hold past a reconnect and over HTTP.
+   */
+  deleteBySubject?(subject: string, exceptToken?: string): Promise<number> | number;
 }
 
 export interface MemorySessionStoreOptions {
@@ -666,8 +673,9 @@ export declare class MemorySessionStore implements SessionStore {
   constructor(options?: MemorySessionStoreOptions);
   readonly size: number;
   get(token: string): Promise<State | null>;
-  set(token: string, data: State): Promise<void>;
+  set(token: string, data: State, options?: { create?: boolean; subject?: string }): Promise<boolean>;
   delete(token: string): Promise<void>;
+  deleteBySubject(subject: string, exceptToken?: string): Promise<number>;
 }
 
 export declare class Session {
@@ -676,8 +684,14 @@ export declare class Session {
   constructor(token: string, data: State, save?: (data: State) => void);
   /** True once finalized: a save still queued for it does not land. */
   readonly ended: boolean;
-  /** Marks the session finalized (Client.finalizeSession calls it). */
-  end(): void;
+  /** Why it ended: `'revoked'` (a logout, a revocation) or `'expired'` (its row is gone); null while it lives. */
+  readonly endReason: 'revoked' | 'expired' | null;
+  /** When the store last vouched for it (epoch ms). */
+  readonly readAt: number;
+  /** Marks the session finalized (Client.finalizeSession calls it); `'revoked'` by default. */
+  end(reason?: 'revoked' | 'expired'): void;
+  /** The one listener of its end: the connection that holds it sets it. */
+  onEnd(listener: (reason: 'revoked' | 'expired') => void): void;
 }
 
 export interface CookieOptions {
@@ -730,9 +744,24 @@ declare class SessionManager {
   cookie: CookieOptions & { name: string; path: string };
   /** The active token carrier (the cookie default unless injected). */
   transport: TokenTransport;
+  /** Until when a store that keeps failing its re-reads is not asked (epoch ms); 0 while it is. */
+  readonly retryAt: number;
   create(token?: string, data?: State): Session;
   restore(token: string): Promise<Session | null>;
-  destroy(token: string): Promise<void>;
+  /** `restore`, held to the read deadline: what a packet credential stands for. */
+  lookup(token: string): Promise<Session | null>;
+  /**
+   * Reads a live session's row again into its own `state`: false once the
+   * row is gone, which ends it as `'expired'`. Rejects when the store failed,
+   * did not answer in time, or is being rested.
+   */
+  revalidate(session: Session): Promise<boolean>;
+  /** A revocation, as the token hashes a backplane carries: the reads in flight are held against it. */
+  revoked(spec: { token?: string; subject?: string; except?: string }): void;
+  /** Deletes the row; false when the store failed (logged). */
+  destroy(token: string, state?: State | null): Promise<boolean>;
+  /** Deletes the rows of a subject but one; null when the store cannot or failed (logged). */
+  destroySubject(subject: string, except?: string): Promise<number | null>;
   cookieHeader(token: string): string;
   cookieDeleteHeader(): string;
   readToken(cookies: Record<string, string>): string | null;
@@ -949,6 +978,10 @@ export class Client extends Emitter {
   authState: Record<string, unknown> | null;
   /** Whether the request or handshake presented a token at all (a 401 then says `invalid`). */
   presentedToken: boolean;
+  /** While the store owes this connection its session (it was down at connect): what `ready` asks again through. */
+  recovery: { attempt(): Promise<void> } | null;
+  /** Makes `session` the connection's: its end — a logout elsewhere, a revocation, a row gone — is the connection's to hear. */
+  holdSession(session: Session): void;
   /** True for transports that stay open (WebSocket, worker port). */
   readonly persistent: boolean;
   /**
