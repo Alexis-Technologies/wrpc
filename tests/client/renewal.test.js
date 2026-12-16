@@ -113,7 +113,7 @@ describe('client: a refusal of the credential before', () => {
 
 describe('client: feeds and their credential', () => {
   it('should open again by itself once the breaker rested, on a client that makes no call', async (t) => {
-    const { url, state } = await boot(t, { expires: () => Date.now() + 300 });
+    const { url, state } = await boot(t, { expires: () => Date.now() + 500 });
     const client = await connectClient(
       t,
       url,
@@ -132,7 +132,7 @@ describe('client: feeds and their credential', () => {
   });
 
   it('should keep trying for a feed with no breaker, every maxDelay', async (t) => {
-    const { url, state } = await boot(t, { expires: () => Date.now() + 300 });
+    const { url, state } = await boot(t, { expires: () => Date.now() + 500 });
     const client = await connectClient(
       t,
       url,
@@ -149,8 +149,8 @@ describe('client: feeds and their credential', () => {
   });
 
   it('should renew a feed that has nothing to say at every expiry, not the first alone', async (t) => {
-    const { url, state } = await boot(t, { expires: () => Date.now() + 120 });
-    const client = await connectClient(t, url, { ...bearer(new Map()), callTimeout: 60 });
+    const { url, state } = await boot(t, { expires: () => Date.now() + 250 });
+    const client = await connectClient(t, url, { ...bearer(new Map()), callTimeout: 150 });
     await client.load('p');
     let failed = null;
     client.api.p.quiet.subscribe({}, { onError: (error) => (failed = error) });
@@ -492,5 +492,96 @@ describe('client: the advisory pre-check of a feed', () => {
     const asked = await guarded(t, async () => false);
     await new Promise((resolve) => asked.client.api.p.feed.subscribe({}, { onData: resolve }));
     assert.equal(asked.count(), 1);
+  });
+});
+
+describe('client: the options of a renewal', () => {
+  const refuses = (options, message) =>
+    assert.rejects(WrpcClient.connect('ws://127.0.0.1:1', { logger: false, ...options }), (error) => {
+      assert.equal(error.code, 'ALX_ERR_CONFIG');
+      assert.match(error.message, message);
+      return true;
+    });
+  const handler = () => {};
+
+  for (const [title, options, message] of [
+    ['a signOut that is no mode', { signOut: 'logout' }, /signOut must be 'anonymous' or 'close'/],
+    ['an onSignOut that is no function', { onSignOut: true }, /onSignOut must be a function/],
+    ['a credential that is no function', { credential: 'token' }, /credential must be a function/],
+    ['an authorize that is no function', { authorize: {} }, /authorize must be a function/],
+    ['a refresh without a handler', { refresh: { on: [401] } }, /refresh must be a function or/],
+    ['fatal codes that are no list', { refresh: { handler, fatal: 401 } }, /refresh\.fatal must be an array/],
+    ['no attempts', { refresh: { handler, retry: { attempts: 0 } } }, /retry\.attempts must be a positive integer/],
+    ['a cooldown that is no delay', { refresh: { handler, cooldown: -1 } }, /cooldown must be milliseconds/],
+    ['an onExhausted that is no mode', { refresh: { handler, onExhausted: 'stop' } }, /onExhausted must be/],
+  ]) {
+    it(`should refuse ${title}`, () => refuses(options, message));
+  }
+
+  const outcome = async (t, refresh, failure) => {
+    const { url, good } = await boot(t);
+    const store = new Map();
+    const client = await connectClient(
+      t,
+      url,
+      bearer(store, {
+        retry: false,
+        cooldown: 0,
+        handler: () => {
+          throw failure;
+        },
+        ...refresh,
+      }),
+    );
+    good.clear();
+    await refusal(client.call('p/whoami'));
+    return client.signedOut;
+  };
+
+  it('should sign out on the codes of refresh.fatal, and on those alone', async (t) => {
+    assert.equal(await outcome(t, { fatal: [409] }, coded(409)), true);
+    assert.equal(await outcome(t, { fatal: [409] }, coded(401)), false);
+  });
+
+  it('should sign out on an error that says so itself, whatever its code', async (t) => {
+    assert.equal(await outcome(t, {}, Object.assign(coded(503), { signOut: true })), true);
+    assert.equal(await outcome(t, {}, coded(503)), false);
+  });
+
+  it("should sign out once a run is exhausted under onExhausted: 'signOut'", async (t) => {
+    assert.equal(await outcome(t, { onExhausted: 'signOut' }, coded(503)), true);
+  });
+
+  it('should say a sign-out hook that throws, and sign out all the same', async (t) => {
+    const { url, good } = await boot(t);
+    const client = await connectClient(t, url, {
+      ...bearer(new Map()),
+      onSignOut: () => {
+        throw new Error('store is full');
+      },
+    });
+    const errors = [];
+    client.on('error', (error) => errors.push(error.message));
+    const said = new Promise((resolve) => client.once('signed-out', resolve));
+    good.clear();
+    await refusal(client.call('p/whoami'));
+    await said;
+    assert.deepEqual(errors, ['store is full']);
+  });
+
+  it('should carry the credential of the moment on an event too', async (t) => {
+    const heard = [];
+    const { url } = await bootServer(t, {
+      router: defineRouter({ p: { on: { note: async (context) => void heard.push(context.principal.id) } } }),
+      auth: { authenticate: (context, { credential }) => (credential === null ? null : { id: credential }) },
+    });
+    let token = 'a';
+    const client = await connectClient(t, url, { credential: () => token });
+    client.sendEvent('p/note', {});
+    token = 'b';
+    await client.reauthenticate();
+    client.sendEvent('p/note', {});
+    await waitFor(() => heard.length === 2);
+    assert.deepEqual(heard, ['a', 'b']);
   });
 });

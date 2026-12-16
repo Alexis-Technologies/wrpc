@@ -71,6 +71,7 @@ const requireUws = () => {
 const rpcOptions = (options) => ({
   router: options.router,
   sessions: options.sessions,
+  auth: options.auth,
   cors: options.cors ?? null,
   basePath: options.basePath,
   http: options.http,

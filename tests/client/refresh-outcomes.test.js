@@ -205,7 +205,7 @@ describe('client: what a refresh that failed means', () => {
         token = await signIn(server, 'fresh', { id: 'u1' });
       },
     });
-    const error = await refusal(client.call('profile/whoami', {}, { timeout: 50 }));
+    const error = await refusal(client.call('profile/whoami', {}, { timeout: 400 }));
     assert.deepEqual([error.code, error.details.refresh], [401, 'pending']);
     release();
     await waitFor(async () => (await client.call('profile/whoami').catch(() => null)) === 'u1', 'the run finished');
@@ -224,7 +224,7 @@ describe('client: what a refresh that failed means', () => {
 
   it('should re-open a feed whose refresh failed for now, once a later refresh succeeds', async (t) => {
     const { server, url } = await boot(t);
-    let token = await signIn(server, 'short', { id: 'u1', expiresAt: Date.now() + 120 });
+    let token = await signIn(server, 'short', { id: 'u1', expiresAt: Date.now() + 600 });
     let fail = true;
     const client = await connectClient(t, url, {
       credential: () => token,
@@ -240,8 +240,9 @@ describe('client: what a refresh that failed means', () => {
     await client.load('profile');
     const values = [];
     client.api.profile.ticks.subscribe({}, { onData: (value) => values.push(value) });
+    const stalled = new Promise((resolve) => client.once('refresh-failed', resolve));
     await waitFor(() => values.length === 1, 'the feed is open');
-    await timers.setTimeout(200);
+    await stalled;
     fail = false;
     assert.equal(await client.call('profile/whoami'), 'u1');
     await waitFor(() => values.length === 2, 'the feed opened again');

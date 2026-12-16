@@ -8,6 +8,11 @@ const { defineRouter, procedure, WrpcError, MemorySessionStore } = require('../.
 const { bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
+// How long a principal that is to expire lives: what a loaded machine needs to
+// connect, load and open a feed, several times over.
+const LIFE = 600;
+const expired = () => timers.setTimeout(LIFE + 20);
+
 const whoami = procedure({ handler: async (context) => context.principal });
 
 const definition = () => ({
@@ -79,10 +84,10 @@ describe('per-call auth: identity on a socket', () => {
 
   it('should refuse a principal past its expiresAt on the live socket', async (t) => {
     const { server, url } = await boot(t, { server: { auth: {} } });
-    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + LIFE });
     const client = await connectClient(t, url, bearer(token));
     assert.equal((await client.call('profile/whoami')).id, 'u1');
-    await timers.setTimeout(200);
+    await expired();
     const error = await refusal(client.call('profile/whoami'));
     assert.equal(error.code, 401);
     assert.deepEqual(error.details, { reason: 'expired' });
@@ -412,7 +417,7 @@ describe('per-call auth: the packet credential', () => {
 
   it('should read the credential again after a refresh, and retry with it', async (t) => {
     const { server, url } = await boot(t, { server: { auth: {} } });
-    let token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 100 });
+    let token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + LIFE });
     const fresh = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 60_000 });
     const refreshed = [];
     const client = await connectClient(t, url, {
@@ -423,7 +428,7 @@ describe('per-call auth: the packet credential', () => {
       },
     });
     assert.equal((await client.call('profile/whoami')).id, 'u1');
-    await timers.setTimeout(150);
+    await expired();
     assert.equal((await client.call('profile/whoami')).id, 'u1');
     assert.deepEqual(refreshed, ['expired']);
   });
@@ -466,7 +471,7 @@ describe('per-call auth: feeds under watch', () => {
 
   it('should end a waiting feed 401 expired once its principal expires', async (t) => {
     const { server, url } = await boot(t, { definition: feedDefinition(), server: { auth: {} } });
-    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + LIFE });
     const client = await connectClient(t, url, bearer(token));
     const { ended } = await open(client);
     const error = await ended;
@@ -521,18 +526,18 @@ describe('per-call auth: feeds under watch', () => {
         ticks: procedure({
           handler: async function* () {
             yield 'first';
-            await timers.setTimeout(250);
+            await timers.setTimeout(LIFE + 100);
             throw new Error('late');
           },
         }),
       },
     };
     const { server, url } = await boot(t, { definition: definitionLate, server: { auth: {} } });
-    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 100 });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + LIFE });
     const client = await connectClient(t, url, bearer(token));
     const { ended } = await open(client);
     assert.equal((await ended).details.reason, 'expired');
-    await timers.setTimeout(250);
+    await timers.setTimeout(200);
     assert.deepEqual(unhandled, []);
   });
 
@@ -551,7 +556,7 @@ describe('per-call auth: feeds under watch', () => {
 
   it('should end a feed admitted by a packet credential when that credential expires', async (t) => {
     const { server, url } = await boot(t, { definition: feedDefinition(), server: { auth: {} } });
-    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    const token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + LIFE });
     const client = await connectClient(t, url, { credential: () => token });
     const { ended } = await open(client);
     const error = await ended;
@@ -560,7 +565,7 @@ describe('per-call auth: feeds under watch', () => {
 
   it('should refresh and open the feed again with the new credential', async (t) => {
     const { server, url } = await boot(t, { definition: feedDefinition(), server: { auth: {} } });
-    let token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 150 });
+    let token = await signedIn(server, { id: 'u1', expiresAt: Date.now() + LIFE });
     const fresh = await signedIn(server, { id: 'u1', expiresAt: Date.now() + 60_000 });
     const client = await connectClient(t, url, {
       credential: () => token,
