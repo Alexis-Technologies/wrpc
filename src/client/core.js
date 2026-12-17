@@ -226,6 +226,28 @@ const issuesOf = (validate, value) => {
   return verdict ? null : (validate.errors ?? []);
 };
 
+// A compiler of either spelling — fastify's ({ schema, ... }) => fn, or an
+// object with compile(schema) — as the function, or null for none.
+const compilerOf = (value, name) => {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'function') return value;
+  if (typeof value.compile === 'function') return ({ schema }) => value.compile(schema);
+  throw new ConfigError(`WrpcClient: options.${name} must be a function or an object with compile(schema)`);
+};
+
+// The client's switches: `input` — a call is checked before it is sent —
+// and `output` — an ask's answer is checked before it is. 3.x spelled the
+// compiler here.
+const checksOf = (validation) => {
+  if (validation === undefined) return { input: true, output: false };
+  if (typeof validation !== 'object' || validation === null || validation.ajv !== undefined) {
+    throw new ConfigError(
+      'WrpcClient: options.validation takes the switches { input?, output? } since 4.0 — the ajv is validatorCompiler',
+    );
+  }
+  return { input: validation.input !== false, output: validation.output === true };
+};
+
 const compilePrevalidate = (compile, schema) => {
   const parts = [];
   for (const entry of PREVALIDATE_PARTS) {
@@ -561,6 +583,12 @@ class WrpcClient extends Emitter {
   #connectTimeout = CONNECT_TIMEOUT;
   #querystring = null;
   #validation = null;
+  #serializer = null;
+  #checks = { input: true, output: false };
+  // An ask's answer by the name of its event: `emits.<e>.schema.returns` as
+  // introspection carried it, and what the compilers made of it.
+  #answerSchemas = new Map();
+  #answerShapes = new Map();
   // The ordered fallback list (null without one) and the live candidate.
   #transportNames = null;
   #transportIndex = 0;
@@ -765,20 +793,15 @@ class WrpcClient extends Emitter {
     // requests — the mirror of the server's `querystring` option, so array
     // encodings agree end to end.
     if (querystring && typeof querystring.stringify === 'function') this.#querystring = querystring;
-    // fastify's validatorCompiler, ({ schema, httpPart }) => validate, or —
-    // structural, like every injection — anything with compile(schema):
-    // ajv itself. `validation: { ajv }` was its name before 4.0.
-    if (validation !== undefined) {
-      throw new ConfigError('WrpcClient: options.validation is validatorCompiler since 4.0 — pass the ajv there');
-    }
-    if (typeof validatorCompiler === 'function') this.#validation = validatorCompiler;
-    else if (validatorCompiler && typeof validatorCompiler.compile === 'function') {
-      this.#validation = ({ schema }) => validatorCompiler.compile(schema);
-    } else if (validatorCompiler !== undefined && validatorCompiler !== null) {
-      throw new ConfigError(
-        'WrpcClient: options.validatorCompiler must be a function or an object with compile(schema)',
-      );
-    }
+    // fastify's validatorCompiler, ({ schema, httpPart }) => validate, and
+    // serializerCompiler, ({ schema }) => serialize, or — structural, like
+    // every injection — anything with compile(schema): ajv itself. The
+    // first checks a call before it is sent (`validation.input`, on) and an
+    // ask's answer (`validation.output`, off); the second writes the answer
+    // by its `emits` entry's `schema.returns`.
+    this.#checks = checksOf(validation);
+    this.#validation = compilerOf(validatorCompiler, 'validatorCompiler');
+    this.#serializer = compilerOf(options.serializerCompiler, 'serializerCompiler');
     if (Array.isArray(options.transport)) this.#transportNames = [...options.transport];
     // The wire codec — the client half of the server's `codec` option. The
     // packet half must produce single-line text (SSE frames by line); the
@@ -1979,7 +2002,7 @@ class WrpcClient extends Emitter {
       return;
     }
     try {
-      const result = await responder(data);
+      const result = this.#shapeAnswer(name, await responder(data));
       this.send({ type: 'callback', id, result });
     } catch (error) {
       const code = typeof error?.code === 'number' ? error.code : 500;
@@ -2213,7 +2236,55 @@ class WrpcClient extends Emitter {
     return this;
   }
 
+  // An ask's answer, by its `emits` entry's `schema.returns`: checked where
+  // `validation.output` is on, serialized where a serializerCompiler is
+  // given — a 500 for an answer that does not hold, or that holds bytes a
+  // serializer would have to skip.
+  #shapeAnswer(name, result) {
+    const schema = this.#answerSchemas.get(name);
+    if (schema === undefined) return result;
+    let shape = this.#answerShapes.get(name);
+    if (shape === undefined) {
+      const validate =
+        this.#checks.output && this.#validation ? this.#validation({ schema, httpPart: 'response' }) : null;
+      shape = { validate, serialize: this.#serializer ? this.#serializer({ schema }) : null };
+      this.#answerShapes.set(name, shape);
+    }
+    const found = shape.validate === null ? null : issuesOf(shape.validate, result);
+    if (found !== null) {
+      const issues = [];
+      const said = [];
+      for (const item of found) {
+        issues.push({ message: item.message, path: item.instancePath ?? '' });
+        said.push(`${item.instancePath ?? ''} ${item.message}`);
+      }
+      throw new WrpcError(`Invalid answer: ${said.join('; ')}`, { code: 500, details: { issues }, expose: true });
+    }
+    if (shape.serialize === null) return result;
+    if (hasBytes(result)) {
+      throw new WrpcError('An answer that holds bytes cannot go through a serializer', { code: 500, expose: true });
+    }
+    return JSON.parse(shape.serialize(result));
+  }
+
+  // The answers a unit's `emits` entries declare, as introspection carried
+  // them: what #shapeAnswer reads, kept current with every load.
+  #learnAnswers(unit, emits) {
+    const prefix = `${unit}/`;
+    for (const name of this.#answerSchemas.keys()) {
+      if (!name.startsWith(prefix)) continue;
+      this.#answerSchemas.delete(name);
+      this.#answerShapes.delete(name);
+    }
+    if (typeof emits !== 'object' || emits === null) return;
+    for (const event of Object.keys(emits)) {
+      const returns = emits[event]?.schema?.returns;
+      if (typeof returns === 'object' && returns !== null) this.#answerSchemas.set(`${prefix}${event}`, returns);
+    }
+  }
+
   #scaffoldUnit(unit, instance) {
+    this.#learnAnswers(unit, instance.emits);
     // Reuse the unit's emitter when it already exists: a reconnect reloads
     // every unit, and replacing the object would silently drop every event
     // listener the caller registered on it.
@@ -2719,7 +2790,10 @@ class WrpcClient extends Emitter {
       if (info.kind !== 'subscription') {
         // Compiled once per scaffold — load() re-runs on every reconnect,
         // so a schema change on the server lands with the reload.
-        const prevalidate = this.#validation && info.schema ? compilePrevalidate(this.#validation, info.schema) : null;
+        const prevalidate =
+          this.#validation && this.#checks.input && info.schema
+            ? compilePrevalidate(this.#validation, info.schema)
+            : null;
         const guard = (args) => {
           if (!prevalidate) return null;
           try {

@@ -167,6 +167,32 @@ resolves with that answer or rejects with the same codes. On the wire an ask
 is the ordinary event packet plus an `id`, answered by the ordinary
 `callback` — see the [protocol](../reference/protocol#event-both-directions).
 
+### The shape of an answer {#answers}
+
+An `emits` entry may declare what its answer holds, beside its `signature`-style
+`returns`:
+
+```js
+defineRouter({
+  chat: {
+    emits: {
+      poll: { data: { question: 'string' }, returns: { vote: 'string' },
+              schema: { returns: { type: 'object', required: ['vote'], properties: { vote: { type: 'string' } } } } },
+    },
+  },
+}, { validatorCompiler: ajv });
+```
+
+- **The server checks every answer** with the entry's `validatorCompiler`,
+  under its `validation.input` (on by default): one that does not hold
+  rejects `client.ask()` with a `400` and its issues, and is one of `errors`
+  in a room's `ask()`.
+- **A client writes its answer by it.** Introspection carries
+  `schema.returns`, and a client with a `serializerCompiler` sends the
+  projection — the fields the schema does not name stay on the page — while
+  `validation: { output: true }` checks the answer with its
+  `validatorCompiler` first and answers `500` for one that does not hold.
+
 ## The client
 
 Every client has an `id` (instance-prefixed — the [cluster](./scaling)

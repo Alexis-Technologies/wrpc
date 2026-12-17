@@ -647,6 +647,24 @@ describe('introspection carries input schema parts; client prevalidates with inj
     assert.deepStrictEqual(await client.api.p.make({ body: { name: 'x' } }), { made: 'x' });
   });
 
+  it("should send a doomed call on to the server where the client's validation.input is off", async (t) => {
+    const { server, port } = await bootServer(t, { router: routerWithSchemas() });
+    let compiled = 0;
+    const counting = {
+      compile: (schema) => {
+        compiled++;
+        return fakeAjv().compile(schema);
+      },
+    };
+    const client = await connectClient(t, `ws://127.0.0.1:${port}${server.rpc.basePath}`, {
+      validatorCompiler: counting,
+      validation: { input: false },
+    });
+    await client.load('p');
+    await assert.rejects(client.api.p.make({ body: {} }), (error) => error.code === 400);
+    assert.strictEqual(compiled, 0, 'nothing compiled on the client');
+  });
+
   it('should send from the client and answer 400 from the server without injected ajv', async (t) => {
     const { server, port } = await bootServer(t, { router: routerWithSchemas() });
     const client = await connectClient(t, `ws://127.0.0.1:${port}${server.rpc.basePath}`);

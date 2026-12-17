@@ -911,6 +911,13 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
   querystring: { stringify: (query: object) => String(query) },
   validatorCompiler: { compile: () => () => true },
 });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
+  serializerCompiler:
+    ({ schema }) =>
+    (value) =>
+      JSON.stringify({ schema, value }),
+  validation: { input: false, output: true },
+});
 
 // Transport fallback list
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: ['ws', 'sse', 'http'] });

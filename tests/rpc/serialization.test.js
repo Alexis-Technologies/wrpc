@@ -361,3 +361,79 @@ describe("ask answers: checked on the server by the event's schema.returns", () 
     assert.throws(() => new RpcServer({ router, logger: false }), /emits chat\/confirm declares schema validation/);
   });
 });
+
+describe('ask answers: shaped on the client by the introspected schema.returns', () => {
+  const answerSchema = { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } };
+  const clientAjv = {
+    compile: (schema) => {
+      const validate = (value) => {
+        const missing = (schema.required ?? []).filter((key) => value?.[key] === undefined);
+        validate.errors = missing.map((key) => ({ message: `must have required property '${key}'`, instancePath: '' }));
+        return missing.length === 0;
+      };
+      return validate;
+    },
+  };
+  const askRouter = () =>
+    defineRouter({
+      chat: {
+        emits: { confirm: { data: { q: 'string' }, schema: { returns: answerSchema } } },
+        poke: procedure({
+          access: 'public',
+          handler: async (context) => {
+            try {
+              return { answer: await context.client.ask('chat/confirm', { q: 1 }) };
+            } catch (error) {
+              return { code: error.code, message: error.message };
+            }
+          },
+        }),
+      },
+    });
+
+  it('should carry schema.returns in introspection, and not under { schemas: false }', () => {
+    const router = askRouter();
+    assert.deepStrictEqual(router.introspect(['chat']).chat.emits.confirm, {
+      data: { q: 'string' },
+      schema: { returns: answerSchema },
+    });
+    assert.deepStrictEqual(router.introspect(['chat'], { schemas: false }).chat.emits.confirm, {
+      data: { q: 'string' },
+    });
+  });
+
+  it("should project the responder's answer with the client's serializerCompiler", async (t) => {
+    const { url } = await bootServer(t, { router: askRouter(), validatorCompiler: ajv });
+    const client = await connectClient(t, url, { serializerCompiler: projecting });
+    await client.load('chat');
+    client.respond('chat/confirm', () => ({ ok: true, secret: 'kept here' }));
+    assert.deepStrictEqual(await client.api.chat.poke(), { answer: { ok: true } });
+  });
+
+  it("should check the answer where the client's validation.output is on, and answer 500 when it does not hold", async (t) => {
+    const { url } = await bootServer(t, { router: askRouter(), validatorCompiler: ajv, logger: false });
+    const checked = await connectClient(t, url, { validatorCompiler: clientAjv, validation: { output: true } });
+    await checked.load('chat');
+    checked.respond('chat/confirm', () => ({ nope: true }));
+    const refused = await checked.api.chat.poke();
+    assert.strictEqual(refused.code, 500);
+    assert.match(refused.message, /Invalid answer: .*must have required property 'ok'/);
+    // Off by default: the answer leaves as the responder wrote it.
+    const unchecked = await connectClient(t, url, { validatorCompiler: clientAjv });
+    await unchecked.load('chat');
+    unchecked.respond('chat/confirm', () => ({ nope: true }));
+    assert.deepStrictEqual(await unchecked.api.chat.poke(), { answer: { nope: true } });
+  });
+
+  it("should refuse 3.x's validation: { ajv } on the client, and take the switches", async () => {
+    const { WrpcClient } = require('../../index.js');
+    await assert.rejects(
+      WrpcClient.connect('ws://127.0.0.1:1/api', { validation: { ajv: clientAjv } }),
+      /validation takes the switches \{ input\?, output\? \} since 4\.0/,
+    );
+    await assert.rejects(
+      WrpcClient.connect('ws://127.0.0.1:1/api', { serializerCompiler: 'fjs' }),
+      /serializerCompiler must be a function or an object with compile/,
+    );
+  });
+});

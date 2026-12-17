@@ -516,8 +516,10 @@ const eventSchemaOf = (descriptor, label) => {
 };
 
 // An `emits` entry as introspection carries it: the declaration, without
-// the settings and schemas that are this server's business.
-const publicEmits = (emits) => {
+// the settings that are this server's business — and of its schemas only
+// `returns`, the shape of an ask's answer a client writes, where the input
+// schemas travel (`schemas`, on by default).
+const publicEmits = (emits, schemas) => {
   const result = {};
   const names = Object.keys(emits);
   for (let i = 0; i < names.length; i++) {
@@ -532,6 +534,8 @@ const publicEmits = (emits) => {
       if (keys[j] === 'schema' || SETTING_KEYS.includes(keys[j])) continue;
       assignKey(copy, keys[j], descriptor[keys[j]]);
     }
+    const returns = descriptor.schema?.returns;
+    if (schemas && returns !== undefined) copy.schema = { returns };
     assignKey(result, names[i], copy);
   }
   return result;
@@ -1475,7 +1479,7 @@ class Router {
       }
       // The declared OUTBOUND events — the contract's `events` — as they
       // were declared, without this server's settings and schemas.
-      if (entry.emits) assignKey(methodsInfo, EMITS_KEY, publicEmits(entry.emits));
+      if (entry.emits) assignKey(methodsInfo, EMITS_KEY, publicEmits(entry.emits, schemas));
       assignKey(result, unitKey, methodsInfo);
     }
     return result;

@@ -270,7 +270,13 @@ const ENTRIES = [
   // main entry's 35 -> 37 lists. Measured 38,526 B against 37,888.
   // 38 -> 39 for what the main entry's 37 -> 38 lists (2026-12-16). Measured
   // 39,395 B against 38,912.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 39 },
+  // 39 -> 40 for the client's half of 4.0's lifecycle (2026-12-17): its
+  // `validatorCompiler` of either spelling and its switches, and an ask's
+  // answer written by the `schema.returns` introspection carries — through
+  // a `serializerCompiler`, checked under `validation: { output: true }`.
+  // Measured 39,999 B against 39,936 (the main entry stands at 37.7 KB of
+  // its 38).
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 40 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

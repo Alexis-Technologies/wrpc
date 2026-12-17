@@ -29,7 +29,13 @@ narrower promise — see
   of the entry's levels, under `validation.input` (on by default) — an
   answer that does not hold rejects `ask()` with a `400` and its issues, and
   is one of `errors` in a room ask's result. A `schema.returns` no level can
-  compile is refused when a host binds the router.
+  compile is refused when a host binds the router. Introspection carries
+  `schema.returns` (under `introspection: { schemas }`, on by default), and
+  the client writes its responder's answer by it: with a `serializerCompiler`
+  option — the projection — and, under `validation: { output: true }`, checked
+  with its `validatorCompiler` first, a `500` to the server for one that does
+  not hold. The client's `validation: { input: false }` stops checking calls
+  before they are sent.
 - **Hooks on the server, and `preParsing`.** `RpcServer`, `Server`, the
   adapters and `PeerHost` take `hooks`, which run in front of every router's,
   unit's and procedure's — the system router's (`system/introspect`)

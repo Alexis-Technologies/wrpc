@@ -1491,8 +1491,28 @@ export interface WrpcClientOptions {
    * `validation: { ajv }` before 4.0, which is now a ConfigError.
    */
   validatorCompiler?:
-    | ((input: { schema: object; httpPart: 'params' | 'querystring' | 'body' }) => (value: unknown) => unknown)
+    | ((input: {
+        schema: object;
+        httpPart: 'params' | 'querystring' | 'body' | 'response';
+      }) => (value: unknown) => unknown)
     | { compile(schema: object): (value: unknown) => unknown };
+  /**
+   * fastify's `serializerCompiler`, `({ schema }) => serialize`, or anything
+   * with compile(schema): writes an ask's answer by its `emits` entry's
+   * `schema.returns` (carried by introspection) — the fields the schema does
+   * not name are not sent.
+   */
+  serializerCompiler?:
+    | ((input: { schema: object }) => (value: unknown) => string)
+    | { compile(schema: object): (value: unknown) => string };
+  /**
+   * Which checks this client runs with its `validatorCompiler`: `input` (on)
+   * — a call against the introspected input schemas, before it is sent;
+   * `output` (off) — an ask's answer against `schema.returns`, a 500 to the
+   * server for one that does not hold. `validation: { ajv }` before 4.0 is a
+   * ConfigError.
+   */
+  validation?: { input?: boolean; output?: boolean };
   /**
    * The client half of the server's wire codec — same structural shape.
    * The packet half (single-line text) frames ws/http/sse packet paths;
