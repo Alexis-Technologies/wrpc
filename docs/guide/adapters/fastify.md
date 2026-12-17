@@ -136,14 +136,22 @@ const router = defineRouter({
 `schema` is forwarded to `fastify.route.schema` verbatim (plus wRPC's
 [default error responses](../rest#default-error-responses)), so swagger
 sees everything. wRPC's lifecycle hooks map onto fastify's phases by name —
-the naming was fastify's to begin with — with the payload differences
-documented in the adapter source.
+the naming and, since 4.0, the order were fastify's to begin with — with the
+payload differences documented in the adapter source: `preParsing` is handed
+the body stream, and `onSend` the packet `{ type: 'callback', id }` and the
+body fastify serialized.
 
-Two things to know:
+Three things to know:
 
-- **Validation runs once, in fastify.** The wrpc-side compiled validators
-  are for the other transports; on this path the fastify pipeline already
-  ran.
+- **Validation runs once, in fastify — with the procedure's compilers.** The
+  route is handed the `validatorCompiler` and `serializerCompiler` its
+  procedure's [levels](../router#levels) resolve to (fastify's own only where
+  no level gave one), so a router's ajv validates its native routes as it
+  does every other path. `validation: { input: false }` passes everything
+  there too, `serializer: false` writes the result whole.
+- **The output check is wRPC's.** Fastify checks no result; where a level
+  turned `validation: { output: true }` on, the route checks it after its
+  `preSerialization` hooks and answers 500 for one its schema refuses.
 - **Errors answer the wire shape** `{ message, code, details? }` with the
   code as the status. Pass `restErrors: 'app'` to keep your app's own error
   format instead (the default error responses are then not documented, so

@@ -223,13 +223,17 @@ in the [protocol reference](../reference/protocol#binary-chunks).
 ## The send path {#send}
 
 A packet is encoded **once**, in exactly one of four ways, and handed to its
-transport. Everything below that is the carrier's business:
+transport. Everything below that is the carrier's business. A call's answer
+reaches this point after its Serialization stage and `onSend` (see
+[Hooks](./hooks#the-pipeline)): what a serializer wrote — or a hook replaced —
+is the payload the envelope is assembled around, and a codec that encodes
+objects is handed the projected value:
 
 ```mermaid
 flowchart TD
   P["a callback, an event,<br>a subscription value"] --> E{"encode once"}
-  E -- "a packet codec is set" --> E1["codec.encode"]
-  E -- "a compiled serializer" --> E2["envelope around the<br>serialized result"]
+  E -- "a packet codec is set" --> E1["codec.encode<br>(the projected payload)"]
+  E -- "a serializer wrote the payload" --> E2["envelope around the<br>serialized payload"]
   E -- "bytes, revision 2" --> E3["attachments frame"]
   E -- "otherwise" --> E4["JSON.stringify"]
   E1 & E2 & E3 & E4 --> W["ServerTransport.write"]

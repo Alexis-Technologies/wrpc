@@ -108,10 +108,10 @@ follow:
   fan-out and client batching take a per-recipient / whole-array encode
   instead of the JSON fast paths — deliberate slow paths, only the codec
   knows its framing.
-- **Mutually exclusive with compiled response serializers**
-  ([`validation.serializer`](./router#validators)): a compiled serializer
-  emits JSON the codec would have to re-frame. The server refuses the
-  combination at construction.
+- **Beside compiled response serializers** ([`serializerCompiler`](./router#compilers)):
+  the serializer is the projection of a result, and a codec that encodes
+  objects is handed the projected value — the fields the schema leaves out
+  do not reach it. 3.x refused the combination at construction.
 - **Content-Type**: packet-mode HTTP requests and responses carry
   `codec.contentType` when set. Under the [fastify adapter](./adapters/fastify)
   a non-JSON content type needs an app-side `addContentTypeParser` (as raw

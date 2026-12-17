@@ -198,6 +198,17 @@ throw new WrpcError('Rate limited: 100/min', { code: 429 }); // 4xx — the mess
 Stack traces never travel. See the [error reference](../reference/errors) for
 the full code table.
 
+## Results leave as their schema says
+
+A procedure with a `schema.response` and a [`serializerCompiler`](./router#compilers)
+at any of its levels sends what the serializer writes — the projection of the
+schema — and nothing else, on every path: one call, an HTTP batch, a REST
+body, a feed's values, an `onSend` hook's payload. A field a handler returns
+by mistake (`passwordHash` on a user row) does not reach the peer. 3.x used
+the serializer on a single call only, and sent the whole result on the
+others. A procedure without one sends what its handler returns: redact in
+`preSerialization`, or declare the response.
+
 ## Subprotocol negotiation
 
 The client offers the [protocol revisions](../reference/protocol#versioning)

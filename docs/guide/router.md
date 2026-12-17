@@ -102,20 +102,20 @@ procedure({
 });
 ```
 
+### Compilers {#compilers}
+
 The third spelling is **declarative**: a fastify-shaped `schema` object plus
-an injected compiler. wRPC imports no schema library — you pass your own
-ajv (and, optionally, a fast-json-stringify) and the router compiles every
-declared part **once**, when it is built:
+injected compilers, with fastify's names and shapes. wRPC imports no schema
+library — you pass your own — and every declared part compiles **once**, when
+the router is built and bound to its server:
 
 ```js
 const Ajv = require('ajv');
 const fjs = require('fast-json-stringify');
 
 const router = defineRouter(units, {
-  validation: {
-    ajv: new Ajv({ coerceTypes: true }),          // anything with compile(schema)
-    serializer: { compile: (schema) => fjs(schema) },
-  },
+  validatorCompiler: new Ajv({ coerceTypes: true }),            // or ({ schema, httpPart }) => validate
+  serializerCompiler: ({ schema }) => fjs(schema),              // or { compile: (schema) => fjs(schema) }
 });
 
 procedure({
@@ -129,24 +129,76 @@ procedure({
 });
 ```
 
+- A compiler is fastify's — `validatorCompiler({ schema, httpPart, httpStatus,
+  method, url, target })` answers a validate function, `serializerCompiler({
+  schema, httpStatus, method, url, target })` a serialize function — or an
+  object with `compile(schema)`, taken as it is: ajv itself,
+  fast-json-stringify behind `{ compile }`. A validate function answers
+  ajv's way (a boolean, the issues on `.errors`) or fastify's other one
+  (`{ error }` when it fails, `{ value }` with what it made of the value).
 - `params`/`querystring` (or `query`)/`body` compile into ONE input
   validator; a failure answers 400 with part-prefixed issue paths in
   [`error.details`](../reference/errors#the-error-shape).
-- `schema.response[status]` (the mapped status, else the first 2xx) becomes
-  the output validator — and, with a `serializer` injected, a compiled
-  serializer the dispatcher feeds straight to the wire
-  (`bench/serialize-callback.js` is the measurement).
-- A schema with validation parts in a router **without** `validation.ajv`
-  throws at build: a declaration nothing enforces would be an authorization
-  bug in waiting. Under the [fastify adapter](./adapters/fastify) fastify
-  validates the delegated HTTP routes itself, but the same procedures over a
-  WebSocket, or any other transport, are wRPC's to validate — inject the ajv either way.
+- `schema.response[status]` (the mapped status, else the first 2xx) is what
+  the result is **serialized** by: the serializer is the projection of the
+  schema — the fields it does not name are not sent — on every path, one
+  call, an HTTP batch, a REST body, a feed's values (see
+  [Hooks](./hooks#the-pipeline)). Checking a result against it is off unless a
+  level asks (`validation: { output: true }`), as in fastify.
+- A schema whose checks no level can compile is refused when the server
+  binds the router: a declaration nothing enforces would be an authorization
+  bug in waiting. Under the [fastify adapter](./adapters/fastify) the
+  procedure's compilers are its native route's too.
 - `schema` and `input`/`output` are mutually exclusive on one procedure.
+- A result that holds bytes cannot go through a serializer — it would have
+  to skip them, and the projection with them: such a call answers 500, and
+  `serializer: false` on the procedure is the way out.
 - The input parts travel through introspection, so a browser client with
-  its own injected ajv (`WrpcClient.connect(url, { validation: { ajv } })`)
-  **pre-validates locally** and rejects a doomed call with the same
+  its own `validatorCompiler` (`WrpcClient.connect(url, { validatorCompiler:
+  ajv })`) **pre-validates locally** and rejects a doomed call with the same
   400 + details, without the round trip. Strip them with
   `introspection: { schemas: false }` if the payload matters.
+
+### Levels {#levels}
+
+The compilers and the switches are set wherever they apply — on the server
+(`RpcServer`, `Server`, the adapters, `PeerHost`), on a router, on a unit
+(reserved keys, like `hooks`) and on a procedure — and each **field** comes
+from the nearest level that sets it, as a route's options win over a plugin's
+in fastify:
+
+```js
+new Server({ router, validatorCompiler: ajv, serializerCompiler: ({ schema }) => fjs(schema) });
+
+defineRouter({
+  reports: {
+    validation: { output: true },              // this unit's results are checked
+    export: procedure({
+      serializer: false,                       // this one is written whole: it holds bytes
+      schema: { response: { 200: reportSchema } },
+      handler: async () => ({ pdf: bytes }),
+    }),
+  },
+});
+```
+
+A router merged into another keeps its own levels beneath the merged
+router's, and `validatorCompiler: null` takes a compiler back for a level and
+the ones below it. The levels resolve once, when the server binds the router —
+a call reads the outcome, never the levels.
+
+### Switches {#switches}
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `validation.input` | `true` | Run the input check (`schema` parts, or `input`). |
+| `validation.output` | `false` | Check a result (and each value of a feed) against `schema.response` or `output` — a 500 when it fails. |
+| `serializer` | `true` | Serialize by `schema.response` where a `serializerCompiler` is given; `false` writes the result whole with `JSON.stringify`. |
+
+`validation` was where 3.x took the compilers (`validation: { ajv,
+serializer }`); that spelling is a `ConfigError` that names the new one. An
+`emits` entry is a level too — `schema: { data }` beside its declaration
+serializes the event's data wherever it is sent.
 
 A function validator returns the (possibly coerced) value, or throws.
 Returning `undefined` keeps the original — so a pure assertion needs no
@@ -161,9 +213,10 @@ procedure({
 });
 ```
 
-On a subscription, `output` validates **each yielded value**, and it sees the
-payload rather than the [`tracked()`](./subscriptions#resuming) wrapper: a
-schema describes what the client receives, not how it is labelled.
+On a subscription, `output` — where `validation: { output: true }` turns it on
+— validates **each yielded value**, and it sees the payload rather than the
+[`tracked()`](./subscriptions#resuming) wrapper: a schema describes what the
+client receives, not how it is labelled.
 
 ### Timeouts and queues
 

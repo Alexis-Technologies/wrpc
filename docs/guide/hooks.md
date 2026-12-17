@@ -26,18 +26,23 @@ const router = defineRouter(units, {
 
 ## The pipeline
 
+Since 4.0 a call runs fastify's lifecycle, stage for stage:
+
 ```mermaid
 flowchart TD
-  P["call packet"] --> R{"onRequest"}
-  R -->|session restore + access| V1{"preValidation"}
-  V1 -->|input validator| V2{"preHandler"}
+  P["call packet<br>(routed by its method)"] --> R{"onRequest"}
+  R -->|session restore + access| PP{"preParsing"}
+  PP -->|parsing: a REST body| V1{"preValidation"}
+  V1 -->|input validation| V2{"preHandler"}
   V2 -->|handler| V3{"preSerialization"}
-  V3 -->|output validator| SND{"onSend"}
-  SND -->|write the callback| RSP{"onResponse"}
+  V3 -->|output validation, if on;<br>serialization| SND{"onSend"}
+  SND -->|write the payload| RSP{"onResponse"}
   R -.->|throw| E
+  PP -.->|throw| E
   V1 -.->|throw| E
   V2 -.->|throw| E
   V3 -.->|throw| E
+  SND -.->|throw| E
   E{"onTimeout on 408,<br>then onError"} --> WE["error callback"]
 ```
 
@@ -45,21 +50,34 @@ Diamonds are hook phases; the labels on the arrows are the machinery that runs
 between them. Everything on the solid path can end the call by throwing —
 `onResponse` runs after the write and cannot.
 
+The packet's envelope is read before anything else — its `method` is what
+routes it — so what *parsing* means after `preParsing` is the payload: the
+body of a REST call, parsed only once the session and the per-call gate let
+the caller through. A packet's args came with its frame, and `preParsing`
+sees them as they arrived. **Serialization** is the stage between
+`preSerialization` and `onSend`: the result is written once, by the
+procedure's serializer (the projection of its `schema.response` — see
+[Compilers](./router#compilers)) or by `JSON.stringify`, and that payload is
+what every path sends — one call, an HTTP batch, a REST body. Output
+validation is off unless a level turns it on (`validation: { output: true }`),
+as in fastify.
+
 ## Phases
 
 | Phase | When | Payload | Typical use |
 | --- | --- | --- | --- |
 | `onRequest` | packet accepted, before session restore and access | the packet | rate limit, IP block |
-| `preValidation` | after access, before `input` validation | raw args | roles, tenant, ACL |
+| `preParsing` | after access, before the payload is parsed | the payload as it arrived: a packet's args, a REST call's `{ params, query, body }` with the raw body (return a value to replace) | decrypt, decompress, measure |
+| `preValidation` | after parsing, before `input` validation | raw args | roles, tenant, ACL |
 | `preHandler` | after `input` validation | validated args | load the user, open a transaction |
-| `preSerialization` | after the handler, before `output` validation | the result | redact fields (return a value to replace) |
-| `onSend` | before the callback packet is written | the packet (mutable) | last-chance reshaping |
+| `preSerialization` | after the handler, before output validation and serialization | the result | redact fields (return a value to replace) |
+| `onSend` | after serialization, before the write | `(context, packet, payload)` — the packet frozen, the payload the result's JSON text (or the attachments frame of an answer holding bytes); return a string to replace it | sign, stamp, compress a body |
 | `onResponse` | after the write | the packet | audit, metrics |
 | `onError` | any failure | the error | reporting |
 | `onTimeout` | a 408 specifically (before `onError`) | the error | timeout-specific signals |
 | `onSubscribe` | after access, before a subscription starts | the packet | subscription quotas |
 | `onUnsubscribe` | after a subscription ended, **whatever ended it** | the terminal packet | quota release |
-| `onConnect` / `onDisconnect` | a client attached / went away (router-level only) | `null` / `{ rooms }` — the pre-destroy room snapshot | per-connection state |
+| `onConnect` / `onDisconnect` | a client attached / went away (host- and router-level only) | `null` / `{ rooms }` — the pre-destroy room snapshot | per-connection state |
 
 Rules that hold everywhere:
 
@@ -85,18 +103,27 @@ Rules that hold everywhere:
 - **`onDisconnect` receives `{ rooms }`** — a snapshot of the client's rooms
   taken before teardown emptied the registry; by the time the hook runs,
   `client.rooms` is already empty (see [Rooms](./rooms#joining-and-leaving)).
-- **Inbound events** run the invocation phases (`preValidation`,
-  `preHandler`, `onError`); there is no packet to answer, so
-  `onRequest`/`onSend` do not apply.
-- **Subscriptions** run `preValidation`/`preHandler` around their setup and
-  never per value — the value loop is the hottest path in the library and
-  stays hook-free by design.
+- **`onSend` reads the packet and replaces the payload.** The packet is
+  frozen — a hook that writes to it throws, and the call answers 500 — and
+  a hook that returns a string (or an attachments frame) replaces what is
+  written. In 3.x `onSend` ran before serialization and mutated the packet;
+  the [CHANGELOG](https://github.com/Alexis-Technologies/wrpc/blob/main/CHANGELOG.md)
+  has the upgrade.
+- **Inbound events** run the invocation phases (`preParsing`,
+  `preValidation`, `preHandler`, `onError`); there is no packet to answer,
+  so `onRequest`/`onSend` do not apply.
+- **Subscriptions** run `preParsing`/`preValidation`/`preHandler` around
+  their setup and never per value — the value loop is the hottest path in
+  the library and stays hook-free by design; a serializer, where one is
+  compiled, still writes each value.
 - `system/introspect` is a procedure like any other: router-level hooks
   apply to it (that is also why `introspection: 'session' | false` exists).
 
-## Three levels, one flat pipeline
+## Four levels, one flat pipeline {#levels}
 
 ```js
+new Server({ router, hooks: { onRequest: audit } });   // every router of the server
+
 const router = defineRouter(
   {
     billing: {
@@ -114,11 +141,13 @@ const router = defineRouter(
 router.addHook('onError', reportToSentry);     // additive, after the fact
 ```
 
-The levels flatten **once**, when the router is built: dispatch walks one
-frozen array per phase — `router` hooks first, then the unit's, then the
-procedure's — and a phase nobody registered costs a single length check.
-`merge()` carries all three levels with it (router-level lists concatenate,
-this router's first).
+The levels flatten **once**, when the router is built and bound to its
+server: dispatch walks one frozen array per phase — the server's hooks
+first, then the router's, the unit's, the procedure's — and a phase nobody
+registered costs a single length check. The server's level (`hooks` on
+`RpcServer`, `Server`, the adapters, `PeerHost`) reaches the system router
+(`system/introspect`) too. `merge()` carries the router's three levels with
+it (router-level lists concatenate, this router's first).
 
 Like fastify's route-level hooks, a unit or procedure hook scopes behavior
 to exactly the surface that owns it; `hooks` and `on` are the two reserved
