@@ -35,7 +35,9 @@ Options:
                         client.use(); '-' writes to stdout
   --openapi <path>      Also write an OpenAPI 3 document projected from the
                         procedures that declare an 'http' mapping
-  --format <cjs|esm>    Module format for --schema (default: cjs)
+  --protoarray <path>   Also write the protoarray codecs of the payloads the
+                        server types, and their contract
+  --format <cjs|esm>    Module format for --schema and --protoarray (default: cjs)
   --timeout <ms>        Give up on a server that has not answered in full by
                         then (default: 30000)
   -h, --help            Show this help
@@ -68,6 +70,15 @@ not an inference: what the introspection carries is what the document says.
 (Under the fastify adapter you can also let `@fastify/swagger` build one
 from the delegated routes; `--openapi` covers the built-in `Server` and
 every other host.)
+
+`--protoarray` writes the codecs of every payload the server types with the
+[protoarray codec](./protoarray#typed-payloads), from the snapshots its
+introspection carries under `introspection: { snapshots: true }`: one
+standalone module of protoarray's `inline` runtime — both wires, no
+`new Function`, no protoarray at run time — exporting each schema and
+`contract`, the schemas by payload key, which `protoarrayCodec({ contract })`
+takes. protoarray itself is resolved from the project the command runs in.
+One stdout per run across all four.
 
 ## Describing procedures
 

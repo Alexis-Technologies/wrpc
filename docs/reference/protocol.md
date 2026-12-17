@@ -103,7 +103,9 @@ The rules that keep this compatible in every direction:
 - The name `wrpc.` is reserved as a prefix: applications must not mint their
   own subprotocols under it. Besides revisions it holds the **carrier
   tokens** of [connection metadata](#connection-metadata) — offers that are
-  read, never selected.
+  read, never selected — and, since 4.0, the tokens of a
+  [packet codec](#packet-codecs) (`wrpc.pa.t.<id>`), which only a server
+  whose own codec reads one selects.
 
 The other carriers have no subprotocol, and each says the revision where it
 can. Between two 2.0+ ends, the four that negotiate it look like this:
@@ -211,6 +213,9 @@ has the upgrade order.
 | `headers` and `cache` on a procedure's `http` descriptor in **introspection** | [Introspection](#introspection) | Additive: unknown keys of a descriptor are ignored. | nothing |
 | `schema.returns` on an `emits` entry in **introspection** (since 4.0), and an ask's answer checked by it | [Introspection](#introspection), [Asks](#asks-an-event-with-an-id) | Additive: an older client ignores the key and answers as it always did; a 4.0 server checks that answer like a newer client's, a `400` for one that does not hold. | nothing |
 | **Per-call auth** (since 4.0): `401` with `details.reason` and `403` with `reason: 'forbidden'` from a server with `auth`; the **`auth`** credential on `call`, `subscribe` and `event`; `authz` in **introspection** under `introspection: { authz: true }` | [Sessions](#sessions), [`call`](#call-client-server) | Opt-in on the server. An older client is answered `401` where it was answered `403`, and refreshes if `401` is in its `refresh.on` (the default); it never sends `auth`. An older server answers `403` without a reason, and a 4.0 client treats that as before — a refresh when `403` is listed. A 4.0 client that sends `auth` to an older server is checked by its connection's session, and that server's hooks see the field. | send `auth` only to a 4.0 server |
+| **Packet codecs** (since 4.0): the `wrpc.pa.*` subprotocol tokens, `wrpc-codec` on an HTTP response and a body's `codec=` type, `wrpc_codec` on an SSE stream and `codec` on its `ready` frame, `codec` on a port's first `ping`/`pong`, in WebTransport capabilities, a WebRTC description's caps and a broker session's `hello`/`welcome`; framed message kind 7 | [Packet codecs](#packet-codecs) | Negotiated: a peer that offers no token is selected none and spoken to in JSON; an older server ignores the tokens, the header, the query and the fields, and an older client sends none. | nothing |
+| **Typed payloads** (since 4.0): `pt` on a `ping`/`pong`, the `~` tags of the codec's envelope; `snapshots` in introspection under `introspection: { snapshots: true }` | [Typed payloads](#typed-payloads) | Inside a negotiated codec only: an older peer never negotiates one. Introspection's new key is ignored by an older client. | nothing |
+| A codec's **REST bodies** (`application/x-protoarray; schema=<id>`) and its **backplane envelope** (`wrpc-pa:<id>:`), since 4.0 | [REST bodies](#rest-bodies), [The backplane](#backplane) | REST: opt-in per request, by the caller's `Content-Type` and `Accept`. The backplane: **not additive** — an instance without the codec drops the envelope and logs `backplane.encoded`. | the backplane: turn `codec.backplane` on only once every instance runs the codec — a two-step rollout |
 | **WebRTC**: the data-channel framing, the signaling messages, the trust assertions | [WebRTC](#webrtc) | A new carrier: a 1.0 peer has no WebRTC transport and never meets it. | nothing |
 | The **compression rule** — `enc` lists, a sender compresses with the first codec of its own list the peer announced | [Compression](#compression) | Governs only what two 2.0 ends negotiate. | nothing |
 | **WebTransport**, the **broker binding**, **session encryption** with **sealed requests** and **broker sealing** — experimental | [WebTransport](#webtransport), [Broker binding](#broker-binding), [Session encryption](#session-encryption) | New carriers and formats, opt-in on both ends; a 1.0 peer never meets them. | nothing |
@@ -240,9 +245,11 @@ the wire error object) with the mapped status — external REST semantics.
 This is additive: a peer that ignores `http` keeps every existing mode.
 
 Everything on this page describes the **JSON framing**, which is the
-protocol. An application MAY replace the framing on both of its own ends
-with an injected [wire codec](../guide/codec) — that is an opt-in
-arrangement outside this page's interoperability promise: an independent
+protocol — and, since 4.0, the [packet codecs](#packet-codecs) two ends
+**negotiate** on it, falling back to that JSON. An application MAY also
+replace the framing on both of its own ends with an injected static
+[wire codec](../guide/codec) — that is an opt-in arrangement outside this
+page's interoperability promise: an independent
 implementation is only guaranteed to interoperate over JSON. The same
 holds for REST bodies: both REST modes' bodies (declared routes' plain
 results and the conventional mode's callback envelopes, requests and
@@ -835,6 +842,7 @@ chunk of a stream it does not know:
       1     binary attachments: u32 headerLen (big-endian), JSON `[packet, [[path, byteLength], …]]`, then the buffers back to back
       3     a packet, compressed with the codec negotiated on ping/pong (below); the receiver inflates, then reads it as a text frame
       4     a chunk, compressed likewise; the receiver inflates, then reads it as a binary chunk
+      7     a packet, or a batch, in the binary form of a negotiated packet codec (below, since 4.0)
       other reserved — a 400 error packet
 ```
 
@@ -1618,6 +1626,169 @@ frame replayed to another instance would otherwise be new to it. A receiver
 MAY consult a memory shared by the instances (keyed by the envelope's own
 header — key id, sender salt, counter) to refuse the replay within that
 allowance too.
+
+## Packet codecs <Badge type="info" text="since 4.0" /> {#packet-codecs}
+
+A **packet codec** writes the packets of one connection in another form
+than JSON. Unlike the static [wire codec](../guide/codec), which both ends
+must simply agree on, a packet codec is **negotiated per connection**:
+each end offers the tokens it speaks, the server picks one, and a
+connection with nothing in common — or with a peer that offers nothing,
+which is every release before 4.0 — speaks the JSON of this page as
+before. The one packet codec wRPC defines is **protoarray**
+(`@alexify/wrpc/protoarray`); its tokens are `pa.<form>.<envelope id>`:
+
+| Token | Form |
+| --- | --- |
+| `pa.t.<id>` | **text**: a packet is the envelope's positional array, JSON — `[tag, …fields]` |
+| `pa.b.<id>` | **binary**: a packet is framed message kind 7 |
+
+`<id>` names a version of the [envelope](#codec-envelope) (eight hex digits,
+the FNV-1a fingerprint protoarray gives its schema). A server answers with
+its own first form the offer holds, at the newest envelope version both
+ends know. A codec connection speaks [revision 2](#versioning): a server
+with `attachments: false` negotiates no codec.
+
+### Negotiation {#codec-negotiation}
+
+```mermaid
+sequenceDiagram
+  participant C as client
+  participant S as server
+  Note over C,S: WebSocket — the subprotocol
+  C->>S: Sec-WebSocket-Protocol: wrpc.pa.t.6833230d, wrpc.pa.b.80d9dead, wrpc.v2, wrpc.v1
+  S-->>C: Sec-WebSocket-Protocol: wrpc.pa.t.6833230d
+  Note over C,S: HTTP — a response says, the next request uses
+  C->>S: POST, JSON body
+  S-->>C: wrpc-codec: pa.t.6833230d, pa.b.80d9dead
+  C->>S: POST, Content-Type: application/x-protoarray; codec=pa.t.6833230d
+  Note over C,S: worker port — the first ping
+  C->>S: { "type": "ping", "v": 2, "codec": ["pa.t.6833230d"] }
+  S-->>C: { "type": "pong", "v": 2, "pace": true, "codec": "pa.t.6833230d" }
+```
+
+| Carrier | Offer | Answer |
+| --- | --- | --- |
+| WebSocket | subprotocol tokens `wrpc.pa.<form>.<id>`, before the revisions | the token selected; a server whose application negotiates on its own never sees them |
+| HTTP | — | every response's `wrpc-codec` (the server's tokens, its order, exposed to script on another origin); a client takes the first it speaks for its next request, whose `Content-Type: application/x-protoarray; codec=<token>` names it, and is answered in it. A token the server does not speak is a `415` that read nothing; a server that answers without the header did not read the codec either: the same packets go again as JSON |
+| SSE | `wrpc_codec=<tokens>` in the event stream's query | `codec` on the `ready` frame; the text form only — a data line is text. A channel's POSTs name the token like HTTP's |
+| Worker port | `codec` (a list) on the first `ping` | `codec` (one token) on its `pong`, which leaves in JSON; every packet after it is in the codec |
+| WebTransport | `codec` (a list) in the capabilities each end sends first | none: both ends take the first token of the **server's** list the client's holds — the rule a server applies everywhere. A stream's chunks stay on the control stream under a codec |
+| WebRTC | `codec: { host, client }` in a description's caps | none: each direction of a link takes the first of its host's list the other end's client offered |
+| Broker session | `wrpc-codec` on the `hello` (comma-joined) | `wrpc-codec` on the `welcome`; a stateless request stays JSON — it is revision 1 |
+
+A packet one end wrote before the codec was agreed on is JSON: a text-form
+connection reads a JSON packet object, or a batch of them, as itself.
+
+### The envelope {#codec-envelope}
+
+The envelope is a protoarray `union` picked by `type`: one branch per kind
+of packet, every field of 4.0 in it, in the order the tag numbers below
+give. A packet kind that carries a payload has a second value, its name
+with `~` — the same branch, its payload [typed](#typed-payloads):
+
+| Tag | Type | Fields, in order |
+| --- | --- | --- |
+| 0, 1 | `call`, `call~` | `id`, `method`, `args`, `meta`, `timeout`, `tp`, `ts`, `auth` |
+| 2, 3 | `callback`, `callback~` | `id`, `result`, `error` |
+| 4, 5 | `event`, `event~` | `name`, `data`, `id`, `meta`, `tp`, `ts`, `auth` |
+| 6, 7 | `subscribe`, `subscribe~` | `id`, `method`, `args`, `lastEventId`, `meta`, `tp`, `ts`, `auth` |
+| 8, 9 | `data`, `data~` | `id`, `data`, `eventId` |
+| 10 | `end` | `id`, `error` |
+| 11, 12 | `unsubscribe`, `cancel` | `id` |
+| 13 | `stream` | `id`, `name`, `size`, `status`, `limit`, `cancel`, `pace` |
+| 14, 15 | `ping`, `pong` | `enc`, `v`, `pace`, `pt` |
+
+`id`, `args`, `result`, `data`, `meta`, `error`, `lastEventId`, `eventId`,
+`enc` and `pt` are `json`; `method` and `name` strings; the rest optional
+scalars. A field the wire leaves out arrives absent, as in JSON — except a
+**payload**, which arrives `null`: the wire does not tell a payload that is
+`null` from one that is missing. A field a later version of wRPC adds is
+appended to its branch in a new envelope version (the versions only ever
+append; `wrpc` tests each one against the one before with protoarray's
+`./evolve`), so two ends of different releases settle on the newest one
+both know.
+
+**The text form.** `{ "type": "call", "id": "7", "method": "chat/send", "args": { "text": "hi" } }`
+is `[0,"7","chat/send",{"text":"hi"}]`; a batch is an array of such arrays —
+a packet starts with its tag, a number, a batch with an array. A payload a
+serializer already wrote is spliced in as it is.
+
+**The binary form** is framed message kind 7:
+
+```
+0x00 0x07  uvar count  message…          count 0: one packet; n: a batch of n
+message:   uvar envLen  envelope  uvar payloadLen+1  payload
+```
+
+`envelope` is protoarray's binary wire of the packet without its payload
+(an envelope of its own, `pa.b.<id>`); the payload follows as its JSON in
+UTF-8 — protoarray's binary wire writes a string past 21 characters as
+UTF-16, which would double a JSON payload — or as its schema's bytes when
+typed; `0` is no payload. Both forms carry a packet that holds bytes as an
+[attachments frame](#binary-chunks) whose header holds the text form's
+array instead of the packet object.
+
+### Typed payloads {#typed-payloads}
+
+On a codec connection a payload can be written by the **schema** of the
+procedure, event or answer it belongs to — `["Ada",36]` for
+`{ name: 'Ada', age: 36 }` in the text form, the schema's binary wire in the
+binary one — where both ends hold that schema. A payload is named by a key,
+its part and its target:
+
+| Key | The payload of |
+| --- | --- |
+| `a:<unit>/<method>` | a `call`'s or a `subscribe`'s `args` |
+| `r:<unit>/<method>` | a call's `callback` `result` |
+| `d:<unit>/<method>` | a feed's `data` values |
+| `o:<unit>/<event>` | an `event` a client sends |
+| `e:<unit>/<event>` | an `event` a server sends |
+| `q:<unit>/<event>` | the `callback` `result` that answers an ask |
+
+A client offers the keys it holds a schema of on a `ping` — `pt`, a list of
+`[key, schema id]` — and the server answers with a `pong` whose `pt` lists
+the indices of the offer it takes: those it holds the same schema of (the
+same id) and types on this carrier. From the `pong` on, either end MAY
+write an agreed payload typed; a typed packet says so by its tag (`call~`,
+`callback~`, `event~`, `subscribe~`, `data~`), so nothing waits on the
+agreement — an end reads every key it offered or took, by its target:
+the packet's `method` or `name`, or the call, feed or ask its `id` answers.
+A typed payload that does not read is the call's `400`. A schema's id is
+the fingerprint of its canonical form, so a schema that changed at one end
+is simply not agreed on.
+
+`introspection: { snapshots: true }` puts the metaschema snapshot of each
+schema a payload is typed by into introspection — `snapshots: { args,
+result | data }` on a method, `{ args }` on an `on` handler, `{ data,
+returns }` on an `emits` entry — for a client to compile.
+
+### REST bodies {#rest-bodies}
+
+Where a level's `codec.rest` is on, a REST body is written by a schema
+where it **is** the value the schema describes:
+
+- a conventional call's body — its args — named by
+  `Content-Type: application/x-protoarray; schema=<id>`: the positional
+  JSON of the procedure's input schema. A schema the server does not read
+  it by is a `415`;
+- a declared route's result, for a request whose `Accept` names
+  `application/x-protoarray`: answered under
+  `Content-Type: application/x-protoarray; schema=<id>` (`Vary: Accept`).
+
+A callback envelope, a declared route's request (one part of its args) and
+an error stay JSON.
+
+### The backplane {#backplane}
+
+Where an `emits` entry's `codec.backplane` is on, a room's event crosses
+the backplane as `wrpc-pa:<id>:` and the positional JSON of the codec's
+backplane envelope — `v`, `instance`, `epoch`, `seq`, `rooms`, `name`,
+`data`, `unreliable`, `typed` — its `data` written by the entry's schema
+where it has one (`typed`). Compression (`wrpc-enc:`) and sealing
+(`wrpc-sealed:`) wrap it as they wrap JSON. An instance without the codec
+cannot read it, drops it and logs `backplane.encoded`: turn it on only once
+every instance runs the codec. The cluster's channels stay JSON.
 
 ## Compression <Badge type="info" text="since 2.0" /> {#compression}
 

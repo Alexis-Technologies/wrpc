@@ -46,7 +46,7 @@ with every adapter; the network half belongs to the shell.
 | `backplane` | `null` | Carries room events between instances — see [Scaling](./scaling). |
 | `instanceId` | a uuid | Identifies this instance on the backplane. |
 | `generateId` | uuid v4 | Every id the server mints — `instanceId`, client ids, context uuids, stream ids, REST packet ids, SSE channel ids, the cluster epoch. Bring your own (cuid/ulid). See [Identifiers](./production#identifiers). |
-| `introspection` | `true` | `system/introspect` exposure: `true` public, `'session'` gated, `false` off; or `{ access, schemas, authz }` — `schemas: false` keeps the input schemas back, `authz: true` adds each method's [effective `authz`](./auth#feeds). |
+| `introspection` | `true` | `system/introspect` exposure: `true` public, `'session'` gated, `false` off; or `{ access, schemas, authz, snapshots }` — `schemas: false` keeps the input schemas back, `authz: true` adds each method's [effective `authz`](./auth#feeds), `snapshots: true` the metaschema snapshots of [typed payloads](./protoarray#typed-payloads). |
 | `maxBatch` | `128` | Packets accepted in one [batch frame](./client#batching). |
 | `maxSubscriptions` | `256` | Concurrent [subscriptions](./subscriptions) per client. |
 | `maxCalls` | `1000` | In-flight calls per client; past it a call answers `429`. |

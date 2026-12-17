@@ -246,6 +246,7 @@ export default withMermaid({
               { text: 'WebRTC: identity and trust', link: '/guide/webrtc-trust' },
               { text: 'WebTransport', link: '/guide/wt' },
               { text: 'Wire codec', link: '/guide/codec' },
+              { text: 'The protoarray codec', link: '/guide/protoarray' },
               { text: 'uWebSockets.js', link: '/guide/adapters/uws' },
               { text: 'Fastify', link: '/guide/adapters/fastify' },
               { text: 'Express', link: '/guide/adapters/express' },

@@ -1,5 +1,12 @@
 # Wire codec
 
+::: tip A codec both ends negotiate
+[The protoarray codec](./protoarray) is one the two ends of every
+connection agree on — in a text or a binary form, falling back to JSON
+with a peer that offers none — rather than one both must share. This page
+is about the static kind.
+:::
+
 By default every wRPC packet travels as JSON. The `codec` option replaces
 that framing with your own — superjson, devalue — injected on **both** sides
 (for encryption, see [Encryption](./encryption): a codec is synchronous and

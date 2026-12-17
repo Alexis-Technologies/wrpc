@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## How this guidance is laid out
 
-It is split by folder, the way the sibling `syncom` does it: this file holds what is true of the whole repository, and each folder's `CLAUDE.md` holds what is true of that folder — read when a file of the folder is. Before working in a folder, read its file; before working across two, read both.
+It is split by folder: this file holds what is true of the whole repository, and each folder's `CLAUDE.md` holds what is true of that folder — read when a file of the folder is. Before working in a folder, read its file; before working across two, read both.
 
 | Folder | Its `CLAUDE.md` holds |
 | ------ | --------------------- |
@@ -19,6 +19,7 @@ It is split by folder, the way the sibling `syncom` does it: this file holds wha
 | `src/compression/` | per-message codecs and their negotiation; HTTP/SSE content coding |
 | `src/deflate/` | the pure-JS DEFLATE codec (`./deflate`) |
 | `src/adapters/` | uWebSockets.js, fastify, express (`./uws`, `./fastify`, `./express`) |
+| `src/protoarray/` | the protoarray codec (`./protoarray`) |
 | `src/sse/` | Server-Sent Events as a transport (`./sse`) |
 | `src/scaling/`, `src/engine/`, `src/telemetry/`, `src/query/`, `src/auth/`, `src/cli/` | one short file each |
 | `tests/` | the runner, the shared helpers and contract suites, the warnings, which devDependency is whose |

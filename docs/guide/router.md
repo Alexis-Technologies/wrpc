@@ -196,6 +196,7 @@ a call reads the outcome, never the levels.
 | `validation.input` | `true` | Run the input check (`schema` parts, or `input`). |
 | `validation.output` | `false` | Check a result (and each value of a feed) against `schema.response` or `output` — a 500 when it fails. |
 | `serializer` | `true` | Serialize by `schema.response` where a `serializerCompiler` is given; `false` writes the result whole with `JSON.stringify`. |
+| `codec` | nothing typed | What a negotiated packet codec does from this level down — the payloads it writes by their schemas, on which carriers, REST bodies, the backplane: [The protoarray codec](./protoarray#typed-payloads). |
 
 `validation` was where 3.x took the compilers (`validation: { ajv,
 serializer }`); that spelling is a `ConfigError` that names the new one. An
