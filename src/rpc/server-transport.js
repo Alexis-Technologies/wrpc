@@ -73,6 +73,11 @@ const reshaped = (packet, serialized) => {
   return payload === undefined ? packet : decodeAttachments(payload);
 };
 
+// Whether a connection's codec leaves a packet's bytes to an attachments
+// frame: none does, and so does a negotiated one (in its own wire); a
+// static codec owns the bytes.
+const framesBytes = (codec) => codec === null || codec.negotiated === true;
+
 // A feed's value or an event's data through its serializer: the payload
 // spliced into its packet where it leaves. Bytes cannot pass a serializer —
 // it would have to skip them, and the projection with them — so they are a
@@ -80,7 +85,7 @@ const reshaped = (packet, serialized) => {
 // carries bytes (a Client, a transport).
 const serializedData = (target, serialize, data, what) => {
   if (data === undefined) return null;
-  if (target.attachments !== false && (target.codec ?? null) === null && hasBytes(data)) {
+  if (target.attachments !== false && framesBytes(target.codec ?? null) && hasBytes(data)) {
     throw new WrpcError(`${what} that holds bytes cannot go through a serializer: set serializer: false on it`, {
       code: 500,
       expose: true,
@@ -93,7 +98,12 @@ const serializedData = (target, serialize, data, what) => {
 // spliced into its envelope, an attachments frame when it holds bytes the
 // connection may carry as such, JSON otherwise.
 const packetText = (transport, packet, serialized = null) => {
-  if (transport.codec) return transport.codec.encode(reshaped(packet, serialized));
+  const { codec } = transport;
+  if (codec) {
+    // A negotiated codec splices the payload itself, and frames bytes.
+    if (codec.negotiated === true) return codec.encode(packet, serialized, transport.attachments !== false);
+    return codec.encode(reshaped(packet, serialized));
+  }
   if (serialized !== null) return frameOf(packet, serialized);
   if (transport.attachments !== false && hasBytes(packet)) return encodeAttachments(packet);
   return JSON.stringify(packet);
@@ -158,6 +168,7 @@ module.exports = {
   isInboundTransport,
   frameOf,
   reshaped,
+  framesBytes,
   serializedData,
   packetText,
   ServerTransport,

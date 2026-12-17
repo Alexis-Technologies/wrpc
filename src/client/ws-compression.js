@@ -34,12 +34,17 @@ const createWsCompression = (option) => {
       return active === null ? null : active.id;
     },
     offer: JSON.stringify({ type: 'ping', enc: local.ids }),
+    // The offer as a packet, for a connection whose codec writes it.
+    ping: { type: 'ping', enc: local.ids },
     get active() {
       return active !== null;
     },
     accept(text) {
       if (typeof text !== 'string' || !text.startsWith(PONG_PREFIX)) return null;
-      const packet = jsonParse(text);
+      return this.acceptPong(jsonParse(text));
+    },
+    // The same for a pong a codec decoded.
+    acceptPong(packet) {
       if (!packet || packet.type !== 'pong') return null;
       active = typeof packet.enc === 'string' ? codecById(local, packet.enc) : null;
       return active !== null;

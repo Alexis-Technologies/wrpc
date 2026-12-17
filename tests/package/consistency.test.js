@@ -967,8 +967,9 @@ describe('the docs', () => {
       ...['backplane', 'cluster'].flatMap((prefix) => ['unsealed', 'keys', 'open'].map((kind) => `${prefix}.${kind}`)),
     ];
     // Matched by a sink, yet not a line: createEnvelope's `event` OPTION is
-    // the prefix of the three computed names above.
-    const NOT_EVENTS = new Set(['backplane']);
+    // the prefix of the three computed names above, and `data` the payload of
+    // the `event` kind in the protoarray codec's table of payload fields.
+    const NOT_EVENTS = new Set(['backplane', 'data']);
 
     const written = new Map();
     for (const file of walk('src')) {

@@ -5,6 +5,7 @@
 // one seam every transport, built-in or not, goes through.
 
 const { WrpcClient, ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus } = require('./core.js');
+const { CODEC_PROTOCOL, CODEC_TOKEN } = require('../wire.js');
 const { jsonParse, positiveInteger, normalizeWaterMarks, WRITE_HIGH_WATER_MARK } = require('../utils.js');
 const { decodeAttachments } = require('../attachments.js');
 const { createWsCompression } = require('./ws-compression.js');
@@ -157,8 +158,12 @@ class ClientWsTransport extends ClientTransport {
   async open(options = {}) {
     if (this.active) return Promise.resolve();
     if (this.#opening) return this.#opening;
-    // Under a wire codec a packet is not JSON, and the negotiation ping
-    // would not be either: the option is left off there.
+    // A negotiated codec is this connection's to agree on: the last one's
+    // is gone with it (protocol.md#packet-codecs).
+    if (this.negotiated) this.codec = null;
+    // Under a static wire codec a packet is not JSON, and the negotiation
+    // ping would not be either: the option is left off there. A negotiated
+    // codec writes the ping, and the pong, in its own form.
     this.#compression = this.codec ? null : createWsCompression(options.compression);
     this.#negotiating = this.#compression !== null;
     const { high, low, ceiling } = wsMarks(options.ws);
@@ -185,7 +190,7 @@ class ClientWsTransport extends ClientTransport {
       // gets a refusal, never plaintext.
       const url =
         encryption === null ? this.url : `${this.url}${this.url.includes('?') ? '&' : '?'}${encryption.param}=1`;
-      const offer = options.protocols ?? (this.attachments === false ? [WRPC_V1] : [WRPC_V2, WRPC_V1]);
+      const offer = options.protocols ?? this.#offer();
       // A copy the handshake may write to (`carried`), and where a transport
       // that already met a revision-1 server asks for the query carrier.
       const handshake = this.#requery ? { ...options, carrier: 'query' } : { ...options };
@@ -222,7 +227,10 @@ class ClientWsTransport extends ClientTransport {
       const established = () => {
         // First on the wire, before the core's own open handler sends
         // anything: the pong that answers it is what turns compression on.
-        if (this.#compression !== null) this.#send(this.#compression.offer);
+        if (this.#compression !== null) {
+          const { codec } = this;
+          this.#send(codec ? codec.encode(this.#compression.ping) : this.#compression.offer);
+        }
         this.active = true;
         this.emit('open');
         this.#opening = null;
@@ -230,7 +238,10 @@ class ClientWsTransport extends ClientTransport {
       };
       const onOpen = () => {
         this.protocol = socket.protocol || '';
-        this.revision = this.protocol === WRPC_V2 ? 2 : 1;
+        // A codec's token: revision 2, and every packet in its form.
+        const token = CODEC_TOKEN.test(this.protocol) ? this.protocol.slice(CODEC_PROTOCOL.length) : null;
+        if (token !== null && this.negotiated?.speaks(token)) this.codec = this.negotiated.open(token);
+        this.revision = this.protocol === WRPC_V2 || this.codec?.negotiated === true ? 2 : 1;
         // Offered `wrpc.v2`, answered `wrpc.v1`: possibly a 1.0 server, and
         // 1.0 reads the declared bags from the connect URL only — the
         // tokens this handshake carried went unread. Dialled again, once,
@@ -300,6 +311,18 @@ class ClientWsTransport extends ClientTransport {
     this.#socket.close();
   }
 
+  // The subprotocols offered: a negotiated codec's tokens first — selected
+  // only by a server whose codec reads one — then the revisions this end
+  // speaks, newest first.
+  #offer() {
+    if (this.attachments === false) return [WRPC_V1];
+    const tokens = this.negotiated ? this.negotiated.offers('ws') : [];
+    const offer = [];
+    for (let i = 0; i < tokens.length; i++) offer.push(`${CODEC_PROTOCOL}${tokens[i]}`);
+    offer.push(WRPC_V2, WRPC_V1);
+    return offer;
+  }
+
   // A peer that stopped answering will never complete a close handshake, so
   // waiting for one would gate the reconnect on the socket's own timeout.
   // Report the close now; the socket's later 'close' is then a no-op.
@@ -324,7 +347,11 @@ class ClientWsTransport extends ClientTransport {
   #deliver(data) {
     // Only until the first pong answered the offer — a plain pong is a
     // no, and either way nothing is inspected after that.
-    if (this.#negotiating && this.#compression.accept(data) !== null) this.#negotiating = false;
+    if (this.#negotiating) {
+      const { codec } = this;
+      const answer = codec ? this.#compression.acceptPong(decodeQuietly(codec, data)) : this.#compression.accept(data);
+      if (answer !== null) this.#negotiating = false;
+    }
     // A message is a turn of the loop no timer had to grant: a held writer
     // is looked at here too, which is what a throttled page has plenty of.
     if (this.#blocked) this.#drained();

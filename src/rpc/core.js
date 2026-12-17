@@ -1,6 +1,6 @@
 'use strict';
 
-const { Emitter, jsonParse, isCodec, resolveGenerateId, checkLimit } = require('../utils.js');
+const { Emitter, jsonParse, isCodec, isNegotiatedCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { ServerTransport, buildHeaders, isOriginAllowed, readsFrames } = require('../transport.js');
 const { hasTransportShape, isInboundTransport } = require('./server-transport.js');
 const { SessionManager, hashToken, tokenHashOf, isRevoked } = require('./sessions.js');
@@ -23,6 +23,10 @@ const {
   FRAME_ATTACHMENTS,
   FRAME_PACKET_COMPRESSED,
   FRAME_CHUNK_COMPRESSED,
+  FRAME_PROTOARRAY,
+  CODEC_PROTOCOL,
+  CODEC_TOKEN,
+  WRPC_V1,
   WRPC_V2,
 } = require('../wire.js');
 const { isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
@@ -293,6 +297,9 @@ class RpcServer extends Emitter {
   // Its per-request half: sealed HTTP calls unwrapped before routing.
   #sealing = null;
   #codec = null;
+  // A codec the two ends negotiate per connection (@alexify/wrpc/protoarray),
+  // or null: each connection opens its own (`#openCodec`).
+  #negotiated = null;
   #codecOption = null;
   #restCodec = null;
   // Binary attachments (src/attachments.js): on by default, `attachments:
@@ -383,9 +390,9 @@ class RpcServer extends Emitter {
     if (querystring !== null && typeof querystring.parse !== 'function') {
       throw new ConfigError('RpcServer: options.querystring must provide a parse(text) function');
     }
-    if (codec !== null && !isCodec(codec)) {
+    if (codec !== null && !isCodec(codec) && !isNegotiatedCodec(codec)) {
       throw new ConfigError(
-        'RpcServer: options.codec must provide encode(packet)/decode(text), a rest section, or both',
+        'RpcServer: options.codec must provide encode(packet)/decode(text), a rest section, or both — or be a negotiated codec (protoarrayCodec)',
       );
     }
     this.#log = createLoggerWriter(logger);
@@ -459,14 +466,20 @@ class RpcServer extends Emitter {
     // frames — a rest-only codec leaves packet mode JSON), #restCodec the
     // REST body codec. The raw option survives for the public getter.
     this.#codecOption = codec;
-    this.#codec = codec && typeof codec.encode === 'function' && typeof codec.decode === 'function' ? codec : null;
+    this.#negotiated = isNegotiatedCodec(codec) ? codec : null;
+    this.#codec =
+      this.#negotiated === null && codec && typeof codec.encode === 'function' && typeof codec.decode === 'function'
+        ? codec
+        : null;
     this.#restCodec = codec?.rest ?? null;
     // `compression` here is the SOCKET side: accepting per-message
     // compressed frames from a Node ws client that negotiated them. Off by
     // default, like the http/sse/rooms/cluster halves; rides in the limits
     // bag so the dispatcher's ping handler sees it.
     this.#attachments = attachments !== false;
-    // A packet codec owns the wire: attachments are its business, not ours.
+    // A static packet codec owns the wire: attachments are its business, not
+    // ours. A negotiated one speaks revision 2 — its connections carry bytes
+    // as attachments frames whose header is its own wire.
     if (this.#codec) this.#attachments = false;
     this.#limits = {
       maxBatch: checkLimit('RpcServer', 'maxBatch', maxBatch),
@@ -869,6 +882,48 @@ class RpcServer extends Emitter {
    */
   get revision() {
     return this.#attachments ? 2 : 1;
+  }
+
+  /**
+   * The negotiated packet codec (protocol.md#packet-codecs) — what a shell
+   * asks to have its WebSocket engine select a codec's token — or null.
+   */
+  get negotiatedCodec() {
+    return this.#negotiated;
+  }
+
+  /**
+   * The subprotocol a WebSocket upgrade is answered with, from what the
+   * client offered (carrier tokens already dropped): a codec token this
+   * server's codec picks, else the newest revision offered. What a shell
+   * hands its engine as `selectProtocol` when the application configured
+   * no negotiation of its own (revisionProtocols in src/adapters/common.js).
+   */
+  selectProtocol(offered) {
+    if (this.#negotiated !== null && this.#attachments) {
+      const tokens = [];
+      for (let i = 0; i < offered.length; i++) {
+        if (CODEC_TOKEN.test(offered[i])) tokens.push(offered[i].slice(CODEC_PROTOCOL.length));
+      }
+      const token = this.#negotiated.select(tokens, 'ws');
+      if (token !== null) return `${CODEC_PROTOCOL}${token}`;
+    }
+    if (this.#attachments && offered.includes(WRPC_V2)) return WRPC_V2;
+    if (offered.includes(WRPC_V1)) return WRPC_V1;
+    return '';
+  }
+
+  // The codec of a connection that agreed on `token`, or null for JSON: a
+  // token this server's codec does not speak — an engine composed by hand
+  // that selected one anyway — is logged and spoken to in JSON.
+  #openCodec(token, carrier) {
+    if (this.#negotiated === null || typeof token !== 'string' || !this.#negotiated.speaks(token)) {
+      if (typeof token === 'string' && token.length > 0) {
+        this.#log.warn({ event: 'codec.refused', carrier, token: token.slice(0, 64) });
+      }
+      return null;
+    }
+    return this.#negotiated.open(token);
   }
 
   get clients() {
@@ -1333,6 +1388,11 @@ class RpcServer extends Emitter {
       };
       if (typeof raw.peerFrames === 'boolean') raise(raw.peerFrames);
       else raw.once?.('frames', raise);
+    } else if (typeof socket.protocol === 'string' && CODEC_TOKEN.test(socket.protocol)) {
+      // A codec's token (protocol.md#packet-codecs): revision 2, its packets
+      // in the codec's form from the first one.
+      transport.codec = this.#openCodec(socket.protocol.slice(CODEC_PROTOCOL.length), 'ws');
+      if (!this.#attachments) this.#speakRevision1(transport);
     } else if (socket.protocol !== WRPC_V2) {
       this.#speakRevision1(transport);
       // Who is still on 1.0 during an upgrade: per connection, at debug.
@@ -1403,7 +1463,7 @@ class RpcServer extends Emitter {
       // A framed message (wire.js): a compressed packet is dispatched from
       // here, a compressed chunk falls through to the chunk path inflated;
       // an attachments frame is the chunk path's to dispatch (handleBinary).
-      if (bytes[0] === FRAME_MARK && bytes[1] !== FRAME_ATTACHMENTS) {
+      if (bytes[0] === FRAME_MARK && bytes[1] !== FRAME_ATTACHMENTS && bytes[1] !== FRAME_PROTOARRAY) {
         bytes = this.#inflateFrame(client, bytes);
         if (bytes === null) return;
       }

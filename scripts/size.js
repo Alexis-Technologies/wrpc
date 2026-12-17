@@ -178,7 +178,10 @@ const ENTRIES = [
   // client that makes no call are tried for, a wait for a refresh ends with
   // its caller and its connection, and a reconnect refused its credential
   // signs out. Measured 38,017 B against 37,888.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 38 },
+  // 38 -> 39 for the seam of a negotiated packet codec (4.0): the client
+  // offers a codec's tokens, opens the one the server picked and reads its
+  // frames — measured 39,086 B against 38,912.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 39 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -317,6 +320,17 @@ const ENTRIES = [
   // EncryptionError (handshake, key, frame, state) where ~20 bare Errors were,
   // a handshake timeout and a closed connection that say so, and the classes
   // src/errors.js gained. Measured 12,479 B against 12,288.
+  // The protoarray packet codec: the envelope's standalone module (the
+  // closed kernels of protoarray's `inline` runtime, the text and binary
+  // codecs of every envelope version) and the two forms over it. Outside
+  // every other entry: only a page that injects the codec pays for it.
+  // Measured 17.1 KB when the row landed (17,542 B), the module alone 12.2.
+  {
+    label: 'protoarray codec (@alexify/wrpc/protoarray)',
+    entry: 'src/protoarray/index.js',
+    platform: 'browser',
+    budget: 18,
+  },
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',
     entry: 'src/encryption/browser.js',
@@ -472,7 +486,8 @@ const ENTRIES = [
   // them, its hooks in front) — then the Serialization stage before onSend,
   // a feed's values and an outbound event through their serializers.
   // Measured 74,762 B against 71,680 (the entry stood at 70.0 KB before).
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 74 },
+  // 74 -> 75: the same seam, on both halves of a peer — 76,110 B against 75,776.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 75 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

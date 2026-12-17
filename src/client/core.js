@@ -11,6 +11,7 @@ const {
   Emitter,
   jsonParse,
   isCodec,
+  isNegotiatedCodec,
   toKebab,
   backoffDelay,
   createEventStream,
@@ -38,7 +39,17 @@ const {
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { pause, Renewal } = require('./renewal.js');
 const { createClientTelemetry } = require('../telemetry/client.js');
-const { META_HEADER, META_PREFIX, HEADERS_PARAM, META_PARAM, WRPC_V1, WRPC_V2 } = require('../wire.js');
+const {
+  META_HEADER,
+  META_PREFIX,
+  HEADERS_PARAM,
+  META_PARAM,
+  WRPC_V1,
+  WRPC_V2,
+  FRAME_MARK,
+  FRAME_ATTACHMENTS,
+  FRAME_PROTOARRAY,
+} = require('../wire.js');
 
 // How many cancelled calls a client remembers the ids of (see #cancel).
 const MAX_CANCELLED = 1024;
@@ -445,7 +456,15 @@ class ClientTransport extends Emitter {
     // packet holding bytes leaves as an attachments frame (attachments.js)
     // unless the client opted out or the peer speaks revision 1, where the
     // bytes are the JSON 1.0 made of them; a codec owns the wire and skips it.
-    if (this.codec) return void this.write(this.codec.encode(packet), packet?.meta);
+    const { codec } = this;
+    if (codec) {
+      // A negotiated codec frames bytes in its own wire, on revision 2.
+      if (codec.negotiated === true) {
+        const framed = this.attachments !== false && this.revision === 2;
+        return void this.write(codec.encode(packet, null, framed), packet?.meta);
+      }
+      return void this.write(codec.encode(packet), packet?.meta);
+    }
     const framed = this.attachments !== false && this.revision === 2 && hasBytes(packet);
     this.write(framed ? encodeAttachments(packet) : JSON.stringify(packet), packet?.meta);
   }
@@ -594,6 +613,9 @@ class WrpcClient extends Emitter {
   #transportIndex = 0;
   #boundHandlers = null;
   #codec = null;
+  // A codec negotiated per connection (@alexify/wrpc/protoarray), or null:
+  // each transport offers its tokens and opens the one the server picked.
+  #negotiated = null;
   // Binary attachments (attachments.js): on by default, `attachments:
   // false` sends every packet as JSON as revision 1 did.
   #attachments = true;
@@ -808,12 +830,12 @@ class WrpcClient extends Emitter {
     // optional `rest` section frames REST-leg bodies and may be binary.
     // Structural check shared with the server (isCodec).
     if (codec !== undefined && codec !== null) {
-      if (!isCodec(codec)) {
+      if (isNegotiatedCodec(codec)) this.#negotiated = codec;
+      else if (!isCodec(codec)) {
         throw new ConfigError(
-          'WrpcClient: options.codec must provide encode(packet)/decode(text), a rest section, or both',
+          'WrpcClient: options.codec must provide encode(packet)/decode(text), a rest section, or both — or be a negotiated codec (protoarrayCodec)',
         );
-      }
-      this.#codec = typeof codec.encode === 'function' && typeof codec.decode === 'function' ? codec : null;
+      } else this.#codec = typeof codec.encode === 'function' && typeof codec.decode === 'function' ? codec : null;
       this.#codecRest = codec.rest ?? null;
     }
     if (proxy) this.#proxyPacket = proxy;
@@ -1068,6 +1090,9 @@ class WrpcClient extends Emitter {
     // seam: a transport that refuses something (an oversize meta block) has
     // to be able to say so where the application can see it.
     if (this.#codec) this.#transport.codec = this.#codec;
+    // A negotiated codec is the transport's to offer and to open: it sets
+    // its own `codec` once the server answered (protocol.md#packet-codecs).
+    this.#transport.negotiated = this.#negotiated;
     if (!this.#attachments) this.#transport.attachments = false;
     this.#transport.log = this.#log;
     // A transport that mints ids of its own (the broker transport's session
@@ -1167,6 +1192,13 @@ class WrpcClient extends Emitter {
       // a packet and the chunk behind it stay in wire order; the ws
       // transport sets binaryType to 'arraybuffer' for exactly this.
       const view = viewOf(data);
+      // A negotiated codec reads its own frames — kind 7, and kind 1 with
+      // its wire for a header (src/protoarray/forms.js).
+      if (view !== null && view[0] === FRAME_MARK && this.#transport.codec?.negotiated === true) {
+        if (view[1] === FRAME_PROTOARRAY || view[1] === FRAME_ATTACHMENTS) {
+          return void this.#handlePacket(view).catch(escalate);
+        }
+      }
       if (view !== null && this.#attachments && isAttachmentsFrame(view)) {
         return void this.#handleFrame(view).catch(escalate);
       }
@@ -1649,7 +1681,8 @@ class WrpcClient extends Emitter {
     // bytes — the old path stringified for the length, dropped the string,
     // and paid stringify again at flush. Sizes are UTF-16 code units
     // (byte-exact for ASCII payloads; a bound either way).
-    const text = this.#codec ? this.#codec.encode(packet) : JSON.stringify(packet);
+    const { codec } = this.#transport;
+    const text = codec ? codec.encode(packet) : JSON.stringify(packet);
     const size = text.length;
     this.#pending.push({ packet, text, size });
     this.#pendingBytes += size;
@@ -1697,13 +1730,14 @@ class WrpcClient extends Emitter {
       }
     }
     if (pending.length > 1) {
-      if (this.#codec) {
+      const { codec } = this.#transport;
+      if (codec) {
         // Only the codec knows its framing, so the batch array is encoded
         // whole — per-item texts served the size accounting (a documented
         // double encode on this deliberate slow path).
         const packets = [];
         for (let i = 0; i < pending.length; i++) packets.push(pending[i].packet);
-        frame = this.#codec.encode(packets);
+        frame = codec.encode(packets);
       } else {
         // Concatenated in place: map() built a throwaway array of the very
         // texts already sitting in `pending`, just to hand them to join() —
@@ -1807,9 +1841,10 @@ class WrpcClient extends Emitter {
 
   // Inbound half of the wire codec; null for malformed, like jsonParse.
   #decodePacket(text) {
-    if (!this.#codec) return jsonParse(text);
+    const codec = this.#transport.codec ?? this.#codec;
+    if (!codec) return jsonParse(text);
     try {
-      return this.#codec.decode(text);
+      return codec.decode(text);
     } catch {
       return null;
     }

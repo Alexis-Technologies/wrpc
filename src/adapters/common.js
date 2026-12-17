@@ -178,10 +178,16 @@ const eachHeader = (headers, visit) => {
 // selects the newest revision offered, and knows nothing of the server
 // above it: a server that sends and reads no framed messages (`attachments:
 // false`, a packet codec — `rpc.revision` 1) narrows it to `wrpc.v1`, so a
-// 2.x client does not send a frame it would be refused. An application that
-// configured its own `protocols`/`handleProtocols` owns the negotiation.
-const revisionProtocols = (rpc, ws = {}) =>
-  rpc.revision === 1 && !ws.protocols && !ws.handleProtocols ? { protocols: [WRPC_V1] } : null;
+// 2.x client does not send a frame it would be refused, and a server with
+// a negotiated codec selects for it (`selectProtocol` — the codec's token,
+// else the newest revision). An application that configured its own
+// `protocols`/`handleProtocols` owns the negotiation, and its WebSocket
+// speaks no codec.
+const revisionProtocols = (rpc, ws = {}) => {
+  if (ws.protocols || ws.handleProtocols) return null;
+  if (rpc.negotiatedCodec) return { selectProtocol: (offered) => rpc.selectProtocol(offered) };
+  return rpc.revision === 1 ? { protocols: [WRPC_V1] } : null;
+};
 
 module.exports = {
   getPathname,

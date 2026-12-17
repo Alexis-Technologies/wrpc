@@ -126,7 +126,10 @@ const asUint8 = (value) => {
  * not mutated: containers on the way to a byte leaf are copied, everything
  * else is shared.
  */
-const encodeAttachments = (packet, maxDepth = MAX_DEPTH) => {
+// `toWire`: what the header holds of the packet — the packet itself, or
+// the wire a negotiated packet codec writes of it (src/protoarray/forms.js:
+// its byte leaves are `null` there too, and the paths still name them).
+const encodeAttachments = (packet, maxDepth = MAX_DEPTH, toWire = null) => {
   const index = [];
   const buffers = [];
   // ONE mutable path, copied only at a byte leaf — a `path.concat(key)`
@@ -182,7 +185,7 @@ const encodeAttachments = (packet, maxDepth = MAX_DEPTH) => {
     return copy === null ? value : copy;
   };
   const stripped = strip(packet);
-  const header = encoder.encode(JSON.stringify([stripped, index]));
+  const header = encoder.encode(JSON.stringify([toWire === null ? stripped : toWire(stripped), index]));
   const frame = new Uint8Array(HEADER_BYTES + header.length + total);
   frame[0] = FRAME_MARK;
   frame[1] = FRAME_ATTACHMENTS;
@@ -221,7 +224,9 @@ const validKey = (key) =>
  * anything but the `null` placeholder, or byte lengths that do not add up
  * to exactly what follows the header.
  */
-const decodeAttachments = (bytes, maxDepth = MAX_DEPTH) => {
+// `fromWire`: the packet of the header's wire, for a frame a packet codec
+// wrote; it throws for a wire that is not one.
+const decodeAttachments = (bytes, maxDepth = MAX_DEPTH, fromWire = null) => {
   if (!isAttachmentsFrame(bytes)) throw malformed('not an attachments frame');
   const headerLen = ((bytes[2] << 24) >>> 0) + (bytes[3] << 16) + (bytes[4] << 8) + bytes[5];
   if (HEADER_BYTES + headerLen > bytes.length) throw malformed('header past the end of the frame');
@@ -232,7 +237,7 @@ const decodeAttachments = (bytes, maxDepth = MAX_DEPTH) => {
     throw malformed('header is not JSON');
   }
   if (!Array.isArray(header) || header.length !== 2) throw malformed('header is not [packet, index]');
-  const packet = header[0];
+  const packet = fromWire === null ? header[0] : fromWire(header[0]);
   const index = header[1];
   if (!Array.isArray(index)) throw malformed('index is not an array');
   let offset = HEADER_BYTES + headerLen;

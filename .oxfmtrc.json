@@ -5,5 +5,10 @@
   "printWidth": 120,
   "trailingComma": "all",
   "sortPackageJson": false,
-  "ignorePatterns": ["examples/**/public/**", "examples/**/*.md"]
+  "ignorePatterns": [
+    "examples/**/public/**",
+    "examples/**/*.md",
+    "src/protoarray/envelope.js",
+    "src/protoarray/snapshots.js"
+  ]
 }

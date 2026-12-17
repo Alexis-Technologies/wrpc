@@ -8,9 +8,15 @@ importers:
 
   .:
     devDependencies:
+      '@alexify/metaschema':
+        specifier: ^4.0.0
+        version: 4.0.0
       '@alexify/metaskills':
         specifier: ^1.2.0
         version: 1.2.0
+      '@alexify/protoarray':
+        specifier: ^3.0.0
+        version: 3.0.0
       '@confluentinc/kafka-javascript':
         specifier: ^1.10.1
         version: 1.10.1
@@ -152,8 +158,17 @@ importers:
 
 packages:
 
+  '@alexify/metaschema@4.0.0':
+    resolution: {integrity: sha512-K4dZNtyF7/rCw3/616aWjR7ol8ej51qXlNCVPKlI2yK8KApByJztlVzC+YbiGs0iPTkIMoU8seq+rpqbGtdoRw==}
+    engines: {node: '>=18.0.0'}
+
   '@alexify/metaskills@1.2.0':
     resolution: {integrity: sha512-wqQ0M5a7pBSUGHhqdX1FmukR89G6SiQ2N/DCc77su8JW2Y342C2HNRPQX9IePewXDkC+VENzm+RmzUzNMIugUg==}
+    engines: {node: '>=18.0.0'}
+    hasBin: true
+
+  '@alexify/protoarray@3.0.0':
+    resolution: {integrity: sha512-WhOtyFRAx2Sc35qHAeXDzJRa5Cd/QjW/LtgIu8mj89h1Br8enmGxw+WUSR0FQsXGjM42xW9GaBruBglf2BmQoQ==}
     engines: {node: '>=18.0.0'}
     hasBin: true
 
@@ -3568,7 +3583,7 @@ packages:
     version: 20.69.0
 
   uWebSockets.js@https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/fcfc622a4286909593b7f390056d89e0ca3b56b9:
-    resolution: {gitHosted: true, integrity: sha512-jqhmfgWjK666yl7yeIsZYjFtPU1wL+4+H4BZZ9vxAk7ntzA+EC6juu9xuD6aOa6jtoC6EzUZAlPBojgZtzXXCA==, tarball: https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/fcfc622a4286909593b7f390056d89e0ca3b56b9}
+    resolution: {gitHosted: true, tarball: https://codeload.github.com/uNetworking/uWebSockets.js/tar.gz/fcfc622a4286909593b7f390056d89e0ca3b56b9}
     version: 20.57.0
 
   undici-types@6.21.0:
@@ -3764,7 +3779,11 @@ packages:
 
 snapshots:
 
+  '@alexify/metaschema@4.0.0': {}
+
   '@alexify/metaskills@1.2.0': {}
+
+  '@alexify/protoarray@3.0.0': {}
 
   '@alexify/wrpc@1.0.0': {}
 

@@ -67,6 +67,52 @@ export type WrpcCodec = WrpcPacketCodec | { rest: WrpcRestCodec };
  */
 export declare function isCodec(value: unknown): value is WrpcCodec;
 
+/** The carriers a negotiated codec is offered on (protocol.md#packet-codecs). */
+export type WrpcCodecCarrier = 'ws' | 'http' | 'sse' | 'port' | 'wt' | 'webrtc' | 'broker';
+
+/**
+ * The codec of one connection that agreed on a token: what its transport
+ * writes and reads every packet with.
+ */
+export interface WrpcConnectionCodec {
+  readonly negotiated: true;
+  /** The token the two ends agreed on, as `pa.t.<id>`. */
+  readonly token: string;
+  readonly form: 'text' | 'binary';
+  /** The Content-Type of a packet-mode HTTP body in this form. */
+  readonly contentType: string;
+  /**
+   * A packet or a batch as this connection writes it: `serialized` is what
+   * the Serialization stage made of the payload, `frames` whether a packet
+   * holding bytes leaves as an attachments frame.
+   */
+  encode(value: unknown, serialized?: unknown, frames?: boolean): string | Uint8Array;
+  /** The packet or batch of a message; throws for one this codec did not write. */
+  decode(data: string | Uint8Array): unknown;
+}
+
+/**
+ * A packet codec the two ends negotiate per connection — `protoarrayCodec()`
+ * of `@alexify/wrpc/protoarray`, or anything shaped like it: each end
+ * offers its tokens, the server selects one, and a connection with nothing
+ * in common speaks JSON.
+ */
+export interface WrpcNegotiatedCodec {
+  /** The tokens this end offers on `carrier`, preferred first. */
+  offers(carrier?: WrpcCodecCarrier): string[];
+  /** The token a server answers an offer with, or null for JSON. */
+  select(offered: ReadonlyArray<string>, carrier?: WrpcCodecCarrier): string | null;
+  /** Whether this end speaks `token`. */
+  speaks(token: string): boolean;
+  /** The codec of one connection that agreed on `token`. */
+  open(token: string): WrpcConnectionCodec;
+  /** REST bodies, as a static codec's `rest` section. */
+  readonly rest?: WrpcRestCodec;
+}
+
+/** Whether `value` is a negotiated codec: `offers`, `select` and `open`. */
+export declare function isNegotiatedCodec(value: unknown): value is WrpcNegotiatedCodec;
+
 /**
  * A per-message compression codec for the transports that have nothing
  * under them (WebRTC data channels, WebTransport streams): `id` is what
@@ -536,8 +582,14 @@ declare class ClientTransport extends Emitter {
   persistent: boolean;
   /** Opts into the client's app-level ping/pong; the client owns the timers. */
   heartbeat: boolean;
-  /** The packet codec the client binds the transport with, or null for JSON. */
-  codec: WrpcCodec | null;
+  /**
+   * The packet codec the client binds the transport with — a static one, or
+   * the connection's own of a negotiated one once the server answered — or
+   * null for JSON.
+   */
+  codec: WrpcCodec | WrpcConnectionCodec | null;
+  /** The negotiated codec this transport offers on every open, or null. */
+  negotiated?: WrpcNegotiatedCodec | null;
   /** False while a packet holding bytes leaves as JSON — the client's `attachments: false`, or a packet codec. */
   attachments: boolean;
   constructor(url: string);
@@ -1528,6 +1580,7 @@ export interface WrpcClientOptions {
    */
   attachments?: boolean;
   codec?:
+    | WrpcNegotiatedCodec
     | {
         encode(packet: unknown): string;
         decode(text: string): unknown;

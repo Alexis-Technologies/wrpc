@@ -34,7 +34,9 @@
     ".env*",
     "!.env.example",
     "!.env.test",
-    ".DS_Store"
+    ".DS_Store",
+    "src/protoarray/envelope.js",
+    "src/protoarray/snapshots.js"
   ],
   "rules": {
     "no-var": "warn",

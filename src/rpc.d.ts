@@ -14,6 +14,7 @@ import {
   WrpcLogWriter,
   WrpcLogger,
   WrpcCodec,
+  WrpcConnectionCodec,
   StreamLedger,
 } from './client.js';
 
@@ -1232,7 +1233,7 @@ export class Client extends Emitter {
    */
   readonly attachments: boolean;
   /** The packet codec this connection's packets are framed by (or a REST route's body codec), null for JSON. */
-  readonly codec: WrpcCodec | null;
+  readonly codec: WrpcCodec | WrpcConnectionCodec | null;
   /** The host this client belongs to (an RpcServer, a PeerHost); null for a standalone Client. */
   readonly server: ClientHost | null;
   /**

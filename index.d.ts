@@ -33,6 +33,8 @@ import {
   WrpcLogWriter,
   WrpcTelemetryOptions,
   WrpcCodec,
+  WrpcNegotiatedCodec,
+  WrpcConnectionCodec,
   CompressionOptions,
   Compressor,
 } from './src/client.js';
@@ -587,10 +589,11 @@ export interface RpcServerOptions extends SettingsLevel {
   /**
    * Pluggable wire codec for wrpc packets (ws, packet-mode HTTP, SSE data,
    * worker ports). Text-only: encode must produce single-line text. REST
-   * mode, SSE control frames and binary chunks stay outside it. Mutually
-   * exclusive with compiled response serializers.
+   * mode, SSE control frames and binary chunks stay outside it. Or a codec
+   * both ends negotiate per connection (`protoarrayCodec()` of
+   * `@alexify/wrpc/protoarray`), which leaves JSON to a peer that offers none.
    */
-  codec?: WrpcCodec;
+  codec?: WrpcCodec | WrpcNegotiatedCodec;
   /**
    * Cap on peer-declared metadata, measured on the ENCODED input: the ws
    * handshake carriers (the `wrpc.h.` + `wrpc.m.` subprotocol offers share
@@ -624,7 +627,14 @@ export declare class RpcServer extends Emitter {
   readonly instanceId: string;
   readonly basePath: string;
   /** The injected codec option, verbatim; null without one. */
-  readonly codec: WrpcCodec | null;
+  readonly codec: WrpcCodec | WrpcNegotiatedCodec | null;
+  /** The negotiated packet codec, or null. */
+  readonly negotiatedCodec: WrpcNegotiatedCodec | null;
+  /**
+   * The subprotocol a WebSocket upgrade is answered with, from the offer: a
+   * codec token this server's codec picks, else the newest revision offered.
+   */
+  selectProtocol(offered: ReadonlyArray<string>): string;
   /** Where the SSE stream lives: `${basePath}/events`. */
   readonly eventsPath: string;
   /** The SSE channel registry, or null when `sse: false`. */
@@ -995,7 +1005,7 @@ export class ServerTransport extends Emitter {
   /** False while a packet holding bytes leaves as JSON — revision 1, or the server's `attachments: false`. */
   attachments: boolean;
   /** The packet codec the server attached the transport with, or null for JSON. */
-  codec: WrpcCodec | null;
+  codec: WrpcCodec | WrpcConnectionCodec | null;
   constructor(source: string);
   /** Sets the revision and `attachments` with it; emits 'revision' with the one that was left. */
   setRevision(revision: 1 | 2): void;

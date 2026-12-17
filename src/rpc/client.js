@@ -447,6 +447,16 @@ class Client extends Emitter {
   // The inbound half of the wire codec: what handleMessage parses frames
   // with. Malformed input answers null, same contract as jsonParse.
   decodePacket(text) {
+    // A negotiated codec is the connection's own (src/protoarray/forms.js):
+    // it reads text and its frames alike.
+    const own = this.#transport.codec;
+    if (own !== null && own !== undefined && own.negotiated === true) {
+      try {
+        return own.decode(text);
+      } catch {
+        return null;
+      }
+    }
     if (!this.#codec) return jsonParse(text);
     try {
       return this.#codec.decode(typeof text === 'string' ? text : `${text}`);

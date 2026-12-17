@@ -1,6 +1,6 @@
 'use strict';
 
-const { Emitter, createEventStream, EventStream, isCodec } = require('./utils.js');
+const { Emitter, createEventStream, EventStream, isCodec, isNegotiatedCodec } = require('./utils.js');
 const { isCompressor } = require('./compression/index.js');
 const { dictionaryCompressor } = require('./compression/dictionary.js');
 const { deflateCompressor, brotliCompressor, zstdCompressor } = require('./compression/codecs.js');
@@ -27,6 +27,7 @@ module.exports = {
   createEventStream,
   EventStream,
   isCodec,
+  isNegotiatedCodec,
   isCompressor,
   dictionaryCompressor,
   deflateCompressor,

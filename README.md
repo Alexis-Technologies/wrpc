@@ -133,7 +133,7 @@ then gzipped):
 
 | Entry | min | min+gzip | budget |
 | ----- | ---:| --------:| ------:|
-| `@alexify/wrpc` — browser (client, streams, chunks) | 112.3 KB | **37.7 KB** | 38.0 KB |
+| `@alexify/wrpc` — browser (client, streams, chunks) | 113.6 KB | **38.2 KB** | 39.0 KB |
 | `@alexify/wrpc` — node (client + server) | 337.6 KB | 114.1 KB | — |
 | `@alexify/wrpc/ws` (WebSocket engine) | 37.7 KB | 13.0 KB | — |
 | `@alexify/wrpc/engine` (engine port) | 38.3 KB | 13.2 KB | — |
@@ -152,9 +152,10 @@ then gzipped):
 | `@alexify/wrpc/auth` (token strategies) | 5.7 KB | **2.4 KB** | 3.0 KB |
 | `@alexify/wrpc/auth/gate` (the per-call auth gate, for a PeerHost) | 14.9 KB | **5.5 KB** | 6.0 KB |
 | `@alexify/wrpc/deflate` (pure-JS DEFLATE codec) | 12.1 KB | **4.8 KB** | 5.0 KB |
+| `@alexify/wrpc/protoarray` (the protoarray packet codec) | 73.9 KB | **17.1 KB** | 18.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 33.9 KB | **12.2 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 47.8 KB | 17.4 KB | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 224.9 KB | **73.9 KB** | 74.0 KB |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 226.2 KB | **74.3 KB** | 75.0 KB |
 | `@alexify/wrpc/webrtc` — node | 236.3 KB | 77.6 KB | — |
 | `@alexify/wrpc/wt` (WebTransport server half) | 67.4 KB | 24.0 KB | — |
 
@@ -307,6 +308,7 @@ See [Logging](https://wrpc.vercel.app/guide/logging) and
 | `@alexify/wrpc/auth` | `bearerAuth`, `memoryStore`, `webStorage`, `cookieStorage`, `bearerTransport`, `payloadTransport` | [Authentication](https://wrpc.vercel.app/guide/auth) |
 | `@alexify/wrpc/auth/gate` | `createAuthGate`, `isAuthGate` | [Authentication](https://wrpc.vercel.app/guide/auth#per-call-checks) |
 | `@alexify/wrpc/deflate` | `createDeflateCodec`, `inflateRaw`, `deflateRaw`, `DeflateError` — a pure-JS DEFLATE codec with a preset dictionary, for browsers and anywhere a synchronous codec is wanted | [Compression](https://wrpc.vercel.app/guide/compression#deflate) |
+| `@alexify/wrpc/protoarray` | `protoarrayCodec` — the official protoarray packet codec, negotiated per connection, in a text and a binary form | [Packet codecs](https://wrpc.vercel.app/guide/protoarray) |
 | `@alexify/wrpc/encryption` | `createEncryption`, `fetchServerKey`, `sealedStore`, `createIdentity`, `createSealer`, `createOpener`, `generateKey`, `normalizeKeys`, `aead`, `x25519`, `createKdf`, `createNoise`, `createHpke`, `dhKem`, `isCipher`/`isDh`/`isKem`/`isKeyProvider` (experimental) | [Encryption](https://wrpc.vercel.app/guide/encryption) |
 | `@alexify/wrpc/webrtc` | `WrpcPeer`, `PeerLink`, `Mesh`, `PeerHost`, `RtcLink`, `wrpcSignaler`, `createSignalingUnit`, `createSignalingHooks`, `createAssertionIssuer`, `createAssertionVerifier`, `createW3cAdapter` | [WebRTC](https://wrpc.vercel.app/guide/webrtc), [identity and trust](https://wrpc.vercel.app/guide/webrtc-trust) |
 | `@alexify/wrpc/wt` | `attachSession`, `acceptSessions`, `fromFails`, `failsRequestCallback`, `fromQuico`, `WtSocket`, `isWtSession` (experimental; the `wt` client transport is in the main entry) | [WebTransport](https://wrpc.vercel.app/guide/wt) |

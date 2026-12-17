@@ -114,6 +114,19 @@ const isCodec = (value) => {
   if (value.rest !== undefined && !isRestSection(value.rest)) return false;
   return packet || value.rest !== undefined;
 };
+// A packet codec both ends NEGOTIATE, per connection — the protoarray
+// codec of @alexify/wrpc/protoarray, or anything shaped like it: the tokens
+// an end offers on a carrier (`offers(carrier)`), the one a server answers
+// an offer with (`select(offered, carrier)`, null for JSON), and the codec
+// of a connection that agreed on one (`open(token)`). Told apart from the
+// static codec above by its methods: it has no encode/decode of its own.
+const isNegotiatedCodec = (value) =>
+  value !== null &&
+  typeof value === 'object' &&
+  typeof value.offers === 'function' &&
+  typeof value.select === 'function' &&
+  typeof value.open === 'function';
+
 const toKebab = (key) => key.replace(KEBAB_ACRONYM, '$1-$2').replace(KEBAB_BOUNDARY, '$1-$2').toLowerCase();
 
 // One resolver for every `generateId` option in the package. The three
@@ -551,6 +564,7 @@ module.exports = {
   createEventStream,
   backoffDelay,
   isCodec,
+  isNegotiatedCodec,
   toKebab,
   resolveGenerateId,
   checkLimit,

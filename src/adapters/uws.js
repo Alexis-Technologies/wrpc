@@ -103,7 +103,7 @@ const createUwsEngine = (engineOptions = {}) => {
   };
 
   const behavior = (attachOptions) => {
-    const { verifyClient, protocols, handleProtocols } = attachOptions;
+    const { verifyClient, protocols, handleProtocols, selectProtocol } = attachOptions;
     return {
       idleTimeout,
       maxPayloadLength,
@@ -154,7 +154,7 @@ const createUwsEngine = (engineOptions = {}) => {
           if (verdict === 'async') sayAsyncGate();
           if (verdict !== 'admit') return void reject(403);
         }
-        const protocol = negotiateProtocol(offeredProtocols, { protocols, handleProtocols }, request);
+        const protocol = negotiateProtocol(offeredProtocols, { protocols, handleProtocols, selectProtocol }, request);
         if (protocol === false) return void reject(400);
         if (aborted) return;
         res.upgrade({ request, protocol, remoteAddress }, key, protocol, extensions, context);

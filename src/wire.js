@@ -50,7 +50,7 @@ const META_PREFIX = 'x-wrpc-meta-';
 // its second byte the kind: a packet or a chunk compressed with the codec
 // negotiated on ping/pong (protocol.md#binary-chunks), or a packet whose
 // byte values travel as binary attachments (src/attachments.js). Kind 2
-// stays reserved for a binary packet codec, should one ever be needed.
+// stays reserved.
 const FRAME_MARK = 0;
 const FRAME_ATTACHMENTS = 1;
 const FRAME_PACKET_COMPRESSED = 3;
@@ -64,6 +64,16 @@ const FRAME_CHUNK_COMPRESSED = 4;
 const FRAME_HANDSHAKE = 5;
 const FRAME_SEALED = 6;
 const ENCRYPTION_PARAM = 'wrpc_e';
+// The binary form of the protoarray packet codec (@alexify/wrpc/protoarray):
+// a packet, or a batch, written by the envelope the connection negotiated —
+// sent only to a peer that selected that form (protocol.md#packet-codecs).
+const FRAME_PROTOARRAY = 7;
+// The prefix of a codec's tokens wherever a carrier offers one as a
+// WebSocket subprotocol (`wrpc.pa.t.<id>`): selected by a server whose own
+// codec reads it, hidden from an application's `protocols` and
+// `handleProtocols` otherwise.
+const CODEC_PROTOCOL = 'wrpc.';
+const CODEC_TOKEN = /^wrpc\.pa\./;
 
 module.exports = {
   CHANNEL_HEADER,
@@ -84,4 +94,7 @@ module.exports = {
   FRAME_HANDSHAKE,
   FRAME_SEALED,
   ENCRYPTION_PARAM,
+  FRAME_PROTOARRAY,
+  CODEC_PROTOCOL,
+  CODEC_TOKEN,
 };

@@ -546,7 +546,7 @@ declare const anyTransport: wrpc.ServerTransport;
 expectType<1 | 2>(anyTransport.revision);
 // Declared from birth: every transport has both fields, the send path one shape.
 expectType<boolean>(anyTransport.attachments);
-expectType<wrpc.WrpcCodec | null>(anyTransport.codec);
+expectType<wrpc.WrpcCodec | wrpc.WrpcConnectionCodec | null>(anyTransport.codec);
 expectType<void>(anyTransport.setRevision(1));
 declare const portTransport: InstanceType<typeof wrpc.ServerTransport.transport.event>;
 expectType<1 | 2>(portTransport.negotiate(2));
@@ -950,7 +950,7 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
   codec: { rest: { encode: () => new Uint8Array(), decode: () => null } },
 });
 declare const rpcForCodec: RpcServer;
-expectType<wrpc.WrpcCodec | null>(rpcForCodec.codec);
+expectType<wrpc.WrpcCodec | wrpc.WrpcNegotiatedCodec | null>(rpcForCodec.codec);
 
 // Phase-5 surface: cluster hardening, rooms linger, SSE address seam
 expectAssignable<wrpc.RpcServerOptions>({

@@ -1,6 +1,6 @@
 'use strict';
 
-const { Emitter, createEventStream, EventStream, isCodec } = require('./utils.js');
+const { Emitter, createEventStream, EventStream, isCodec, isNegotiatedCodec } = require('./utils.js');
 const { isCompressor } = require('./compression/index.js');
 const { WrpcClient, WrpcClientProxy, WrpcError, connect } = require('./client.js');
 const { ConfigError, ArgumentError, ClosedError, ProtocolError, TransportError } = require('./errors.js');
@@ -9,6 +9,7 @@ const { chunkEncode, chunkDecode } = require('./chunks.browser.js');
 
 module.exports = {
   isCodec,
+  isNegotiatedCodec,
   Emitter,
   createEventStream,
   EventStream,

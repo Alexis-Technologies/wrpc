@@ -298,13 +298,14 @@ class Broadcast {
     // the broadcaster is usually far from whoever built the value.
     let text = null;
     let binary = false;
+    let serialized = null;
     const packet = { type: 'event', name, data };
     try {
       // The event's serializer (its `emits` entry's `schema.data`), once
       // for the whole fan-out: the projection travels to every recipient,
       // and across the backplane the data goes as it is — each instance
       // serializes for its own.
-      const serialized = this.#eventData(name, data);
+      serialized = this.#eventData(name, data);
       // A configured codec is server-wide, so this stays a SINGLE encode
       // for the whole fan-out — same property the JSON path has. Bytes in
       // the data make it ONE attachments frame for every recipient that
@@ -334,6 +335,10 @@ class Broadcast {
     // room costs one extra stringify per emit, not one per member
     // (bench/broadcast-revisions.js).
     let plain = null;
+    // The same event in each negotiated codec's form, built on the first
+    // recipient that speaks it (protocol.md#packet-codecs): one encode per
+    // form, however many members speak it.
+    let coded = null;
     let sent = 0;
     for (const client of this.#recipients()) {
       if (this.#excluded?.has(client)) continue;
@@ -341,7 +346,17 @@ class Broadcast {
       if (!client.persistent) continue;
       try {
         let shared = message;
-        if (binary && !client.attachments) {
+        const { codec } = client;
+        if (codec?.negotiated === true) {
+          coded ??= new Map();
+          const key = client.attachments ? codec.token : `${codec.token}/1`;
+          shared = coded.get(key);
+          if (shared === undefined) {
+            const own = codec.encode(packet, serialized, client.attachments);
+            shared = { text: own, frames: null, inner: null, compress: message.compress };
+            coded.set(key, shared);
+          }
+        } else if (binary && !client.attachments) {
           // Its own slots: `message.frames` may already hold the frame an
           // earlier recipient's engine built from the binary form.
           if (plain === null) {
@@ -447,9 +462,12 @@ class Broadcast {
         if (!client.persistent) continue;
         const id = client.generateId();
         try {
-          const frame = this.#codec
-            ? this.#codec.encode(reshaped({ type: 'event', name, data, id }, serialized))
-            : `${prefix},"id":${JSON.stringify(id)}}`;
+          const { codec } = client;
+          let frame = null;
+          if (codec?.negotiated === true) {
+            frame = codec.encode({ type: 'event', name, data, id }, serialized, client.attachments);
+          } else if (this.#codec) frame = this.#codec.encode(reshaped({ type: 'event', name, data, id }, serialized));
+          else frame = `${prefix},"id":${JSON.stringify(id)}}`;
           client.sendRaw(frame);
         } catch (error) {
           this.#log.error({ err: error, event: 'broadcast.send', name });

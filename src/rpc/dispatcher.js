@@ -5,7 +5,7 @@ const { WrpcReadable, overCap, shown, paceReader, ledgerOf } = require('../strea
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
 const { hasBytes, encodeAttachments, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
-const { FRAME_MARK } = require('../wire.js');
+const { FRAME_MARK, FRAME_PROTOARRAY } = require('../wire.js');
 const { runSubscription } = require('./subscriptions.js');
 const { runHooks, runShaping, runHooksSafe } = require('./router.js');
 const { publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels } = require('./errors.js');
@@ -269,14 +269,17 @@ const UNWRITTEN = Object.freeze({ field: 'result', payload: undefined, projected
 const serializeAnswer = (client, serialize, callback, hooked) => {
   const { result } = callback;
   if (result === undefined) return UNWRITTEN;
-  if (client.attachments && client.codec === null && hasBytes(result)) {
+  const { codec } = client;
+  if (client.attachments && (codec === null || codec.negotiated === true) && hasBytes(result)) {
     if (serialize !== null) {
       throw new WrpcError('A result that holds bytes cannot go through a serializer: set serializer: false on it', {
         code: 500,
         expose: true,
       });
     }
-    return { field: 'result', payload: encodeAttachments(callback), projected: false };
+    // The frame of the connection: a negotiated codec writes its header.
+    const frame = codec === null ? encodeAttachments(callback) : codec.encode(callback, null, true);
+    return { field: 'result', payload: frame, projected: false };
   }
   if (serialize !== null) return { field: 'result', payload: serialize(result), projected: true };
   if (!hooked) return UNWRITTEN;
@@ -884,6 +887,11 @@ const handleBinary = async (client, data, router = null, options = EMPTY_OPTIONS
   // attachments frame is a packet with its bytes, dispatched as one.
   if (data.length > 1 && data[0] === FRAME_MARK) {
     if (router !== null && isAttachmentsFrame(data)) return void handleMessage(client, data, router, options);
+    // The binary form of a negotiated packet codec: a packet, sent only by
+    // a peer that agreed on it — anyone else's is refused below.
+    if (router !== null && data[1] === FRAME_PROTOARRAY && client.codec?.form === 'binary') {
+      return void handleMessage(client, data, router, options);
+    }
     client.log[levelFor(client, 'frame.refused')]({ event: 'frame.refused', kind: data[1] });
     return void client.error(400, { error: new WrpcError('Unexpected framed message', { code: 400 }), level: 'debug' });
   }
@@ -1140,10 +1148,12 @@ const parseFrame = (data, options) => {
 
 const handleMessage = (client, data, router, options = {}) => {
   // A frame is checked before the codec seam: `decodePacket` is the JSON
-  // (or codec) parse, and a frame is neither.
+  // (or codec) parse, and a frame is neither — except on a connection that
+  // negotiated a codec, which reads its own frames.
   let parsed = null;
-  if (typeof data !== 'string' && isAttachmentsFrame(data)) parsed = parseFrame(data, options);
-  else if (client.decodePacket) parsed = client.decodePacket(data);
+  if (typeof data !== 'string' && isAttachmentsFrame(data) && client.codec?.negotiated !== true) {
+    parsed = parseFrame(data, options);
+  } else if (client.decodePacket) parsed = client.decodePacket(data);
   else parsed = jsonParse(data);
   handleParsed(client, parsed, data, router, options);
 };
