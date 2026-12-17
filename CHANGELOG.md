@@ -81,6 +81,13 @@ narrower promise — see
   and sealed after that as before; an instance without the codec drops it
   and says `backplane.encoded` — so it is the second step of a rollout
   whose first put the codec on every instance.
+- **`wrpc types --protoarray <path>`** writes the codecs of every payload a
+  server types — from the snapshots of `introspection: { snapshots: true }`
+  — as one standalone module of protoarray's `inline` runtime (both wires),
+  with `contract`, the schemas by payload key, for
+  `protoarrayCodec({ contract })`: a page types its payloads with no
+  protoarray and no code generation at run time. protoarray is resolved
+  from the project the command runs in; `--format esm` works for it too.
 
 - **A serializer for every value of a feed, and for outbound events.** A
   subscription whose `schema.response` a level gave a `serializerCompiler`

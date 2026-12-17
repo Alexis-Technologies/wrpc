@@ -58,7 +58,12 @@ Options:
   --openapi <path>      Also write an OpenAPI 3 document projected from the
                         procedures that declare an 'http' mapping; '-' writes
                         to stdout (same fetch again)
-  --format <cjs|esm>    Module format for --schema (default: cjs)
+  --protoarray <path>   Also write the protoarray codecs of the payloads the
+                        server types (introspection: { snapshots: true }), a
+                        standalone module whose \`contract\` is what
+                        protoarrayCodec({ contract }) takes; protoarray is
+                        resolved from this project
+  --format <cjs|esm>    Module format for --schema and --protoarray (default: cjs)
   --timeout <ms>        Give up on a server that has not answered in full by
                         then (default: ${DEFAULT_TIMEOUT})
   -h, --help            Show this help
@@ -68,6 +73,7 @@ Examples:
   wrpc types http://localhost:8000/api --out api.d.ts
   wrpc types http://localhost:8000/api --units chat,auth.v1 --out src/api.d.ts
   wrpc types http://localhost:8000/api --out api.d.ts --schema api.static.js
+  wrpc types http://localhost:8000/api --out api.d.ts --protoarray api.codec.js
   wrpc types http://localhost:8000/api --out -`;
 
 // What goes to the terminal carries text the SERVER chose — a unit name, a
@@ -89,6 +95,7 @@ const FLAGS_WITH_VALUE = new Set([
   '--schema',
   '--format',
   '--openapi',
+  '--protoarray',
   '--timeout',
 ]);
 
@@ -153,6 +160,7 @@ const parseArgs = (argv) => {
       } else if (arg === '--interface') options.interfaceName = value;
       else if (arg === '--schema') options.schema = value;
       else if (arg === '--openapi') options.openapi = value;
+      else if (arg === '--protoarray') options.protoarray = value;
       else if (arg === '--format') options.format = value;
       else if (arg === '--timeout') options.timeout = Number(value);
       else options.packageName = value;
@@ -179,16 +187,21 @@ const parseArgs = (argv) => {
     fail('--timeout must be a whole number of milliseconds, 1 or more');
   }
   if (options.format !== undefined) {
-    if (options.schema === undefined) fail('--format only applies to --schema');
+    if (options.schema === undefined && options.protoarray === undefined) {
+      fail('--format only applies to --schema and --protoarray');
+    }
     if (options.format !== 'cjs' && options.format !== 'esm') {
       fail(`--format must be 'cjs' or 'esm', got '${options.format}'`);
     }
   }
   // Two artifacts cannot share one stdout: the result would be a .d.ts and a
   // module concatenated into something that is neither.
-  const stdouts = toStdout(options.out) + toStdout(options.schema) + toStdout(options.openapi);
-  if (stdouts > 1) fail("only one of --out, --schema and --openapi may write to stdout ('-')");
-  if (options.schema !== undefined && options.format === undefined) options.format = 'cjs';
+  const stdouts =
+    toStdout(options.out) + toStdout(options.schema) + toStdout(options.openapi) + toStdout(options.protoarray);
+  if (stdouts > 1) fail("only one of --out, --schema, --openapi and --protoarray may write to stdout ('-')");
+  if ((options.schema !== undefined || options.protoarray !== undefined) && options.format === undefined) {
+    options.format = 'cjs';
+  }
   return { ...options, url };
 };
 
@@ -576,6 +589,121 @@ const renderStatic = (introspection, options = {}) => {
   return ["'use strict';", '', ...header, `module.exports = ${json};`, ''].join('\n');
 };
 
+// The payloads a server types, as introspection's snapshots name them
+// (protocol.md#typed-payloads): `[key, snapshot]`, sorted, so a re-run
+// writes the same file.
+const payloadSnapshots = (introspection) => {
+  const found = [];
+  const add = (key, snapshot) => {
+    if (snapshot !== null && typeof snapshot === 'object') found.push([key, snapshot]);
+  };
+  // An `on` or `emits` map: its events' snapshots.
+  const events = (unitKey, kind, info) => {
+    for (const event of Object.keys(info)) {
+      const snapshots = info[event]?.snapshots;
+      if (!isFieldMap(snapshots)) continue;
+      if (kind === 'on') add(`o:${unitKey}/${event}`, snapshots.args);
+      else {
+        add(`e:${unitKey}/${event}`, snapshots.data);
+        add(`q:${unitKey}/${event}`, snapshots.returns);
+      }
+    }
+  };
+  for (const unitKey of Object.keys(introspection)) {
+    const methods = introspection[unitKey];
+    if (!isFieldMap(methods)) continue;
+    for (const name of Object.keys(methods)) {
+      const info = methods[name];
+      if (!isFieldMap(info)) continue;
+      if (name === 'on' || name === 'emits') {
+        events(unitKey, name, info);
+        continue;
+      }
+      if (!isFieldMap(info.snapshots)) continue;
+      add(`a:${unitKey}/${name}`, info.snapshots.args);
+      add(`r:${unitKey}/${name}`, info.snapshots.result);
+      add(`d:${unitKey}/${name}`, info.snapshots.data);
+    }
+  }
+  return found.toSorted((a, b) => (a[0] < b[0] ? -1 : 1));
+};
+
+// An export name for a payload key: `a:users/hello` is `a_users_hello`,
+// a name that would repeat one numbered.
+const exportNames = (keys) => {
+  const names = [];
+  const taken = new Set();
+  for (const key of keys) {
+    const base = key.replace(/[^A-Za-z0-9_$]/g, '_');
+    let name = base;
+    for (let n = 2; taken.has(name); n++) name = `${base}_${n}`;
+    taken.add(name);
+    names.push(name);
+  }
+  return names;
+};
+
+/**
+ * The protoarray codecs of the payloads a server types, as one standalone
+ * module of protoarray's `inline` runtime (both wires), and `contract` — the
+ * schemas by payload key, what `protoarrayCodec({ contract })` takes.
+ * `protoarray`: `{ Schema, toSource }` of the project's protoarray.
+ */
+const renderProtoarray = (introspection, options = {}) => {
+  const { url = '', format = 'cjs', protoarray } = options;
+  if (!isFieldMap(introspection)) fail('The server did not answer introspection with an object');
+  const found = payloadSnapshots(introspection);
+  if (found.length === 0) {
+    fail('The introspection carries no payload snapshots: set introspection: { snapshots: true } on the server');
+  }
+  const keys = [];
+  for (const entry of found) keys.push(entry[0]);
+  const names = exportNames(keys);
+  const schemas = {};
+  for (let i = 0; i < found.length; i++) {
+    try {
+      schemas[names[i]] = protoarray.Schema.from(found[i][1]);
+    } catch (cause) {
+      fail(`protoarray cannot read the schema of ${found[i][0]}: ${cause?.message ?? cause}`);
+    }
+  }
+  const source = protoarray.toSource(schemas, { runtime: 'inline', binary: true, format }).trimEnd();
+  const header = [
+    '// Generated by `wrpc types --protoarray` with protoarray toSource. Do not edit — re-run the command instead.',
+    `// Source: ${sourceLabel(url)}`,
+  ];
+  const contract = ['Object.freeze({'];
+  if (format === 'esm') {
+    // The module's own exports name its schemas by local bindings: the
+    // contract points at the same ones.
+    const exported = /export \{([^}]*)\}/.exec(source);
+    const locals = new Map();
+    for (const pair of exported === null ? [] : exported[1].split(',')) {
+      const parts = pair.trim().split(/\s+as\s+/);
+      if (parts.length === 2) locals.set(parts[1], parts[0]);
+    }
+    for (let i = 0; i < keys.length; i++) contract.push(`  ${JSON.stringify(keys[i])}: ${locals.get(names[i])},`);
+    contract.push('});');
+    return [...header, source, `export const contract = ${contract.join('\n')}`, ''].join('\n');
+  }
+  for (let i = 0; i < keys.length; i++) contract.push(`  ${JSON.stringify(keys[i])}: module.exports.${names[i]},`);
+  contract.push('});');
+  return [...header, source, `module.exports.contract = ${contract.join('\n')}`, ''].join('\n');
+};
+
+// The project's protoarray, from where the command runs: the codecs are
+// written by the version the application installed, never one of wRPC's.
+const projectProtoarray = (cwd) => {
+  try {
+    const resolve = (name) => require.resolve(name, { paths: [cwd] });
+    const { Schema } = require(resolve('@alexify/protoarray'));
+    const { toSource } = require(resolve('@alexify/protoarray/standalone'));
+    return { Schema, toSource };
+  } catch {
+    return fail('--protoarray needs @alexify/protoarray installed in this project');
+  }
+};
+
 // The answer, read under a cap: how long it is belongs to whoever answered.
 // A Response with no readable body (a fetch that is not the platform's) is
 // read whole, as before.
@@ -663,6 +791,8 @@ const main = async (argv, io = {}) => {
     fetch: doFetch = globalThis.fetch,
     write = writeFile,
     version = () => require('../../package.json').version,
+    protoarray = null,
+    cwd = process.cwd(),
   } = io;
   try {
     const options = parseArgs(argv);
@@ -695,6 +825,10 @@ const main = async (argv, io = {}) => {
     }
     if (options.openapi !== undefined) {
       await emit(options.openapi, renderOpenApi(introspection, { ...options, warn }));
+    }
+    if (options.protoarray !== undefined) {
+      const lib = protoarray ?? projectProtoarray(cwd);
+      await emit(options.protoarray, renderProtoarray(introspection, { ...options, protoarray: lib }));
     }
     return 0;
   } catch (cause) {
@@ -729,6 +863,7 @@ module.exports = {
   renderTypes,
   renderOpenApi,
   renderStatic,
+  renderProtoarray,
   fetchIntrospection,
   main,
   CliError,
