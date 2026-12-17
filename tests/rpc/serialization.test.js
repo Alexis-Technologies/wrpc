@@ -260,3 +260,36 @@ describe('serialization: feeds and outbound events', () => {
     assert.match(error.message, /serializer: false/);
   });
 });
+
+describe('serialization: a transport built by hand', () => {
+  it("should be handed the payload object and make the packet's text with packetText", async () => {
+    const { RpcServer, packetText } = require('../../index.js');
+    const { Emitter } = require('../../src/utils.js');
+    const router = defineRouter(units(), { validatorCompiler: ajv, serializerCompiler: projecting });
+    const server = new RpcServer({ router, logger: false });
+    const written = [];
+    const thirds = [];
+    // Structural, not a ServerTransport: what `attach` takes.
+    const transport = Object.assign(new Emitter(), {
+      connection: true,
+      send(packet, _code, serialized) {
+        thirds.push(serialized);
+        return this.write(packetText(this, packet, serialized));
+      },
+      error(code, { id = '' } = {}) {
+        return this.send({ type: 'callback', id, error: { message: 'x', code } });
+      },
+      write(data) {
+        written.push(JSON.parse(data));
+        return true;
+      },
+      close() {},
+    });
+    server.attach(transport);
+    await transport.emit('packet', JSON.stringify({ type: 'call', id: '1', method: 'users/get', args: {} }));
+    const { waitFor } = require('../helpers/wait.js');
+    await waitFor(() => written.length === 1);
+    assert.deepStrictEqual(written[0], { type: 'callback', id: '1', result: { id: '7' } });
+    assert.deepStrictEqual(thirds[0], { field: 'result', payload: '{"id":"7"}', projected: true });
+  });
+});

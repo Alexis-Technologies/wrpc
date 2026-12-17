@@ -110,10 +110,6 @@ class ServerTransport extends Emitter {
   // two shapes.
   codec = null;
   attachments = true;
-  // That `send` takes what the Serialization stage made of a payload as its
-  // third argument. A transport a host attaches that was built by hand
-  // (`attach`, structural) takes the packet's text there, as it always did.
-  payloads = true;
 
   constructor(source) {
     // No listener cap: transports are fan-out points — every backpressured

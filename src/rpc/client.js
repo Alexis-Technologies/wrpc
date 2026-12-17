@@ -384,11 +384,10 @@ class Client extends Emitter {
     if (options.compress === false && typeof transport.writeWith === 'function') {
       flushed = transport.writeWith(packetText(transport, packet, serialized), options);
     } else {
-      // A transport of this package takes the payload as it was written; one
-      // built by hand (attach) takes the packet's text, as it always did.
-      const third =
-        serialized === null || transport.payloads === true ? serialized : packetText(transport, packet, serialized);
-      flushed = transport.send(packet, code, third);
+      // Every transport takes what the Serialization stage wrote as it is —
+      // one built by hand (attach) included, which turns it into text with
+      // packetText, exported for it.
+      flushed = transport.send(packet, code, serialized);
     }
     // Debug on purpose: one line per successful call is a firehose. A
     // console logger drops debug outright; a structured logger's own level

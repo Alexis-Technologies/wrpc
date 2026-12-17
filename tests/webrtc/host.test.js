@@ -7,6 +7,7 @@ const timers = require('node:timers/promises');
 const { Emitter } = require('../../src/utils.js');
 const { defineRouter, procedure } = require('../../src/rpc/router.js');
 const { PeerHost, isInboundTransport } = require('../../src/webrtc/host.js');
+const { packetText } = require('../../src/rpc/server-transport.js');
 const { chunkEncode } = require('../../src/chunks.js');
 const { waitFor } = require('../helpers/wait.js');
 
@@ -34,9 +35,10 @@ class FakePeerTransport extends Emitter {
     this.source = peer;
     this.connection = this;
   }
-  send(obj, _code, text) {
-    if (this.codec) return this.write(this.codec.encode(obj));
-    return this.write(text ?? JSON.stringify(obj));
+  // A transport built by hand: what the Serialization stage wrote is turned
+  // into the packet's text by packetText, as the upgrade note says.
+  send(obj, _code, serialized) {
+    return this.write(packetText(this, obj, serialized));
   }
   error(code, { id = '', error = null } = {}) {
     return this.send({ type: 'callback', id, error: { message: error?.message ?? String(code), code } });

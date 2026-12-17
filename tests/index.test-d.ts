@@ -871,6 +871,10 @@ expectType<wrpc.ResolvedSettings>(compiledRouter.settingsFor(mapped));
 expectType<((value: unknown) => string) | null>(compiledRouter.eventSerializer('chat/message'));
 expectType<wrpc.Router>(compiledRouter.bindHost({ hooks: { preParsing: async () => undefined } }));
 expectType<boolean>(compiledRouter.hasSerializers);
+// A transport built by hand writes what the Serialization stage made of a payload.
+expectType<string | Uint8Array>(
+  wrpc.packetText({ codec: null }, { type: 'callback', id: '1' }, { field: 'result', payload: '1', projected: false }),
+);
 wrpc.defineRouter({
   chat: {
     emits: {

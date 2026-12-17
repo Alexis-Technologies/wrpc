@@ -219,6 +219,13 @@ narrower promise — see
   core's), `preParsing` maps onto fastify's (its payload is the body stream),
   and `onSend` is handed `(context, packet, payload)` — the packet
   `{ type: 'callback', id }`, the body fastify serialized.
+- **Breaking: a transport's `send(packet, code, serialized)` takes what the
+  Serialization stage wrote** — `{ field, payload, projected }`, or null —
+  where 3.x handed the third argument as the packet's text, and only for a
+  call answered through a compiled serializer. A transport built by hand for
+  `RpcServer.attach` or `PeerHost.attach` turns it into text with
+  `packetText(transport, packet, serialized)`, exported by `@alexify/wrpc` and
+  `@alexify/wrpc/webrtc`.
 - **Breaking: a REST body is parsed after access.** The body of a declared
   route or of the conventional `/:unit/:method` mode is parsed in the call's
   Parsing stage, after the session and the per-call gate and after
@@ -263,6 +270,9 @@ narrower promise — see
   it serves. The client's `validation: { ajv }` becomes `validatorCompiler: ajv`.
 - A result that must be checked against `schema.response` or `output` asks
   for it: `validation: { output: true }`, on the level it applies to.
+- A transport built by hand for `attach` writes
+  `packetText(this, packet, serialized)` in its `send(packet, code,
+  serialized)`, where it wrote the third argument (or `JSON.stringify(packet)`).
 - An `onSend` hook that changed `packet.result` returns the new payload
   instead: `onSend: (context, packet, payload) => JSON.stringify({
   ...JSON.parse(payload), stamped: true })`. A procedure whose result holds

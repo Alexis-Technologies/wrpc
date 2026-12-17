@@ -551,6 +551,31 @@ export interface MethodInfo {
 }
 
 /**
+ * What the Serialization stage made of a packet's payload — the `result`
+ * of a call's answer, the `data` of a feed's value or of an event — handed
+ * to a transport's `send(packet, code, serialized)`: the payload's JSON text,
+ * the attachments frame of the whole packet when it holds bytes, or
+ * undefined for a packet to be written whole. `projected`: a serializer or
+ * an onSend hook wrote it, so it is not the packet's own field.
+ */
+export interface SerializedPayload {
+  field: 'result' | 'data';
+  payload: string | Uint8Array | undefined;
+  projected: boolean;
+}
+
+/**
+ * A packet as one frame — the codec's, the payload spliced into its
+ * envelope, an attachments frame, or JSON: what a transport built by hand
+ * (`attach`) writes for `send(packet, code, serialized)`.
+ */
+export declare function packetText(
+  transport: { codec?: { encode(packet: object): string } | null; attachments?: boolean },
+  packet: object,
+  serialized?: SerializedPayload | null,
+): string | Uint8Array;
+
+/**
  * A router's plan for one procedure: the checks its levels turned on,
  * compiled (null where none runs), the serializer of its result, and the
  * settings they came from.

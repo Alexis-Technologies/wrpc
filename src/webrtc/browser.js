@@ -8,6 +8,7 @@ const { isRtcAdapter, isRtcPeerConnection, isRtcDataChannel, createW3cAdapter } 
 const framing = require('./framing.js');
 const { RtcLink, normalizeChannels, DEFAULT_CHANNELS, MAX_CHANNEL_ID } = require('./link.js');
 const { ClientRtcTransport, RtcPeerTransport } = require('./transport.js');
+const { packetText } = require('../rpc/server-transport.js');
 const { PeerHost } = require('./host.js');
 const signaler = require('./signaler.js');
 const assertions = require('./assertions.js');
@@ -39,6 +40,7 @@ module.exports = {
   MAX_CHANNEL_ID,
   ClientRtcTransport,
   RtcPeerTransport,
+  packetText,
   PeerHost,
   WrpcSignaler: signaler.WrpcSignaler,
   wrpcSignaler: signaler.wrpcSignaler,
