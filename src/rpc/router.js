@@ -478,6 +478,23 @@ const compileOutput = (compiler, proc, success, label) => {
   };
 };
 
+// The check of an ask's answer: the answer, or a 400 that lists its issues.
+const compileAnswer = (compiler, schema, name) => {
+  const validate = compileWith(compiler, { schema, httpPart: 'body', target: name }, `emits ${name}`, 'schema.returns');
+  return (answer) => {
+    const holder = { answer };
+    const errors = verdictOf(validate, answer, holder, 'answer');
+    if (errors === null) return holder.answer;
+    const issues = [];
+    const messages = [];
+    for (let i = 0; i < errors.length; i++) {
+      issues.push({ message: errors[i].message, path: errors[i].instancePath });
+      messages.push(`${errors[i].instancePath} ${errors[i].message}`);
+    }
+    throw new WrpcError(`Invalid answer: ${messages.join('; ')}`, { code: 400, details: { issues }, expose: true });
+  };
+};
+
 const compileSerializer = (compiler, proc, success, label) => {
   const input = compilerInput(proc, label, success.schema, { httpStatus: success.status });
   return compileWith(compiler, input, label, 'the serializer of schema.response');
@@ -491,6 +508,9 @@ const eventSchemaOf = (descriptor, label) => {
   if (typeof schema !== 'object' || Array.isArray(schema)) throw new ConfigError(`${label}.schema must be an object`);
   if (schema.data !== undefined && (typeof schema.data !== 'object' || schema.data === null)) {
     throw new ConfigError(`${label}.schema.data must be an object`);
+  }
+  if (schema.returns !== undefined && (typeof schema.returns !== 'object' || schema.returns === null)) {
+    throw new ConfigError(`${label}.schema.returns must be an object`);
   }
   return schema;
 };
@@ -923,6 +943,9 @@ class Router {
   // serialize }, and wire name -> the serializer of an outbound event.
   #compiled = new Map();
   #eventSerializers = new Map();
+  // wire name -> the check of an ask's answer (`emits.<e>.schema.returns`),
+  // where the event's levels keep the input check on.
+  #answerValidators = new Map();
   // Labels of procedures whose schema needs a validator compiler that no
   // level gave: a router may still be bound to a host that gives one
   // (bindHost), and one that is not is refused there.
@@ -1039,6 +1062,15 @@ class Router {
     return this.#eventSerializers.get(name) ?? null;
   }
 
+  /**
+   * The check of an ask's answer (`emits.<e>.schema.returns`), by the event's
+   * wire name: `(answer) => answer`, or a WrpcError 400 thrown — or null.
+   */
+  answerValidator(name) {
+    if (this.#answerValidators.size === 0) return null;
+    return this.#answerValidators.get(name) ?? null;
+  }
+
   /** One procedure's effective settings, after every level (src/rpc/settings.js). */
   settingsFor(proc) {
     return resolveSettings(this.#levelsOf(proc));
@@ -1123,9 +1155,12 @@ class Router {
       for (const consumer of entry.consumes) this.#compileInto(consumer[1], `${unitKey}/consumes.${consumer[0]}`);
     }
     this.#eventSerializers = new Map();
+    this.#answerValidators = new Map();
     for (const [name, origin] of this.#eventOrigins) {
       const serialize = this.#eventSerializerFor(name, origin);
       if (serialize !== null) this.#eventSerializers.set(name, serialize);
+      const check = this.#answerValidatorFor(name, origin);
+      if (check !== null) this.#answerValidators.set(name, check);
     }
     if (this.#strict) this.#refuseMissing();
   }
@@ -1166,18 +1201,35 @@ class Router {
     return Object.freeze(plan);
   }
 
-  #eventSerializerFor(name, origin) {
-    if (origin.schema === null || origin.schema.data === undefined) return null;
-    const settings = resolveSettings([
+  #eventSettings(origin) {
+    return resolveSettings([
       this.#host?.settings ?? EMPTY_SETTINGS,
       this.#settings,
       origin.router ?? EMPTY_SETTINGS,
       origin.unit,
       origin.own,
     ]);
+  }
+
+  #eventSerializerFor(name, origin) {
+    if (origin.schema === null || origin.schema.data === undefined) return null;
+    const settings = this.#eventSettings(origin);
     if (!settings.serializer || settings.serializerCompiler === null) return null;
     const input = { schema: origin.schema.data, target: name };
     return compileWith(settings.serializerCompiler, input, `emits ${name}`, 'schema.data');
+  }
+
+  // An ask's answer is what a peer sends: checked like a call's input, under
+  // the event's `validation.input` (on by default), against `schema.returns`.
+  #answerValidatorFor(name, origin) {
+    if (origin.schema === null || origin.schema.returns === undefined) return null;
+    const settings = this.#eventSettings(origin);
+    if (!settings.input) return null;
+    if (settings.validatorCompiler === null) {
+      this.#missing.push(`emits ${name}`);
+      return null;
+    }
+    return compileAnswer(settings.validatorCompiler, origin.schema.returns, name);
   }
 
   // The trie — one tree per HTTP verb, the find-my-way shape, so

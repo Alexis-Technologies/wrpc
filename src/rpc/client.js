@@ -590,7 +590,7 @@ class Client extends Emitter {
     const serialized = this.#eventData(name, data);
     if (serialized === null) this.send(packet);
     else this.send(packet, { serialized });
-    return this.expectAnswer(id, options.timeout);
+    return this.expectAnswer(id, options.timeout, name);
   }
 
   /**
@@ -598,7 +598,10 @@ class Client extends Emitter {
    * uses: the broadcast writes its own pre-serialized packet through
    * sendRaw and only needs the bookkeeping half of ask().
    */
-  expectAnswer(id, timeout) {
+  expectAnswer(id, timeout, name = null) {
+    // The check of the answer its `emits` entry declares (`schema.returns`):
+    // what the peer sends is input, refused with 400 like a call's.
+    const check = name === null ? null : (this.#server?.router?.answerValidator?.(name) ?? null);
     return new Promise((resolve, reject) => {
       const wait = timeout > 0 ? timeout : DEFAULT_ASK_TIMEOUT;
       const timer = setTimeout(() => {
@@ -606,7 +609,7 @@ class Client extends Emitter {
         reject(new WrpcError('Ask timeout', { code: 408 }));
       }, wait);
       if (typeof timer.unref === 'function') timer.unref();
-      this.#asks.set(id, { resolve, reject, timer });
+      this.#asks.set(id, { resolve, reject, timer, check });
     });
   }
 
@@ -619,8 +622,16 @@ class Client extends Emitter {
     if (packet.error) {
       const { error } = packet;
       pending.reject(new WrpcError(error.message ?? 'Ask failed', { code: error.code ?? 500, details: error.details }));
-    } else {
+      return true;
+    }
+    if (pending.check === null) {
       pending.resolve(packet.result);
+      return true;
+    }
+    try {
+      pending.resolve(pending.check(packet.result));
+    } catch (error) {
+      pending.reject(error);
     }
     return true;
   }

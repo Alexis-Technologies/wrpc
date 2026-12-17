@@ -23,6 +23,13 @@ narrower promise — see
   backplane delivers it to. An `emits` entry is a level of the settings too
   (`serializerCompiler`, `serializer: false`); introspection carries the
   declaration as before, without the schema and the settings.
+- **An ask's answer is checked by its `emits` entry.** `schema: { returns }`
+  on an `emits` entry is what the answer to `client.ask(name)` and a room's
+  `ask(name)` must hold: the server checks it with the `validatorCompiler`
+  of the entry's levels, under `validation.input` (on by default) — an
+  answer that does not hold rejects `ask()` with a `400` and its issues, and
+  is one of `errors` in a room ask's result. A `schema.returns` no level can
+  compile is refused when a host binds the router.
 - **Hooks on the server, and `preParsing`.** `RpcServer`, `Server`, the
   adapters and `PeerHost` take `hooks`, which run in front of every router's,
   unit's and procedure's — the system router's (`system/introspect`)

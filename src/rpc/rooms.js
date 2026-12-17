@@ -457,7 +457,7 @@ class Broadcast {
         }
         // Registered AFTER the write went through: a send that threw never
         // parks an answer slot that nothing will settle.
-        pending.push(client.expectAnswer(id, timeout));
+        pending.push(client.expectAnswer(id, timeout, name));
       }
     }
     const done = Promise.allSettled(pending).then((settled) => {

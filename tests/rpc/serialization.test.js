@@ -293,3 +293,71 @@ describe('serialization: a transport built by hand', () => {
     assert.deepStrictEqual(thirds[0], { field: 'result', payload: '{"id":"7"}', projected: true });
   });
 });
+
+describe("ask answers: checked on the server by the event's schema.returns", () => {
+  const returnsAjv = {
+    compile: (schema) => {
+      const validate = (value) => {
+        const missing = (schema.required ?? []).filter((key) => value?.[key] === undefined);
+        validate.errors = missing.map((key) => ({ message: `must have required property '${key}'`, instancePath: '' }));
+        return missing.length === 0;
+      };
+      return validate;
+    },
+  };
+
+  it('should resolve a valid answer, refuse an invalid one with 400, and count it in a room ask', async (t) => {
+    const router = defineRouter(
+      {
+        chat: {
+          emits: {
+            confirm: { data: { q: 'string' }, schema: { returns: { type: 'object', required: ['ok'] } } },
+            free: { data: { q: 'string' }, schema: { returns: { required: ['ok'] } }, validation: { input: false } },
+          },
+          poke: procedure({
+            access: 'public',
+            handler: async (context, { mode }) => {
+              try {
+                return {
+                  answer: await context.client.ask(mode === 'free' ? 'chat/free' : 'chat/confirm', { q: mode }),
+                };
+              } catch (error) {
+                return { code: error.code, message: error.message };
+              }
+            },
+          }),
+          poll: procedure({
+            access: 'public',
+            handler: async (context) => {
+              const { answers, errors } = await context.server.to('all').ask('chat/confirm', { q: 'bad' });
+              return { answers, errors };
+            },
+          }),
+          join: procedure({ access: 'public', handler: async (context) => void context.client.join('all') }),
+        },
+      },
+      { validatorCompiler: returnsAjv },
+    );
+    const { url } = await bootServer(t, { router, logger: false });
+    const client = await connectClient(t, url);
+    await client.load('chat');
+    client.respond('chat/confirm', (data) => (data.q === 'good' ? { ok: true } : { nope: true }));
+    client.respond('chat/free', () => ({ anything: 1 }));
+    assert.deepStrictEqual(await client.api.chat.poke({ mode: 'good' }), { answer: { ok: true } });
+    const refused = await client.api.chat.poke({ mode: 'bad' });
+    assert.strictEqual(refused.code, 400);
+    assert.match(refused.message, /Invalid answer: .*must have required property 'ok'/);
+    // A level that turns the input check off takes the answer as it came.
+    assert.deepStrictEqual(await client.api.chat.poke({ mode: 'free' }), { answer: { anything: 1 } });
+    await client.api.chat.join();
+    const polled = await client.api.chat.poll();
+    assert.deepStrictEqual(polled.answers, []);
+    assert.strictEqual(polled.errors[0].code, 400);
+  });
+
+  it('should refuse at the host a schema.returns no level can compile', () => {
+    const { RpcServer } = require('../../index.js');
+    const router = defineRouter({ chat: { emits: { confirm: { schema: { returns: { type: 'object' } } } } } });
+    assert.throws(() => new RpcServer({ router, logger: false }), /emits chat\/confirm declares schema validation/);
+  });
+});

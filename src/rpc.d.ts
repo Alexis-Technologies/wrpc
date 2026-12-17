@@ -640,6 +640,8 @@ export declare class Router {
   settingsFor(proc: Procedure): ResolvedSettings;
   /** The serializer of an outbound event's data (`emits.<e>.schema.data`), by its wire name. */
   eventSerializer(name: string): ((value: unknown) => string) | null;
+  /** The check of an ask's answer (`emits.<e>.schema.returns`): the answer, or a WrpcError 400 thrown. */
+  answerValidator(name: string): ((answer: unknown) => unknown) | null;
   /**
    * A copy bound to its host: the host's level of the settings under every
    * other level, its hooks in front of every other level's. What RpcServer
@@ -1371,7 +1373,8 @@ export class Client extends Emitter {
    * The bookkeeping half of ask(), for a caller that writes the packet
    * itself (Broadcast.ask's encode-once fan-out).
    */
-  expectAnswer(id: string, timeout?: number): Promise<unknown>;
+  /** `name`: the asked event's wire name, whose `emits` entry may declare `schema.returns` to check the answer by. */
+  expectAnswer(id: string, timeout?: number, name?: string | null): Promise<unknown>;
   /** Routes an inbound `callback` to its pending ask; false when none. */
   settleAnswer(packet: {
     id: string;
