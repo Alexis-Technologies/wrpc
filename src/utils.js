@@ -127,6 +127,15 @@ const isNegotiatedCodec = (value) =>
   typeof value.select === 'function' &&
   typeof value.open === 'function';
 
+// The codec token a Content-Type names in its `codec` parameter
+// (`application/x-protoarray; codec=pa.t.<id>`), or null.
+const CODEC_PARAM = /;\s*codec=([\w.]+)/i;
+const codecOfType = (type) => {
+  if (typeof type !== 'string') return null;
+  const found = CODEC_PARAM.exec(type);
+  return found === null ? null : found[1];
+};
+
 const toKebab = (key) => key.replace(KEBAB_ACRONYM, '$1-$2').replace(KEBAB_BOUNDARY, '$1-$2').toLowerCase();
 
 // One resolver for every `generateId` option in the package. The three
@@ -565,6 +574,7 @@ module.exports = {
   backoffDelay,
   isCodec,
   isNegotiatedCodec,
+  codecOfType,
   toKebab,
   resolveGenerateId,
   checkLimit,

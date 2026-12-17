@@ -690,6 +690,15 @@ class WrpcClient extends Emitter {
     return this.#transport.revision;
   }
 
+  /**
+   * The packet codec of the current connection: a static one, the codec a
+   * negotiated one opened for this connection (`token`, `form`), or null
+   * for JSON — what the server picked, or nothing in common.
+   */
+  get codec() {
+    return this.#transport.codec ?? null;
+  }
+
   constructor(url, transport, options = {}) {
     super({ warn: emitterWarning(options.logger) });
     this.#onDeadline = () => this.#expire();

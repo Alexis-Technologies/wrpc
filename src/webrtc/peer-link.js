@@ -361,6 +361,11 @@ class PeerLink extends Emitter {
       ...this.#hostOptions.water,
       onError: (error) => this.#error(error),
     });
+    // The codec of this direction: the first of this host's tokens the
+    // peer's client offered (its caps), as the peer's client picks it too.
+    const codec = this.#host.negotiatedCodec ?? null;
+    const token = codec === null ? null : codec.select(this.#link.peerCaps?.codec?.client ?? [], 'webrtc');
+    if (token !== null && transport.revision === 2) transport.codec = codec.open(token);
     const client = this.#host.attach(transport, {
       peer: this.#id,
       room: this.#room,

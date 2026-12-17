@@ -74,6 +74,14 @@ const FRAME_PROTOARRAY = 7;
 // `handleProtocols` otherwise.
 const CODEC_PROTOCOL = 'wrpc.';
 const CODEC_TOKEN = /^wrpc\.pa\./;
+// On HTTP: the tokens a server speaks, on every response (exposed to script
+// on another origin, like `wrpc-version`), and the type of a body a codec
+// wrote — the token it was written with in its `codec` parameter.
+const CODEC_HEADER = 'wrpc-codec';
+// On SSE: the tokens a client offers, in the query of its event stream (an
+// EventSource-style GET sets no header a server could select from).
+const CODEC_PARAM = 'wrpc_codec';
+const CODEC_TYPE = 'application/x-protoarray';
 
 module.exports = {
   CHANNEL_HEADER,
@@ -97,4 +105,7 @@ module.exports = {
   FRAME_PROTOARRAY,
   CODEC_PROTOCOL,
   CODEC_TOKEN,
+  CODEC_HEADER,
+  CODEC_PARAM,
+  CODEC_TYPE,
 };

@@ -31,6 +31,7 @@ const {
   HEADER_ENC,
   HEADER_TIME,
   HEADER_VERSION,
+  HEADER_CODEC,
   KIND,
   serviceAddress,
   peerHeaders,
@@ -51,6 +52,17 @@ const {
   encodeIfSmaller,
 } = require('../../compression/sync.js');
 const { ConfigError } = require('../../errors.js');
+
+// The codec a hello's `wrpc-codec` offer agrees on with the service's own,
+// opened, or null for JSON.
+const sessionCodec = (rpc, offer) => {
+  const codec = rpc.negotiatedCodec ?? null;
+  if (codec === null || rpc.revision !== 2 || typeof offer !== 'string') return null;
+  const offered = offer.split(',');
+  for (let i = 0; i < offered.length; i++) offered[i] = offered[i].trim();
+  const token = codec.select(offered, 'broker');
+  return token === null ? null : codec.open(token);
+};
 
 const DEFAULT_IDLE_TIMEOUT = 90_000; // 3x the client's 30 s heartbeat
 const DEFAULT_HIGH_WATER_MARK = 1024;
@@ -287,7 +299,13 @@ const attachBrokerRpc = async (server, broker, options = {}) => {
     const welcome = { [HEADER_KIND]: KIND.WELCOME, [HEADER_INBOX]: inbox };
     if (active !== null) welcome[HEADER_ENC] = announce;
     if (rpc.revision === 2) welcome[HEADER_VERSION] = '2';
+    // The codec of the session, picked from the hello's offer: named on the
+    // welcome, and every packet behind it in it — what an onConnect hook
+    // sent before the welcome left in JSON, which the client reads either way.
+    const agreed = sessionCodec(rpc, message.headers?.[HEADER_CODEC]);
+    if (agreed !== null && transport.revision === 2) welcome[HEADER_CODEC] = agreed.token;
     void reply(message, welcome, '');
+    if (agreed !== null && transport.revision === 2) transport.codec = agreed;
   };
 
   const onFrame = (raw) => {

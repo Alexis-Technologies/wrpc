@@ -516,6 +516,22 @@ class Client extends Emitter {
     return answer;
   }
 
+  /**
+   * A port's first ping offers a negotiated codec's tokens
+   * (protocol.md#packet-codecs): the one this connection's host picks, or
+   * null — a host without one, a revision-1 connection, nothing in common.
+   */
+  selectCodec(offered, carrier) {
+    const codec = this.#server?.negotiatedCodec ?? null;
+    if (codec === null || !Array.isArray(offered) || this.revision !== 2) return null;
+    return codec.select(offered, carrier);
+  }
+
+  /** Every packet of this connection from now on in the codec of `token`. */
+  openCodec(token) {
+    this.#transport.codec = this.#server.negotiatedCodec.open(token);
+  }
+
   sendEvent(name, data, options = null) {
     const packet = { type: 'event', name, data };
     if (!this.#transport.connection) {

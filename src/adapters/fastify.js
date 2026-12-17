@@ -22,7 +22,7 @@ const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 
 // A sealed request and an attachments frame: bytes under their own type
 // (the parsers registered in wrpcFastify).
-const BYTE_TYPES = ['application/wrpc-sealed', 'application/octet-stream'];
+const BYTE_TYPES = ['application/wrpc-sealed', 'application/octet-stream', 'application/x-protoarray'];
 
 // Fastify plugin. One plugin, two backends, picked by looking at what
 // fastify is actually running on:

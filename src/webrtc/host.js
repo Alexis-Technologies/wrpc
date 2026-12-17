@@ -25,7 +25,7 @@
 // access 'public' procedures answer, and authorization is the
 // application's, in hooks, from `context.meta.data.peer`.
 
-const { Emitter, isCodec, resolveGenerateId, checkLimit } = require('../utils.js');
+const { Emitter, isCodec, isNegotiatedCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
 const { defineRouter, procedure, runHooksSafe } = require('../rpc/router.js');
@@ -63,6 +63,8 @@ class PeerHost extends Emitter {
   #router;
   #gate = null;
   #codec;
+  // A codec the two ends of a link negotiate (@alexify/wrpc/protoarray), or null.
+  #negotiated = null;
   #log;
   #roomsLog;
   #rooms = new RoomRegistry();
@@ -106,8 +108,10 @@ class PeerHost extends Emitter {
     if (!router || typeof router.getProcedure !== 'function') {
       throw new ConfigError('PeerHost: options.router (a Router from defineRouter) is required');
     }
-    if (codec !== null && !isCodec(codec)) {
-      throw new ConfigError('PeerHost: options.codec must provide encode(packet)/decode(text)');
+    if (codec !== null && !isCodec(codec) && !isNegotiatedCodec(codec)) {
+      throw new ConfigError(
+        'PeerHost: options.codec must provide encode(packet)/decode(text), or be a negotiated codec',
+      );
     }
     if (!TRUST.includes(trust)) throw new ConfigError(`PeerHost: options.trust must be one of ${TRUST.join(', ')}`);
     if (instanceId !== null && (typeof instanceId !== 'string' || instanceId.includes('.') || instanceId === '')) {
@@ -118,6 +122,7 @@ class PeerHost extends Emitter {
     // peer answers, the connection gauge, and the rtc instruments.
     this.#otel = createServerTelemetry(telemetry);
     this.#roomsLog = this.#log.child({ component: 'rooms' });
+    this.#negotiated = isNegotiatedCodec(codec) ? codec : null;
     this.#codec = codec && typeof codec.encode === 'function' && typeof codec.decode === 'function' ? codec : null;
     const ids = resolveGenerateId(generateId, 'PeerHost');
     this.#generateId = ids.generate;
@@ -314,6 +319,11 @@ class PeerHost extends Emitter {
   /** The newest protocol revision this host speaks: 1 under `attachments: false` or a packet codec. */
   get revision() {
     return this.#attachments ? 2 : 1;
+  }
+
+  /** The negotiated packet codec (protocol.md#packet-codecs), or null. */
+  get negotiatedCodec() {
+    return this.#negotiated;
   }
 
   /** Everyone in any of `rooms`, each client once. */

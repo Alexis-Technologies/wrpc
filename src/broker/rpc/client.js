@@ -27,6 +27,7 @@ const {
   HEADER_INBOX,
   HEADER_ENC,
   HEADER_VERSION,
+  HEADER_CODEC,
   KIND,
   HEADER_REASON,
   serviceAddress,
@@ -126,6 +127,8 @@ class ClientBrokerTransport extends ClientTransport {
     if (this.#compression !== null) this.#headers[HEADER_ENC] = this.#compression.ids.join(',');
     // Revision 1 until the service's welcome said 2, and only when this end
     // reads frames itself; a stateless request stays at 1 (frames.js).
+    // A negotiated codec is a session's to agree on: the last one's is gone.
+    if (this.negotiated) this.codec = null;
     this.#frames = this.attachments !== false && !this.codec;
     this.revision = 1;
     this.mode = mode;
@@ -163,17 +166,15 @@ class ClientBrokerTransport extends ClientTransport {
     // Settled by a close() that may come after a failed hello already
     // abandoned the await below: never an unhandled rejection.
     welcomed.catch(() => {});
-    const hello = sealFrame(
-      this.#sealing,
-      this.#address,
-      this.#session,
-      this.#frames
-        ? { ...this.#headers, [HEADER_KIND]: KIND.HELLO, [HEADER_VERSION]: '2' }
-        : { ...this.#headers, [HEADER_KIND]: KIND.HELLO },
-      '',
-      Date.now,
-      this.#inbox,
-    );
+    const headers = this.#frames
+      ? { ...this.#headers, [HEADER_KIND]: KIND.HELLO, [HEADER_VERSION]: '2' }
+      : { ...this.#headers, [HEADER_KIND]: KIND.HELLO };
+    // A negotiated codec's tokens: the welcome names the one picked.
+    if (this.#frames && this.negotiated) {
+      const tokens = this.negotiated.offers('broker');
+      if (tokens.length > 0) headers[HEADER_CODEC] = tokens.join(',');
+    }
+    const hello = sealFrame(this.#sealing, this.#address, this.#session, headers, '', Date.now, this.#inbox);
     await this.#direct.send(this.#address, hello.body, {
       headers: hello.headers,
       correlationId: this.#session,
@@ -220,6 +221,8 @@ class ClientBrokerTransport extends ClientTransport {
       this.#active = headerNegotiator(this.#compression)(message.headers?.[HEADER_ENC]);
       this.#sealedSession = message.sealed === true;
       this.revision = this.#frames && message.headers?.[HEADER_VERSION] === '2' ? 2 : 1;
+      const token = message.headers?.[HEADER_CODEC];
+      if (this.revision === 2 && this.negotiated?.speaks(token)) this.codec = this.negotiated.open(token);
       return void pending.resolve(remote);
     }
     if (this.#sealedSession && message.sealed !== true) {

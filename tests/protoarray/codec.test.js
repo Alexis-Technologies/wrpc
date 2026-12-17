@@ -119,7 +119,7 @@ describe('protoarrayCodec', () => {
       assert.equal(opened.form, 'text');
       assert.equal(opened.contentType, 'application/x-protoarray');
       assert.throws(() => codec.open(BINARY), ConfigError);
-      assert.equal(protoarrayCodec().open(BINARY).contentType, 'application/octet-stream');
+      assert.equal(protoarrayCodec().open(BINARY).contentType, 'application/x-protoarray');
     });
   });
 
@@ -225,10 +225,20 @@ describe('protoarrayCodec', () => {
     const binary = protoarrayCodec().open(BINARY);
 
     it('should refuse text that is not a packet of the envelope', () => {
-      for (const message of ['not json', '{"type":"call"}', '[99,"x"]', '[0,"1"]', '[[0,"1",42]]', '7']) {
+      for (const message of ['not json', '[99,"x"]', '[0,"1"]', '[[0,"1",42]]', '7', 'null', '[[0,"1"],{}]']) {
         assert.throws(() => text.decode(message), TypeError, message);
       }
       assert.deepEqual(text.decode('[]'), [], 'an empty batch is the dispatcher to refuse');
+    });
+
+    it('should read a JSON packet, or a batch of them, as it is', () => {
+      assert.deepEqual(text.decode('{"type":"callback","id":"1","result":2}'), {
+        type: 'callback',
+        id: '1',
+        result: 2,
+      });
+      assert.deepEqual(text.decode('[{"type":"pong"},{"type":"pong"}]'), [{ type: 'pong' }, { type: 'pong' }]);
+      assert.deepEqual(binary.decode('{"type":"pong"}'), { type: 'pong' });
     });
 
     it('should read text that arrived as bytes, and refuse a frame of another kind', () => {

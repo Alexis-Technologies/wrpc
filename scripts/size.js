@@ -278,8 +278,10 @@ const ENTRIES = [
   // answer written by the `schema.returns` introspection carries — through
   // a `serializerCompiler`, checked under `validation: { output: true }`.
   // Measured 39,999 B against 39,936 (the main entry stands at 37.7 KB of
-  // its 38).
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 40 },
+  // its 38). 40 -> 41 for the seam of a negotiated packet codec, on every
+  // carrier of the base entry and on SSE's query and ready frame: 41,274 B
+  // against 40,960.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 41 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

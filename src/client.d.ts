@@ -783,6 +783,12 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    */
   readonly revision: 1 | 2;
   /**
+   * The packet codec of the current connection: a static one, the codec a
+   * negotiated one opened for this connection (`token`, `form`), or null for
+   * JSON — what the server picked, or nothing in common.
+   */
+  readonly codec: WrpcCodec | WrpcConnectionCodec | null;
+  /**
    * Whether the connection carries a stream's limit: a stream this client
    * sends asks to be told one (`pace` on its announcement) and one it
    * receives is told one only where this is true. False behind a worker of

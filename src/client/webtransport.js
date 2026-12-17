@@ -165,8 +165,13 @@ class ClientWtTransport extends ClientTransport {
     const plain = encryption === null;
     // Frames go only to a server whose capabilities said it reads them —
     // and from a client that reads them itself: revision 1 until then.
+    if (this.negotiated) this.codec = null;
     const frames = this.attachments !== false && !this.codec;
     this.revision = 1;
+    // A negotiated codec's tokens, announced with the capabilities; the codec
+    // is the first of the server's list this end offered too — the server
+    // picks the same one — from the server's capabilities on.
+    const offered = this.negotiated && frames ? this.negotiated.offers('wt') : null;
     const channel = new WtChannel(
       session,
       stream,
@@ -182,6 +187,13 @@ class ClientWtTransport extends ClientTransport {
         frames,
         onFrames: (reads) => {
           if (this.#channel === channel) this.revision = reads && frames ? 2 : 1;
+        },
+        codecs: offered,
+        onCodecs: (tokens) => {
+          if (this.#channel !== channel || offered === null) return;
+          for (let i = 0; i < tokens.length; i++) {
+            if (offered.includes(tokens[i])) return void (this.codec = this.negotiated.open(tokens[i]));
+          }
         },
       },
       (data) => {

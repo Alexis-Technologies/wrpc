@@ -21,6 +21,9 @@
 // would double every JSON payload — or as the bytes of its own schema when
 // typed.
 //
+// Text that is plain JSON — a packet object, or a batch of them — is read
+// as it is: what a peer wrote before the codec was agreed on.
+//
 // Either form carries bytes in a packet as an attachments frame (kind 1)
 // whose header holds the TEXT wire, and the payload of a kind that has one
 // (`call`, `subscribe`, `callback`, `event`, `data`) arrives as `null` when
@@ -34,8 +37,10 @@ const { FRAME_MARK, FRAME_ATTACHMENTS, FRAME_PROTOARRAY } = require('../wire.js'
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
+// The type of a body either form wrote; on HTTP it names the token too
+// (`; codec=pa.t.<id>`).
 const TEXT_TYPE = 'application/x-protoarray';
-const BINARY_TYPE = 'application/octet-stream';
+const BINARY_TYPE = 'application/x-protoarray';
 // The second tag of a kind with a payload: the payload is typed.
 const TYPED = '~';
 const TILDE = 126;
@@ -167,6 +172,10 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     return `${out}]`;
   };
 
+  // A JSON packet — an object, or a batch of them — is read as itself: on
+  // HTTP the answer to a request that left before the codec was agreed on
+  // is JSON, and so is a refusal no codec wrote. A packet of the codec is an
+  // array that starts with its tag, a batch an array of such arrays.
   const decodeText = (value) => {
     let wire = null;
     try {
@@ -174,8 +183,10 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     } catch {
       throw malformed('not JSON');
     }
-    if (!Array.isArray(wire)) throw malformed('a packet is an array');
-    if (wire.length === 0 || !Array.isArray(wire[0])) return wire.length === 0 ? wire : fromWire(wire);
+    if (wire === null || typeof wire !== 'object') throw malformed('a packet is an array');
+    if (!Array.isArray(wire) || wire.length === 0) return wire;
+    const first = wire[0];
+    if (!Array.isArray(first)) return first !== null && typeof first === 'object' ? wire : fromWire(wire);
     const batch = [];
     for (let i = 0; i < wire.length; i++) batch.push(fromWire(wire[i]));
     return batch;

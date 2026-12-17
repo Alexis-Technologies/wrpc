@@ -1,0 +1,214 @@
+'use strict';
+
+// The protoarray codec on the carriers past the WebSocket, each negotiated
+// its own way (protocol.md#packet-codecs): packet-mode HTTP (`wrpc-codec`
+// on a response, the token in a body's Content-Type), SSE (the query of the
+// event stream, `codec` on its ready frame — the text form only), a worker
+// port (`codec` on its first ping and pong), WebTransport (`codec` in the
+// capabilities each end sends first) and a WebRTC link (`codec` in each
+// description's caps, a list per half of a peer).
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+
+const { RpcServer, defineRouter, procedure } = require('../../index.js');
+const { MemoryBroker, attachBrokerRpc } = require('../../src/broker/index.js');
+require('../../src/sse/index.js');
+const { protoarrayCodec } = require('../../src/protoarray/index.js');
+const { acceptSessions } = require('../../src/webtransport/index.js');
+const { WrpcPeer } = require('../../src/webrtc/index.js');
+const { bootServer, connectClient } = require('../helpers/server.js');
+const { createFakeWt } = require('../wt/fake-web-transport.js');
+const { createFakeRtc } = require('../webrtc/fake-rtc.js');
+const { FakeSignalHub } = require('../webrtc/fake-signal-hub.js');
+
+const router = () =>
+  defineRouter({
+    test: {
+      echo: procedure({ access: 'public', handler: async (_context, args) => args }),
+      notify: procedure({
+        access: 'public',
+        handler: async (context) => {
+          context.client.sendEvent('test/ping', { ping: true });
+          return true;
+        },
+      }),
+      download: procedure({
+        access: 'public',
+        handler: async (context) => {
+          const payload = Buffer.from('payload from the server');
+          const stream = context.client.createStream('down', payload.length);
+          queueMicrotask(() => {
+            stream.write(payload);
+            stream.end();
+          });
+          return { id: stream.id };
+        },
+      }),
+      count: procedure({
+        access: 'public',
+        subscription: true,
+        handler: async function* (_context, { to }) {
+          for (let n = 1; n <= to; n++) yield { n };
+        },
+      }),
+    },
+  });
+
+// What every carrier is put through, the way it is negotiated aside.
+const exercise = async (client, { streams = true, bytes = true } = {}) => {
+  await client.load('test');
+  assert.deepEqual(await client.api.test.echo({ a: 1, nested: ['x'] }), { a: 1, nested: ['x'] });
+  if (bytes) {
+    const sent = new Uint8Array([9, 8, 7]);
+    assert.deepEqual((await client.api.test.echo({ sent })).sent, sent);
+  }
+  const answers = await Promise.all([client.api.test.echo({ n: 1 }), client.api.test.echo({ n: 2 })]);
+  assert.deepEqual(answers, [{ n: 1 }, { n: 2 }]);
+  if (!client.persistent) return;
+  const ping = new Promise((resolve) => client.api.test.on('ping', resolve));
+  await client.api.test.notify();
+  assert.deepEqual(await ping, { ping: true });
+  const seen = [];
+  for await (const value of client.api.test.count.iterate({ to: 2 })) seen.push(value);
+  assert.deepEqual(seen, [{ n: 1 }, { n: 2 }]);
+  if (!streams) return;
+  const { id } = await client.api.test.download();
+  assert.equal(await (await client.getStream(id).toBlob()).text(), 'payload from the server');
+};
+
+const tokensOf = (server) => [...server.rpc.clients].map((client) => client.codec?.token?.slice(0, 4) ?? 'json');
+
+describe('the protoarray codec past the WebSocket', () => {
+  for (const form of ['text', 'binary']) {
+    describe(`${form} form`, () => {
+      it('should be agreed on over packet-mode HTTP once a response said it, and named on every body', async (t) => {
+        const { server, origin } = await bootServer(t, { router: router(), codec: protoarrayCodec({ forms: [form] }) });
+        const types = [];
+        const fetch = async (url, init) => {
+          types.push(init.headers['Content-Type']);
+          return globalThis.fetch(url, init);
+        };
+        const client = await connectClient(t, `${origin}/api`, { codec: protoarrayCodec(), fetch, batch: true });
+        await exercise(client);
+        assert.equal(types[0], 'application/json', 'the first request knows no codec yet');
+        assert.ok(types.slice(1).every((type) => type.startsWith(`application/x-protoarray; codec=pa.${form[0]}.`)));
+        assert.equal(client.codec.form, form);
+        assert.equal(server.rpc.negotiatedCodec.forms[0], form);
+      });
+
+      it('should be agreed on over a worker port on its first ping', async (t) => {
+        const { server } = await bootServer(t, { router: router(), codec: protoarrayCodec({ forms: [form] }) });
+        const worker = {
+          postMessage(message, transfer) {
+            if (message?.type === 'wrpc:connect') server.rpc.attachPort(transfer[0]);
+          },
+        };
+        const client = await connectClient(t, 'local:bridge', { transport: 'event', worker, codec: protoarrayCodec() });
+        await exercise(client);
+        assert.equal(client.codec.form, form);
+        assert.deepEqual(tokensOf(server), [`pa.${form[0]}`]);
+      });
+
+      it('should be agreed on over WebTransport through the capabilities', async (t) => {
+        const { server, url } = await bootServer(t, { router: router(), codec: protoarrayCodec({ forms: [form] }) });
+        const world = createFakeWt();
+        const acceptor = acceptSessions(server, world.sessions);
+        t.after(() => acceptor.stop());
+        const client = await connectClient(t, url, {
+          transport: 'wt',
+          wt: { WebTransport: world.WebTransport },
+          codec: protoarrayCodec(),
+        });
+        await exercise(client);
+        assert.equal(client.codec.form, form);
+        assert.deepEqual(tokensOf(server), [`pa.${form[0]}`]);
+      });
+
+      it('should be agreed on over a broker session, on its hello and welcome', async (t) => {
+        const broker = new MemoryBroker({ logger: false });
+        t.after(() => broker.close());
+        const rpc = new RpcServer({
+          router: router(),
+          logger: false,
+          sse: false,
+          codec: protoarrayCodec({ forms: [form] }),
+        });
+        const handle = await attachBrokerRpc(rpc, broker, { service: 'calc', logger: false });
+        t.after(async () => {
+          await handle.stop();
+          await rpc.close();
+        });
+        const client = await connectClient(t, 'broker://calc', {
+          transport: 'broker',
+          broker,
+          mode: 'session',
+          codec: protoarrayCodec(),
+        });
+        await exercise(client);
+        assert.equal(client.codec.form, form);
+      });
+
+      it('should be agreed on in each direction of a WebRTC link', async (t) => {
+        const fake = createFakeRtc();
+        const hub = new FakeSignalHub();
+        t.after(() => fake.world.close());
+        const peer = (id, forms) => {
+          const instance = new WrpcPeer({
+            router: router(),
+            signaler: hub.signaler(id),
+            rtc: fake.adapter,
+            logger: false,
+            host: { codec: protoarrayCodec({ forms }) },
+            client: { heartbeat: false, reconnect: false, codec: protoarrayCodec() },
+          });
+          t.after(() => instance.close());
+          return instance;
+        };
+        const a = peer('a', [form]);
+        const b = peer('b', ['text', 'binary']);
+        const ab = await a.connect('b');
+        const ba = b.link('a');
+        await ba.ready();
+        await ab.load('test');
+        await ba.load('test');
+        assert.deepEqual(await ab.api.test.echo({ x: 1, sent: new Uint8Array([1]) }), {
+          x: 1,
+          sent: new Uint8Array([1]),
+        });
+        assert.deepEqual(await ba.api.test.echo({ y: 2 }), { y: 2 });
+        // a's client meets b's host, which prefers text; b's client meets a's.
+        // Each direction is its host's pick: a's client meets b's host, which
+        // prefers text; b's client meets a's, which speaks only the form.
+        assert.equal(ab.remote.codec.form, 'text');
+        assert.equal(ba.client.codec.form, 'text', "b's host side picked what a's client did");
+        assert.equal(ba.remote.codec.form, form);
+        assert.equal(ab.client.codec.form, form);
+      });
+    });
+  }
+
+  it('should be agreed on over SSE in the text form, whatever the server prefers', async (t) => {
+    const { server, origin } = await bootServer(t, {
+      router: router(),
+      codec: protoarrayCodec({ forms: ['binary', 'text'] }),
+    });
+    const client = await connectClient(t, `${origin}/api`, { transport: 'sse', codec: protoarrayCodec() });
+    await exercise(client, { streams: false, bytes: false });
+    assert.equal(client.codec.form, 'text');
+    assert.deepEqual(tokensOf(server), ['pa.t']);
+  });
+
+  it('should fall back to JSON on HTTP when an instance does not read the codec', async (t) => {
+    const coded = await bootServer(t, { router: router(), codec: protoarrayCodec() });
+    const plain = await bootServer(t, { router: router() });
+    let target = coded.origin;
+    const fetch = (url, init) => globalThis.fetch(url.replace(coded.origin, target), init);
+    const client = await connectClient(t, `${coded.origin}/api`, { codec: protoarrayCodec(), fetch });
+    assert.deepEqual(await client.call('test/echo', { a: 1 }), { a: 1 });
+    assert.equal(client.codec.form, 'text');
+    target = plain.origin;
+    assert.deepEqual(await client.call('test/echo', { a: 2 }), { a: 2 }, 'the same call again, as JSON');
+    assert.equal(client.codec, null);
+  });
+});

@@ -36,6 +36,22 @@ narrower promise — see
   per-message compression compresses what the codec wrote. `isNegotiatedCodec`
   tells such a codec from a static one; `RpcServer#selectProtocol` is what
   a shell hands its engine.
+- **The codec on every carrier**, each negotiated its own way: packet-mode
+  HTTP (every response says `wrpc-codec`, the server's tokens in its order;
+  a client takes the first it speaks for its next request, whose
+  `Content-Type: application/x-protoarray; codec=<token>` names it — a 415,
+  or an instance that answers without the header, and the same packets go
+  again as JSON); SSE (the `wrpc_codec` query of the event stream, `codec`
+  on its `ready` frame — the text form only); a worker port (`codec` on its
+  first `ping` and `pong`; a `WrpcClientProxy` posts its pages JSON whatever
+  its own uplink speaks); WebTransport (`codec` in the capabilities each end
+  sends first — both ends take the first of the server's list the client's
+  holds, and a stream's chunks stay on the control stream under a codec);
+  WebRTC (`codec: { host, client }` in a description's caps, each direction
+  of a link its host's pick); a broker session (`wrpc-codec` on its `hello`
+  and `welcome`; a stateless request stays JSON, as it is revision 1).
+  `client.codec` says what the current connection speaks; a text-form
+  connection reads a plain JSON packet as itself.
 
 - **A serializer for every value of a feed, and for outbound events.** A
   subscription whose `schema.response` a level gave a `serializerCompiler`

@@ -1234,6 +1234,13 @@ export class Client extends Emitter {
   readonly attachments: boolean;
   /** The packet codec this connection's packets are framed by (or a REST route's body codec), null for JSON. */
   readonly codec: WrpcCodec | WrpcConnectionCodec | null;
+  /**
+   * The token of the host's negotiated codec a port's first ping offered
+   * (`codec`), as the host picks it — or null (protocol.md#packet-codecs).
+   */
+  selectCodec(offered: unknown, carrier: string): string | null;
+  /** Every packet of this connection from now on in the codec of `token`. */
+  openCodec(token: string): void;
   /** The host this client belongs to (an RpcServer, a PeerHost); null for a standalone Client. */
   readonly server: ClientHost | null;
   /**

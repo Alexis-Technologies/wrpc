@@ -1110,7 +1110,14 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
       // `pace`: this end keeps to a stream's limit and says its own — what
       // a port's page asks before it sets `pace` on an announcement, since
       // what is behind a port may be a worker that carries neither.
-      if (v !== 0) return void client.send({ type: 'pong', v, pace: true });
+      if (v !== 0) {
+        // A negotiated codec's tokens may ride it: the pong names the one
+        // picked, and leaves in JSON — the codec starts behind it.
+        const token = packet.codec === undefined ? null : client.selectCodec(packet.codec, 'port');
+        if (token === null) return void client.send({ type: 'pong', v, pace: true });
+        client.send({ type: 'pong', v, pace: true, codec: token });
+        return void client.openCodec(token);
+      }
     }
     // The ping a port paces what it posts by is answered in kind: its page
     // tells this pong from the one that answers its heartbeat.

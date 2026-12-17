@@ -7,7 +7,7 @@ const { cacheHeadersFor, RESERVED_HEADERS, checkHeader } = require('./rpc/rest.j
 const { STATUS_CODES } = require('./status.js');
 const { publicErrorMessage, publicErrorDetails, wireError } = require('./rpc/errors.js');
 const { ServerTransport, frameOf, reshaped } = require('./rpc/server-transport.js');
-const { META_HEADER, META_PREFIX, CHANNEL_HEADER } = require('./wire.js');
+const { META_HEADER, META_PREFIX, CHANNEL_HEADER, CODEC_HEADER } = require('./wire.js');
 const { chooseEncoding, markEncoded } = require('./content-encoding.js');
 const { isPromise } = require('./compression/ids.js');
 const { hasBytes, encodeAttachments, decodeAttachments, isAttachmentsFrame } = require('./attachments.js');
@@ -158,15 +158,18 @@ const allowedBy = (verdict) => {
   return false;
 };
 
-const buildHeaders = (cors, origin, revision = 1, hsts = undefined) => {
+// `codecs`: the tokens of a negotiated packet codec this server speaks on
+// HTTP, as the `wrpc-codec` value — or null for none.
+const buildHeaders = (cors, origin, revision = 1, hsts = undefined, codecs = null) => {
   const headers = {
     ...(hsts === false ? PLAIN_HEADERS : SECURITY_HEADERS),
     'Access-Control-Allow-Methods': cors?.methods ?? DEFAULT_CORS_METHODS,
     'Access-Control-Allow-Headers': allowedHeaders(cors),
-    'Access-Control-Expose-Headers': 'wrpc-version',
+    'Access-Control-Expose-Headers': codecs === null ? 'wrpc-version' : `wrpc-version, ${CODEC_HEADER}`,
   };
   if (typeof hsts === 'string') headers[HSTS] = hsts;
   if (revision === 2) headers['wrpc-version'] = '2';
+  if (codecs !== null) headers[CODEC_HEADER] = codecs;
   if (!cors || !cors.origins) {
     headers['Access-Control-Allow-Origin'] = '*';
     return headers;
@@ -366,6 +369,8 @@ class ServerHttpTransport extends ServerTransport {
   // answer holds bytes, the answers' payloads spliced into one JSON array
   // otherwise.
   #encodeBatch(ordered) {
+    const { codec } = this;
+    if (codec?.negotiated === true) return this.#encodeCodedBatch(codec, ordered);
     if (this.codec) {
       const packets = [];
       for (let i = 0; i < ordered.length; i++) packets.push(reshaped(ordered[i].packet, ordered[i].serialized));
@@ -383,6 +388,26 @@ class ServerHttpTransport extends ServerTransport {
       text += serialized === null ? JSON.stringify(packet) : frameOf(packet, serialized);
     }
     return `${text}]`;
+  }
+
+  // The same under a negotiated codec: its wire, its payloads spliced in —
+  // and the attachments frame it writes when any answer holds bytes.
+  #encodeCodedBatch(codec, ordered) {
+    const packets = [];
+    if (this.attachments !== false && batchHoldsBytes(ordered)) {
+      for (let i = 0; i < ordered.length; i++) {
+        const { packet, serialized } = ordered[i];
+        const frame = serialized !== null && serialized.payload instanceof Uint8Array;
+        packets.push(frame ? codec.decode(serialized.payload) : reshaped(packet, serialized));
+      }
+      return codec.encode(packets, null, true);
+    }
+    const serialized = [];
+    for (let i = 0; i < ordered.length; i++) {
+      packets.push(ordered[i].packet);
+      serialized.push(ordered[i].serialized);
+    }
+    return codec.encode(packets, serialized);
   }
 
   #ordered() {

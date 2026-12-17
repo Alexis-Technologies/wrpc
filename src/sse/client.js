@@ -3,6 +3,7 @@
 const { WrpcClient, ClientTransport, metaHeaders } = require('../client.js');
 const { refusedStatus } = require('../client/core.js');
 const { CHANNEL_HEADER } = require('./constants.js');
+const { CODEC_PARAM, CODEC_TYPE } = require('../wire.js');
 const { ConfigError, TransportError, ClosedError, WrpcError } = require('../errors.js');
 
 // The client half of the SSE transport. Browser-safe: `fetch`, streams and
@@ -171,6 +172,15 @@ class ClientSseTransport extends ClientTransport {
     return joinUrl(this.url, '/events');
   }
 
+  // The event stream's URL, with the tokens of a negotiated codec this end
+  // offers: its text form only — a data line is text.
+  #streamUrl() {
+    const url = this.eventsUrl;
+    const tokens = this.negotiated && this.attachments !== false ? this.negotiated.offers('sse') : [];
+    if (tokens.length === 0) return url;
+    return `${url}${url.includes('?') ? '&' : '?'}${CODEC_PARAM}=${encodeURIComponent(tokens.join(','))}`;
+  }
+
   async open(options = {}) {
     if (options.maxMessage > 0) this.#maxMessage = options.maxMessage;
     this.#headers = options.headers ?? null;
@@ -210,7 +220,7 @@ class ClientSseTransport extends ClientTransport {
     if (this.#channel !== null) headers[CHANNEL_HEADER] = this.#channel;
     if (this.#lastEventId !== null) headers['last-event-id'] = this.#lastEventId;
     const doFetch = this.#fetch;
-    const response = await doFetch(this.eventsUrl, { headers, signal: controller.signal, cache: 'no-store' });
+    const response = await doFetch(this.#streamUrl(), { headers, signal: controller.signal, cache: 'no-store' });
     // 409: the channel this transport remembers no longer exists. Its
     // replay state is worthless now — drop it and start a fresh channel;
     // the WrpcClient above re-loads and re-subscribes on 'open'/'reconnect'.
@@ -294,6 +304,12 @@ class ClientSseTransport extends ClientTransport {
       // The server mints the reference; this frame is the only place it
       // is learned.
       if (ready.channel) this.#channel = ready.channel;
+      // The codec the server picked for the channel, if any: every packet of
+      // it, both ways, from now on (protocol.md#packet-codecs).
+      if (this.negotiated) {
+        const token = typeof ready.codec === 'string' && this.negotiated.speaks(ready.codec) ? ready.codec : null;
+        if (this.codec?.token !== token) this.codec = token === null ? null : this.negotiated.open(token);
+      }
       if (this.#onReady) {
         this.#onReady();
         this.#onReady = null;
@@ -329,7 +345,10 @@ class ClientSseTransport extends ClientTransport {
     const headers = {
       ...this.#headers,
       ...this.#meta,
-      'Content-Type': this.codec?.contentType ?? 'application/json',
+      'Content-Type':
+        this.codec?.negotiated === true
+          ? `${CODEC_TYPE}; codec=${this.codec.token}`
+          : (this.codec?.contentType ?? 'application/json'),
       [CHANNEL_HEADER]: this.#channel,
     };
     const doFetch = this.#fetch;

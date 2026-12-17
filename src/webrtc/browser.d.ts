@@ -9,6 +9,7 @@ import {
   WrpcClient,
   WrpcClientOptions,
   WrpcCodec,
+  WrpcNegotiatedCodec,
   WrpcLogger,
   WrpcLogWriter,
   WrpcTelemetryOptions,
@@ -375,7 +376,7 @@ export interface PeerHostOptions extends SettingsLevel {
   router: Router;
   /** The host's hooks: in front of every router's, unit's and procedure's. */
   hooks?: RouterHooks;
-  codec?: WrpcCodec | null;
+  codec?: WrpcCodec | WrpcNegotiatedCodec | null;
   /** Binary attachments in packets (see RpcServerOptions.attachments). Default true; off under a codec. */
   attachments?: boolean;
   logger?: WrpcLogger | boolean;
@@ -453,6 +454,8 @@ export declare class PeerHost extends Emitter implements ClientHost {
    * false` or a packet codec. A WrpcPeer announces it in its descriptions.
    */
   readonly revision: 1 | 2;
+  /** The negotiated packet codec (protocol.md#packet-codecs), or null. */
+  readonly negotiatedCodec: WrpcNegotiatedCodec | null;
   getClient(id: string): Client | undefined;
   attach(
     transport: RtcPeerTransport,

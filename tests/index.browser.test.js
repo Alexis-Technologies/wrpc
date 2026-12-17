@@ -27,6 +27,7 @@ describe('browser barrel', () => {
       'createEventStream',
       'isCodec',
       'isCompressor',
+      'isNegotiatedCodec',
     ]);
     assert.strictEqual(typeof wrpcBrowser.Emitter, 'function');
     assert.strictEqual(typeof wrpcBrowser.connect, 'function');

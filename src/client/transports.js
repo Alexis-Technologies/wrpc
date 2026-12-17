@@ -5,9 +5,9 @@
 // one seam every transport, built-in or not, goes through.
 
 const { WrpcClient, ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus } = require('./core.js');
-const { CODEC_PROTOCOL, CODEC_TOKEN } = require('../wire.js');
-const { jsonParse, positiveInteger, normalizeWaterMarks, WRITE_HIGH_WATER_MARK } = require('../utils.js');
-const { decodeAttachments } = require('../attachments.js');
+const { CODEC_PROTOCOL, CODEC_TOKEN, CODEC_HEADER, CODEC_TYPE } = require('../wire.js');
+const { jsonParse, positiveInteger, normalizeWaterMarks, WRITE_HIGH_WATER_MARK, codecOfType } = require('../utils.js');
+const { decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
 const { createWsCompression } = require('./ws-compression.js');
 const { openSocket } = require('./ws-handshake.js');
 const { ConfigError, ClosedError } = require('../errors.js');
@@ -587,13 +587,41 @@ class ClientHttpTransport extends ClientTransport {
   }
 
   // Malformed answers null either way — the codec's parse is the probe's.
-  #decode(text) {
-    if (!this.codec) return jsonParse(text);
+  #decode(text, codec = this.codec) {
+    if (!codec) return jsonParse(text);
     try {
-      return this.codec.decode(text);
+      return codec.decode(text);
     } catch {
       return null;
     }
+  }
+
+  // What a response says of the negotiated codec (protocol.md#packet-codecs):
+  // the tokens its server speaks, in its order — this side takes the first
+  // it speaks too, on the next request. No header, no codec: an older
+  // server, or one without one.
+  #adopt(header) {
+    const { negotiated } = this;
+    if (!negotiated || this.attachments === false) return;
+    const offered = typeof header === 'string' ? header.split(',') : [];
+    if (this.codec !== null && this.codec.negotiated === true) {
+      for (let i = 0; i < offered.length; i++) if (offered[i].trim() === this.codec.token) return;
+    }
+    let chosen = null;
+    for (let i = 0; i < offered.length && chosen === null; i++) {
+      const token = offered[i].trim();
+      if (negotiated.speaks(token)) chosen = negotiated.open(token);
+    }
+    this.codec = chosen;
+  }
+
+  // The packets a codec wrote, written again as this side writes them now:
+  // for a request the server did not read with that codec.
+  #rewritten(codec, data) {
+    const packets = codec.decode(data);
+    const frames = this.attachments !== false && this.revision === 2;
+    if (this.codec) return this.codec.encode(packets, null, frames);
+    return frames && hasBytes(packets) ? encodeAttachments(packets) : JSON.stringify(packets);
   }
 
   write(data, meta) {
@@ -604,12 +632,15 @@ class ClientHttpTransport extends ClientTransport {
     const block = meta ? this.#requestMeta(meta) : this.meta;
     // An attachments frame is bytes and says so; a text body is the packet
     // codec's type, JSON by default.
-    const contentType =
+    // A negotiated codec's body names its token, whatever its form.
+    const codec = this.codec?.negotiated === true ? this.codec : null;
+    let contentType =
       typeof data === 'string' ? (this.codec?.contentType ?? 'application/json') : 'application/octet-stream';
+    if (codec !== null) contentType = `${CODEC_TYPE}; codec=${codec.token}`;
     const headers = { ...this.headers, ...block, 'Content-Type': contentType };
     // A client that reads frames says so; one that opted out, or speaks a
-    // packet codec, is answered in text as before.
-    if (this.attachments !== false && !this.codec) headers.Accept = ACCEPT_FRAMES;
+    // static packet codec, is answered in text as before.
+    if (this.attachments !== false && (!this.codec || codec !== null)) headers.Accept = ACCEPT_FRAMES;
     const closing = this.#closing;
     const options = { method: 'POST', headers, body: data, signal: closing?.signal };
     const doFetch = this.fetch;
@@ -620,9 +651,22 @@ class ClientHttpTransport extends ClientTransport {
         // sends travel as bytes.
         const modern = res.headers.get('wrpc-version') === '2';
         if (modern) this.revision = 2;
+        this.#adopt(res.headers.get(CODEC_HEADER));
+        // Written with a codec this server did not read it with — an instance
+        // without the codec, or of another envelope version (415) — it read
+        // no call out of it: the same packets again, as this side writes now.
+        if (codec !== null && this.codec !== codec) {
+          return void this.write(this.#rewritten(codec, data), meta);
+        }
+        const type = res.headers.get('content-type') ?? '';
         // A frame answer (a result holding bytes) is read as bytes and
-        // handed on as one; the core classifies it.
-        if (res.ok && res.headers.get('content-type') === 'application/octet-stream') {
+        // handed on as one; the core classifies it — and so is an answer of
+        // the codec's binary form.
+        const answeredBy = codecOfType(type);
+        if (
+          res.ok &&
+          (type === 'application/octet-stream' || (answeredBy !== null && answeredBy.startsWith('pa.b.')))
+        ) {
           return void this.emit('message', new Uint8Array(await res.arrayBuffer()));
         }
         const text = await res.text();
@@ -752,6 +796,8 @@ class ClientEventTransport extends ClientTransport {
     this.#posted = 0;
     this.#asked = false;
     this.#answers = false;
+    // A negotiated codec is this port's to agree on: the last one's is gone.
+    if (this.negotiated) this.codec = null;
     // What this side reads: 2, or 1 under `attachments: false` / a codec.
     const { codec } = this;
     const mine = this.attachments !== false && !codec ? 2 : 1;
@@ -768,6 +814,11 @@ class ClientEventTransport extends ClientTransport {
           this.#modern = pong.v !== undefined;
           this.revision = pong.v === 2 && mine === 2 ? 2 : 1;
           this.pacing = pong.pace === true;
+          // The codec the far end picked from this ping's offer: every packet
+          // after this pong, both ways (protocol.md#packet-codecs).
+          if (this.negotiated && typeof pong.codec === 'string' && this.negotiated.speaks(pong.codec)) {
+            this.codec = this.negotiated.open(pong.codec);
+          }
           this.#answers = true;
           return;
         }
@@ -802,6 +853,12 @@ class ClientEventTransport extends ClientTransport {
     // server under a packet codec decodes every message with it: a JSON
     // ping was a malformed packet there, answered with an id-less 500.
     const ping = { type: 'ping', v: mine };
+    // A negotiated codec's tokens ride the same ping; the pong names the one
+    // the far end picked, and every packet after it is in that codec.
+    if (this.negotiated && mine === 2) {
+      const tokens = this.negotiated.offers('port');
+      if (tokens.length > 0) ping.codec = tokens;
+    }
     port1.postMessage(codec ? codec.encode(ping) : JSON.stringify(ping));
     this.active = true;
     this.emit('open');

@@ -7,7 +7,7 @@
 
 const { Emitter, jsonParse } = require('../utils.js');
 const { WrpcClient, CALL_TIMEOUT, normalizeReconnect, viewOf } = require('./core.js');
-const { isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
+const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
 const { chunkDecode } = require('../chunks.js');
 const { MAX_STREAMS, isLimit, shown } = require('../streams.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
@@ -598,7 +598,7 @@ class WrpcClientProxy extends Emitter {
     // An array is the answers to a batch, which only a request/response
     // uplink sends back in one frame: each is its own page's, like an answer
     // that came alone — broadcast, every page got every other page's.
-    if (typeof data === 'string' && Array.isArray(parsed)) {
+    if ((typeof data === 'string' || this.#connection?.codec?.negotiated === true) && Array.isArray(parsed)) {
       for (const element of parsed) if (element) this.#proxyPacket(JSON.stringify(element), element);
       return;
     }
@@ -684,6 +684,13 @@ class WrpcClientProxy extends Emitter {
   // is a frame: a page that reads no frames is posted the packet's JSON —
   // what a revision-1 server would have sent it.
   #post(port, data, parsed) {
+    // An uplink that negotiated a packet codec reads and writes its own
+    // wire; a page is posted the packet as JSON — or as an attachments frame
+    // where it holds bytes and the page reads frames: a port speaks JSON.
+    if (parsed !== null && this.#connection?.codec?.negotiated === true) {
+      const frames = this.#modern.has(port) && hasBytes(parsed);
+      return void port.postMessage(frames ? encodeAttachments(parsed) : JSON.stringify(parsed));
+    }
     const framed = typeof data !== 'string' && parsed !== null && !this.#modern.has(port);
     port.postMessage(framed ? JSON.stringify(parsed) : data);
   }
