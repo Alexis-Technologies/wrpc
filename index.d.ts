@@ -995,12 +995,28 @@ export class ServerTransport extends Emitter {
   attachments: boolean;
   /** The packet codec the server attached the transport with, or null for JSON. */
   codec: WrpcCodec | null;
+  /**
+   * That `send` takes what the Serialization stage made of a payload as its
+   * third argument (true on every transport of this package). A transport a
+   * host attaches that was built by hand leaves it out and is handed the
+   * packet's text there instead.
+   */
+  payloads: boolean;
   constructor(source: string);
   /** Sets the revision and `attachments` with it; emits 'revision' with the one that was left. */
   setRevision(revision: 1 | 2): void;
   error(code?: number, options?: ErrorOptions): boolean;
-  /** Returns the transport's backpressure signal (false = above the mark). */
-  send(packet: object, code?: number): boolean;
+  /**
+   * Returns the transport's backpressure signal (false = above the mark).
+   * `serialized`: what the Serialization stage made of the packet's payload
+   * — `{ field, payload, projected }`, the payload spliced into the packet's
+   * envelope as it was written.
+   */
+  send(
+    packet: object,
+    code?: number,
+    serialized?: { field: 'result' | 'data'; payload: string | Uint8Array | undefined; projected: boolean } | null,
+  ): boolean;
   /** The raw write every send() ends in; returns the same backpressure signal. */
   write(data: string | Uint8Array): boolean;
   /** @experimental A packet as one datagram where the connection has them (WebTransport); false otherwise. */

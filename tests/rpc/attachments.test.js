@@ -13,7 +13,7 @@ const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const bytes = (n, fill) => new Uint8Array(n).fill(fill);
 
 describe('attachments', () => {
-  it('should let a compiled serializer take the fast path under attachments: false without walking the result for bytes', async (t) => {
+  it('should refuse bytes through a serializer, carry them without one, and serialize them where no frame can leave', async (t) => {
     let serialized = 0;
     const ajv = { compile: () => () => true };
     const serializer = {
@@ -29,16 +29,25 @@ describe('attachments', () => {
           schema: { response: { 200: { type: 'object' } } },
           handler: async () => ({ blob: bytes(4, 7) }),
         }),
+        raw: procedure({
+          access: 'public',
+          serializer: false,
+          schema: { response: { 200: { type: 'object' } } },
+          handler: async () => ({ blob: bytes(4, 7) }),
+        }),
       },
     };
-    // With attachments on, bytes in the result rule the serializer out: the
-    // callback leaves as an attachments frame, the bytes intact.
+    // With attachments on, a serializer would have to skip the bytes — and
+    // with them the projection: the call answers 500 and says how out. A
+    // procedure without one carries them as an attachments frame.
     const on = await bootServer(t, {
       router: defineRouter(units, { validatorCompiler: ajv, serializerCompiler: serializer }),
+      logger: false,
     });
     const a = await connectClient(t, on.url);
     await a.load('p');
-    const framed = await a.api.p.make();
+    await assert.rejects(a.api.p.make(), (error) => error.code === 500 && /serializer: false/.test(error.message));
+    const framed = await a.api.p.raw();
     assert.ok(framed.blob instanceof Uint8Array);
     assert.strictEqual(serialized, 0);
     // With attachments off there is no frame to leave as, so the result is

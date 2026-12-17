@@ -191,7 +191,8 @@ describe('hooks', () => {
     ]);
   });
 
-  it('should let preSerialization reshape the result and onSend mutate the packet', async (t) => {
+  it('should let preSerialization reshape the result and onSend replace the payload it is handed', async (t) => {
+    const seen = [];
     const router = defineRouter(
       {
         unit: {
@@ -199,6 +200,8 @@ describe('hooks', () => {
             access: 'public',
             handler: async () => ({ user: 'ada', password: 'hunter2' }),
           }),
+          mutating: procedure({ access: 'public', handler: async () => ({ n: 1 }) }),
+          wrong: procedure({ access: 'public', handler: async () => ({ n: 2 }) }),
         },
       },
       {
@@ -208,16 +211,25 @@ describe('hooks', () => {
             void password;
             return safe;
           },
-          onSend: async (_context, packet) => {
-            packet.result = { ...packet.result, stamped: true };
+          onSend: async (context, packet, payload) => {
+            seen.push([packet.type, typeof payload, Object.isFrozen(packet)]);
+            if (context.method === 'unit/mutating') packet.result = { changed: true };
+            if (context.method === 'unit/wrong') return { not: 'a payload' };
+            return JSON.stringify({ ...JSON.parse(payload), stamped: true });
           },
         },
       },
     );
-    const { url } = await boot(t, router);
+    const { url } = await boot(t, router, { logger: false });
     const client = await connect(t, url);
     await client.load('unit');
+    seen.length = 0;
     assert.deepStrictEqual(await client.api.unit.secret(), { user: 'ada', stamped: true });
+    assert.deepStrictEqual(seen, [['callback', 'string', true]]);
+    // The packet is the hook's to read: a write to it throws, and the call
+    // answers 500 instead of sending what the hook meant to change.
+    await assert.rejects(client.api.unit.mutating(), (error) => error.code === 500);
+    await assert.rejects(client.api.unit.wrong(), (error) => error.code === 500);
   });
 
   it('should fire the observational phases and never break the call', async (t) => {

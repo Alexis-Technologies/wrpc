@@ -25,7 +25,7 @@ const { clip } = require('./errors.js');
 // host, a standalone Client) must not pull the whole server facade into a
 // browser bundle for it.
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
-const { hasBytes, encodeAttachments } = require('../attachments.js');
+const { packetText } = require('./server-transport.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
 // One peer holding thousands of open generators is a denial of service the
@@ -84,15 +84,6 @@ const buildMeta = ({ headers, url, remoteAddress, protocol, data, declared } = {
     remoteAddress: remoteAddress ?? '',
     protocol: protocol ?? '',
   });
-
-// A packet as one frame: the codec's, an attachments frame when it holds
-// bytes the connection may carry as such, JSON otherwise.
-const encodePacket = (transport, packet) => {
-  const codec = transport.codec;
-  if (codec) return codec.encode(packet);
-  if (transport.attachments !== false && hasBytes(packet)) return encodeAttachments(packet);
-  return JSON.stringify(packet);
-};
 
 class Context {
   #log = null;
@@ -387,14 +378,17 @@ class Client extends Emitter {
    * negotiated permessage-deflate (ignored elsewhere).
    */
   send(packet, options = {}) {
-    const { code, method, text } = options;
+    const { code, method, serialized = null } = options;
     const transport = this.#transport;
     let flushed = false;
     if (options.compress === false && typeof transport.writeWith === 'function') {
-      const codec = transport.codec;
-      flushed = transport.writeWith(codec ? codec.encode(packet) : (text ?? JSON.stringify(packet)), options);
+      flushed = transport.writeWith(packetText(transport, packet, serialized), options);
     } else {
-      flushed = transport.send(packet, code, text);
+      // A transport of this package takes the payload as it was written; one
+      // built by hand (attach) takes the packet's text, as it always did.
+      const third =
+        serialized === null || transport.payloads === true ? serialized : packetText(transport, packet, serialized);
+      flushed = transport.send(packet, code, third);
     }
     // Debug on purpose: one line per successful call is a firehose. A
     // console logger drops debug outright; a structured logger's own level
@@ -482,6 +476,15 @@ class Client extends Emitter {
   }
 
   /**
+   * The packet codec this connection's packets are framed by — the
+   * server's, or a REST route's body codec — or null for JSON: what decides
+   * whether a result is serialized to text at all.
+   */
+  get codec() {
+    return this.#transport.codec ?? null;
+  }
+
+  /**
    * The protocol revision this connection speaks: 2 when the peer reads
    * framed messages, 1 for a 1.0 peer (protocol.md#versioning) — a handler
    * that must know which form the bytes it was sent arrived in reads it.
@@ -510,7 +513,7 @@ class Client extends Emitter {
       throw new WrpcError(`Can't send wrpc event to http transport`, { code: 400, expose: true });
     }
     if (options !== null && (options.unreliable === true || options.compress === false)) {
-      return void this.sendRaw(encodePacket(this.#transport, packet), options);
+      return void this.sendRaw(packetText(this.#transport, packet), options);
     }
     this.send(packet);
   }

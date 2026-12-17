@@ -10,7 +10,7 @@
 
 const { Emitter } = require('../utils.js');
 const { wireError } = require('./errors.js');
-const { hasBytes, encodeAttachments } = require('../attachments.js');
+const { hasBytes, encodeAttachments, decodeAttachments } = require('../attachments.js');
 
 // The shape of a transport a host can attach by itself — persistent
 // (`connection` set) and announcing inbound traffic as 'packet' (text) and
@@ -33,6 +33,55 @@ const hasTransportShape = (transport) =>
 
 const isInboundTransport = (transport) => hasTransportShape(transport) && Boolean(transport.connection);
 
+// What the Serialization stage made of a packet's payload — the `result`
+// of a call's answer, the `data` of a feed's value or of an event:
+// `{ field, payload, projected }`. `payload` is that field's JSON text, or
+// the attachments frame of the WHOLE packet when the payload holds bytes —
+// or undefined, left for the packet to be written whole (JSON.stringify,
+// a codec) where it leaves; `projected` says it is not JSON.stringify of
+// the packet's own field — a serializer wrote it, or an onSend hook
+// replaced it — so a codec that encodes objects is handed the field it
+// says, not the one the packet holds.
+
+// The packet as text around a payload already written: the envelope is
+// assembled, the payload spliced in as it is. A callback is the common
+// case and is written by hand (bench/serialize-callback.js).
+const spliced = (packet, field, payload) => {
+  if (field === 'result') return `{"type":"callback","id":${JSON.stringify(packet.id)},"result":${payload}}`;
+  let head = '{';
+  for (const key in packet) {
+    if (key === field || packet[key] === undefined) continue;
+    head += `${JSON.stringify(key)}:${JSON.stringify(packet[key])},`;
+  }
+  return `${head}${JSON.stringify(field)}:${payload}}`;
+};
+
+const frameOf = (packet, serialized) => {
+  const { payload } = serialized;
+  if (typeof payload === 'string') return spliced(packet, serialized.field, payload);
+  if (payload === undefined) return JSON.stringify(packet);
+  return payload;
+};
+
+// The packet a codec that encodes objects is handed: the one it holds, or
+// — where the payload was projected — the payload's own value.
+const reshaped = (packet, serialized) => {
+  if (serialized === null || !serialized.projected) return packet;
+  const { payload } = serialized;
+  if (typeof payload === 'string') return { ...packet, [serialized.field]: JSON.parse(payload) };
+  return payload === undefined ? packet : decodeAttachments(payload);
+};
+
+// A packet as one frame: the codec's, the Serialization stage's payload
+// spliced into its envelope, an attachments frame when it holds bytes the
+// connection may carry as such, JSON otherwise.
+const packetText = (transport, packet, serialized = null) => {
+  if (transport.codec) return transport.codec.encode(reshaped(packet, serialized));
+  if (serialized !== null) return frameOf(packet, serialized);
+  if (transport.attachments !== false && hasBytes(packet)) return encodeAttachments(packet);
+  return JSON.stringify(packet);
+};
+
 class ServerTransport extends Emitter {
   // Which wire this is, for log entries and metric attributes. Subclasses
   // override it; the base value covers a transport nobody labelled.
@@ -44,6 +93,10 @@ class ServerTransport extends Emitter {
   // two shapes.
   codec = null;
   attachments = true;
+  // That `send` takes what the Serialization stage made of a payload as its
+  // third argument. A transport a host attaches that was built by hand
+  // (`attach`, structural) takes the packet's text there, as it always did.
+  payloads = true;
 
   constructor(source) {
     // No listener cap: transports are fan-out points — every backpressured
@@ -78,23 +131,13 @@ class ServerTransport extends Emitter {
   // high-water mark) so a producer — a subscription pump, a stream — can
   // wait for 'drain' instead of buffering without limit.
   //
-  // `text` is the already-serialized form of `obj` when the dispatcher's
-  // compiled-serializer fast path built one (see handleRpc); passing both
-  // keeps the object available to the overrides that need it (batch
-  // collection, REST unwrapping) while the plain path skips a stringify.
-  send(packet, code = 200, text = null) {
-    // An injected codec (RpcServer options.codec, assigned per transport)
-    // re-frames every packet; it wins over precompiled `text` by
-    // construction — the server refuses codec + serializers up front.
-    if (this.codec) return this.write(this.codec.encode(packet), code);
-    // Precompiled text was built by the dispatcher on a packet it already
-    // knows holds no bytes; anything else is walked once here, and a
-    // packet with bytes leaves as an attachments frame (attachments.js)
-    // unless the server opted out.
-    if (text !== null && text !== undefined) return this.write(text, code);
-    if (this.attachments !== false && hasBytes(packet)) return this.write(encodeAttachments(packet), code);
-    return this.write(JSON.stringify(packet), code);
+  // `serialized` is what the Serialization stage made of the packet's
+  // payload (see above): the packet stays an object for the overrides that
+  // need one (batch collection, REST unwrapping), and the payload is not
+  // written a second time.
+  send(packet, code = 200, serialized = null) {
+    return this.write(packetText(this, packet, serialized), code);
   }
 }
 
-module.exports = { hasTransportShape, isInboundTransport, ServerTransport };
+module.exports = { hasTransportShape, isInboundTransport, frameOf, reshaped, packetText, ServerTransport };

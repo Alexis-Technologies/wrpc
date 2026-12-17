@@ -85,7 +85,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/auth/gate` | 14.9 KB | **5.5 KB** | 6.0 KB |
 | `@alexify/wrpc/deflate` | 12.1 KB | **4.8 KB** | 5.0 KB |
 | `@alexify/wrpc/encryption` — browser | 33.9 KB | **12.2 KB** | 13.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 212.9 KB | **70.0 KB** | 70.0 KB |
+| `@alexify/wrpc/webrtc` — browser | 212.9 KB | **70.0 KB** | 73.0 KB |
 | `@alexify/wrpc` — node | 337.6 KB | 114.1 KB | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping

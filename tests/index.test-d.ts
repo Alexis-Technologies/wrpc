@@ -872,6 +872,19 @@ expectType<((value: unknown) => string) | null>(compiledRouter.eventSerializer('
 expectType<wrpc.Router>(compiledRouter.bindHost({ hooks: { preParsing: async () => undefined } }));
 expectType<boolean>(compiledRouter.hasSerializers);
 wrpc.procedure({ handler: async () => 1, validation: { input: false }, preParsing: async () => undefined });
+// onSend is handed the payload the Serialization stage wrote, and may replace it.
+wrpc.defineRouter(
+  {},
+  {
+    hooks: {
+      onSend: async (_context, packet, payload) => {
+        expectType<string | number>(packet.id);
+        expectType<string | Uint8Array | undefined>(payload);
+        return typeof payload === 'string' ? payload : undefined;
+      },
+    },
+  },
+);
 expectAssignable<wrpc.RpcServerOptions>({ router, introspection: { access: 'session', schemas: false } });
 expectAssignable<wrpc.RpcServerOptions>({
   router,

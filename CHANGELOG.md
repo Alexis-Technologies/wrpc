@@ -184,6 +184,27 @@ narrower promise — see
   choice: `validation: { output: true }` on the server, a router, a unit or a
   procedure. `validation: { input: false }` skips the input check where a
   level says so, and a schema whose checks are off needs no compiler.
+- **Breaking: a call's answer goes through a Serialization stage, and
+  `onSend` is handed what it wrote — fastify's order.** After
+  `preSerialization` (and the output check, where a level turned it on) the
+  result is written once: by the procedure's serializer — the projection of
+  its `schema.response` — or by `JSON.stringify`. That text is what every
+  path sends: one call, an HTTP batch, a REST body, the payload of a codec
+  that encodes objects (handed the projected value) — where 3.x used the
+  serializer on a single call only and sent the whole result everywhere else,
+  fields its schema leaves out included. `onSend(context, packet, payload)`
+  runs after it: `packet` is frozen — a hook that writes to it fails the call
+  with a 500 — and a hook that returns a string (or the attachments frame of
+  an answer holding bytes) replaces the payload. A result that holds bytes
+  cannot go through a serializer (it would skip the projection): such a call
+  answers 500 and says to set `serializer: false` on it. A packet codec and
+  compiled serializers are no longer refused together.
+- **Breaking: a REST body is parsed after access.** The body of a declared
+  route or of the conventional `/:unit/:method` mode is parsed in the call's
+  Parsing stage, after the session and the per-call gate and after
+  `preParsing` — a caller the procedure refuses is not parsed for, and is
+  answered its `401`/`403` where a body that did not parse used to answer
+  `400` first.
 - **Breaking: `validatorCompiler`, `serializerCompiler`, `validation`,
   `serializer` and `codec` are reserved keys of a unit**, like `hooks` and
   `auth`: the unit's level of those settings (`codec` is the packet codec's,
@@ -222,6 +243,10 @@ narrower promise — see
   it serves. The client's `validation: { ajv }` becomes `validatorCompiler: ajv`.
 - A result that must be checked against `schema.response` or `output` asks
   for it: `validation: { output: true }`, on the level it applies to.
+- An `onSend` hook that changed `packet.result` returns the new payload
+  instead: `onSend: (context, packet, payload) => JSON.stringify({
+  ...JSON.parse(payload), stamped: true })`. A procedure whose result holds
+  bytes and has a serializer sets `serializer: false`.
 - Rename a method called `validatorCompiler`, `serializerCompiler`,
   `validation`, `serializer` or `codec` inside a unit, as for `auth`.
 

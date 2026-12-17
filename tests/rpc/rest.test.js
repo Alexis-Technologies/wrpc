@@ -591,15 +591,14 @@ describe('injected serializer: the compiled fast path feeds the wire', () => {
     assert.deepStrictEqual(packet.result, { n: 1, serialized: true });
   });
 
-  it('should take the slow path with an onSend hook — the mutated packet wins', async () => {
+  it("should hand an onSend hook the serializer's payload — the projection holds there too", async () => {
     const res = await fetch(`${base}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ type: 'call', id: '1', method: 'q/make', args: {} }),
     });
     const packet = await res.json();
-    // Slow path: plain JSON.stringify of the packet — no `serialized` mark.
-    assert.deepStrictEqual(packet.result, { n: 3 });
+    assert.deepStrictEqual(packet.result, { n: 3, serialized: true });
   });
 });
 

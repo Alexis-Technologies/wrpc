@@ -4,7 +4,7 @@ const { jsonParse } = require('../utils.js');
 const { WrpcReadable, overCap, shown, paceReader, ledgerOf } = require('../streams.js');
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
-const { hasBytes, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
+const { hasBytes, encodeAttachments, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 const { FRAME_MARK } = require('../wire.js');
 const { runSubscription } = require('./subscriptions.js');
 const { runHooks, runShaping, runHooksSafe } = require('./router.js');
@@ -246,7 +246,68 @@ const release = (client, id, controller) => {
   if (client.calls.get(id) === controller) client.calls.delete(id);
 };
 
-const handleRpc = async (client, packet, router) => {
+// The Serialization stage of a call's answer: its result as the
+// connection carries it (server-transport.js says the shape). A serializer
+// the procedure's levels compiled writes it — the projection of its
+// schema, on every path: one call, a batch, a REST body, a hook's payload —
+// and JSON.stringify where there is none. The envelope is assembled around
+// that text rather than JSON.stringify walking the whole packet (~1.16x for
+// the seam alone, more with a real fast-json-stringify —
+// bench/serialize-callback.js).
+//
+// A result holding bytes leaves as an attachments frame, which a
+// serializer's JSON cannot be — and to skip the serializer would be to
+// skip the projection, so such a result under one is a 500 that names the
+// way out. The walk is the one the transport paid before: once per answer,
+// only where a frame could leave at all.
+// With no serializer and no hook to hand the payload to, the payload is
+// left unwritten: the packet is stringified whole where it is written,
+// once — splicing a stringified result into its envelope cost a plain call
+// ~4% (bench/http-call.js) — and the walk above is not made twice.
+const UNWRITTEN = Object.freeze({ field: 'result', payload: undefined, projected: false });
+
+const serializeAnswer = (client, serialize, callback, hooked) => {
+  const { result } = callback;
+  if (result === undefined) return UNWRITTEN;
+  if (client.attachments && client.codec === null && hasBytes(result)) {
+    if (serialize !== null) {
+      throw new WrpcError('A result that holds bytes cannot go through a serializer: set serializer: false on it', {
+        code: 500,
+        expose: true,
+      });
+    }
+    return { field: 'result', payload: encodeAttachments(callback), projected: false };
+  }
+  if (serialize !== null) return { field: 'result', payload: serialize(result), projected: true };
+  if (!hooked) return UNWRITTEN;
+  return { field: 'result', payload: JSON.stringify(result), projected: false };
+};
+
+// onSend: each hook is handed the payload the Serialization stage wrote —
+// a JSON string, or the attachments frame of an answer that holds bytes —
+// and one that answers a value replaces it, in the same form.
+const runSendHooks = async (hooks, context, packet, serialized) => {
+  Object.freeze(packet);
+  let payload = serialized.payload;
+  let replaced = false;
+  for (let i = 0; i < hooks.length; i++) {
+    const hook = hooks[i];
+    const next = await hook(context, packet, payload);
+    if (next === undefined) continue;
+    payload = next;
+    replaced = true;
+  }
+  if (!replaced) return serialized;
+  if (typeof payload !== 'string' && !(payload instanceof Uint8Array && isAttachmentsFrame(payload))) {
+    throw new WrpcError('onSend must answer the payload as a string or an attachments frame', { code: 500 });
+  }
+  return { field: serialized.field, payload, projected: true };
+};
+
+// `parse`: the Parsing stage of a payload that arrived unparsed — a REST
+// body — run after access and preParsing; one that throws answers 400. A
+// packet's args were parsed with its frame, and have none.
+const handleRpc = async (client, packet, router, parse = null) => {
   const credential = takeCredential(packet);
   const { id, method, args } = packet;
   const { unit, version, name: methodName } = parseTarget(method);
@@ -361,6 +422,17 @@ const handleRpc = async (client, packet, router) => {
           input = await runShaping(hooks.preParsing, context, input);
           if (controller.signal.aborted) return void (status = 'cancelled');
         }
+        if (parse !== null) {
+          try {
+            input = parse(input);
+          } catch {
+            status = 'error';
+            code = 400;
+            release(client, id, controller);
+            const error = new WrpcError('Bad Request', { code: 400 });
+            return void client.error(400, { id, error, level: levelFor(client, 'call.unparsed') });
+          }
+        }
         const result = await proc.invoke(context, input, hooks, compiled, budget);
         if (controller.signal.aborted) return void (status = 'cancelled');
         if (isError(result)) {
@@ -372,26 +444,13 @@ const handleRpc = async (client, packet, router) => {
           return void client.error(code, { id, error: result });
         }
         const callback = { type: 'callback', id, result };
-        // onSend sees (and may mutate) the exact packet about to be written —
-        // the last chance to redact or reshape a response.
-        if (hooks.onSend.length > 0) await runHooks(hooks.onSend, context, callback);
-        // The compiled-serializer fast path: the envelope is assembled around
-        // the schema-compiled result text instead of JSON.stringify walking
-        // the whole packet (~1.16x for the seam alone, more with a real
-        // fast-json-stringify — bench/serialize-callback.js). Correctness
-        // gates: an onSend hook may have mutated the packet after the shape
-        // the serializer was compiled for, so hooks win over the fast path.
-        // A result holding bytes leaves as an attachments frame, which the
-        // serializer's JSON cannot be: the walk runs only under a serializer,
-        // and only where a frame could leave at all (`attachments: false`, a
-        // packet codec) — the walk on a 400-row result costs about what the
-        // envelope surgery saves (bench/serialize-callback.js).
-        const text =
-          compiled?.serialize && hooks.onSend.length === 0 && (!client.attachments || !hasBytes(result))
-            ? `{"type":"callback","id":${JSON.stringify(id)},"result":${compiled.serialize(result)}}`
-            : undefined;
+        // Serialization, then onSend, as in fastify: what the hooks are
+        // handed is the payload that will be written, and what they answer
+        // replaces it — the packet itself is theirs to read, not to change.
+        let serialized = serializeAnswer(client, compiled?.serialize ?? null, callback, hooks.onSend.length > 0);
+        if (hooks.onSend.length > 0) serialized = await runSendHooks(hooks.onSend, context, callback, serialized);
         release(client, id, controller);
-        client.send(callback, { method, text });
+        client.send(callback, { method, serialized });
         if (hooks.onResponse.length > 0) {
           await runHooksSafe(hooks.onResponse, context, callback, client.log, 'onResponse');
         }

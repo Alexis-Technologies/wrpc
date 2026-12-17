@@ -1917,10 +1917,12 @@ class RpcServer extends Emitter {
     client.http = httpReply(call, method, transport);
     if (typeof call.onAbort === 'function') call.onAbort(() => transport.emit('close'));
     await client.ready;
-    // A request body under a rest codec that fails to decode is the
-    // caller's malformed input: 400 in REST shape, never a throw upward.
-    const decodeBody = (fallback) => {
-      const raw = call.body;
+    // The body is parsed in the call's Parsing stage, after routing and
+    // access (handleRpc): a caller the procedure refuses is not parsed for,
+    // and a preParsing hook sees the body as it arrived. One under a rest
+    // codec that fails to decode is the caller's malformed input: 400 in
+    // REST shape, never a throw upward.
+    const decodeBody = (raw, fallback) => {
       if (raw === undefined || raw === null || raw.length === 0) return fallback;
       // Converted by hand, as in #decodeBody (bench/http-call.js).
       if (!restCodec) return jsonParse(typeof raw === 'string' ? raw : raw.toString()) ?? fallback;
@@ -1931,33 +1933,24 @@ class RpcServer extends Emitter {
       // REST semantics: the request arrives structured, and the SAME shape
       // is what a ws caller passes by hand — the mapping only defines how
       // an HTTP request is unpacked into args.
-      let body = null;
-      try {
-        body = decodeBody(undefined);
-      } catch {
-        return void transport.error(400);
-      }
-      const args = { params: route.params, query: this.#parseQuery(params), body };
+      const args = { params: route.params, query: this.#parseQuery(params), body: call.body };
       const packet = { type: 'call', id, method: `${route.unitKey}/${route.methodName}`, args };
       if (data) packet.meta = data;
       copyTraceHeaders(call.headers, packet);
-      return void handleRpc(client, packet, this.#router);
+      const parse = (raw) => ({ params: raw.params, query: raw.query, body: decodeBody(raw.body, undefined) });
+      return void handleRpc(client, packet, this.#router, parse);
     }
-    const parameters = this.#parseQuery(params);
     const parts = split(rest, '/');
     const unit = parts[0];
     const name = parts[1];
-    let body = null;
-    try {
-      body = decodeBody(null) ?? {};
-    } catch {
-      return void transport.error(400);
-    }
-    const args = { ...parameters, ...body };
+    // The conventional mode merges the query and the body into one bag of
+    // args; until it is parsed, the two are apart.
+    const args = { query: this.#parseQuery(params), body: call.body };
     const packet = { type: 'call', id, method: `${unit}/${name}`, args };
     if (data) packet.meta = data;
     copyTraceHeaders(call.headers, packet);
-    return void handleRpc(client, packet, this.#router);
+    const parse = (raw) => ({ ...raw.query, ...decodeBody(raw.body, null) });
+    return void handleRpc(client, packet, this.#router, parse);
   }
 
   // Splits and percent-decodes the path, then consults the router's trie.

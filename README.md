@@ -154,7 +154,7 @@ then gzipped):
 | `@alexify/wrpc/deflate` (pure-JS DEFLATE codec) | 12.1 KB | **4.8 KB** | 5.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 33.9 KB | **12.2 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 47.8 KB | 17.4 KB | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 212.9 KB | **70.0 KB** | 70.0 KB |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 212.9 KB | **70.0 KB** | 73.0 KB |
 | `@alexify/wrpc/webrtc` — node | 215.4 KB | 70.7 KB | — |
 | `@alexify/wrpc/wt` (WebTransport server half) | 67.4 KB | 24.0 KB | — |
 

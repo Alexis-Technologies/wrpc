@@ -153,12 +153,26 @@ export interface SubscriptionOptions {
  * runs and either returns (the pipeline continues) or throws an error whose
  * numeric `code` becomes the wire code. "After" is a later phase, not code
  * after a next() call. The payload depends on the phase: the packet for
- * onRequest/onSend/onResponse/onSubscribe, the args for
- * preValidation/preHandler, the result for preSerialization (returning a
- * value replaces it), the error for onError/onTimeout, the terminal packet
- * for onUnsubscribe.
+ * onRequest/onResponse/onSubscribe, the raw payload for preParsing and the
+ * args for preValidation/preHandler, the result for preSerialization
+ * (returning a value replaces the payload in both shaping phases), the
+ * error for onError/onTimeout, the terminal packet for onUnsubscribe.
+ * onSend is a {@link SendHook}.
  */
 export type Hook = (context: Context, payload: unknown) => unknown | Promise<unknown>;
+
+/**
+ * onSend, after the Serialization stage: the answer's packet, frozen — to
+ * read, not to change — and the payload that will be written: the result's
+ * JSON text (a serializer's projection where the procedure has one), or the
+ * attachments frame of an answer that holds bytes. Returning a string or
+ * such a frame replaces it.
+ */
+export type SendHook = (
+  context: Context,
+  packet: Readonly<{ type: 'callback'; id: string | number; result?: unknown }>,
+  payload: string | Uint8Array | undefined,
+) => string | Uint8Array | undefined | void | Promise<string | Uint8Array | undefined | void>;
 /**
  * Connection lifecycle hook; observational and contained. `onConnect`
  * receives null; `onDisconnect` receives `{ rooms }` — a snapshot of the
@@ -174,7 +188,7 @@ export interface RouterHooks {
   preValidation?: Hook | Array<Hook>;
   preHandler?: Hook | Array<Hook>;
   preSerialization?: Hook | Array<Hook>;
-  onSend?: Hook | Array<Hook>;
+  onSend?: SendHook | Array<SendHook>;
   onResponse?: Hook | Array<Hook>;
   onError?: Hook | Array<Hook>;
   onTimeout?: Hook | Array<Hook>;
@@ -568,7 +582,7 @@ export declare class Router {
    */
   addUnit(unitKey: string, definition: UnitDefinition): this;
   /** Adds a router-level hook after construction. Returns the router. */
-  addHook(name: keyof RouterHooks, fn: Hook | ConnectionHook): this;
+  addHook(name: keyof RouterHooks, fn: Hook | SendHook | ConnectionHook): this;
   /** The flattened pipeline for one procedure (host + router + unit + procedure). */
   hooksFor(proc: Procedure): Readonly<Record<string, ReadonlyArray<Hook>>>;
   /** The plan for one procedure — null for one this router does not hold. */
@@ -1166,6 +1180,8 @@ export class Client extends Emitter {
    * packet codec.
    */
   readonly attachments: boolean;
+  /** The packet codec this connection's packets are framed by (or a REST route's body codec), null for JSON. */
+  readonly codec: WrpcCodec | null;
   /** The host this client belongs to (an RpcServer, a PeerHost); null for a standalone Client. */
   readonly server: ClientHost | null;
   /**

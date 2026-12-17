@@ -6,11 +6,11 @@ const { toKebab } = require('./utils.js');
 const { cacheHeadersFor, RESERVED_HEADERS, checkHeader } = require('./rpc/rest.js');
 const { STATUS_CODES } = require('./status.js');
 const { publicErrorMessage, publicErrorDetails, wireError } = require('./rpc/errors.js');
-const { ServerTransport } = require('./rpc/server-transport.js');
+const { ServerTransport, frameOf, reshaped } = require('./rpc/server-transport.js');
 const { META_HEADER, META_PREFIX, CHANNEL_HEADER } = require('./wire.js');
 const { chooseEncoding, markEncoded } = require('./content-encoding.js');
 const { isPromise } = require('./compression/ids.js');
-const { hasBytes, encodeAttachments, isAttachmentsFrame } = require('./attachments.js');
+const { hasBytes, encodeAttachments, decodeAttachments, isAttachmentsFrame } = require('./attachments.js');
 const { ArgumentError } = require('./errors.js');
 
 // HSTS for the host that answered, and no more than that: this used to say
@@ -216,6 +216,22 @@ const bodyBytes = (data) => {
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 };
 
+// Whether a batch's answers hold bytes: an answer whose payload is an
+// attachments frame, or one nothing serialized (an error) that carries them.
+const batchHoldsBytes = (ordered) => {
+  for (let i = 0; i < ordered.length; i++) {
+    const { packet, serialized } = ordered[i];
+    if (serialized === null ? hasBytes(packet) : serialized.payload instanceof Uint8Array) return true;
+  }
+  return false;
+};
+
+// One answer of a batch as the object an attachments frame is made of.
+const objectOf = ({ packet, serialized }) => {
+  if (serialized !== null && serialized.payload instanceof Uint8Array) return decodeAttachments(serialized.payload);
+  return reshaped(packet, serialized);
+};
+
 // The same without HSTS, for `http: { hsts: false }` — built once, so a
 // response under that option is a spread like any other, never a `delete`.
 const PLAIN_HEADERS = withoutHeader(SECURITY_HEADERS, HSTS);
@@ -301,44 +317,72 @@ class ServerHttpTransport extends ServerTransport {
   // until the last one arrives and then emitted in the order the packets
   // were sent, so a caller can zip requests to responses positionally
   // without depending on how fast each handler happened to be.
-  // Both special modes ignore `text` deliberately: batch mode collects the
-  // OBJECTS to re-order and re-serialize as one frame, and REST mode writes
-  // the bare result rather than the callback envelope the text carries.
-  send(packet, code = 200, text = null) {
-    if (this.#rest && packet.type === 'callback') {
-      // The REST body codec (codec.rest) encodes VALUES — the plain result
-      // and the wire error object — never envelopes. Absent, JSON as ever.
-      const codec = this.#rest.codec ?? null;
-      if (packet.error) {
-        return this.write(codec ? codec.encode(packet.error) : JSON.stringify(packet.error), packet.error.code ?? code);
-      }
-      // A REST body is a plain value with no frame to carry bytes in: a
-      // result holding them needs codec.rest, and says so instead of
-      // shipping the objects JSON makes of typed arrays.
-      if (codec === null && this.attachments !== false && hasBytes(packet.result)) {
-        const error = { message: 'Binary results on REST need codec.rest', code: 501 };
-        return this.write(JSON.stringify(error), 501);
-      }
-      const status = this.#status ?? this.#rest.status ?? 200;
-      // 204 promises "no content": the result (if any) is discarded on the
-      // wire by contract, not by accident.
-      if (status === 204) return this.write('', 204);
-      return this.#writeCacheable(restBody(codec, packet.result), status);
-    }
-    if (!this.#batch) return super.send(packet, code, text);
+  // Both special modes keep the packet beside what the Serialization stage
+  // made of its payload (`serialized`): batch mode splices each answer's
+  // payload into one frame, and REST mode writes the bare payload rather
+  // than the callback envelope around it.
+  send(packet, code = 200, serialized = null) {
+    if (this.#rest && packet.type === 'callback') return this.#sendRest(packet, code, serialized);
+    if (!this.#batch) return super.send(packet, code, serialized);
     if (this.#responded) return true;
-    this.#collected.push(packet);
+    this.#collected.push({ packet, serialized });
     if (this.#collected.length < this.#batch.length) return true;
     const ordered = this.#ordered();
     return this.write(this.#encodeBatch(ordered), 200);
   }
 
+  // The REST body codec (codec.rest) encodes VALUES — the plain result and
+  // the wire error object — never envelopes. Absent, JSON as ever: the
+  // payload the Serialization stage wrote, a serializer's projection where
+  // the procedure has one.
+  #sendRest(packet, code, serialized) {
+    const codec = this.#rest.codec ?? null;
+    if (packet.error) {
+      return this.write(codec ? codec.encode(packet.error) : JSON.stringify(packet.error), packet.error.code ?? code);
+    }
+    const payload = serialized === null ? null : serialized.payload;
+    // A REST body is a plain value with no frame to carry bytes in: a
+    // result holding them needs codec.rest, and says so instead of
+    // shipping the objects JSON makes of typed arrays.
+    const framed =
+      payload instanceof Uint8Array || (serialized === null && this.attachments !== false && hasBytes(packet.result));
+    if (codec === null && framed) {
+      const error = { message: 'Binary results on REST need codec.rest', code: 501 };
+      return this.write(JSON.stringify(error), 501);
+    }
+    const status = this.#status ?? this.#rest.status ?? 200;
+    // 204 promises "no content": the result (if any) is discarded on the
+    // wire by contract, not by accident.
+    if (status === 204) return this.write('', 204);
+    if (payload === null || payload === undefined) return this.#writeCacheable(restBody(codec, packet.result), status);
+    if (codec === null) return this.#writeCacheable(payload, status);
+    // A body codec encodes the value: the projected one where a serializer
+    // or a hook wrote the payload.
+    const value = serialized.projected ? reshaped(packet, serialized).result : packet.result;
+    return this.#writeCacheable(codec.encode(value === undefined ? null : value), status);
+  }
+
   // One batch answer: the codec's framing, an attachments frame when any
-  // answer holds bytes, JSON otherwise.
+  // answer holds bytes, the answers' payloads spliced into one JSON array
+  // otherwise.
   #encodeBatch(ordered) {
-    if (this.codec) return this.codec.encode(ordered);
-    if (this.attachments !== false && hasBytes(ordered)) return encodeAttachments(ordered);
-    return JSON.stringify(ordered);
+    if (this.codec) {
+      const packets = [];
+      for (let i = 0; i < ordered.length; i++) packets.push(reshaped(ordered[i].packet, ordered[i].serialized));
+      return this.codec.encode(packets);
+    }
+    if (this.attachments !== false && batchHoldsBytes(ordered)) {
+      const packets = [];
+      for (let i = 0; i < ordered.length; i++) packets.push(objectOf(ordered[i]));
+      return encodeAttachments(packets);
+    }
+    let text = '[';
+    for (let i = 0; i < ordered.length; i++) {
+      const { packet, serialized } = ordered[i];
+      if (i > 0) text += ',';
+      text += serialized === null ? JSON.stringify(packet) : frameOf(packet, serialized);
+    }
+    return `${text}]`;
   }
 
   #ordered() {
@@ -349,7 +393,7 @@ class ServerHttpTransport extends ServerTransport {
     const batch = this.#batch;
     for (let i = 0; i < batch.length; i++) {
       let index = 0;
-      while (index < pending.length && pending[index].id !== batch[i]) index++;
+      while (index < pending.length && pending[index].packet.id !== batch[i]) index++;
       if (index === pending.length) continue;
       answers.push(pending[index]);
       pending.splice(index, 1);
@@ -367,7 +411,7 @@ class ServerHttpTransport extends ServerTransport {
     const collected = this.#collected;
     const byId = new Map();
     for (let i = 0; i < collected.length; i++) {
-      const { id } = collected[i];
+      const { id } = collected[i].packet;
       const bucket = byId.get(id);
       if (bucket === undefined) byId.set(id, [i]);
       else bucket.push(i);
@@ -510,11 +554,12 @@ class ServerHttpTransport extends ServerTransport {
     if (!this.#batch) return void this.error(503);
     const message = STATUS_CODES[503];
     const answered = new Set();
-    for (let i = 0; i < this.#collected.length; i++) answered.add(this.#collected[i].id);
+    for (let i = 0; i < this.#collected.length; i++) answered.add(this.#collected[i].packet.id);
     for (const id of this.#batch) {
       if (answered.has(id)) continue;
       answered.add(id);
-      this.#collected.push({ type: 'callback', id: typeof id === 'string' ? id : '', error: { message, code: 503 } });
+      const packet = { type: 'callback', id: typeof id === 'string' ? id : '', error: { message, code: 503 } };
+      this.#collected.push({ packet, serialized: null });
     }
     const ordered = this.#ordered();
     this.write(this.#encodeBatch(ordered), 503);
