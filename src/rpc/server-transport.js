@@ -11,6 +11,7 @@
 const { Emitter } = require('../utils.js');
 const { wireError } = require('./errors.js');
 const { hasBytes, encodeAttachments, decodeAttachments } = require('../attachments.js');
+const { WrpcError } = require('../errors.js');
 
 // The shape of a transport a host can attach by itself — persistent
 // (`connection` set) and announcing inbound traffic as 'packet' (text) and
@@ -70,6 +71,22 @@ const reshaped = (packet, serialized) => {
   const { payload } = serialized;
   if (typeof payload === 'string') return { ...packet, [serialized.field]: JSON.parse(payload) };
   return payload === undefined ? packet : decodeAttachments(payload);
+};
+
+// A feed's value or an event's data through its serializer: the payload
+// spliced into its packet where it leaves. Bytes cannot pass a serializer —
+// it would have to skip them, and the projection with them — so they are a
+// 500 that names the way out. `target`: whatever says how the connection
+// carries bytes (a Client, a transport).
+const serializedData = (target, serialize, data, what) => {
+  if (data === undefined) return null;
+  if (target.attachments !== false && (target.codec ?? null) === null && hasBytes(data)) {
+    throw new WrpcError(`${what} that holds bytes cannot go through a serializer: set serializer: false on it`, {
+      code: 500,
+      expose: true,
+    });
+  }
+  return { field: 'data', payload: serialize(data), projected: true };
 };
 
 // A packet as one frame: the codec's, the Serialization stage's payload
@@ -140,4 +157,12 @@ class ServerTransport extends Emitter {
   }
 }
 
-module.exports = { hasTransportShape, isInboundTransport, frameOf, reshaped, packetText, ServerTransport };
+module.exports = {
+  hasTransportShape,
+  isInboundTransport,
+  frameOf,
+  reshaped,
+  serializedData,
+  packetText,
+  ServerTransport,
+};

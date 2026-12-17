@@ -13,6 +13,16 @@ narrower promise — see
 
 ### Added
 
+- **A serializer for every value of a feed, and for outbound events.** A
+  subscription whose `schema.response` a level gave a `serializerCompiler`
+  writes each value through it — the projection of its schema, with no hook
+  in the loop. An `emits` entry may carry `schema: { data }` (fastify-shaped,
+  beside its `signature`-style `data`), and the event's data is then
+  serialized by it wherever it leaves: `client.sendEvent`, `client.ask`, a
+  room's `emit` and `ask` — once per fan-out — and on each instance a
+  backplane delivers it to. An `emits` entry is a level of the settings too
+  (`serializerCompiler`, `serializer: false`); introspection carries the
+  declaration as before, without the schema and the settings.
 - **Hooks on the server, and `preParsing`.** `RpcServer`, `Server`, the
   adapters and `PeerHost` take `hooks`, which run in front of every router's,
   unit's and procedure's — the system router's (`system/introspect`)

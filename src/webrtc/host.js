@@ -307,6 +307,7 @@ class PeerHost extends Emitter {
       otel: this.#otel,
       codec: this.#codec,
       attachments: this.#attachments,
+      serializer: (name) => this.#router.eventSerializer(name),
     });
   }
 

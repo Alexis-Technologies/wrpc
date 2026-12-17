@@ -28,6 +28,7 @@
 const { EventStream, createEventStream } = require('../utils.js');
 const { publicErrorMessage, wireError, clip } = require('./errors.js');
 const { ConfigError } = require('../errors.js');
+const { serializedData } = require('./server-transport.js');
 
 const TRACKED = Symbol.for('wrpc.tracked');
 
@@ -74,6 +75,9 @@ const runSubscription = async (
   { id, procedure, context, args, lastEventId, signal, stats = null, hooks, compiled = null, gated = false },
 ) => {
   const iterator = procedure.subscribe(context, args, { lastEventId, signal }, hooks, compiled);
+  // The serializer of the feed's values, where its levels compiled one: the
+  // projection of its schema on every value, with no hook in the loop.
+  const serialize = compiled === null ? null : compiled.serialize;
   let terminal = { type: 'end', id };
   const stop = gated ? stoppedBy(signal) : null;
   try {
@@ -87,7 +91,10 @@ const runSubscription = async (
       const packet = isTracked(value)
         ? { type: 'data', id, eventId: value.id, data: value.data }
         : { type: 'data', id, data: value };
-      const flushed = client.send(packet);
+      const flushed =
+        serialize === null
+          ? client.send(packet)
+          : client.send(packet, { serialized: serializedData(client, serialize, packet.data, 'A value') });
       if (stats) stats.values++;
       if (flushed === false) {
         client.otel.recordBackpressure(client.transportKind);

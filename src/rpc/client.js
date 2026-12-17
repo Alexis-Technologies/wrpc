@@ -25,7 +25,7 @@ const { clip } = require('./errors.js');
 // host, a standalone Client) must not pull the whole server facade into a
 // browser bundle for it.
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
-const { packetText } = require('./server-transport.js');
+const { packetText, serializedData } = require('./server-transport.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
 // One peer holding thousands of open generators is a denial of service the
@@ -512,10 +512,19 @@ class Client extends Emitter {
     if (!this.#transport.connection) {
       throw new WrpcError(`Can't send wrpc event to http transport`, { code: 400, expose: true });
     }
+    const serialized = this.#eventData(name, data);
     if (options !== null && (options.unreliable === true || options.compress === false)) {
-      return void this.sendRaw(packetText(this.#transport, packet), options);
+      return void this.sendRaw(packetText(this.#transport, packet, serialized), options);
     }
-    this.send(packet);
+    if (serialized === null) this.send(packet);
+    else this.send(packet, { serialized });
+  }
+
+  // An outbound event through the serializer its `emits` entry compiled
+  // (`schema.data`), or null where it has none.
+  #eventData(name, data) {
+    const serialize = this.#server?.router?.eventSerializer?.(name) ?? null;
+    return serialize === null ? null : serializedData(this, serialize, data, 'An event');
   }
 
   /**
@@ -579,7 +588,9 @@ class Client extends Emitter {
     if (options.unreliable) throw new ArgumentError('ask() cannot be unreliable: an answer is expected');
     const id = this.generateId();
     const packet = { type: 'event', name, data, id };
-    this.send(packet);
+    const serialized = this.#eventData(name, data);
+    if (serialized === null) this.send(packet);
+    else this.send(packet, { serialized });
     return this.expectAnswer(id, options.timeout);
   }
 

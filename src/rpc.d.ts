@@ -481,9 +481,26 @@ export type EventsDefinition = Record<string, MethodDefinition>;
  * handlers and `hooks` its slice of the lifecycle pipeline. Neither is
  * usable as a method name.
  */
+/**
+ * A declared outbound (server → client) event: the `signature`-style shapes
+ * of its data and of an ask's answer — what introspection and `wrpc types`
+ * carry — and, this server's business alone, the schema its data is
+ * serialized by and the entry's level of the serializer settings.
+ */
+export interface EmitsEntry {
+  data?: SignatureShape;
+  returns?: SignatureShape;
+  /** fastify-shaped schemas; `data` is what the event's data is serialized by. */
+  schema?: { data?: object; returns?: object };
+  serializerCompiler?: SerializerCompiler | null | false;
+  serializer?: boolean;
+}
+
 export interface UnitDefinition {
   on?: EventsDefinition;
   hooks?: UnitHooks;
+  /** The unit's declared outbound events, by name. */
+  emits?: Record<string, EmitsEntry>;
   /** The unit's level of the settings (reserved keys since 4.0, like `hooks`). */
   validatorCompiler?: ValidatorCompiler | null | false;
   serializerCompiler?: SerializerCompiler | null | false;
@@ -507,6 +524,7 @@ export interface UnitDefinition {
     | ValidatorCompiler
     | SerializerCompiler
     | ValidationOptions
+    | Record<string, EmitsEntry>
     | boolean
     | null
     | undefined;

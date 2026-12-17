@@ -871,6 +871,14 @@ expectType<wrpc.ResolvedSettings>(compiledRouter.settingsFor(mapped));
 expectType<((value: unknown) => string) | null>(compiledRouter.eventSerializer('chat/message'));
 expectType<wrpc.Router>(compiledRouter.bindHost({ hooks: { preParsing: async () => undefined } }));
 expectType<boolean>(compiledRouter.hasSerializers);
+wrpc.defineRouter({
+  chat: {
+    emits: {
+      message: { data: { text: 'string' }, schema: { data: { type: 'object' } }, serializer: true },
+    },
+    send: async () => 1,
+  },
+});
 wrpc.procedure({ handler: async () => 1, validation: { input: false }, preParsing: async () => undefined });
 // onSend is handed the payload the Serialization stage wrote, and may replace it.
 wrpc.defineRouter(

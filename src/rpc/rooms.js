@@ -3,6 +3,7 @@
 const { jsonParse, backoffDelay } = require('../utils.js');
 const { createLoggerWriter } = require('../logging.js');
 const { hasBytes, encodeAttachments } = require('../attachments.js');
+const { packetText, reshaped, serializedData } = require('./server-transport.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
 
 // Rooms: named groups of clients, layered on top of the existing
@@ -172,6 +173,9 @@ class Broadcast {
   #otel;
   #codec;
   #attachments;
+  // The host's lookup of an outbound event's serializer by its name
+  // (Router#eventSerializer), or null where nothing serializes events.
+  #serializer;
 
   constructor({
     registry,
@@ -185,6 +189,7 @@ class Broadcast {
     targets = null,
     excluded = null,
     localOnly = false,
+    serializer = null,
   }) {
     this.#registry = registry;
     this.#clients = clients;
@@ -197,6 +202,18 @@ class Broadcast {
     this.#targets = targets;
     this.#excluded = excluded;
     this.#localOnly = localOnly;
+    this.#serializer = serializer;
+  }
+
+  // What packetText reads of a carrier — this fan-out's codec and its
+  // attachments flag — and the event's data through its serializer.
+  #eventData(name, data) {
+    const serialize = this.#serializer === null ? null : this.#serializer(name);
+    return serialize === null ? null : serializedData(this.#carrier(), serialize, data, 'An event');
+  }
+
+  #carrier() {
+    return { codec: this.#codec, attachments: this.#attachments };
   }
 
   #derive(changes) {
@@ -212,6 +229,7 @@ class Broadcast {
       targets: this.#targets,
       excluded: this.#excluded,
       localOnly: this.#localOnly,
+      serializer: this.#serializer,
       ...changes,
     });
   }
@@ -282,11 +300,17 @@ class Broadcast {
     let binary = false;
     const packet = { type: 'event', name, data };
     try {
+      // The event's serializer (its `emits` entry's `schema.data`), once
+      // for the whole fan-out: the projection travels to every recipient,
+      // and across the backplane the data goes as it is — each instance
+      // serializes for its own.
+      const serialized = this.#eventData(name, data);
       // A configured codec is server-wide, so this stays a SINGLE encode
       // for the whole fan-out — same property the JSON path has. Bytes in
       // the data make it ONE attachments frame for every recipient that
       // reads frames.
-      if (this.#codec) text = this.#codec.encode(packet);
+      if (serialized !== null) text = packetText(this.#carrier(), packet, serialized);
+      else if (this.#codec) text = this.#codec.encode(packet);
       else if (this.#attachments !== false && hasBytes(packet)) {
         binary = true;
         text = encodeAttachments(packet);
@@ -399,12 +423,19 @@ class Broadcast {
   // the shared prefix, not a second JSON.stringify of the data.
   #askLocal(name, data, timeout) {
     let prefix = null;
+    let serialized = null;
     try {
+      serialized = this.#eventData(name, data);
       // The suffix surgery below splices a per-recipient id into JSON text;
       // under a codec the whole packet is encoded per recipient instead —
       // a deliberate slow path, since only the codec knows its framing.
-      prefix = this.#codec ? null : JSON.stringify({ type: 'event', name, data }).slice(0, -1);
-      if (this.#codec) this.#codec.encode({ type: 'event', name, data }); // surface a circular payload NOW
+      const event = { type: 'event', name, data };
+      if (!this.#codec) {
+        prefix = (serialized === null ? JSON.stringify(event) : packetText(this.#carrier(), event, serialized)).slice(
+          0,
+          -1,
+        );
+      } else this.#codec.encode(reshaped(event, serialized)); // surface a circular payload NOW
     } catch (error) {
       this.#log.error({ err: error, event: 'broadcast.serialize', name });
       return { expected: 0, done: Promise.resolve({ answers: [], errors: [] }) };
@@ -417,7 +448,7 @@ class Broadcast {
         const id = client.generateId();
         try {
           const frame = this.#codec
-            ? this.#codec.encode({ type: 'event', name, data, id })
+            ? this.#codec.encode(reshaped({ type: 'event', name, data, id }, serialized))
             : `${prefix},"id":${JSON.stringify(id)}}`;
           client.sendRaw(frame);
         } catch (error) {

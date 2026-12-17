@@ -156,3 +156,107 @@ describe('parsing: a REST body after access', () => {
     assert.deepStrictEqual(parsed, []);
   });
 });
+
+describe('serialization: feeds and outbound events', () => {
+  const eventSchema = { type: 'object', properties: { text: { type: 'string' } } };
+
+  it('should project every value of a feed by its schema, with no hook in the loop', async (t) => {
+    const router = defineRouter(
+      {
+        feed: {
+          watch: procedure.subscription({
+            access: 'public',
+            schema: RESPONSE,
+            async *handler() {
+              yield LEAKY;
+              yield { id: '8', passwordHash: 'y' };
+            },
+          }),
+        },
+      },
+      { validatorCompiler: ajv, serializerCompiler: projecting },
+    );
+    const { url } = await bootServer(t, { router });
+    const client = await connectClient(t, url);
+    await client.load('feed');
+    const values = await new Promise((resolve, reject) => {
+      const seen = [];
+      const subscription = client.api.feed.watch.subscribe(
+        {},
+        {
+          onData: (value) => {
+            seen.push(value);
+            if (seen.length === 2) {
+              subscription.unsubscribe();
+              resolve(seen);
+            }
+          },
+          onError: reject,
+        },
+      );
+    });
+    assert.deepStrictEqual(values, [{ id: '7' }, { id: '8' }]);
+  });
+
+  it("should project an event by its emits entry's schema: sent to one client, broadcast, asked", async (t) => {
+    const router = defineRouter(
+      {
+        chat: {
+          emits: {
+            message: { data: { text: 'string' }, schema: { data: eventSchema } },
+            raw: { data: { text: 'string' }, schema: { data: eventSchema }, serializer: false },
+          },
+          poke: procedure({
+            access: 'public',
+            handler: async (context) => {
+              context.client.sendEvent('chat/message', { text: 'one', secret: 1 });
+              context.server.broadcast('chat/message', { text: 'two', secret: 2 });
+              context.client.sendEvent('chat/raw', { text: 'three', secret: 3 });
+              return context.client.ask('chat/message', { text: 'four', secret: 4 });
+            },
+          }),
+        },
+      },
+      { validatorCompiler: ajv, serializerCompiler: projecting },
+    );
+    const { server, url } = await bootServer(t, { router });
+    const client = await connectClient(t, url);
+    await client.load('chat');
+    const seen = [];
+    client.api.chat.on('message', (data) => seen.push(data));
+    client.api.chat.on('raw', (data) => seen.push(data));
+    client.respond('chat/message', (data) => ({ answered: data }));
+    assert.deepStrictEqual(await client.api.chat.poke(), { answered: { text: 'four' } });
+    assert.deepStrictEqual(seen, [{ text: 'one' }, { text: 'two' }, { text: 'three', secret: 3 }]);
+    // Introspection carries the declaration, not this server's schema and settings.
+    assert.deepStrictEqual(server.rpc.router.introspect(['chat']).chat.emits, {
+      message: { data: { text: 'string' } },
+      raw: { data: { text: 'string' } },
+    });
+  });
+
+  it('should end a feed whose value holds bytes under a serializer with a 500 that names the way out', async (t) => {
+    const router = defineRouter(
+      {
+        feed: {
+          blobs: procedure.subscription({
+            access: 'public',
+            schema: RESPONSE,
+            async *handler() {
+              yield { id: '1', blob: new Uint8Array(2) };
+            },
+          }),
+        },
+      },
+      { validatorCompiler: ajv, serializerCompiler: projecting },
+    );
+    const { url } = await bootServer(t, { router, logger: false });
+    const client = await connectClient(t, url);
+    await client.load('feed');
+    const error = await new Promise((resolve) => {
+      client.api.feed.blobs.subscribe({}, { onData: () => resolve(null), onError: resolve });
+    });
+    assert.strictEqual(error.code, 500);
+    assert.match(error.message, /serializer: false/);
+  });
+});
