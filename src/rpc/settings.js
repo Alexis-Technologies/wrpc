@@ -18,9 +18,10 @@
 const { ConfigError } = require('../errors.js');
 
 // The keys a unit definition reserves for these settings, beside `on`,
-// `hooks`, `auth`, `emits` and `consumes`. `codec` is the packet codec's
-// (4.1): reserved now, so that its arrival changes nothing a 4.0
-// definition could already mean.
+// `hooks`, `auth`, `emits` and `consumes`. `codec` is what a negotiated
+// packet codec (@alexify/wrpc/protoarray) does at that level: which
+// payloads it types, on which carriers, and whether it frames REST bodies
+// and the backplane.
 const SETTING_KEYS = Object.freeze(['validatorCompiler', 'serializerCompiler', 'validation', 'serializer', 'codec']);
 
 const EMPTY_SETTINGS = Object.freeze({});
@@ -28,12 +29,27 @@ const EMPTY_SETTINGS = Object.freeze({});
 // What a level with nothing set resolves to: input validated, output not
 // (a serializer, when one is compiled, is what shapes a result), and the
 // serializer used wherever a schema and a compiler give one.
+// The codec types nothing unless a level says so — every payload part off,
+// REST and the backplane JSON — and, once a part is on, on every carrier.
+const PAYLOAD_PARTS = Object.freeze(['args', 'result', 'data', 'returns']);
+const CARRIERS = Object.freeze(['ws', 'http', 'sse', 'port', 'wt', 'webrtc', 'broker']);
+const NO_CODEC = Object.freeze({
+  args: false,
+  result: false,
+  data: false,
+  returns: false,
+  carriers: Object.freeze({ ws: true, http: true, sse: true, port: true, wt: true, webrtc: true, broker: true }),
+  rest: false,
+  backplane: false,
+});
+
 const DEFAULTS = Object.freeze({
   validatorCompiler: null,
   serializerCompiler: null,
   input: true,
   output: false,
   serializer: true,
+  codec: NO_CODEC,
 });
 
 const isCompilerObject = (value) => typeof value === 'object' && value !== null && typeof value.compile === 'function';
@@ -82,6 +98,67 @@ const validationOf = (value, label) => {
   });
 };
 
+// `codec` at a level: `true` types every payload part, `false` turns the
+// codec's every switch off; the object form names them —
+// `{ payloads: boolean | { args, result, data, returns }, carriers: { ws, http,
+// sse, port, wt, webrtc, broker }, rest, backplane }`. Unset parts are left
+// to the levels above.
+const codecOf = (value, label) => {
+  if (value === undefined) return undefined;
+  if (value === true || value === false) {
+    const codec = { args: value, result: value, data: value, returns: value };
+    if (!value) {
+      codec.rest = false;
+      codec.backplane = false;
+    }
+    return Object.freeze(codec);
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ConfigError(`${label}: codec must be a boolean or an object { payloads?, carriers?, rest?, backplane? }`);
+  }
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    if (!['payloads', 'carriers', 'rest', 'backplane'].includes(keys[i])) {
+      throw new ConfigError(
+        `${label}: unknown key codec.${keys[i]} — codec takes { payloads?, carriers?, rest?, backplane? }`,
+      );
+    }
+  }
+  const codec = {};
+  const { payloads, carriers } = value;
+  if (typeof payloads === 'boolean') {
+    for (let i = 0; i < PAYLOAD_PARTS.length; i++) codec[PAYLOAD_PARTS[i]] = payloads;
+  } else if (payloads !== undefined) {
+    if (typeof payloads !== 'object' || payloads === null || Array.isArray(payloads)) {
+      throw new ConfigError(
+        `${label}: codec.payloads must be a boolean or an object { args?, result?, data?, returns? }`,
+      );
+    }
+    const parts = Object.keys(payloads);
+    for (let i = 0; i < parts.length; i++) {
+      if (!PAYLOAD_PARTS.includes(parts[i])) throw new ConfigError(`${label}: unknown key codec.payloads.${parts[i]}`);
+      codec[parts[i]] = flagOf(payloads[parts[i]], `codec.payloads.${parts[i]}`, label);
+    }
+  }
+  if (carriers !== undefined) {
+    if (typeof carriers !== 'object' || carriers === null || Array.isArray(carriers)) {
+      throw new ConfigError(`${label}: codec.carriers must be an object of booleans by carrier`);
+    }
+    const names = Object.keys(carriers);
+    const own = {};
+    for (let i = 0; i < names.length; i++) {
+      if (!CARRIERS.includes(names[i])) {
+        throw new ConfigError(`${label}: unknown carrier codec.carriers.${names[i]} — one of ${CARRIERS.join(', ')}`);
+      }
+      own[names[i]] = flagOf(carriers[names[i]], `codec.carriers.${names[i]}`, label);
+    }
+    codec.carriers = Object.freeze(own);
+  }
+  if (value.rest !== undefined) codec.rest = flagOf(value.rest, 'codec.rest', label);
+  if (value.backplane !== undefined) codec.backplane = flagOf(value.backplane, 'codec.backplane', label);
+  return Object.freeze(codec);
+};
+
 // A method a unit was given under one of the reserved names reads as one —
 // a function, a Procedure-shaped object, an options bag with a handler —
 // and is refused by name rather than taken for a setting.
@@ -95,7 +172,8 @@ const isMethodLike = (value) =>
  * One level's settings out of an options bag (a router's options, a unit's
  * definition, a procedure's options, a host's options, an `emits` entry),
  * frozen; the keys it does not hold are not set. `codec: false` keeps the
- * key out where the bag uses it for something else (a host's packet codec).
+ * key out where the bag uses it for something else (a host's packet codec:
+ * its level of `codec` is the codec's own `settings`).
  */
 const settingsOf = (source, label, { codec = true, unit = false } = {}) => {
   if (source === null || source === undefined) return EMPTY_SETTINGS;
@@ -115,11 +193,7 @@ const settingsOf = (source, label, { codec = true, unit = false } = {}) => {
       }
     }
   }
-  if (codec && source.codec !== undefined) {
-    throw new ConfigError(
-      `${label}: codec is reserved for the packet codec's settings (wRPC 4.1) and takes no value yet`,
-    );
-  }
+  const codecSettings = codec ? codecOf(source.codec, label) : undefined;
   const validatorCompiler = compilerOf(source.validatorCompiler, 'validatorCompiler', label);
   const serializerCompiler = compilerOf(source.serializerCompiler, 'serializerCompiler', label);
   const validation = validationOf(source.validation, label);
@@ -128,7 +202,8 @@ const settingsOf = (source, label, { codec = true, unit = false } = {}) => {
     validatorCompiler === undefined &&
     serializerCompiler === undefined &&
     validation === undefined &&
-    serializer === undefined
+    serializer === undefined &&
+    codecSettings === undefined
   ) {
     return EMPTY_SETTINGS;
   }
@@ -137,7 +212,17 @@ const settingsOf = (source, label, { codec = true, unit = false } = {}) => {
   if (serializerCompiler !== undefined) settings.serializerCompiler = serializerCompiler;
   if (validation !== undefined) settings.validation = validation;
   if (serializer !== undefined) settings.serializer = serializer;
+  if (codecSettings !== undefined) settings.codec = codecSettings;
   return Object.freeze(settings);
+};
+
+// Two levels of `codec`: each part, and each carrier, from the nearer.
+const overlayCodec = (far, near) => {
+  const merged = { ...far, ...near };
+  if (far.carriers !== undefined && near.carriers !== undefined) {
+    merged.carriers = Object.freeze({ ...far.carriers, ...near.carriers });
+  }
+  return Object.freeze(merged);
 };
 
 /** Two levels as one: each field of `near` over the same field of `far`. */
@@ -151,7 +236,26 @@ const overlay = (far, near) => {
       output: near.validation.output ?? far.validation.output,
     });
   }
+  if (far.codec !== undefined && near.codec !== undefined) merged.codec = overlayCodec(far.codec, near.codec);
   return Object.freeze(merged);
+};
+
+// What a level's `codec` leaves of the resolved one above it: each part it
+// set, each carrier it named.
+const resolveCodec = (resolved, level) => {
+  const next = { ...resolved };
+  for (let i = 0; i < PAYLOAD_PARTS.length; i++) {
+    const part = PAYLOAD_PARTS[i];
+    if (level[part] !== undefined) next[part] = level[part];
+  }
+  if (level.carriers !== undefined) {
+    const carriers = { ...resolved.carriers };
+    for (const name in level.carriers) if (level.carriers[name] !== undefined) carriers[name] = level.carriers[name];
+    next.carriers = Object.freeze(carriers);
+  }
+  if (level.rest !== undefined) next.rest = level.rest;
+  if (level.backplane !== undefined) next.backplane = level.backplane;
+  return Object.freeze(next);
 };
 
 /**
@@ -160,7 +264,7 @@ const overlay = (far, near) => {
  * level that set it, the defaults under all of them.
  */
 const resolveSettings = (levels) => {
-  let { validatorCompiler, serializerCompiler, input, output, serializer } = DEFAULTS;
+  let { validatorCompiler, serializerCompiler, input, output, serializer, codec } = DEFAULTS;
   for (let i = 0; i < levels.length; i++) {
     const level = levels[i];
     if (level === EMPTY_SETTINGS || level === null || level === undefined) continue;
@@ -169,8 +273,18 @@ const resolveSettings = (levels) => {
     if (level.validation?.input !== undefined) input = level.validation.input;
     if (level.validation?.output !== undefined) output = level.validation.output;
     if (level.serializer !== undefined) serializer = level.serializer;
+    if (level.codec !== undefined) codec = resolveCodec(codec, level.codec);
   }
-  return { validatorCompiler, serializerCompiler, input, output, serializer };
+  return { validatorCompiler, serializerCompiler, input, output, serializer, codec };
 };
 
-module.exports = { SETTING_KEYS, EMPTY_SETTINGS, isMethodLike, settingsOf, overlay, resolveSettings };
+module.exports = {
+  SETTING_KEYS,
+  EMPTY_SETTINGS,
+  PAYLOAD_PARTS,
+  CARRIERS,
+  isMethodLike,
+  settingsOf,
+  overlay,
+  resolveSettings,
+};

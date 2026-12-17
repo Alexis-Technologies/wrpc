@@ -18,6 +18,7 @@
 const { ConfigError } = require('../errors.js');
 const history = require('./snapshots.js');
 const { openForm, payloadIndex } = require('./forms.js');
+const { isCompiled, createTable } = require('./payloads.js');
 
 const FORMS = ['text', 'binary'];
 const PREFIX = { text: 'pa.t.', binary: 'pa.b.' };
@@ -82,6 +83,39 @@ const injected = (protoarray, binary, version) => {
   };
 };
 
+// A host's level of the codec's settings (src/rpc/settings.js): what the
+// options name of `{ payloads, carriers, rest, backplane }`.
+const settingsOfOptions = (options) => {
+  const settings = {};
+  const keys = ['payloads', 'carriers', 'rest', 'backplane'];
+  for (let i = 0; i < keys.length; i++) if (options[keys[i]] !== undefined) settings[keys[i]] = options[keys[i]];
+  return Object.keys(settings).length === 0 ? undefined : settings;
+};
+
+// The schemas a client holds of the payloads it may type: `contract`, by key
+// (`a:unit/method` … protocol.md#typed-payloads), each a protoarray Schema or
+// a schema of a standalone module (`wrpc types --protoarray` writes one).
+const contractOf = (contract) => {
+  if (contract === undefined || contract === null) return null;
+  if (typeof contract !== 'object' || Array.isArray(contract)) {
+    throw new ConfigError('protoarrayCodec: contract must be an object of schemas by payload key');
+  }
+  const out = new Map();
+  const keys = Object.keys(contract);
+  for (let i = 0; i < keys.length; i++) {
+    if (!/^[ardoeq]:[^/\s]+\/\S+$/.test(keys[i])) {
+      throw new ConfigError(
+        `protoarrayCodec: contract key ${JSON.stringify(keys[i])} is no payload key (a:unit/method, …)`,
+      );
+    }
+    if (!isCompiled(contract[keys[i]])) {
+      throw new ConfigError(`protoarrayCodec: contract.${keys[i]} must be a protoarray schema (id, encode, decode)`);
+    }
+    out.set(keys[i], contract[keys[i]]);
+  }
+  return out;
+};
+
 /**
  * The protoarray packet codec. Options:
  * - `forms`: the forms this end speaks, preferred first — `['text', 'binary']`
@@ -89,7 +123,12 @@ const injected = (protoarray, binary, version) => {
  *   offer's.
  * - `protoarray`, `binary`: `require('@alexify/protoarray')` and
  *   `require('@alexify/protoarray/binary')`, injected — the envelope is then
- *   theirs instead of the built-in module's.
+ *   theirs instead of the built-in module's, and the schemas of typed
+ *   payloads compile with them.
+ * - `payloads`, `carriers`, `rest`, `backplane`: the host's level of the
+ *   `codec` setting (src/rpc/settings.js) — on a server, what a router,
+ *   a unit or a procedure leaves unset.
+ * - `contract`: on a client, the schemas of the payloads it may type, by key.
  */
 const protoarrayCodec = (options = {}) => {
   if (options === null || typeof options !== 'object') {
@@ -144,9 +183,60 @@ const protoarrayCodec = (options = {}) => {
     return null;
   };
 
+  const contract = contractOf(options.contract);
+  // A payload's schema, compiled once: a schema of protoarray's or of a
+  // standalone module as it is, anything else (a metaschema Schema, a
+  // snapshot) through the injected protoarray — null where there is none,
+  // or it is not a schema protoarray reads.
+  const compiledOf = new WeakMap();
+  // A schema's binary wire: its own (a standalone module written with
+  // `binary: true`), or the injected ./binary's — or none.
+  const binaryOf = (schema) => {
+    if (typeof schema.toBinary === 'function') {
+      return { toBinary: (value) => schema.toBinary(value), fromBinary: (bytes) => schema.fromBinary(bytes) };
+    }
+    if (binary === null) return { toBinary: null, fromBinary: null };
+    return {
+      toBinary: (value) => binary.toBinary(schema, value),
+      fromBinary: (bytes) => binary.fromBinary(schema, bytes),
+    };
+  };
+  const wrap = (schema) => ({
+    id: schema.id,
+    keys: schema.keys ?? [],
+    encode: (value) => schema.encode(value),
+    decode: (wire) => schema.decode(wire),
+    ...binaryOf(schema),
+  });
+  const compile = (source) => {
+    if (source === null || typeof source !== 'object') return null;
+    if (compiledOf.has(source)) return compiledOf.get(source);
+    let compiled = null;
+    if (isCompiled(source)) compiled = wrap(source);
+    else if (protoarray !== null) {
+      try {
+        compiled = wrap(protoarray.Schema.from(source));
+      } catch {
+        // Not a schema protoarray reads: the payload travels as JSON.
+        compiled = null;
+      }
+    }
+    compiledOf.set(source, compiled);
+    return compiled;
+  };
+
   return {
     name: 'protoarray',
     forms: Object.freeze(forms.slice()),
+    settings: settingsOfOptions(options),
+    /** A client's schemas of the payloads it may type, by key, compiled — empty without a contract. */
+    contract() {
+      const out = new Map();
+      if (contract !== null) for (const [key, schema] of contract) out.set(key, compile(schema));
+      return out;
+    },
+    /** A payload's schema, compiled, or null where it cannot be (protocol.md#typed-payloads). */
+    compile,
     /** The tokens this end offers on `carrier`, preferred first. */
     offers(carrier = 'ws') {
       const own = formsFor(carrier);
@@ -182,7 +272,8 @@ const protoarrayCodec = (options = {}) => {
         throw new ConfigError(`protoarrayCodec: ${JSON.stringify(token)} is no token this codec speaks`);
       }
       const { text, binary: wire } = codecsOf(found.version);
-      return openForm({ token, form: found.form, text, binary: wire, index: INDEX, payloads });
+      const table = payloads ?? createTable(found.form);
+      return openForm({ token, form: found.form, text, binary: wire, index: INDEX, payloads: table });
     },
   };
 };

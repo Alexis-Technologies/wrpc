@@ -133,7 +133,7 @@ then gzipped):
 
 | Entry | min | min+gzip | budget |
 | ----- | ---:| --------:| ------:|
-| `@alexify/wrpc` — browser (client, streams, chunks) | 115.6 KB | **38.8 KB** | 39.0 KB |
+| `@alexify/wrpc` — browser (client, streams, chunks) | 117.6 KB | **39.5 KB** | 40.0 KB |
 | `@alexify/wrpc` — node (client + server) | 337.6 KB | 114.1 KB | — |
 | `@alexify/wrpc/ws` (WebSocket engine) | 37.7 KB | 13.0 KB | — |
 | `@alexify/wrpc/engine` (engine port) | 38.3 KB | 13.2 KB | — |
@@ -146,16 +146,16 @@ then gzipped):
 | `@alexify/wrpc/broker/nats` | 37.3 KB | 14.0 KB | — |
 | `@alexify/wrpc/broker/amqp` | 41.1 KB | 15.2 KB | — |
 | `@alexify/wrpc/broker/kafka` | 35.6 KB | 13.3 KB | — |
-| `@alexify/wrpc/sse` — browser (client transport) | 119.8 KB | **40.3 KB** | 41.0 KB |
+| `@alexify/wrpc/sse` — browser (client transport) | 121.8 KB | **41.0 KB** | 42.0 KB |
 | `@alexify/wrpc/sse` — node | 171.8 KB | 58.4 KB | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` (token strategies) | 5.7 KB | **2.4 KB** | 3.0 KB |
 | `@alexify/wrpc/auth/gate` (the per-call auth gate, for a PeerHost) | 14.9 KB | **5.5 KB** | 6.0 KB |
 | `@alexify/wrpc/deflate` (pure-JS DEFLATE codec) | 12.1 KB | **4.8 KB** | 5.0 KB |
-| `@alexify/wrpc/protoarray` (the protoarray packet codec) | 74.0 KB | **17.2 KB** | 18.0 KB |
+| `@alexify/wrpc/protoarray` (the protoarray packet codec) | 76.0 KB | **17.9 KB** | 18.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 33.9 KB | **12.2 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 47.8 KB | 17.4 KB | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 227.5 KB | **74.8 KB** | 75.0 KB |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 235.4 KB | **77.3 KB** | 78.0 KB |
 | `@alexify/wrpc/webrtc` — node | 236.3 KB | 77.6 KB | — |
 | `@alexify/wrpc/wt` (WebTransport server half) | 67.4 KB | 24.0 KB | — |
 

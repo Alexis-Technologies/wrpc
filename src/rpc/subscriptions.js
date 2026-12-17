@@ -29,6 +29,7 @@ const { EventStream, createEventStream } = require('../utils.js');
 const { publicErrorMessage, wireError, clip } = require('./errors.js');
 const { ConfigError } = require('../errors.js');
 const { serializedData } = require('./server-transport.js');
+const { typedPayload } = require('./payloads.js');
 
 const TRACKED = Symbol.for('wrpc.tracked');
 
@@ -72,12 +73,26 @@ const stepOf = (iterator, stop) => {
 // server-side memory.
 const runSubscription = async (
   client,
-  { id, procedure, context, args, lastEventId, signal, stats = null, hooks, compiled = null, gated = false },
+  {
+    id,
+    method = null,
+    procedure,
+    context,
+    args,
+    lastEventId,
+    signal,
+    stats = null,
+    hooks,
+    compiled = null,
+    gated = false,
+  },
 ) => {
   const iterator = procedure.subscribe(context, args, { lastEventId, signal }, hooks, compiled);
   // The serializer of the feed's values, where its levels compiled one: the
   // projection of its schema on every value, with no hook in the loop.
   const serialize = compiled === null ? null : compiled.serialize;
+  // Or the schema both ends agreed on for its values (protocol.md#typed-payloads).
+  const key = method === null ? null : `d:${method}`;
   let terminal = { type: 'end', id };
   const stop = gated ? stoppedBy(signal) : null;
   try {
@@ -91,10 +106,12 @@ const runSubscription = async (
       const packet = isTracked(value)
         ? { type: 'data', id, eventId: value.id, data: value.data }
         : { type: 'data', id, data: value };
-      const flushed =
-        serialize === null
-          ? client.send(packet)
-          : client.send(packet, { serialized: serializedData(client, serialize, packet.data, 'A value') });
+      const typed = key === null ? null : typedPayload(client, key, packet.data);
+      let flushed = true;
+      if (typed !== null) {
+        flushed = client.send(packet, { serialized: { field: 'data', payload: undefined, projected: true, typed } });
+      } else if (serialize === null) flushed = client.send(packet);
+      else flushed = client.send(packet, { serialized: serializedData(client, serialize, packet.data, 'A value') });
       if (stats) stats.values++;
       if (flushed === false) {
         client.otel.recordBackpressure(client.transportKind);

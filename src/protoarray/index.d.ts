@@ -34,6 +34,20 @@ export interface ProtoarrayCodecOptions {
   readonly protoarray?: ProtoarrayModule;
   /** Its `./binary` subpath, for the binary form of an injected protoarray. */
   readonly binary?: ProtoarrayBinaryModule;
+  /** A server's level of the `codec` setting: the payloads it types, and where. */
+  readonly payloads?: boolean | { args?: boolean; result?: boolean; data?: boolean; returns?: boolean };
+  readonly carriers?: Partial<Record<'ws' | 'http' | 'sse' | 'port' | 'wt' | 'webrtc' | 'broker', boolean>>;
+  readonly rest?: boolean;
+  readonly backplane?: boolean;
+  /**
+   * A client's schemas of the payloads it may type, by key — `a:unit/method`
+   * args, `r:` a result, `d:` a feed's values, `o:` an event it sends, `e:`
+   * one it receives, `q:` an ask's answer — each a protoarray Schema or a
+   * schema of a standalone module (`wrpc types --protoarray`).
+   */
+  readonly contract?: Readonly<
+    Record<string, { readonly id: string; encode(value: any): unknown; decode(wire: any): unknown }>
+  >;
 }
 
 export interface ProtoarrayCodec extends WrpcNegotiatedCodec {

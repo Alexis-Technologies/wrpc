@@ -52,6 +52,23 @@ narrower promise — see
   and `welcome`; a stateless request stays JSON, as it is revision 1).
   `client.codec` says what the current connection speaks; a text-form
   connection reads a plain JSON packet as itself.
+- **Typed payloads.** On a codec connection a payload can travel written by
+  the schema of the procedure, event or answer it belongs to — a positional
+  array in the text form, its binary wire in the binary one — under its
+  kind's second tag (`call~`, `callback~`, `event~`, `subscribe~`,
+  `data~`). A client offers the schemas it holds on a ping (`pt`:
+  `[key, schema id]` — `a:unit/method` args, `r:` a result, `d:` a feed's
+  values, `o:` an event it sends, `e:` one it receives, `q:` an ask's
+  answer), and the pong says which the server types: those whose schema it
+  compiles to the same id, where the level's new **`codec`** setting turns
+  them on (`codec: { payloads, carriers, rest, backplane }` at every level,
+  `protoarrayCodec({ payloads, … })` the host's; nothing is typed unless a
+  level says so). The schemas are metaschema Schemas — a procedure's
+  `input` and `output`, an `on` handler's `input`, `emits.<e>.data` and
+  `.returns`, which take one now — compiled by an injected protoarray; a
+  client takes them from `protoarrayCodec({ contract })` or from the
+  snapshots `introspection: { snapshots: true }` carries. A typed result
+  replaces the serializer; a typed payload that does not read is a `400`.
 
 - **A serializer for every value of a feed, and for outbound events.** A
   subscription whose `schema.response` a level gave a `serializerCompiler`

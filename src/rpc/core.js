@@ -25,6 +25,7 @@ const {
   createFailureReporter,
 } = require('../compression/sync.js');
 const { createEnvelope } = require('./envelope.js');
+const { agreePayloads } = require('./payloads.js');
 const { normalizeServerEncryption, wantsEncryption, SealedSocket } = require('../encryption/server.js');
 const {
   FRAME_MARK,
@@ -938,6 +939,15 @@ class RpcServer extends Emitter {
     return list.length === 0 ? null : list;
   }
 
+  /**
+   * The payloads of a client's offer this connection types from now on
+   * (protocol.md#typed-payloads), by the bound router and this server's
+   * negotiated codec: the indices of the offer taken.
+   */
+  agreePayloads(client, offer) {
+    return agreePayloads(this.#negotiated, this.#router, client, offer);
+  }
+
   // The codec of a connection whose client offered `tokens` (a comma list, as
   // a carrier's own field or header has them), as this server's codec picks
   // — null for JSON.
@@ -1165,15 +1175,20 @@ class RpcServer extends Emitter {
   // controls whether input schema parts travel to clients.
   #withIntrospection(router, mode) {
     const config = mode !== null && typeof mode === 'object' ? mode : { access: mode };
-    const { access = true, schemas = true, authz = false } = config;
+    const { access = true, schemas = true, authz = false, snapshots = false } = config;
     if (access === false || mode === false) return router;
     if (router.getProcedure('system', '*', 'introspect')) return router;
     this.#introspectAuthz = authz === true;
+    // `snapshots: true`: the metaschema snapshots of the schemas typed
+    // payloads are written by, for a client with protoarray injected to
+    // compile (protocol.md#typed-payloads). Opt-in, like `authz`.
+    const shown = { schemas, snapshots: snapshots === true };
     const system = defineRouter({
       system: {
         introspect: procedure({
           access: access === 'session' ? 'session' : 'public',
-          handler: async (_context, units) => this.#router.introspect(units, { schemas, authz: this.#authzResolver() }),
+          handler: async (_context, units) =>
+            this.#router.introspect(units, { ...shown, authz: this.#authzResolver() }),
         }),
       },
     });

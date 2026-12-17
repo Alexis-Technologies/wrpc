@@ -67,6 +67,7 @@ const BARE_TYPE_ERRORS = {
   'src/attachments.js': 2,
   'src/client/core.js': 1,
   'src/protoarray/forms.js': 1,
+  'src/protoarray/payloads.js': 1,
   'src/webrtc/peer.js': 1,
   'src/webrtc/signaler.js': 3,
 };

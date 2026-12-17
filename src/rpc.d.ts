@@ -327,12 +327,45 @@ export interface ValidationOptions {
  * that sets it; `null`/`false` takes a compiler back for this level and
  * below.
  */
+/** The carriers `codec.carriers` names (protocol.md#packet-codecs). */
+export type CodecCarrier = 'ws' | 'http' | 'sse' | 'port' | 'wt' | 'webrtc' | 'broker';
+
+/**
+ * What a negotiated packet codec does at a level: `true` types every
+ * payload part, `false` turns every switch off; the object names them.
+ */
+export type CodecSettings =
+  | boolean
+  | {
+      /** The payloads typed by their schemas (protocol.md#typed-payloads): every part, or by part. */
+      payloads?: boolean | { args?: boolean; result?: boolean; data?: boolean; returns?: boolean };
+      /** Where a typed payload is typed, by carrier; every one by default. */
+      carriers?: Partial<Record<CodecCarrier, boolean>>;
+      /** REST bodies in the codec's wire, for a client that asks. */
+      rest?: boolean;
+      /** An event's backplane envelope in the codec's wire. */
+      backplane?: boolean;
+    };
+
 export interface SettingsLevel {
   validatorCompiler?: ValidatorCompiler | null | false;
   serializerCompiler?: SerializerCompiler | null | false;
   validation?: ValidationOptions;
   /** false: no serializer from this level down — JSON.stringify, no projection. Default true. */
   serializer?: boolean;
+  /** What a negotiated packet codec does from this level down. */
+  codec?: CodecSettings;
+}
+
+/** The `codec` settings once every level was read. */
+export interface ResolvedCodecSettings {
+  args: boolean;
+  result: boolean;
+  data: boolean;
+  returns: boolean;
+  carriers: Readonly<Record<CodecCarrier, boolean>>;
+  rest: boolean;
+  backplane: boolean;
 }
 
 /** A level's settings once every level above it was read. */
@@ -342,6 +375,7 @@ export interface ResolvedSettings {
   input: boolean;
   output: boolean;
   serializer: boolean;
+  codec: ResolvedCodecSettings;
 }
 
 export interface ProcedureOptions extends SettingsLevel {
@@ -489,8 +523,10 @@ export type EventsDefinition = Record<string, MethodDefinition>;
  * serialized by and the entry's level of the serializer settings.
  */
 export interface EmitsEntry {
-  data?: SignatureShape;
-  returns?: SignatureShape;
+  /** The data's shape — or a schema a typed payload is written by (a metaschema Schema). */
+  data?: SignatureShape | { toSnapshot(): object };
+  /** An ask's answer's shape, likewise. */
+  returns?: SignatureShape | { toSnapshot(): object };
   /** fastify-shaped schemas; `data` is what the event's data is serialized by. */
   schema?: { data?: object; returns?: object };
   serializerCompiler?: SerializerCompiler | null | false;
@@ -507,8 +543,8 @@ export interface UnitDefinition {
   serializerCompiler?: SerializerCompiler | null | false;
   validation?: ValidationOptions;
   serializer?: boolean;
-  /** Reserved for the packet codec's settings (wRPC 4.1). */
-  codec?: never;
+  /** What a negotiated packet codec does for the unit (protocol.md#packet-codecs). */
+  codec?: CodecSettings;
   /** The unit's level of the per-call auth policy — reserved since 4.0, no longer a method name. */
   auth?: UnitAuth | boolean;
   /**
@@ -526,6 +562,7 @@ export interface UnitDefinition {
     | SerializerCompiler
     | ValidationOptions
     | Record<string, EmitsEntry>
+    | CodecSettings
     | boolean
     | null
     | undefined;
@@ -639,6 +676,12 @@ export declare class Router {
   compiledFor(proc: Procedure): CompiledArtifacts | null;
   /** One procedure's effective settings, every level read. */
   settingsFor(proc: Procedure): ResolvedSettings;
+  /**
+   * The schema a typed payload of `key` (`a:unit/method`, …) is written by,
+   * the codec settings resolved for it and whether they type that part — or
+   * null (protocol.md#typed-payloads).
+   */
+  payloadSource(key: string): { source: object; codec: ResolvedCodecSettings; enabled: boolean } | null;
   /** The serializer of an outbound event's data (`emits.<e>.schema.data`), by its wire name. */
   eventSerializer(name: string): ((value: unknown) => string) | null;
   /** The check of an ask's answer (`emits.<e>.schema.returns`): the answer, or a WrpcError 400 thrown. */
@@ -1241,6 +1284,8 @@ export class Client extends Emitter {
   selectCodec(offered: unknown, carrier: string): string | null;
   /** Every packet of this connection from now on in the codec of `token`. */
   openCodec(token: string): void;
+  /** The indices of a typed-payload offer (`pt` on a ping) this connection types from now on. */
+  agreePayloads(offer: unknown): number[];
   /** The host this client belongs to (an RpcServer, a PeerHost); null for a standalone Client. */
   readonly server: ClientHost | null;
   /**

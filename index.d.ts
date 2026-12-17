@@ -437,7 +437,7 @@ export interface HttpCall {
 // ---------------------------------------------------------------------------
 // Logging
 
-export interface RpcServerOptions extends SettingsLevel {
+export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'> {
   router: Router;
   /**
    * The host's hooks: in front of every router's, unit's and procedure's,
@@ -483,7 +483,10 @@ export interface RpcServerOptions extends SettingsLevel {
    * `'session'` gates it behind a session, `false` leaves the API surface
    * unadvertised. A router defining its own introspect always wins.
    */
-  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean; authz?: boolean };
+  introspection?:
+    | boolean
+    | 'session'
+    | { access?: boolean | 'session'; schemas?: boolean; authz?: boolean; snapshots?: boolean };
   /**
    * The server's level of the per-call auth policy: identity (401 with a
    * reason) and rights (403) on every call, subscribe and inbound event.
@@ -635,6 +638,8 @@ export declare class RpcServer extends Emitter {
    * codec token this server's codec picks, else the newest revision offered.
    */
   selectProtocol(offered: ReadonlyArray<string>): string;
+  /** The indices of a client's typed-payload offer this connection types (protocol.md#typed-payloads). */
+  agreePayloads(client: Client, offer: unknown): number[];
   /** Where the SSE stream lives: `${basePath}/events`. */
   readonly eventsPath: string;
   /** The SSE channel registry, or null when `sse: false`. */

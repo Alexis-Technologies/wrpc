@@ -5,7 +5,7 @@ const { WrpcReadable, overCap, shown, paceReader, ledgerOf } = require('../strea
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
 const { hasBytes, encodeAttachments, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
-const { FRAME_MARK, FRAME_PROTOARRAY } = require('../wire.js');
+const { FRAME_MARK, FRAME_PROTOARRAY, TYPED_IN } = require('../wire.js');
 const { runSubscription } = require('./subscriptions.js');
 const { runHooks, runShaping, runHooksSafe } = require('./router.js');
 const { publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels } = require('./errors.js');
@@ -266,10 +266,21 @@ const release = (client, id, controller) => {
 // ~4% (bench/http-call.js) — and the walk above is not made twice.
 const UNWRITTEN = Object.freeze({ field: 'result', payload: undefined, projected: false });
 
-const serializeAnswer = (client, serialize, callback, hooked) => {
+const serializeAnswer = (client, serialize, callback, hooked, method = null) => {
   const { result } = callback;
   if (result === undefined) return UNWRITTEN;
+  // A result its connection types (protocol.md#typed-payloads): written by
+  // the schema both ends agreed on, in place of the serializer — whose
+  // projection a schema already is. A hook is handed the JSON.
   const { codec } = client;
+  // The key is built only on a connection that agreed on any: a JSON one
+  // pays one read here, never a string per call.
+  if (method !== null && codec !== null && codec.negotiated === true && codec.payloads?.size > 0) {
+    const typed = codec.payloads.write(`r:${method}`, result);
+    if (typed !== null) {
+      return { field: 'result', payload: hooked ? JSON.stringify(result) : undefined, projected: true, typed };
+    }
+  }
   if (client.attachments && (codec === null || codec.negotiated === true) && hasBytes(result)) {
     if (serialize !== null) {
       throw new WrpcError('A result that holds bytes cannot go through a serializer: set serializer: false on it', {
@@ -450,7 +461,13 @@ const handleRpc = async (client, packet, router, parse = null) => {
         // Serialization, then onSend, as in fastify: what the hooks are
         // handed is the payload that will be written, and what they answer
         // replaces it — the packet itself is theirs to read, not to change.
-        let serialized = serializeAnswer(client, compiled?.serialize ?? null, callback, hooks.onSend.length > 0);
+        let serialized = serializeAnswer(
+          client,
+          compiled?.serialize ?? null,
+          callback,
+          hooks.onSend.length > 0,
+          method,
+        );
         if (hooks.onSend.length > 0) serialized = await runSendHooks(hooks.onSend, context, callback, serialized);
         release(client, id, controller);
         client.send(callback, { method, serialized });
@@ -559,7 +576,8 @@ const abandon = (client, id, controller) => {
   client.gate?.unwatch(client, controller);
 };
 
-const handleSubscribe = async (client, packet, router) => {
+// `parse`: the Parsing stage of args that arrived typed, as handleRpc's.
+const handleSubscribe = async (client, packet, router, parse = null) => {
   const credential = takeCredential(packet);
   const { id, method, args, lastEventId } = packet;
   const { unit, version, name: methodName } = parseTarget(method);
@@ -636,6 +654,7 @@ const handleSubscribe = async (client, packet, router) => {
     }
     if (hooks.onSubscribe.length > 0) await runHooks(hooks.onSubscribe, context, packet);
     if (hooks.preParsing.length > 0) input = await runShaping(hooks.preParsing, context, input);
+    if (parse !== null) input = readTyped(parse, input);
   } catch (error) {
     const replaced = isReplaced(client, id, controller);
     abandon(client, id, controller);
@@ -647,6 +666,7 @@ const handleSubscribe = async (client, packet, router) => {
   const gated = policy !== null;
   const options = {
     id,
+    method,
     procedure: proc,
     context,
     args: input,
@@ -947,7 +967,7 @@ const handleBinary = async (client, data, router = null, options = EMPTY_OPTIONS
 // The handler is resolved BEFORE any span opens: an unresolved name is
 // peer-controlled text, and a span per random string is a cardinality bomb.
 // The log line keeps the raw target — logs are not aggregated by name.
-const handleEvent = async (client, packet, router) => {
+const handleEvent = async (client, packet, router, parse = null) => {
   const credential = takeCredential(packet);
   const { name: target, data } = packet;
   // Request/response transports cannot carry events. Without this the
@@ -994,7 +1014,8 @@ const handleEvent = async (client, packet, router) => {
   }
   const run = async (handle) => {
     try {
-      const input = hooks.preParsing.length > 0 ? await runShaping(hooks.preParsing, context, data) : data;
+      let input = hooks.preParsing.length > 0 ? await runShaping(hooks.preParsing, context, data) : data;
+      if (parse !== null) input = parse(input);
       await handler.invoke(context, input, hooks, compiled);
     } catch (error) {
       client.otel.recordError(handle, error);
@@ -1052,6 +1073,24 @@ const negotiatePing = (client, enc, options) => {
   client.compression = active;
   client.send(active === null ? { type: 'pong' } : { type: 'pong', enc: active.id });
 };
+// The Parsing stage of a payload that arrived typed (protocol.md#typed-payloads):
+// read by the schema of `part` of the packet's target — after the checks
+// the call goes through, a reading that fails a 400 — or null for JSON.
+const typedParse = (client, packet, part, target) => {
+  if (packet[TYPED_IN] !== true) return null;
+  const key = `${part}:${target}`;
+  return (raw) => client.codec.payloads.read(key, raw);
+};
+
+// A subscription's typed args read: a reading that fails is the peer's 400.
+const readTyped = (parse, input) => {
+  try {
+    return parse(input);
+  } catch (error) {
+    throw new WrpcError('Bad Request', { code: 400, cause: error });
+  }
+};
+
 const isPacketId = (id) =>
   typeof id === 'string' ? id.length !== 0 && id.length <= MAX_PACKET_ID : typeof id === 'number' && id !== 0;
 
@@ -1062,12 +1101,15 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
   // `method`/`name` would throw inside parseTarget, and these calls are not
   // awaited. A malformed packet has to fall through to the error below.
   if (type === 'call' && hasId && typeof method === 'string') {
-    return void handleRpc(client, packet, router).catch(contain(client, 'CALL'));
+    return void handleRpc(client, packet, router, typedParse(client, packet, 'a', method)).catch(
+      contain(client, 'CALL'),
+    );
   } else if (type === 'subscribe' && hasId && typeof method === 'string') {
     if (!client.persistent) {
       return void refuse(client, id, 400, 'Subscriptions require a persistent connection', UNKNOWN_TARGET);
     }
-    return void handleSubscribe(client, packet, router).catch(contain(client, 'SUBSCRIBE'));
+    const parse = typedParse(client, packet, 'a', method);
+    return void handleSubscribe(client, packet, router, parse).catch(contain(client, 'SUBSCRIBE'));
   } else if (type === 'unsubscribe' && hasId) {
     if (needsConnection(client, id, 'Subscriptions')) return;
     return void handleUnsubscribe(client, packet);
@@ -1077,7 +1119,9 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
   } else if (type === 'stream' && hasId) {
     return void handleStream(client, packet).catch(contain(client, 'STREAM'));
   } else if (type === 'event' && typeof name === 'string' && name) {
-    return void handleEvent(client, packet, router).catch(contain(client, 'EVENT'));
+    return void handleEvent(client, packet, router, typedParse(client, packet, 'o', name)).catch(
+      contain(client, 'EVENT'),
+    );
   } else if (type === 'callback' && hasId && typeof id === 'string') {
     // Asks only travel on persistent transports, so a callback on HTTP can
     // never match one — and it MUST still be answered, or the request (and
@@ -1100,6 +1144,9 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
     }
     return void client.warn(`ANSWER\t${JSON.stringify(clip(id))}\tno pending ask`);
   } else if (type === 'ping') {
+    // A client's offer of typed payloads (protocol.md#typed-payloads): the
+    // pong answers which of them this connection types from now on.
+    if (packet.pt !== undefined) return void client.send({ type: 'pong', pt: client.agreePayloads(packet.pt) });
     // App-level heartbeat: a browser WebSocket cannot see protocol pings,
     // so liveness is measured with packets the client can observe.
     if (packet.enc !== undefined) return void negotiatePing(client, packet.enc, options);

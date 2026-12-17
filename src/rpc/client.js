@@ -26,6 +26,8 @@ const { clip } = require('./errors.js');
 // browser bundle for it.
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
 const { packetText, serializedData } = require('./server-transport.js');
+const { typedPayload } = require('./payloads.js');
+const { TYPED_IN } = require('../wire.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
 // One peer holding thousands of open generators is a denial of service the
@@ -532,6 +534,14 @@ class Client extends Emitter {
     this.#transport.codec = this.#server.negotiatedCodec.open(token);
   }
 
+  /**
+   * The payloads of a client's offer (`pt` on a ping) this connection types
+   * from now on, as the indices of the offer (protocol.md#typed-payloads).
+   */
+  agreePayloads(offer) {
+    return this.#server?.agreePayloads?.(this, offer) ?? [];
+  }
+
   sendEvent(name, data, options = null) {
     const packet = { type: 'event', name, data };
     if (!this.#transport.connection) {
@@ -548,6 +558,9 @@ class Client extends Emitter {
   // An outbound event through the serializer its `emits` entry compiled
   // (`schema.data`), or null where it has none.
   #eventData(name, data) {
+    // Typed, where the connection agreed on the event's schema.
+    const typed = typedPayload(this, `e:${name}`, data);
+    if (typed !== null) return { field: 'data', payload: undefined, projected: true, typed };
     const serialize = this.#server?.router?.eventSerializer?.(name) ?? null;
     return serialize === null ? null : serializedData(this, serialize, data, 'An event');
   }
@@ -635,7 +648,7 @@ class Client extends Emitter {
         reject(new WrpcError('Ask timeout', { code: 408 }));
       }, wait);
       if (typeof timer.unref === 'function') timer.unref();
-      this.#asks.set(id, { resolve, reject, timer, check });
+      this.#asks.set(id, { resolve, reject, timer, check, name });
     });
   }
 
@@ -650,14 +663,15 @@ class Client extends Emitter {
       pending.reject(new WrpcError(error.message ?? 'Ask failed', { code: error.code ?? 500, details: error.details }));
       return true;
     }
-    if (pending.check === null) {
-      pending.resolve(packet.result);
-      return true;
-    }
+    let { result } = packet;
     try {
-      pending.resolve(pending.check(packet.result));
+      // An answer written by its `returns` schema (protocol.md#typed-payloads).
+      if (packet[TYPED_IN] === true) {
+        result = this.codec.payloads.read(`q:${pending.name}`, result);
+      }
+      pending.resolve(pending.check === null ? result : pending.check(result));
     } catch (error) {
-      pending.reject(error);
+      pending.reject(error.code === undefined ? new WrpcError('Invalid answer', { code: 400, cause: error }) : error);
     }
     return true;
   }

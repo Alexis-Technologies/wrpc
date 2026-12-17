@@ -32,7 +32,7 @@
 // undefined, as JSON would have left it.
 
 const { hasBytes, encodeAttachments, decodeAttachments } = require('../attachments.js');
-const { FRAME_MARK, FRAME_ATTACHMENTS, FRAME_PROTOARRAY } = require('../wire.js');
+const { FRAME_MARK, FRAME_ATTACHMENTS, FRAME_PROTOARRAY, TYPED_IN, TYPED_OUT } = require('../wire.js');
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -78,17 +78,27 @@ const payloadIndex = (snapshot) => {
 // A decoded packet as the dispatcher expects one: the typed tag named, a
 // field the wire left out undefined — a null `auth` or `timeout` would be a
 // value there — and a payload left out null.
-const settle = (packet, typed) => {
+const settle = (packet, payloads) => {
   const { type } = packet;
   if (type.charCodeAt(type.length - 1) === TILDE) {
     packet.type = type.slice(0, -1);
-    if (typed === null) throw malformed(`a typed ${packet.type} on a connection that agreed on no payload`);
-    typed(packet);
+    if (payloads === null) throw malformed(`a typed ${packet.type} on a connection that agreed on no payload`);
+    // Its payload stays the wire of its schema: whoever knows which schema
+    // reads it (the table's read), after the checks a call goes through.
+    packet[TYPED_IN] = true;
   }
   for (const key in packet) {
     if (packet[key] === null && !PAYLOAD_KEYS.has(key)) packet[key] = undefined;
   }
   return packet;
+};
+
+// The payload of an outbound packet in the wire of its schema, where the
+// Serialization stage (`serialized.typed`) or the client (`TYPED_OUT` on the
+// packet) wrote one — or null.
+const typedOf = (packet, serialized) => {
+  if (serialized !== null && serialized !== undefined && serialized.typed !== undefined) return serialized.typed;
+  return packet[TYPED_OUT] ?? null;
 };
 
 const uvarSize = (value) => {
@@ -131,11 +141,9 @@ const readUvar = (bytes, reader) => {
  * (src/protoarray/payloads.js), or null.
  */
 const openForm = ({ token, form, text, binary, index, payloads = null }) => {
-  const typedReader = payloads === null ? null : (packet) => payloads.mark(packet);
-
   const fromWire = (wire) => {
     if (!Array.isArray(wire)) throw malformed('a packet is an array');
-    return settle(text.decode(wire), typedReader);
+    return settle(text.decode(wire), payloads);
   };
   // The header of an attachments frame: the text wire of the packet, or of
   // each packet of a batch.
@@ -157,7 +165,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
   // envelope where there is one.
   const textOf = (packet, serialized) => {
     const raw = serialized === null || serialized === undefined ? undefined : serialized.payload;
-    const typed = serialized === null || serialized === undefined ? null : (serialized.typed ?? null);
+    const typed = typedOf(packet, serialized);
     if (typed === null && typeof raw !== 'string') return text.stringify(packet);
     const wire = text.encode(packet);
     if (typed !== null) wire[0]++;
@@ -199,7 +207,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     let payload = null;
     if (field !== undefined) {
       const raw = serialized === null || serialized === undefined ? undefined : serialized.payload;
-      const typed = serialized === null || serialized === undefined ? null : (serialized.typed ?? null);
+      const typed = typedOf(packet, serialized);
       if (typed !== null) {
         envelope[0]++;
         payload = typed;
@@ -248,7 +256,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     const field = PAYLOAD_FIELD[kind];
     if (head === 0) {
       if (field !== undefined) packet[field] = null;
-      return settle(packet, typedReader);
+      return settle(packet, payloads);
     }
     if (field === undefined) throw malformed(`a payload on a ${kind}`);
     const stop = reader.pos + head - 1;
@@ -258,7 +266,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     if (kind !== type) {
       // Typed: the payload table reads its bytes once the tag is named.
       packet[field] = body;
-      return settle(packet, typedReader);
+      return settle(packet, payloads);
     }
     let value = null;
     try {
@@ -267,7 +275,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
       throw malformed('payload is not JSON');
     }
     packet[field] = value;
-    return settle(packet, typedReader);
+    return settle(packet, payloads);
   };
 
   const decodeBinary = (bytes) => {

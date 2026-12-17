@@ -155,6 +155,10 @@ const HEAD_READS = {
   },
   'src/broker/redis/index.js': { 'const entry = buffered.shift();': 'a Deque' },
   'src/broker/tail.js': { 'const entry = reader.queue.shift();': 'a Deque' },
+  'src/client/core.js': {
+    'const offer = this.#offers.shift();':
+      'the typed-payload offers of ONE connection whose pong has not come: one per open and per load()',
+  },
   'src/transport.js': {
     'const index = bucket.shift();': 'the answers of ONE batch that share an id: at most maxBatch (128)',
   },

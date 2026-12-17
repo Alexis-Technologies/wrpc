@@ -25,6 +25,7 @@
 // access 'public' procedures answer, and authorization is the
 // application's, in hooks, from `context.meta.data.peer`.
 
+const { agreePayloads } = require('../rpc/payloads.js');
 const { Emitter, isCodec, isNegotiatedCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
@@ -326,6 +327,11 @@ class PeerHost extends Emitter {
     return this.#negotiated;
   }
 
+  /** The payloads of a client's offer this link types from now on (protocol.md#typed-payloads). */
+  agreePayloads(client, offer) {
+    return agreePayloads(this.#negotiated, this.#router, client, offer);
+  }
+
   /** Everyone in any of `rooms`, each client once. */
   to(...rooms) {
     return this.#target().to(...rooms);
@@ -351,14 +357,15 @@ class PeerHost extends Emitter {
   // brings its own; `introspection` is true | 'session' | false | { access, schemas }.
   #withIntrospection(router, mode) {
     const config = mode !== null && typeof mode === 'object' ? mode : { access: mode };
-    const { access = true, schemas = true } = config;
+    const { access = true, schemas = true, snapshots = false } = config;
     if (access === false || mode === false) return router;
     if (router.getProcedure('system', '*', 'introspect')) return router;
     const system = defineRouter({
       system: {
         introspect: procedure({
           access: access === 'session' ? 'session' : 'public',
-          handler: async (_context, units) => this.#router.introspect(units, { schemas }),
+          handler: async (_context, units) =>
+            this.#router.introspect(units, { schemas, snapshots: snapshots === true }),
         }),
       },
     });

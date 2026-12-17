@@ -180,8 +180,11 @@ const ENTRIES = [
   // signs out. Measured 38,017 B against 37,888.
   // 38 -> 39 for the seam of a negotiated packet codec (4.0): the client
   // offers a codec's tokens, opens the one the server picked and reads its
-  // frames — measured 39,086 B against 38,912.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 39 },
+  // frames — measured 39,086 B against 38,912. 39 -> 40 for typed payloads:
+  // the client's offer of the schemas it holds (a contract, or the snapshots
+  // introspection carries), and its payloads written and read by them —
+  // 40,486 B against 39,936.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 40 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -280,8 +283,9 @@ const ENTRIES = [
   // Measured 39,999 B against 39,936 (the main entry stands at 37.7 KB of
   // its 38). 40 -> 41 for the seam of a negotiated packet codec, on every
   // carrier of the base entry and on SSE's query and ready frame: 41,274 B
-  // against 40,960.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 41 },
+  // against 40,960. 41 -> 42: the client's half of typed payloads, as the
+  // main entry's — 42,020 B against 41,984.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 42 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -489,7 +493,10 @@ const ENTRIES = [
   // a feed's values and an outbound event through their serializers.
   // Measured 74,762 B against 71,680 (the entry stood at 70.0 KB before).
   // 74 -> 75: the same seam, on both halves of a peer — 76,110 B against 75,776.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 75 },
+  // 75 -> 78 for typed payloads on both halves: the client's, and the host's
+  // agreement, the router's `codec` settings at every level (their checks
+  // say what is wrong by name) and its snapshots — 79,165 B against 76,800.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 78 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

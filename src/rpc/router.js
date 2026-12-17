@@ -186,6 +186,11 @@ const runStandardSchema = async (validator, value) => {
   return result.value;
 };
 
+// A schema a typed payload can be written by: one that can say what it is
+// as a metaschema snapshot (protocol.md#typed-payloads) — a metaschema
+// Schema. A zod or valibot schema, a function, JSON Schema: JSON.
+const isTypable = (value) => value !== null && typeof value === 'object' && typeof value.toSnapshot === 'function';
+
 const isValidator = (value) =>
   typeof value === 'function' || (typeof value === 'object' && value !== null && '~standard' in value);
 
@@ -519,7 +524,7 @@ const eventSchemaOf = (descriptor, label) => {
 // the settings that are this server's business — and of its schemas only
 // `returns`, the shape of an ask's answer a client writes, where the input
 // schemas travel (`schemas`, on by default).
-const publicEmits = (emits, schemas) => {
+const publicEmits = (emits, schemas, snapshots = false) => {
   const result = {};
   const names = Object.keys(emits);
   for (let i = 0; i < names.length; i++) {
@@ -532,13 +537,39 @@ const publicEmits = (emits, schemas) => {
     const keys = Object.keys(descriptor);
     for (let j = 0; j < keys.length; j++) {
       if (keys[j] === 'schema' || SETTING_KEYS.includes(keys[j])) continue;
+      // A schema the payload is typed by is no declaration: its snapshot
+      // travels instead, where asked for.
+      if (isTypable(descriptor[keys[j]])) continue;
       assignKey(copy, keys[j], descriptor[keys[j]]);
     }
+    if (snapshots) describeSnapshots(copy, { data: descriptor.data, returns: descriptor.returns });
     const returns = descriptor.schema?.returns;
     if (schemas && returns !== undefined) copy.schema = { returns };
     assignKey(result, names[i], copy);
   }
   return result;
+};
+
+// The metaschema snapshots of the schemas a method's or an event's typed
+// payloads are written by, by part, onto its introspection entry — each
+// computed once per schema.
+const SNAPSHOTS = new WeakMap();
+const snapshotOf = (schema) => {
+  let snapshot = SNAPSHOTS.get(schema);
+  if (snapshot === undefined) {
+    snapshot = schema.toSnapshot();
+    SNAPSHOTS.set(schema, snapshot);
+  }
+  return snapshot;
+};
+const describeSnapshots = (info, parts) => {
+  let found = null;
+  for (const part in parts) {
+    if (!isTypable(parts[part])) continue;
+    found ??= {};
+    found[part] = snapshotOf(parts[part]);
+  }
+  if (found !== null) info.snapshots = found;
 };
 
 // The 500 a result's own check answers, its issues as the details.
@@ -1339,6 +1370,11 @@ class Router {
         unit: unitSettings,
         own: isObject ? settingsOf(descriptor, label) : EMPTY_SETTINGS,
         schema: isObject ? eventSchemaOf(descriptor, label) : null,
+        // The schemas a typed payload of the event is written by: its data
+        // and an ask's answer, where the entry gives them as schemas
+        // protoarray reads (a metaschema Schema: protocol.md#typed-payloads).
+        data: isObject && isTypable(descriptor.data) ? descriptor.data : null,
+        returns: isObject && isTypable(descriptor.returns) ? descriptor.returns : null,
       });
     }
   }
@@ -1375,6 +1411,49 @@ class Router {
       this.#setLevels(proc, unitAuth, label);
       this.#origins.set(proc, { router: null, unit: unitSettings });
     }
+  }
+
+  /**
+   * What a typed payload of `key` (protocol.md#typed-payloads) is written
+   * by — `{ source, codec, enabled }`: the schema its level declared, the
+   * codec settings resolved for it and whether they type this part — or
+   * null where the router holds no such payload, or none protoarray reads.
+   */
+  payloadSource(key) {
+    if (typeof key !== 'string' || key[1] !== ':') return null;
+    const part = key[0];
+    const slash = key.indexOf('/', 2);
+    if (slash < 0) return null;
+    const unitName = key.slice(2, slash);
+    const name = key.slice(slash + 1);
+    const dot = unitName.indexOf('.');
+    const unit = dot < 0 ? unitName : unitName.slice(0, dot);
+    const version = dot < 0 ? DEFAULT_VERSION : unitName.slice(dot + 1);
+    let source = null;
+    let codec = null;
+    let enabled = false;
+    if (part === 'a' || part === 'r' || part === 'd') {
+      const proc = this.getProcedure(unit, version, name);
+      if (proc === null) return null;
+      if (part !== 'a' && (part === 'd') !== Boolean(proc.subscription)) return null;
+      codec = this.settingsFor(proc).codec;
+      source = part === 'a' ? proc.input : proc.output;
+      if (part === 'a') enabled = codec.args;
+      else enabled = part === 'r' ? codec.result : codec.data;
+    } else if (part === 'o') {
+      const proc = this.getEventHandler(unit, version, name);
+      if (proc === null) return null;
+      codec = this.settingsFor(proc).codec;
+      source = proc.input;
+      enabled = codec.args;
+    } else if (part === 'e' || part === 'q') {
+      const origin = this.#eventOrigins.get(`${unitName}/${name}`);
+      if (origin === undefined) return null;
+      codec = this.#eventSettings(origin).codec;
+      source = part === 'e' ? origin.data : origin.returns;
+      enabled = part === 'e' ? codec.data : codec.returns;
+    } else return null;
+    return isTypable(source) ? { source, codec, enabled } : null;
   }
 
   getProcedure(unit, version = DEFAULT_VERSION, method) {
@@ -1436,7 +1515,7 @@ class Router {
     // call would make. `schemas: false` strips them (they can be sizable).
     // `authz`: the host's resolver of a procedure's effective `auth.authz`
     // (its gate's), handed in under `introspection: { authz: true }`.
-    const { schemas = true, authz = null } = options;
+    const { schemas = true, authz = null, snapshots = false } = options;
     const result = {};
     for (const { version, unitKey, entry } of unitVersions(this.#units)) {
       if (filter && !filter.has(unitKey)) continue;
@@ -1454,6 +1533,9 @@ class Router {
         // effective, so a client's REST leg calls the versioned URL.
         if (proc.http) info.http = publicHttp(effectiveHttp(proc.http, version, this.#restOptions));
         if (authz !== null) describeAuthz(info, authz(proc));
+        if (snapshots) {
+          describeSnapshots(info, { args: proc.input, [proc.subscription ? 'data' : 'result']: proc.output });
+        }
         if (schemas && proc.schema) {
           const parts = {};
           if (proc.schema.params !== undefined) parts.params = proc.schema.params;
@@ -1472,6 +1554,7 @@ class Router {
         for (const event of entry.events) {
           const eventInfo = { access: event[1].access };
           if (event[1].signature) eventInfo.signature = event[1].signature;
+          if (snapshots) describeSnapshots(eventInfo, { args: event[1].input });
           if (authz !== null) describeAuthz(eventInfo, authz(event[1]));
           assignKey(inbound, event[0], eventInfo);
         }
@@ -1479,7 +1562,7 @@ class Router {
       }
       // The declared OUTBOUND events — the contract's `events` — as they
       // were declared, without this server's settings and schemas.
-      if (entry.emits) assignKey(methodsInfo, EMITS_KEY, publicEmits(entry.emits, schemas));
+      if (entry.emits) assignKey(methodsInfo, EMITS_KEY, publicEmits(entry.emits, schemas, snapshots));
       assignKey(result, unitKey, methodsInfo);
     }
     return result;

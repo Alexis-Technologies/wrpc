@@ -89,6 +89,29 @@ export interface WrpcConnectionCodec {
   encode(value: unknown, serialized?: unknown, frames?: boolean): string | Uint8Array;
   /** The packet or batch of a message; throws for one this codec did not write. */
   decode(data: string | Uint8Array): unknown;
+  /** The typed payloads this connection reads and writes (protocol.md#typed-payloads). */
+  readonly payloads?: WrpcPayloadTable | null;
+}
+
+/** A payload's schema as a negotiated codec compiled it. */
+export interface WrpcCompiledPayload {
+  readonly id: string;
+  readonly keys: ReadonlyArray<string>;
+  encode(value: unknown): unknown;
+  decode(wire: unknown): unknown;
+  toBinary: ((value: unknown) => Uint8Array) | null;
+  fromBinary: ((bytes: Uint8Array) => unknown) | null;
+}
+
+/** The typed payloads of one connection: offered keys read, agreed ones written. */
+export interface WrpcPayloadTable {
+  readonly form: 'text' | 'binary';
+  readonly size: number;
+  offer(key: string, compiled: WrpcCompiledPayload): void;
+  agree(key: string): void;
+  has(key: string): boolean;
+  write(key: string, value: unknown): unknown;
+  read(key: string, raw: unknown): unknown;
 }
 
 /**
@@ -108,6 +131,12 @@ export interface WrpcNegotiatedCodec {
   open(token: string): WrpcConnectionCodec;
   /** REST bodies, as a static codec's `rest` section. */
   readonly rest?: WrpcRestCodec;
+  /** A payload's schema, compiled, or null (protocol.md#typed-payloads). */
+  compile?(source: object): WrpcCompiledPayload | null;
+  /** A client's schemas of the payloads it may type, by key. */
+  contract?(): Map<string, WrpcCompiledPayload | null>;
+  /** The host's level of the `codec` setting. */
+  readonly settings?: object;
 }
 
 /** Whether `value` is a negotiated codec: `offers`, `select` and `open`. */

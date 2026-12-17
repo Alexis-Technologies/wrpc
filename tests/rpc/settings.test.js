@@ -68,10 +68,43 @@ describe('settings: one level', () => {
     assert.throws(() => defineRouter({}, { validation: { input: 'yes' } }), /validation\.input must be a boolean/);
   });
 
-  it('should keep codec reserved: no value yet, anywhere', () => {
-    assert.throws(() => defineRouter({}, { codec: {} }), /codec is reserved for the packet codec/);
-    assert.throws(() => procedure({ handler: async () => 1, codec: {} }), /codec is reserved/);
-    assert.throws(() => defineRouter({ u: { codec: { payloads: true } } }), /codec is reserved/);
+  it("should read codec's switches at every level, and refuse what they are not", () => {
+    assert.doesNotThrow(() => defineRouter({ u: { codec: { payloads: true } } }, { codec: false }));
+    assert.doesNotThrow(() => procedure({ handler: async () => 1, codec: { payloads: { result: true } } }));
+    assert.throws(() => defineRouter({}, { codec: 'yes' }), /codec must be a boolean or an object/);
+    assert.throws(() => defineRouter({}, { codec: { typed: true } }), /unknown key codec\.typed/);
+    assert.throws(() => defineRouter({}, { codec: { payloads: { body: true } } }), /unknown key codec\.payloads\.body/);
+    assert.throws(() => defineRouter({}, { codec: { payloads: 1 } }), /codec\.payloads must be a boolean or an object/);
+    assert.throws(
+      () => defineRouter({}, { codec: { carriers: { smtp: true } } }),
+      /unknown carrier codec\.carriers\.smtp/,
+    );
+    assert.throws(() => defineRouter({}, { codec: { carriers: [] } }), /codec\.carriers must be an object/);
+    assert.throws(() => defineRouter({}, { codec: { rest: 'on' } }), /codec\.rest must be a boolean/);
+  });
+
+  it("should resolve codec's switches part by part, carrier by carrier, the nearest level winning", () => {
+    const resolved = resolveSettings([
+      settingsOf({ codec: { payloads: true, carriers: { sse: false } } }, 'host', { codec: true }),
+      settingsOf({ codec: { payloads: { args: false }, carriers: { ws: false } } }, 'router'),
+      settingsOf({ codec: { rest: true } }, 'unit'),
+      settingsOf({ codec: { carriers: { sse: true } } }, 'procedure'),
+    ]).codec;
+    assert.deepEqual(
+      { ...resolved, carriers: { ...resolved.carriers } },
+      {
+        args: false,
+        result: true,
+        data: true,
+        returns: true,
+        carriers: { ws: false, http: true, sse: true, port: true, wt: true, webrtc: true, broker: true },
+        rest: true,
+        backplane: false,
+      },
+    );
+    const off = resolveSettings([settingsOf({ codec: true }, 'a'), settingsOf({ codec: false }, 'b')]).codec;
+    assert.equal(off.result, false);
+    assert.equal(resolveSettings([]).codec.args, false, 'nothing is typed unless a level says so');
   });
 
   it('should refuse a method under a reserved unit key, and take the setting there', () => {
@@ -91,13 +124,15 @@ describe('settings: the levels', () => {
   it('should read each field from the nearest level that sets it, the defaults beneath', () => {
     const top = settingsOf({ validation: { output: true }, serializer: false }, 'top');
     const near = settingsOf({ validation: { input: false } }, 'near');
-    assert.deepStrictEqual(resolveSettings([]), {
+    const { codec, ...defaults } = resolveSettings([]);
+    assert.deepStrictEqual(defaults, {
       validatorCompiler: null,
       serializerCompiler: null,
       input: true,
       output: false,
       serializer: true,
     });
+    assert.equal(codec.result, false);
     const resolved = resolveSettings([top, near]);
     assert.strictEqual(resolved.input, false);
     assert.strictEqual(resolved.output, true, 'a field the nearer level left alone comes from above');

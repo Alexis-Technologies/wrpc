@@ -4,6 +4,7 @@ const { jsonParse, backoffDelay } = require('../utils.js');
 const { createLoggerWriter } = require('../logging.js');
 const { hasBytes, encodeAttachments } = require('../attachments.js');
 const { packetText, reshaped, serializedData } = require('./server-transport.js');
+const { typedPayload } = require('./payloads.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
 
 // Rooms: named groups of clients, layered on top of the existing
@@ -349,10 +350,17 @@ class Broadcast {
         const { codec } = client;
         if (codec?.negotiated === true) {
           coded ??= new Map();
-          const key = client.attachments ? codec.token : `${codec.token}/1`;
+          // Typed where the member's connection agreed on the event's
+          // schema: one more form, the same across every such member.
+          const agreed = codec.payloads?.has?.(`e:${name}`) === true;
+          const key = `${codec.token}/${client.attachments ? 2 : 1}/${agreed ? 1 : 0}`;
           shared = coded.get(key);
           if (shared === undefined) {
-            const own = codec.encode(packet, serialized, client.attachments);
+            const typed = agreed ? codec.payloads.write(`e:${name}`, data) : null;
+            const own =
+              typed === null
+                ? codec.encode(packet, serialized, client.attachments)
+                : codec.encode(packet, { field: 'data', payload: undefined, projected: true, typed });
             shared = { text: own, frames: null, inner: null, compress: message.compress };
             coded.set(key, shared);
           }
@@ -465,7 +473,9 @@ class Broadcast {
           const { codec } = client;
           let frame = null;
           if (codec?.negotiated === true) {
-            frame = codec.encode({ type: 'event', name, data, id }, serialized, client.attachments);
+            const typed = typedPayload(client, `e:${name}`, data);
+            const own = typed === null ? serialized : { field: 'data', payload: undefined, projected: true, typed };
+            frame = codec.encode({ type: 'event', name, data, id }, own, client.attachments);
           } else if (this.#codec) frame = this.#codec.encode(reshaped({ type: 'event', name, data, id }, serialized));
           else frame = `${prefix},"id":${JSON.stringify(id)}}`;
           client.sendRaw(frame);

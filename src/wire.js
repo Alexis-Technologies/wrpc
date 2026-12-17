@@ -82,6 +82,12 @@ const CODEC_HEADER = 'wrpc-codec';
 // EventSource-style GET sets no header a server could select from).
 const CODEC_PARAM = 'wrpc_codec';
 const CODEC_TYPE = 'application/x-protoarray';
+// A typed payload (protocol.md#typed-payloads): what a decoded packet says
+// of a payload it carries in the wire of its schema — read later, by whoever
+// knows which schema — and where an outbound packet carries its payload
+// already written in the connection's form. Symbols, so JSON never sees them.
+const TYPED_IN = Symbol.for('alexify.wrpc.typed');
+const TYPED_OUT = Symbol.for('alexify.wrpc.typedPayload');
 
 module.exports = {
   CHANNEL_HEADER,
@@ -108,4 +114,6 @@ module.exports = {
   CODEC_HEADER,
   CODEC_PARAM,
   CODEC_TYPE,
+  TYPED_IN,
+  TYPED_OUT,
 };

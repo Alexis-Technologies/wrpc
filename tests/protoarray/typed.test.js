@@ -1,0 +1,218 @@
+'use strict';
+
+// Typed payloads (protocol.md#typed-payloads): a payload written by the
+// schema of the procedure, event or answer it belongs to — agreed per
+// connection on a ping's `pt` — under its kind's second tag, `~`.
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+
+const protoarray = require('@alexify/protoarray');
+const binary = require('@alexify/protoarray/binary');
+const { Schema } = require('@alexify/metaschema');
+const { defineRouter, procedure } = require('../../index.js');
+const { protoarrayCodec } = require('../../src/protoarray/index.js');
+const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+
+const In = new Schema('In', { name: 'string', age: 'number' });
+const Out = new Schema('Out', { greeting: 'string', at: 'number' });
+const Tick = new Schema('Tick', { n: 'number' });
+const Vote = new Schema('Vote', { choice: 'string' });
+
+const router = (options = {}) =>
+  defineRouter(
+    {
+      users: {
+        hello: procedure({
+          access: 'public',
+          input: In,
+          output: Out,
+          handler: async (_context, { name, age }) => ({ greeting: `hi ${name} ${age}`, at: 1 }),
+          ...options.hello,
+        }),
+        loose: procedure({ access: 'public', handler: async (_context, args) => args }),
+        feed: procedure({
+          access: 'public',
+          subscription: true,
+          input: In,
+          output: Out,
+          handler: async function* (_context, { name }) {
+            yield { greeting: name, at: 2 };
+            yield { greeting: name, at: 3 };
+          },
+        }),
+        shout: procedure({
+          access: 'public',
+          handler: async (context) => ({ sent: context.server.broadcast('users/tick', { n: 7 }) }),
+        }),
+        seen: procedure({ access: 'public', handler: async () => heard.splice(0) }),
+        on: {
+          typed: procedure({ access: 'public', input: In, handler: async (_context, data) => void heard.push(data) }),
+        },
+        emits: { tick: { data: Tick }, poll: { returns: Vote } },
+      },
+    },
+    { codec: options.codec ?? { payloads: true } },
+  );
+const heard = [];
+
+const codecOf = (forms, extra = {}) => protoarrayCodec({ forms, protoarray, binary, ...extra });
+
+// What a codec's connections wrote, as their messages.
+const spied = (codec) => {
+  const written = [];
+  return {
+    ...codec,
+    written,
+    open(token) {
+      const opened = codec.open(token);
+      return {
+        ...opened,
+        encode(value, serialized = null, frames = false) {
+          const out = opened.encode(value, serialized, frames);
+          written.push(out);
+          return out;
+        },
+      };
+    },
+  };
+};
+
+const boot = async (t, forms, options = {}) => {
+  const serverCodec = spied(codecOf(forms, options.server));
+  const { server, url } = await bootServer(t, {
+    router: router(options.router),
+    codec: serverCodec,
+    introspection: { snapshots: true },
+    ...options.boot,
+  });
+  const client = await connectClient(t, url, { codec: codecOf(forms, options.client), ...options.connect });
+  await client.load('users');
+  // The pong of the offer the load made.
+  await waitFor(() => client.codec?.payloads?.size > 0 || options.agrees === false, 'the offer was answered');
+  return { server, client, serverCodec };
+};
+
+describe('typed payloads', () => {
+  for (const form of ['text', 'binary']) {
+    describe(`${form} form`, () => {
+      it('should write args, results and feed values by their schemas once agreed', async (t) => {
+        const { server, client, serverCodec } = await boot(t, [form]);
+        assert.deepEqual(await client.api.users.hello({ name: 'Ada', age: 36 }), { greeting: 'hi Ada 36', at: 1 });
+        const seen = [];
+        for await (const value of client.api.users.feed.iterate({ name: 'x', age: 1 })) seen.push(value);
+        assert.deepEqual(seen, [
+          { greeting: 'x', at: 2 },
+          { greeting: 'x', at: 3 },
+        ]);
+        const [peer] = server.rpc.clients;
+        assert.equal(peer.codec.payloads.size, 7, 'a: and r:hello, a: and d:feed, o:typed, e:tick, q:poll');
+        if (form === 'text') {
+          // callback~ is tag 3, data~ tag 9: a positional array, not an object.
+          assert.ok(serverCodec.written.some((text) => /^\[3,"[^"]+",\["hi Ada 36",1\]\]$/.test(text)));
+          assert.ok(serverCodec.written.some((text) => /^\[9,"[^"]+",\["x",2\]\]$/.test(text)));
+        } else {
+          assert.ok(serverCodec.written.some((frame) => frame[0] === 0 && frame[1] === 7 && frame[4] === 3));
+        }
+        // A procedure with no schema protoarray reads stays JSON.
+        assert.deepEqual(await client.api.users.loose({ any: ['thing'] }), { any: ['thing'] });
+      });
+
+      it('should write events, inbound and outbound, and an ask answer by their schemas', async (t) => {
+        const { server, client } = await boot(t, [form]);
+        assert.equal(client.codec.payloads.size, 7);
+        const tick = new Promise((resolve) => client.api.users.on('tick', resolve));
+        await client.api.users.shout();
+        assert.deepEqual(await tick, { n: 7 });
+        client.sendEvent('users/typed', { name: 'Ev', age: 5 });
+        await waitFor(async () => (await client.api.users.seen()).some?.((data) => data.name === 'Ev'), {
+          message: 'the typed event reached its handler',
+          timeout: 2000,
+        }).catch(() => {});
+        client.respond('users/poll', async () => ({ choice: 'b' }));
+        const [peer] = server.rpc.clients;
+        assert.deepEqual(await peer.ask('users/poll', {}), { choice: 'b' });
+      });
+    });
+  }
+
+  it('should reach the members of a room each in their own form, typed where agreed', async (t) => {
+    const { server, url } = await bootServer(t, {
+      router: router(),
+      codec: codecOf(['text', 'binary']),
+      introspection: { snapshots: true },
+    });
+    const typed = await connectClient(t, url, { codec: codecOf(['text']) });
+    const plain = await connectClient(t, url, { codec: protoarrayCodec({ forms: ['text'] }) });
+    const json = await connectClient(t, url);
+    const heardBy = [];
+    for (const [label, client] of [
+      ['typed', typed],
+      ['plain', plain],
+      ['json', json],
+    ]) {
+      await client.load('users');
+      client.api.users.on('tick', (data) => heardBy.push([label, data]));
+    }
+    await waitFor(() => typed.codec.payloads.size > 0, 'the typed client agreed');
+    assert.equal(plain.codec.payloads.size, 0, 'no protoarray to compile the snapshots with: nothing offered');
+    assert.deepEqual(await json.api.users.shout(), { sent: 3 });
+    await waitFor(() => heardBy.length === 3, 'every member heard the tick');
+    for (const [, data] of heardBy) assert.deepEqual(data, { n: 7 });
+    assert.equal(server.rpc.clients.size, 3);
+  });
+
+  it('should type nothing a level did not turn on, nor on a carrier it turned off', async (t) => {
+    const off = await boot(t, ['text'], { router: { codec: false }, agrees: false });
+    assert.equal(off.client.codec.payloads.size, 0);
+    assert.deepEqual(await off.client.api.users.hello({ name: 'A', age: 1 }), { greeting: 'hi A 1', at: 1 });
+    const results = await boot(t, ['text'], { router: { codec: { payloads: { result: true } } }, agrees: false });
+    await waitFor(() => [...results.server.rpc.clients][0].codec.payloads.size === 1, 'the result alone was taken');
+    const noWs = await boot(t, ['text'], {
+      router: { codec: { payloads: true, carriers: { ws: false } } },
+      agrees: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal([...noWs.server.rpc.clients][0].codec.payloads.size, 0);
+  });
+
+  it('should leave a payload whose schema differs at the other end to JSON', async (t) => {
+    const Other = new Schema('In', { name: 'string', age: 'string' });
+    const contract = { 'a:users/hello': protoarray.Schema.from(Other) };
+    const { server, url } = await bootServer(t, { router: router(), codec: codecOf(['text']) });
+    const client = await connectClient(t, url, { codec: codecOf(['text'], { contract }) });
+    await client.load('users');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal([...server.rpc.clients][0].codec.payloads.size, 0);
+    assert.deepEqual(await client.api.users.hello({ name: 'B', age: 2 }), { greeting: 'hi B 2', at: 1 });
+  });
+
+  it('should take a contract instead of introspected snapshots', async (t) => {
+    const contract = {
+      'a:users/hello': protoarray.Schema.from(In),
+      'r:users/hello': protoarray.Schema.from(Out),
+    };
+    const { server, url } = await bootServer(t, { router: router(), codec: codecOf(['text']) });
+    const client = await connectClient(t, url, { codec: codecOf(['text'], { contract }) });
+    await waitFor(() => client.codec?.payloads?.size === 2, 'the contract was agreed on at open');
+    await client.load('users');
+    assert.deepEqual(await client.api.users.hello({ name: 'C', age: 3 }), { greeting: 'hi C 3', at: 1 });
+    assert.equal([...server.rpc.clients][0].codec.payloads.size, 2);
+  });
+
+  it('should answer 400 to typed args that do not read', async (t) => {
+    const { server, client } = await boot(t, ['text']);
+    const [peer] = server.rpc.clients;
+    // The server's half of the table is what reads: a schema of another shape
+    // in its place makes the args the client wrote unreadable.
+    const Short = protoarray.Schema.from(new Schema('In', { name: 'string', age: 'string' }));
+    peer.codec.payloads.offer('a:users/hello', { ...Short, id: Short.id, decode: (wire) => Short.decode(wire) });
+    await assert.rejects(client.api.users.hello({ name: 'D', age: 4 }), (error) => error.code === 400);
+  });
+
+  it('should refuse a contract that is no contract', () => {
+    assert.throws(() => protoarrayCodec({ contract: [] }), /contract must be an object/);
+    assert.throws(() => protoarrayCodec({ contract: { hello: protoarray.Schema.from(In) } }), /is no payload key/);
+    assert.throws(() => protoarrayCodec({ contract: { 'a:users/hello': {} } }), /must be a protoarray schema/);
+  });
+});

@@ -372,7 +372,7 @@ export declare class RtcPeerTransport extends Emitter {
 // ---------------------------------------------------------------------------
 // PeerHost: the server half of a peer, browser-safe.
 
-export interface PeerHostOptions extends SettingsLevel {
+export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'> {
   router: Router;
   /** The host's hooks: in front of every router's, unit's and procedure's. */
   hooks?: RouterHooks;
@@ -394,7 +394,7 @@ export interface PeerHostOptions extends SettingsLevel {
    * whether the schemas travel. `'session'` is every peer here under `trust:
    * 'link'` or `'assertion'` — a link is its session — so it reads as true.
    */
-  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean };
+  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean; snapshots?: boolean };
   maxBatch?: number;
   maxSubscriptions?: number;
   maxCalls?: number;
@@ -456,6 +456,8 @@ export declare class PeerHost extends Emitter implements ClientHost {
   readonly revision: 1 | 2;
   /** The negotiated packet codec (protocol.md#packet-codecs), or null. */
   readonly negotiatedCodec: WrpcNegotiatedCodec | null;
+  /** The indices of a client's typed-payload offer this link types (protocol.md#typed-payloads). */
+  agreePayloads(client: Client, offer: unknown): number[];
   getClient(id: string): Client | undefined;
   attach(
     transport: RtcPeerTransport,

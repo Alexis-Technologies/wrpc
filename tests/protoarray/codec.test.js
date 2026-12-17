@@ -203,9 +203,14 @@ describe('protoarrayCodec', () => {
           assert.deepEqual(codec.decode(codec.encode(packet)).result.file, { 0: 1, 1: 2, 2: 3 });
         });
 
-        it(`should refuse a typed tag on a connection that agreed on no payload (${codec.form})`, () => {
-          const typed = codec.encode({ type: 'callback', id: '1', result: [1] }, { field: 'result', typed: [1] });
-          assert.throws(() => codec.decode(typed), /agreed on no payload/);
+        it(`should mark a typed payload, and refuse to read one of a key never agreed (${codec.form})`, () => {
+          const typedWire = codec.form === 'text' ? ['x'] : new Uint8Array([2, 120]);
+          const typed = codec.encode({ type: 'callback', id: '1', result: 'x' }, { field: 'result', typed: typedWire });
+          const packet = codec.decode(typed);
+          assert.equal(packet.type, 'callback');
+          assert.equal(packet[Symbol.for('alexify.wrpc.typed')], true);
+          assert.deepEqual(packet.result, typedWire);
+          assert.throws(() => codec.payloads.read('r:users/hello', packet.result), /never agreed/);
         });
       }
 
