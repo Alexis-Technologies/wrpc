@@ -35,7 +35,11 @@ narrower promise — see
   subprotocol (`wrpc.pa.t.<id>` before `wrpc.v2`), and a Node client's
   per-message compression compresses what the codec wrote. `isNegotiatedCodec`
   tells such a codec from a static one; `RpcServer#selectProtocol` is what
-  a shell hands its engine.
+  a shell hands its engine. An injected protoarray 3.1 writes the binary
+  form's long strings — a uuid id, a token, a chat message — as UTF-8
+  (protoarray's `strings: 'utf8'`), half the bytes of the UTF-16 an
+  injected 3.0 and the built-in module write; every reader reads both, so
+  the two ends need not agree on it.
 - **The codec on every carrier**, each negotiated its own way: packet-mode
   HTTP (every response says `wrpc-codec`, the server's tokens in its order;
   a client takes the first it speaks for its next request, whose

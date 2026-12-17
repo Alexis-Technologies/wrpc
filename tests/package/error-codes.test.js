@@ -32,11 +32,18 @@ const codesIn = (text) => new Set(text.match(CODE));
 const GENERATED = new Set(['src/protoarray/envelope.js']);
 const isGenerated = (name) => GENERATED.has(`src/${name.split(path.sep).join('/')}`);
 
+// A code another library throws, which wRPC reads and never throws, by the
+// file that reads it: protoarray 3.0 refuses `strings: 'utf8'` with it.
+const READ = new Map([['ALX_ERR_INVALID_OPTIONS', 'src/protoarray/payloads.js']]);
+
 const sourceCodes = () => {
   const codes = new Set();
   for (const name of readdirSync(path.join(ROOT, 'src'), { recursive: true })) {
     if (!name.endsWith('.js') || isGenerated(name)) continue;
-    for (const code of codesIn(read(path.join('src', name)))) codes.add(code);
+    const file = `src/${name.split(path.sep).join('/')}`;
+    for (const code of codesIn(read(file))) {
+      if (READ.get(code) !== file) codes.add(code);
+    }
   }
   return codes;
 };

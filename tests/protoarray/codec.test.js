@@ -151,6 +151,42 @@ describe('protoarrayCodec', () => {
       const other = { Schema: { from: () => ({ id: 'deadbeef' }) } };
       assert.throws(() => protoarrayCodec({ protoarray: other }).open(TEXT), /reads envelope .* as deadbeef/);
     });
+
+    // protoarray 3.1's `strings: 'utf8'` writes a long string of the binary
+    // wire as UTF-8, which every reader reads; 3.0 refuses the option, and
+    // `code` is what the injected protoarray throws when it is asked for it.
+    const recording = (code = null) => {
+      const asked = [];
+      const from = (source, options) => {
+        asked.push(options?.strings ?? null);
+        if (options !== undefined && code !== null) throw Object.assign(new TypeError('refused'), { code });
+        return protoarray.Schema.from(source);
+      };
+      return { asked, injected: { Schema: { from } } };
+    };
+
+    it("should ask an injected protoarray for strings: 'utf8' on the binary wire only", () => {
+      const { asked, injected } = recording();
+      const codec = protoarrayCodec({ protoarray: injected, binary: binaryWire });
+      const binary = codec.open(BINARY);
+      assert.deepEqual(asked, [null, 'utf8'], 'the envelope of the text form as it is, of the binary one in UTF-8');
+      assert.deepEqual(plain(binary.decode(binary.encode(CORPUS[0]))), expected(CORPUS[0]));
+      assert.notEqual(codec.compile(history.text.at(-1).snapshot), null);
+      assert.equal(asked.at(-1), 'utf8', 'a typed payload of the binary wire too');
+      assert.notEqual(protoarrayCodec({ protoarray: injected }).compile(history.binary.at(-1).snapshot), null);
+      assert.equal(asked.at(-1), null, 'and not where there is no binary wire');
+    });
+
+    it('should do without the option where the injected protoarray refuses it, and throw any other error', () => {
+      const { asked, injected } = recording('ALX_ERR_INVALID_OPTIONS');
+      const binary = protoarrayCodec({ protoarray: injected, binary: binaryWire }).open(BINARY);
+      assert.deepEqual(asked, [null, 'utf8', null]);
+      assert.deepEqual(plain(binary.decode(binary.encode(CORPUS[0]))), expected(CORPUS[0]));
+      const broken = recording('ALX_ERR_INVALID_SNAPSHOT').injected;
+      assert.throws(() => protoarrayCodec({ protoarray: broken, binary: binaryWire }).open(BINARY), {
+        message: 'refused',
+      });
+    });
   });
 
   for (const [backend, make] of BACKENDS) {

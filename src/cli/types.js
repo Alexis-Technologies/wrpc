@@ -17,6 +17,7 @@
 // quoted through quoteKey() and types are matched against an allowlist.
 
 const { writeFile } = require('node:fs/promises');
+const { utf8Schema } = require('../protoarray/payloads.js');
 
 const DEFAULT_INTERFACE = 'Api';
 const DEFAULT_PACKAGE = '@alexify/wrpc';
@@ -662,7 +663,7 @@ const renderProtoarray = (introspection, options = {}) => {
   const schemas = {};
   for (let i = 0; i < found.length; i++) {
     try {
-      schemas[names[i]] = protoarray.Schema.from(found[i][1]);
+      schemas[names[i]] = utf8Schema(protoarray, found[i][1]);
     } catch (cause) {
       fail(`protoarray cannot read the schema of ${found[i][0]}: ${cause?.message ?? cause}`);
     }

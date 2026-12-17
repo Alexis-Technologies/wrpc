@@ -49,10 +49,14 @@ by default. A server answers with its own first form the client offered.
   rides every carrier, SSE included, and is the one to start with.
 - **binary** (`pa.b.<id>`) — framed message kind 7: protoarray's binary
   wire of the envelope, the payload after it. It pays off for typed
-  payloads of numbers, dates and bytes. protoarray 3.0's binary writer
-  writes a string past 21 characters as UTF-16, so packets whose ids are
-  uuids come out larger than the text form's: pick a short `generateId`
-  where you prefer binary.
+  payloads of numbers, dates and bytes. A string past 21 characters — a
+  uuid id, a token, a chat message — is written as UTF-8 by an injected
+  protoarray 3.1 or later (its `strings: 'utf8'`, which the codec asks
+  for), and as UTF-16 by an injected 3.0 and by the built-in module,
+  which makes packets whose ids are uuids larger than the text form's
+  there: inject protoarray 3.1, or pick a short `generateId`, where you
+  prefer binary. Every reader reads both, so the two ends need not
+  agree on it.
 
 ```js
 protoarrayCodec({ forms: ['binary', 'text'] });

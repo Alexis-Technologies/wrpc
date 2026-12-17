@@ -25,6 +25,20 @@ const isCompiled = (value) =>
   typeof value.encode === 'function' &&
   typeof value.decode === 'function';
 
+// A schema whose binary wire writes its long strings as UTF-8 (protoarray
+// 3.1's `strings: 'utf8'`), which every reader since protoarray 2.1 reads —
+// or, built by a protoarray without the option, as UTF-16: the same values
+// in more bytes. Neither the id nor the text wire depends on it.
+const UTF8 = Object.freeze({ strings: 'utf8' });
+const utf8Schema = (protoarray, source) => {
+  try {
+    return protoarray.Schema.from(source, UTF8);
+  } catch (error) {
+    if (error?.code !== 'ALX_ERR_INVALID_OPTIONS') throw error;
+    return protoarray.Schema.from(source);
+  }
+};
+
 /**
  * The payload table of one connection, in its form. `offer(key, compiled)`
  * makes a key readable, `agree(key)` writable (an offered key only).
@@ -64,4 +78,4 @@ const createTable = (form) => {
   };
 };
 
-module.exports = { isCompiled, createTable };
+module.exports = { isCompiled, utf8Schema, createTable };

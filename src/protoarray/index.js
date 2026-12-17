@@ -18,7 +18,7 @@
 const { ConfigError } = require('../errors.js');
 const history = require('./snapshots.js');
 const { openForm, payloadIndex } = require('./forms.js');
-const { isCompiled, createTable } = require('./payloads.js');
+const { isCompiled, utf8Schema, createTable } = require('./payloads.js');
 
 const FORMS = ['text', 'binary'];
 const BROADCAST_PREFIX = 'wrpc-pa:';
@@ -62,7 +62,7 @@ const builtIn = (version) => {
 const injected = (protoarray, binary, version) => {
   const of = (form) => {
     const { id, snapshot } = history[form][version];
-    const schema = protoarray.Schema.from(snapshot);
+    const schema = form === 'binary' ? utf8Schema(protoarray, snapshot) : protoarray.Schema.from(snapshot);
     if (schema.id !== id) {
       throw new ConfigError(
         `protoarrayCodec: the injected protoarray reads envelope ${id} as ${schema.id} — a version that writes another wire`,
@@ -234,7 +234,7 @@ const protoarrayCodec = (options = {}) => {
     if (isCompiled(source)) compiled = wrap(source);
     else if (protoarray !== null) {
       try {
-        compiled = wrap(protoarray.Schema.from(source));
+        compiled = wrap(binary === null ? protoarray.Schema.from(source) : utf8Schema(protoarray, source));
       } catch {
         // Not a schema protoarray reads: the payload travels as JSON.
         compiled = null;

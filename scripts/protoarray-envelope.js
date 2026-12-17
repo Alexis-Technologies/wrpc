@@ -104,6 +104,19 @@ const definitionOf = (kinds, form) => {
   return new Definition(form === 'text' ? 'Packet' : 'Envelope', { union, discriminator: 'type' });
 };
 
+// The binary envelope writes its long strings — a uuid id, a JWT, a long
+// method name — as UTF-8 where the protoarray that writes the module has the
+// option (`strings: 'utf8'`, 3.1): every reader reads both forms, so the
+// envelope's bytes change and its id does not.
+const BINARY_OPTIONS = (() => {
+  try {
+    Schema.from(new Definition('Probe', { a: 'string' }).toSnapshot(), { strings: 'utf8' });
+    return { strings: 'utf8' };
+  } catch {
+    return {};
+  }
+})();
+
 const build = () => {
   const history = { text: [], binary: [], broadcast: [] };
   const schemas = {};
@@ -111,7 +124,7 @@ const build = () => {
     for (const form of ['text', 'binary']) {
       const definition = definitionOf(kinds, form);
       const snapshot = definition.toSnapshot();
-      const schema = Schema.from(snapshot);
+      const schema = Schema.from(snapshot, form === 'binary' ? BINARY_OPTIONS : {});
       history[form].push({ id: schema.id, snapshot });
       schemas[`${form[0]}${schema.id}`] = schema;
     }
