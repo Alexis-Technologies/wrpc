@@ -349,7 +349,7 @@ describe('peer host', () => {
     assert.deepStrictEqual(events[1], ['disconnect', 'them', ['joined-by-hook']]);
   });
 
-  it('should re-frame the wire with a packet codec and refuse codec + serializers', async () => {
+  it('should re-frame the wire with a packet codec, compiled serializers beside it', async () => {
     const codec = {
       encode: (packet) => `C:${JSON.stringify(packet)}`,
       decode: (text) => JSON.parse(text.slice(2)),
@@ -377,14 +377,12 @@ describe('peer host', () => {
         },
       },
       {
-        validation: {
-          ajv: { compile: () => () => true },
-          serializer: { compile: () => (value) => JSON.stringify(value) },
-        },
+        validatorCompiler: { compile: () => () => true },
+        serializerCompiler: { compile: () => (value) => JSON.stringify(value) },
       },
     );
     assert.strictEqual(serializing.hasSerializers, true);
-    assert.throws(() => new PeerHost({ router: serializing, codec, logger: quiet }), /mutually exclusive/);
+    assert.doesNotThrow(() => new PeerHost({ router: serializing, codec, logger: quiet }));
   });
 });
 

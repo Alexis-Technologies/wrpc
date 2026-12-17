@@ -458,7 +458,14 @@ const ENTRIES = [
   // `end` and its watch to itself, a renewed token is not a logout, and a
   // refused feed says why at a level a peer cannot flood. Measured 70,780 B
   // against 70,656.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 70 },
+  // 70 -> 73 for the levels of the validator and serializer settings
+  // (2026-12-17), which a peer host binds like a server: src/rpc/settings.js
+  // (1.2 KB — the compilers of either spelling, the switches, the 3.x names
+  // refused by name) and the router's half (1.0 KB) — each procedure's
+  // levels kept through a merge, a host bound beneath them, its hooks in
+  // front, and the compilers told what fastify tells them. Measured 73,901 B
+  // against 71,680 (the entry stood at 70.0 KB before them).
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 73 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

@@ -29,6 +29,7 @@ const { Emitter, isCodec, resolveGenerateId, checkLimit } = require('../utils.js
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
 const { defineRouter, procedure, runHooksSafe } = require('../rpc/router.js');
+const { settingsOf } = require('../rpc/settings.js');
 const { RoomRegistry, Broadcast } = require('../rpc/rooms.js');
 const {
   Client,
@@ -94,6 +95,11 @@ class PeerHost extends Emitter {
     telemetry = null,
     attachments = true,
     auth = null,
+    hooks = null,
+    validatorCompiler,
+    serializerCompiler,
+    validation,
+    serializer,
   } = {}) {
     // `logger` is false unless given, so a host's listener warning is too.
     super({ warn: emitterWarning(logger) });
@@ -142,10 +148,17 @@ class PeerHost extends Emitter {
           : 'options.instanceId must not contain';
       throw new ConfigError(`PeerHost: ${source} "."`);
     }
-    this.#router = this.#withIntrospection(router, introspection);
-    if (this.#codec && this.#router.hasSerializers) {
-      throw new ConfigError('PeerHost: options.codec and compiled response serializers are mutually exclusive');
-    }
+    // The host's level of the validator and serializer settings and of the
+    // hooks, under every router, unit and procedure (src/rpc/settings.js).
+    const settings = settingsOf(
+      { validatorCompiler, serializerCompiler, validation, serializer },
+      'PeerHost: options',
+      { codec: false },
+    );
+    this.#router = this.#withIntrospection(router, introspection).bindHost(
+      { settings, hooks },
+      'PeerHost: options.hooks',
+    );
     // The per-call auth gate: injected, never built here. A router that
     // declares `auth` with none would be checked as 3.1 did — refused
     // instead, rather than looking enforced and not being.

@@ -13,6 +13,13 @@ narrower promise — see
 
 ### Added
 
+- **Hooks on the server, and `preParsing`.** `RpcServer`, `Server`, the
+  adapters and `PeerHost` take `hooks`, which run in front of every router's,
+  unit's and procedure's — the system router's (`system/introspect`)
+  included. `preParsing` is a phase of every level, a procedure's too: after
+  access, the payload of a call, a subscribe or an inbound event as it
+  arrived; a hook that answers a value replaces it for the stages after it.
+
 - **Per-call authentication and authorization: `auth`.** A session used to
   be a fact about the connection: restored once from the handshake's token,
   and an `access: 'session'` procedure only asked whether it was still
@@ -154,6 +161,34 @@ narrower promise — see
   `emits` and `consumes`: it holds the unit's level of the per-call auth
   policy. A unit with a method named `auth` is refused with a `ConfigError`
   that says so; a unit NAMED `auth` (`{ auth: { signIn } }`) is unaffected.
+- **Breaking: the compilers are `validatorCompiler` and
+  `serializerCompiler`, at every level.** `defineRouter(units, { validation:
+  { ajv, serializer } })` is a `ConfigError` that names the new spelling:
+  fastify's names and shapes — `({ schema, httpPart, httpStatus, method, url,
+  target }) => validate` and `({ schema, httpStatus, … }) => serialize` — or,
+  as before, an object with `compile(schema)` (ajv, fast-json-stringify behind
+  `{ compile }`). A compiled validator may answer ajv's way (a boolean, the
+  issues on `.errors`) or fastify's other one (`{ error }`, `{ value }`). The
+  same fields are set on the server (`RpcServer`, `Server`, the adapters,
+  `PeerHost`), on the router, on a unit and on a procedure, and the nearest
+  level wins field by field: a procedure turns off what its router turned on
+  without repeating the rest, and a router merged into another keeps its own
+  compilers beneath the merged router's. A schema whose checks no level can
+  compile is refused when a host binds the router (it was refused by
+  `defineRouter`); the client's `validation: { ajv }` is `validatorCompiler`.
+- **Breaking: `validation` is which checks run — `{ input, output }` — and
+  the output is not checked unless a level asks.** A procedure's
+  `schema.response` and its `output` validator (per value, for a
+  subscription) used to run on every result; as in fastify, the response
+  schema is what a serializer shapes the result by, and checking it is a
+  choice: `validation: { output: true }` on the server, a router, a unit or a
+  procedure. `validation: { input: false }` skips the input check where a
+  level says so, and a schema whose checks are off needs no compiler.
+- **Breaking: `validatorCompiler`, `serializerCompiler`, `validation`,
+  `serializer` and `codec` are reserved keys of a unit**, like `hooks` and
+  `auth`: the unit's level of those settings (`codec` is the packet codec's,
+  from 4.1, and takes no value yet). A method under one of the names is
+  refused with a `ConfigError` that says so.
 
 ### Fixed
 
@@ -181,6 +216,14 @@ narrower promise — see
 - Rename a method called `auth` inside a unit — `users.auth` becomes, say,
   `users.authenticate`. Its wire target (`users/auth`) changes with it, so the
   clients that call it change too.
+- `defineRouter(units, { validation: { ajv, serializer } })` becomes
+  `defineRouter(units, { validatorCompiler: ajv, serializerCompiler: { compile:
+  (schema) => fjs(schema) } })` — or the same on the server, for every router
+  it serves. The client's `validation: { ajv }` becomes `validatorCompiler: ajv`.
+- A result that must be checked against `schema.response` or `output` asks
+  for it: `validation: { output: true }`, on the level it applies to.
+- Rename a method called `validatorCompiler`, `serializerCompiler`,
+  `validation`, `serializer` or `codec` inside a unit, as for `auth`.
 
 ## [3.1.0] - 2026-12-12
 

@@ -22,7 +22,7 @@ const decoder = new TextDecoder();
 
 // `schema` on a procedure needs an ajv-shaped compiler injected; the
 // dictionary reads the schema, never runs it.
-const validation = { ajv: { compile: () => Object.assign(() => true, { errors: null }) } };
+const compilers = { validatorCompiler: { compile: () => Object.assign(() => true, { errors: null }) } };
 
 const appRouter = () =>
   defineRouter(
@@ -60,7 +60,7 @@ const appRouter = () =>
         emits: { tick: { data: { symbol: 'string', bid: 'number', ask: 'number', ts: 'number' } } },
       },
     },
-    { validation },
+    compilers,
   );
 
 describe('buildDictionary', () => {
@@ -92,7 +92,7 @@ describe('buildDictionary', () => {
     for (let i = 0; i < 6000; i++) properties[`field_${i.toString(36).padStart(4, '0')}`] = { type: 'string' };
     const huge = defineRouter(
       { big: { thing: procedure({ access: 'public', schema: { body: { properties } }, handler: async () => 1 }) } },
-      { validation },
+      compilers,
     );
     const dictionary = buildDictionary(huge);
     assert.strictEqual(dictionary.length, MAX_DICTIONARY);

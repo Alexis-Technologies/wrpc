@@ -33,7 +33,9 @@ describe('attachments', () => {
     };
     // With attachments on, bytes in the result rule the serializer out: the
     // callback leaves as an attachments frame, the bytes intact.
-    const on = await bootServer(t, { router: defineRouter(units, { validation: { ajv, serializer } }) });
+    const on = await bootServer(t, {
+      router: defineRouter(units, { validatorCompiler: ajv, serializerCompiler: serializer }),
+    });
     const a = await connectClient(t, on.url);
     await a.load('p');
     const framed = await a.api.p.make();
@@ -43,7 +45,7 @@ describe('attachments', () => {
     // not walked: the serializer runs, and the bytes are whatever its JSON
     // makes of a Uint8Array.
     const off = await bootServer(t, {
-      router: defineRouter(units, { validation: { ajv, serializer } }),
+      router: defineRouter(units, { validatorCompiler: ajv, serializerCompiler: serializer }),
       attachments: false,
     });
     const b = await connectClient(t, off.url);

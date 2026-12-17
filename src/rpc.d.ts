@@ -166,9 +166,11 @@ export type Hook = (context: Context, payload: unknown) => unknown | Promise<unk
  */
 export type ConnectionHook = (client: Client, payload: { rooms: Set<string> } | null) => unknown | Promise<unknown>;
 
-/** The phases a router (or a unit's reserved `hooks` key) may register. */
+/** The phases a host, a router (or a unit's reserved `hooks` key) may register. */
 export interface RouterHooks {
   onRequest?: Hook | Array<Hook>;
+  /** After access, before the payload is parsed: the raw payload; returning a value replaces it. */
+  preParsing?: Hook | Array<Hook>;
   preValidation?: Hook | Array<Hook>;
   preHandler?: Hook | Array<Hook>;
   preSerialization?: Hook | Array<Hook>;
@@ -178,9 +180,9 @@ export interface RouterHooks {
   onTimeout?: Hook | Array<Hook>;
   onSubscribe?: Hook | Array<Hook>;
   onUnsubscribe?: Hook | Array<Hook>;
-  /** Router-level only. */
+  /** Host- and router-level only. */
   onConnect?: ConnectionHook | Array<ConnectionHook>;
-  /** Router-level only. */
+  /** Host- and router-level only. */
   onDisconnect?: ConnectionHook | Array<ConnectionHook>;
 }
 
@@ -247,7 +249,87 @@ export interface ProcedureSchema {
   [passthrough: string]: unknown;
 }
 
-export interface ProcedureOptions {
+/**
+ * What a `validatorCompiler` is told — fastify's fields, and the wire
+ * target. `method`/`url` are the procedure's HTTP mapping, where it has one.
+ */
+export interface ValidatorCompilerInput {
+  schema: object;
+  httpPart: 'params' | 'querystring' | 'body' | 'headers' | 'response';
+  /** The status the response schema was declared under (`httpPart: 'response'`). */
+  httpStatus?: number;
+  method?: string;
+  url?: string;
+  /** The wire target: 'unit/method', 'unit/on.event', 'unit/consumes.queue'. */
+  target: string;
+}
+
+/** What a `serializerCompiler` is told. */
+export interface SerializerCompilerInput {
+  schema: object;
+  httpStatus?: number;
+  method?: string;
+  url?: string;
+  /** The wire target, or an outbound event's name ('chat/message'). */
+  target: string;
+}
+
+/**
+ * A compiled validator in either of fastify's spellings: ajv's (a boolean,
+ * the issues on `.errors`) or the other one (`{ error }` when it fails,
+ * `{ value }` with what it made of the value).
+ */
+export type CompiledValidator = ((value: unknown) => boolean | { error?: unknown; value?: unknown }) & {
+  errors?: Array<{ message?: string; instancePath?: string }> | null;
+};
+
+/**
+ * fastify's `validatorCompiler`, `({ schema, httpPart }) => validate` — or
+ * anything with compile(schema), taken as it is: ajv itself.
+ */
+export type ValidatorCompiler =
+  | ((input: ValidatorCompilerInput) => CompiledValidator)
+  | { compile(schema: object): CompiledValidator };
+
+/**
+ * fastify's `serializerCompiler`, `({ schema, httpStatus }) => serialize` —
+ * or anything with compile(schema): fast-json-stringify behind `{ compile }`.
+ */
+export type SerializerCompiler =
+  | ((input: SerializerCompilerInput) => (value: unknown) => string)
+  | { compile(schema: object): (value: unknown) => string };
+
+/** Which checks run. `input` defaults to true, `output` to false. */
+export interface ValidationOptions {
+  input?: boolean;
+  output?: boolean;
+}
+
+/**
+ * One level's validator and serializer settings — the host's (RpcServer,
+ * PeerHost), the router's, the unit's (its reserved keys), the
+ * procedure's, an `emits` entry's. Each field comes from the nearest level
+ * that sets it; `null`/`false` takes a compiler back for this level and
+ * below.
+ */
+export interface SettingsLevel {
+  validatorCompiler?: ValidatorCompiler | null | false;
+  serializerCompiler?: SerializerCompiler | null | false;
+  validation?: ValidationOptions;
+  /** false: no serializer from this level down — JSON.stringify, no projection. Default true. */
+  serializer?: boolean;
+}
+
+/** A level's settings once every level above it was read. */
+export interface ResolvedSettings {
+  validatorCompiler: ((input: ValidatorCompilerInput) => CompiledValidator) | null;
+  serializerCompiler: ((input: SerializerCompilerInput) => (value: unknown) => string) | null;
+  input: boolean;
+  output: boolean;
+  serializer: boolean;
+}
+
+export interface ProcedureOptions extends SettingsLevel {
   handler: ProcedureHandler;
   access?: 'public' | 'session';
   /** This procedure's level of the per-call auth policy; refused on a public one. */
@@ -268,6 +350,7 @@ export interface ProcedureOptions {
   /** Inferred from an async generator handler; rarely written by hand. */
   kind?: 'call' | 'subscription';
   /** This procedure's own slice of the pipeline. */
+  preParsing?: Hook | Array<Hook>;
   preValidation?: Hook | Array<Hook>;
   preHandler?: Hook | Array<Hook>;
   preSerialization?: Hook | Array<Hook>;
@@ -328,6 +411,8 @@ export declare class Procedure {
   access: string;
   /** Its level of the auth policy, as it was written; null when it set none. The host's gate checks it. */
   readonly auth: ProcedureAuth | boolean | null;
+  /** Its own level of the validator and serializer settings, as written (normalized). */
+  readonly settings: SettingsLevel;
   input: Validator | null;
   output: Validator | null;
   timeout: number;
@@ -385,6 +470,13 @@ export type EventsDefinition = Record<string, MethodDefinition>;
 export interface UnitDefinition {
   on?: EventsDefinition;
   hooks?: UnitHooks;
+  /** The unit's level of the settings (reserved keys since 4.0, like `hooks`). */
+  validatorCompiler?: ValidatorCompiler | null | false;
+  serializerCompiler?: SerializerCompiler | null | false;
+  validation?: ValidationOptions;
+  serializer?: boolean;
+  /** Reserved for the packet codec's settings (wRPC 4.1). */
+  codec?: never;
   /** The unit's level of the per-call auth policy — reserved since 4.0, no longer a method name. */
   auth?: UnitAuth | boolean;
   /**
@@ -393,7 +485,17 @@ export interface UnitDefinition {
    * part of introspection. @experimental
    */
   consumes?: EventsDefinition;
-  [method: string]: MethodDefinition | EventsDefinition | UnitHooks | UnitAuth | boolean | undefined;
+  [method: string]:
+    | MethodDefinition
+    | EventsDefinition
+    | UnitHooks
+    | UnitAuth
+    | ValidatorCompiler
+    | SerializerCompiler
+    | ValidationOptions
+    | boolean
+    | null
+    | undefined;
 }
 
 /**
@@ -417,21 +519,28 @@ export interface MethodInfo {
 }
 
 /**
- * Injected JSON Schema compilers, structural: `ajv` is anything with
- * compile(schema) -> validateFn (ajv-shaped: boolean answer, `.errors` on
- * failure), `serializer` anything with compile(schema) -> (value) -> string
- * (fast-json-stringify-shaped). wrpc imports neither.
+ * A router's plan for one procedure: the checks its levels turned on,
+ * compiled (null where none runs), the serializer of its result, and the
+ * settings they came from.
  */
-export interface ValidationOptions {
-  ajv?: { compile(schema: object): (value: unknown) => boolean };
-  serializer?: { compile(schema: object): (value: unknown) => string };
+export interface CompiledArtifacts {
+  input: Validator | null;
+  output: Validator | null;
+  serialize: ((value: unknown) => string) | null;
+  settings: ResolvedSettings;
 }
 
-/** What the injected compilers produced for one procedure. */
-export interface CompiledArtifacts {
-  input?: Validator;
-  output?: Validator;
-  serialize?: (value: unknown) => string;
+/** defineRouter's options: the router's level of the settings, its hooks, REST and auth. */
+export interface RouterOptions extends SettingsLevel {
+  hooks?: RouterHooks;
+  rest?: RestOptions;
+  auth?: RouterAuth | boolean;
+}
+
+/** What a host hands bindHost(): its level of the settings, and its hooks. */
+export interface HostLevel {
+  settings?: SettingsLevel;
+  hooks?: RouterHooks | null;
 }
 
 /**
@@ -446,10 +555,7 @@ export interface RestOptions {
 }
 
 export declare class Router {
-  constructor(
-    definition?: RouterDefinition,
-    options?: { hooks?: RouterHooks; validation?: ValidationOptions; rest?: RestOptions; auth?: RouterAuth | boolean },
-  );
+  constructor(definition?: RouterDefinition, options?: RouterOptions);
   /** One procedure's levels of the auth policy above the server's (router, unit, procedure), as written, top first. */
   authFor(proc: Procedure): ReadonlyArray<AuthLevel>;
   /** True when any level of this router set `auth`. */
@@ -463,13 +569,24 @@ export declare class Router {
   addUnit(unitKey: string, definition: UnitDefinition): this;
   /** Adds a router-level hook after construction. Returns the router. */
   addHook(name: keyof RouterHooks, fn: Hook | ConnectionHook): this;
-  /** The flattened pipeline for one procedure (router + unit + procedure). */
+  /** The flattened pipeline for one procedure (host + router + unit + procedure). */
   hooksFor(proc: Procedure): Readonly<Record<string, ReadonlyArray<Hook>>>;
-  /** The compiled { input?, output?, serialize? } for one procedure. */
+  /** The plan for one procedure — null for one this router does not hold. */
   compiledFor(proc: Procedure): CompiledArtifacts | null;
-  /** True when any procedure compiled a response serializer. */
+  /** One procedure's effective settings, every level read. */
+  settingsFor(proc: Procedure): ResolvedSettings;
+  /** The serializer of an outbound event's data (`emits.<e>.schema.data`), by its wire name. */
+  eventSerializer(name: string): ((value: unknown) => string) | null;
+  /**
+   * A copy bound to its host: the host's level of the settings under every
+   * other level, its hooks in front of every other level's. What RpcServer
+   * and PeerHost dispatch against; throws a ConfigError for a schema no
+   * level can compile.
+   */
+  bindHost(host?: HostLevel, label?: string): Router;
+  /** True when any procedure or event compiled a serializer. */
   readonly hasSerializers: boolean;
-  /** Router-level connection lifecycle hooks, consumed by RpcServer. */
+  /** The host's and the router's connection lifecycle hooks, consumed by the host. */
   readonly connectionHooks: { onConnect: ReadonlyArray<ConnectionHook>; onDisconnect: ReadonlyArray<ConnectionHook> };
   getProcedure(unit: string, version: string | undefined, method: string): Procedure | null;
   /** Handler for an inbound `{ type: 'event' }` packet, if the unit declares one. */
@@ -510,10 +627,7 @@ export declare class Router {
  */
 export declare function effectiveSchema(proc: Procedure): ProcedureSchema;
 
-export declare function defineRouter(
-  definition: RouterDefinition,
-  options?: { hooks?: RouterHooks; validation?: ValidationOptions; rest?: RestOptions; auth?: RouterAuth | boolean },
-): Router;
+export declare function defineRouter(definition: RouterDefinition, options?: RouterOptions): Router;
 
 // ---------------------------------------------------------------------------
 // Per-call authentication and authorization (`auth`)

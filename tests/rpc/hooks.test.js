@@ -69,6 +69,7 @@ describe('hooks', () => {
       {
         hooks: {
           onRequest: hookFor('onRequest'),
+          preParsing: hookFor('preParsing'),
           preValidation: hookFor('preValidation'),
           preHandler: hookFor('preHandler'),
           preSerialization: hookFor('preSerialization'),
@@ -79,7 +80,7 @@ describe('hooks', () => {
     const { url } = await boot(t, router);
     const client = await connect(t, url);
     await client.load('unit');
-    for (const phase of ['onRequest', 'preValidation', 'preHandler', 'preSerialization', 'onSend']) {
+    for (const phase of ['onRequest', 'preParsing', 'preValidation', 'preHandler', 'preSerialization', 'onSend']) {
       failAt.phase = phase;
       await assert.rejects(
         client.api.unit.run(),
@@ -110,6 +111,58 @@ describe('hooks', () => {
     const client = await connect(t, url);
     await client.load('unit');
     assert.strictEqual(await client.api.unit.who(), 'acme');
+  });
+
+  it('should run preParsing after access on calls, feeds and events, its answer replacing the payload', async (t) => {
+    const seen = [];
+    const replacing = (kind) => async (_context, payload) => {
+      seen.push([kind, payload]);
+      return { ...payload, parsed: true };
+    };
+    const router = defineRouter({
+      unit: {
+        hooks: { preParsing: replacing('unit') },
+        echo: procedure({ access: 'public', preParsing: replacing('procedure'), handler: async (_c, args) => args }),
+        feed: procedure.subscription({
+          access: 'public',
+          async *handler(_context, args) {
+            yield args;
+          },
+        }),
+        guarded: procedure({ handler: async () => 'never' }),
+        on: { note: { access: 'public', handler: async (_context, data) => void seen.push(['event', data]) } },
+      },
+    });
+    const { url } = await boot(t, router);
+    const client = await connect(t, url);
+    await client.load('unit');
+    seen.length = 0;
+    assert.deepStrictEqual(await client.api.unit.echo({ n: 1 }), { n: 1, parsed: true });
+    assert.deepStrictEqual(seen, [
+      ['unit', { n: 1 }],
+      ['procedure', { n: 1, parsed: true }],
+    ]);
+    const value = await new Promise((resolve, reject) => {
+      const subscription = client.api.unit.feed.subscribe(
+        { m: 2 },
+        {
+          onData: (data) => {
+            subscription.unsubscribe();
+            resolve(data);
+          },
+          onError: reject,
+        },
+      );
+    });
+    assert.deepStrictEqual(value, { m: 2, parsed: true });
+    seen.length = 0;
+    client.sendEvent('unit/note', { e: 3 });
+    await waitFor(() => seen.some(([kind]) => kind === 'event'));
+    assert.deepStrictEqual(seen.at(-1), ['event', { e: 3, parsed: true }]);
+    // A call refused at the access check never reaches preParsing.
+    seen.length = 0;
+    await assert.rejects(client.api.unit.guarded(), (error) => error.code === 403);
+    assert.deepStrictEqual(seen, []);
   });
 
   it('should pass the phase payloads and keep their ordering around validation', async (t) => {

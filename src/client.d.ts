@@ -1484,11 +1484,15 @@ export interface WrpcClientOptions {
    */
   fetch?: typeof globalThis.fetch;
   /**
-   * Client-side pre-validation: an injected ajv-shaped compiler applied to
-   * the introspected input schema parts, so a doomed call rejects locally
-   * (WrpcError 400 + details) without the round trip.
+   * Client-side pre-validation: fastify's `validatorCompiler`, `({ schema,
+   * httpPart }) => validate`, or anything with compile(schema) — ajv —
+   * applied to the introspected input schema parts, so a doomed call rejects
+   * locally (WrpcError 400 + details) without the round trip. Named
+   * `validation: { ajv }` before 4.0, which is now a ConfigError.
    */
-  validation?: { ajv: { compile(schema: object): (value: unknown) => boolean } };
+  validatorCompiler?:
+    | ((input: { schema: object; httpPart: 'params' | 'querystring' | 'body' }) => (value: unknown) => unknown)
+    | { compile(schema: object): (value: unknown) => unknown };
   /**
    * The client half of the server's wire codec — same structural shape.
    * The packet half (single-line text) frames ws/http/sse packet paths;

@@ -16,9 +16,11 @@ import type {
   Procedure,
   RoomRegistry,
   Router,
+  RouterHooks,
   SessionManager,
   ServerAuth,
   SessionsOptions,
+  SettingsLevel,
   procedure,
 } from './src/rpc.js';
 import {
@@ -432,8 +434,13 @@ export interface HttpCall {
 // ---------------------------------------------------------------------------
 // Logging
 
-export interface RpcServerOptions {
+export interface RpcServerOptions extends SettingsLevel {
   router: Router;
+  /**
+   * The host's hooks: in front of every router's, unit's and procedure's,
+   * the system router's (`system/introspect`) included.
+   */
+  hooks?: RouterHooks;
   sessions?: SessionsOptions;
   cors?: CorsOptions | null;
   /** Default '/api'; '' serves from the root. */

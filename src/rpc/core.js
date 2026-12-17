@@ -5,6 +5,7 @@ const { ServerTransport, buildHeaders, isOriginAllowed, readsFrames } = require(
 const { hasTransportShape, isInboundTransport } = require('./server-transport.js');
 const { SessionManager, hashToken, tokenHashOf, isRevoked } = require('./sessions.js');
 const { defineRouter, procedure, runHooksSafe } = require('./router.js');
+const { settingsOf } = require('./settings.js');
 const { RoomRegistry, Broadcast, RoomsBackplane, BROADCAST_CHANNEL } = require('./rooms.js');
 const { Cluster, instanceOfClientId } = require('./cluster.js');
 const { SseChannels } = require('../sse/server.js');
@@ -167,6 +168,11 @@ const RPC_OPTION_KEYS = [
   'declaredHeaders',
   'encryption',
   'auth',
+  'hooks',
+  'validatorCompiler',
+  'serializerCompiler',
+  'validation',
+  'serializer',
 ];
 
 // The transport a socket attached with `meta.kind` gets: a registered
@@ -342,7 +348,20 @@ class RpcServer extends Emitter {
       declaredHeaders = null,
       encryption,
       auth,
+      hooks = null,
+      validatorCompiler,
+      serializerCompiler,
+      validation,
+      serializer,
     } = options;
+    // The host's level of the validator and serializer settings and of the
+    // hooks (src/rpc/settings.js): under every router, unit and procedure.
+    // `codec` is this host's packet codec, not a setting.
+    const hostSettings = settingsOf(
+      { validatorCompiler, serializerCompiler, validation, serializer },
+      'RpcServer: options',
+      { codec: false },
+    );
     // The cap on peer-declared metadata (the ws wrpc_h query parameter and
     // the per-packet meta field), measured on the encoded input.
     this.#metaMax = Number.isInteger(metaMaxBytes) && metaMaxBytes > 0 ? metaMaxBytes : DEFAULT_META_MAX;
@@ -462,7 +481,10 @@ class RpcServer extends Emitter {
       attachments: this.#attachments,
     };
     this.#maxMessage = maxMessageOf(maxMessage, 'RpcServer');
-    this.#router = this.#withIntrospection(router, introspection);
+    this.#router = this.#withIntrospection(router, introspection).bindHost(
+      { settings: hostSettings, hooks },
+      'RpcServer: options.hooks',
+    );
     this.#gate = gateFor(auth, this.#router, {
       level: 'server',
       label: 'RpcServer: options',
@@ -478,14 +500,6 @@ class RpcServer extends Emitter {
     // Checked now rather than on the first introspect: a policy that cannot
     // travel as JSON is a definition error, named here.
     if (this.#introspectAuthz && this.#gate !== null) this.#gate.checkAuthz(this.#router);
-    // A compiled fjs serializer emits JSON; a packet codec re-frames the
-    // whole wire. Both at once would mean the serializer's output is thrown
-    // away (or worse, double-encoded) — refusal beats a silent precedence.
-    // (codec.rest is compatible: the fast path serializes envelopes, and
-    // REST bodies never carry envelopes.)
-    if (this.#codec && this.#router.hasSerializers) {
-      throw new ConfigError('RpcServer: options.codec and compiled response serializers are mutually exclusive');
-    }
     this.#initRooms(backplane, cluster, rooms);
     // A channel's client is built from the GET that opened the stream, so it
     // restores the session from that request's cookie the way attachSocket

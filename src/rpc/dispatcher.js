@@ -7,7 +7,7 @@ const { negotiate } = require('../compression/index.js');
 const { hasBytes, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 const { FRAME_MARK } = require('../wire.js');
 const { runSubscription } = require('./subscriptions.js');
-const { runHooks, runHooksSafe } = require('./router.js');
+const { runHooks, runShaping, runHooksSafe } = require('./router.js');
 const { publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels } = require('./errors.js');
 const { SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { WrpcError, ClosedError } = require('../errors.js');
@@ -354,7 +354,14 @@ const handleRpc = async (client, packet, router) => {
         // deadline of the caller's; the procedure's own still applies.
         const asked = packet.timeout;
         budget = typeof asked === 'number' && asked > 0 && asked < MAX_TIMEOUT ? asked : 0;
-        const result = await proc.invoke(context, args, hooks, compiled, budget);
+        // preParsing: after access, the payload as it arrived; a hook that
+        // returns something replaces it for the stages after it.
+        let input = args;
+        if (hooks.preParsing.length > 0) {
+          input = await runShaping(hooks.preParsing, context, input);
+          if (controller.signal.aborted) return void (status = 'cancelled');
+        }
+        const result = await proc.invoke(context, input, hooks, compiled, budget);
         if (controller.signal.aborted) return void (status = 'cancelled');
         if (isError(result)) {
           status = 'error';
@@ -528,6 +535,7 @@ const handleSubscribe = async (client, packet, router) => {
   // under watch for as long as it runs — from the verdict on, so a logout
   // that lands while an onSubscribe hook is awaited ends it too.
   let policy = null;
+  let input = args;
   try {
     if (!client.isReady) await client.ready;
     if (controller.signal.aborted) return void abandon(client, id, controller);
@@ -565,6 +573,7 @@ const handleSubscribe = async (client, packet, router) => {
       client.gate.watch(client, controller, policy, context, credential);
     }
     if (hooks.onSubscribe.length > 0) await runHooks(hooks.onSubscribe, context, packet);
+    if (hooks.preParsing.length > 0) input = await runShaping(hooks.preParsing, context, input);
   } catch (error) {
     const replaced = isReplaced(client, id, controller);
     abandon(client, id, controller);
@@ -578,7 +587,7 @@ const handleSubscribe = async (client, packet, router) => {
     id,
     procedure: proc,
     context,
-    args,
+    args: input,
     lastEventId,
     signal: controller.signal,
     hooks,
@@ -918,7 +927,8 @@ const handleEvent = async (client, packet, router) => {
   }
   const run = async (handle) => {
     try {
-      await handler.invoke(context, data, hooks, compiled);
+      const input = hooks.preParsing.length > 0 ? await runShaping(hooks.preParsing, context, data) : data;
+      await handler.invoke(context, input, hooks, compiled);
     } catch (error) {
       client.otel.recordError(handle, error);
       if (hooks.onError.length > 0) await runHooksSafe(hooks.onError, context, error, client.log, 'onError');

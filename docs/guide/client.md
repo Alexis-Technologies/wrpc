@@ -146,6 +146,7 @@ await WrpcClient.connect(url, {
 | `random` | `Math.random` | Jitter source; injectable so tests can pin the schedule. |
 | `generateId` | uuid v4 | Packet/subscription/stream ids, and the [broker transport's](./brokers/rpc) session and correlation ids — bring your own (cuid/ulid/a test counter). Correlation ids, not secrets; every id must stay within 255 UTF-8 bytes. |
 | `protocols` | `['wrpc.v2', 'wrpc.v1']` | WebSocket subprotocols to offer: the [protocol revisions](../reference/protocol#versioning) this client speaks, newest first, of which the server selects one — a 1.0 server selects `wrpc.v1`, and is then spoken to as 1.0 was (`client.revision` reads `1`). `['wrpc.v1']` alone under `attachments: false`. `[]` offers nothing — revision 1, and a browser's declared bags go through the connect-URL query, since a carrier token needs a protocol the server can answer. |
+| `validatorCompiler` | — | Pre-validates a call against the input schemas [introspection](./router#validators) carried, so a doomed call is refused here with the server's `400` — fastify's `({ schema, httpPart }) => validate`, or ajv itself. `validation: { ajv }` before 4.0. |
 | `logger` | off | A Console or pino-shaped logger; observes errors in addition to the `'error'` event. |
 | `telemetry` | off | OTel tracer/meter/api — see [Telemetry](./telemetry). |
 

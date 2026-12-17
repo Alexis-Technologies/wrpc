@@ -179,7 +179,7 @@ const restRouter = (trace = []) =>
       },
     },
     {
-      validation: { ajv: permissiveAjv },
+      validatorCompiler: permissiveAjv,
       hooks: {
         onRequest: async () => void trace.push('router:onRequest'),
         onResponse: async () => void trace.push('router:onResponse'),

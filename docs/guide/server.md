@@ -62,10 +62,15 @@ with every adapter; the network half belongs to the shell.
 | `attachments` | `true` | Bytes in args, results and events travel as [binary attachments](./streams#attachments) to every peer that negotiated [revision 2](../reference/protocol#versioning); `false` makes the server speak revision 1 — JSON, to everyone, with `wrpc.v1` selected and `wrpc-version: 1` answered. |
 | `logger` | `globalThis.console` | Where the server logs — a Console or a pino-shaped logger; `false` silences it. See [Logging](./logging). |
 | `telemetry` | `null` | OTel traces and metrics — see [Telemetry](./telemetry). |
+| `hooks` | — | The server's [hooks](./hooks#levels): in front of every router's, unit's and procedure's, `system/introspect` included. |
+| `validatorCompiler` | — | The server's level of the [validator compiler](./router#compilers): fastify's `({ schema, httpPart }) => validate`, or ajv itself. A router, a unit or a procedure overrides it. |
+| `serializerCompiler` | — | The server's level of the [serializer compiler](./router#compilers): fastify's `({ schema, httpStatus }) => serialize`, or fast-json-stringify behind `{ compile }`. |
+| `validation` | `{ input: true, output: false }` | The server's level of [which checks run](./router#switches). |
+| `serializer` | `true` | `false` turns the [serializer](./router#switches) off from the server down. |
 
-Lifecycle [hooks](./hooks) are not a server option: they belong to the
-router (`defineRouter(units, { hooks })`), which is what every shell and
-adapter shares.
+Every shell and adapter passes these on to the `RpcServer` it builds; a
+router, a unit or a procedure sets the same fields for itself, and the
+nearest level wins field by field — see [Levels](./router#levels).
 
 ### Network options
 

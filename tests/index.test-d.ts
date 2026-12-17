@@ -845,20 +845,45 @@ expectType<Array<{ unitKey: string; methodName: string; proc: wrpc.Procedure; ht
 );
 expectAssignable<wrpc.RpcServerOptions>({ router, querystring: { parse: (text) => ({ text }) } });
 
-// Injected validation compilers
-expectAssignable<wrpc.ValidationOptions>({
-  ajv: { compile: (schema) => (value) => Boolean(schema && value) },
-  serializer: { compile: () => (value) => JSON.stringify(value) },
+// Injected compilers, at every level (fastify's names and shapes)
+expectAssignable<wrpc.SettingsLevel>({
+  validatorCompiler: { compile: (schema) => (value) => Boolean(schema && value) },
+  serializerCompiler: { compile: () => (value) => JSON.stringify(value) },
 });
-const compiledRouter = wrpc.defineRouter({}, { validation: { ajv: { compile: () => () => true } } });
+expectAssignable<wrpc.SettingsLevel>({
+  validatorCompiler:
+    ({ schema, httpPart }) =>
+    (value) => ({ value: { schema, httpPart, value } }),
+  serializerCompiler:
+    ({ httpStatus }) =>
+    (value) =>
+      `${httpStatus}:${JSON.stringify(value)}`,
+  validation: { input: true, output: false },
+  serializer: false,
+});
+expectError(wrpc.defineRouter({}, { validation: { ajv: { compile: () => () => true } } }));
+const compiledRouter = wrpc.defineRouter(
+  { unit: { serializer: false, validation: { output: true }, m: async () => 1 } },
+  { validatorCompiler: { compile: () => () => true } },
+);
 expectType<wrpc.CompiledArtifacts | null>(compiledRouter.compiledFor(mapped));
+expectType<wrpc.ResolvedSettings>(compiledRouter.settingsFor(mapped));
+expectType<((value: unknown) => string) | null>(compiledRouter.eventSerializer('chat/message'));
+expectType<wrpc.Router>(compiledRouter.bindHost({ hooks: { preParsing: async () => undefined } }));
 expectType<boolean>(compiledRouter.hasSerializers);
+wrpc.procedure({ handler: async () => 1, validation: { input: false }, preParsing: async () => undefined });
 expectAssignable<wrpc.RpcServerOptions>({ router, introspection: { access: 'session', schemas: false } });
+expectAssignable<wrpc.RpcServerOptions>({
+  router,
+  validatorCompiler: { compile: () => () => true },
+  validation: { output: true },
+  hooks: { onRequest: async () => undefined },
+});
 
 // Client options: pluggable querystring + injected pre-validation
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
   querystring: { stringify: (query: object) => String(query) },
-  validation: { ajv: { compile: () => () => true } },
+  validatorCompiler: { compile: () => () => true },
 });
 
 // Transport fallback list

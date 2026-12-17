@@ -390,21 +390,22 @@ const fakeAjv = (log = []) => ({
 });
 
 describe('injected validation: compile-once, per-part issues, details', () => {
-  it('should compile each declared part exactly once, at build', () => {
-    const compiled = [];
-    defineRouter(
-      {
-        p: {
-          make: procedure({
-            access: 'public',
-            schema: { params: { id: 1 }, querystring: { id: 2 }, body: { id: 3 }, response: { 200: { id: 4 } } },
-            handler: async () => 1,
-          }),
-        },
+  it('should compile each declared part exactly once, at build — the response only where output is checked', () => {
+    const definition = () => ({
+      p: {
+        make: procedure({
+          access: 'public',
+          schema: { params: { id: 1 }, querystring: { id: 2 }, body: { id: 3 }, response: { 200: { id: 4 } } },
+          handler: async () => 1,
+        }),
       },
-      { validation: { ajv: fakeAjv(compiled) } },
-    );
-    assert.deepStrictEqual(compiled.map((s) => s.id).sort(), [1, 2, 3, 4]);
+    });
+    const compiled = [];
+    defineRouter(definition(), { validatorCompiler: fakeAjv(compiled) });
+    assert.deepStrictEqual(compiled.map((s) => s.id).sort(), [1, 2, 3]);
+    const checked = [];
+    defineRouter(definition(), { validatorCompiler: fakeAjv(checked), validation: { output: true } });
+    assert.deepStrictEqual(checked.map((s) => s.id).sort(), [1, 2, 3, 4]);
   });
 
   it('should reject a failing part with 400 and part-prefixed issue paths', async () => {
@@ -418,7 +419,7 @@ describe('injected validation: compile-once, per-part issues, details', () => {
           }),
         },
       },
-      { validation: { ajv: fakeAjv() } },
+      { validatorCompiler: fakeAjv() },
     );
     const proc = router.getProcedure('p', '*', 'make');
     await assert.rejects(proc.invoke({ signal: null }, { body: {} }, undefined, router.compiledFor(proc)), (error) => {
@@ -441,7 +442,7 @@ describe('injected validation: compile-once, per-part issues, details', () => {
           }),
         },
       },
-      { validation: { ajv: fakeAjv() } },
+      { validatorCompiler: fakeAjv() },
     );
     const proc = router.getProcedure('p', '*', 'make');
     const compiled = router.compiledFor(proc);
@@ -475,7 +476,7 @@ describe('injected validation: compile-once, per-part issues, details', () => {
     };
     const router = defineRouter(
       { p: { make: procedure({ access: 'public', schema: { headers: {} }, handler: async () => 'ok' }) } },
-      { validation: { ajv: coercingAjv } },
+      { validatorCompiler: coercingAjv },
     );
     const proc = router.getProcedure('p', '*', 'make');
     const headers = Object.freeze({ a: '1' });
@@ -484,34 +485,58 @@ describe('injected validation: compile-once, per-part issues, details', () => {
     assert.strictEqual(headers.coerced, undefined, 'the frozen snapshot stayed untouched');
   });
 
-  it('should throw at build, naming the procedure, for a schema with parts and no injected ajv', () => {
-    assert.throws(
-      () =>
-        defineRouter({
-          p: { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) },
-        }),
-      /p\/make declares schema validation/,
-    );
+  it('should refuse at the host, naming the procedure, a schema with parts no level can compile', () => {
+    const { RpcServer } = require('../../src/rpc/core.js');
+    const body = () =>
+      defineRouter({ p: { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) } });
+    assert.throws(() => new RpcServer({ router: body(), logger: false }), /p\/make declares schema validation/);
     // headers is an input part like any other: declaring it demands the
     // same injected compiler, loudly, at build.
     assert.throws(
       () =>
-        defineRouter({
-          p: { make: procedure({ access: 'public', schema: { headers: {} }, handler: async () => 1 }) },
+        new RpcServer({
+          router: defineRouter({
+            p: { make: procedure({ access: 'public', schema: { headers: {} }, handler: async () => 1 }) },
+          }),
+          logger: false,
         }),
       /p\/make declares schema validation/,
     );
+    // The host's own level gives one: nothing is missing then.
+    const compiled = [];
+    const server = new RpcServer({ router: body(), validatorCompiler: fakeAjv(compiled), logger: false });
+    assert.notStrictEqual(server.router.compiledFor(server.router.getProcedure('p', '*', 'make')).input, null);
+    assert.strictEqual(compiled.length, 1);
+    // And a schema whose checks are switched off needs no compiler.
+    assert.doesNotThrow(
+      () =>
+        new RpcServer({
+          router: defineRouter({
+            p: {
+              validation: { input: false },
+              make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }),
+            },
+          }),
+          logger: false,
+        }),
+    );
   });
 
-  it('should recompile against the surviving compilers on merge', () => {
-    const compiled = [];
-    const withAjv = defineRouter({}, { validation: { ajv: fakeAjv(compiled) } });
-    const other = defineRouter({}, { validation: { ajv: fakeAjv() } });
-    other.addUnit('p', { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) });
-    const merged = withAjv.merge(other);
-    const proc = merged.getProcedure('p', '*', 'make');
-    assert.notStrictEqual(merged.compiledFor(proc), null);
-    assert.ok(compiled.length > 0, 'the surviving ajv compiled the schema');
+  it("should compile each procedure on merge with its own router's compiler, the merged one filling in", () => {
+    const mine = [];
+    const theirs = [];
+    const withAjv = defineRouter({}, { validatorCompiler: fakeAjv(mine) });
+    const bare = defineRouter({});
+    bare.addUnit('p', { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) });
+    const merged = withAjv.merge(bare);
+    assert.notStrictEqual(merged.compiledFor(merged.getProcedure('p', '*', 'make')).input, null);
+    assert.strictEqual(mine.length, 1, "the receiver's compiler filled in for a router that had none");
+    const own = defineRouter({}, { validatorCompiler: fakeAjv(theirs) });
+    own.addUnit('q', { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) });
+    const counted = mine.length;
+    withAjv.merge(own);
+    assert.strictEqual(mine.length, counted, 'a router that had its own compiler keeps it');
+    assert.strictEqual(theirs.length, 2, 'compiled when defined, and again in the merged router');
   });
 });
 
@@ -543,7 +568,7 @@ describe('injected serializer: the compiled fast path feeds the wire', () => {
         }),
       },
     },
-    { validation: { ajv: fakeAjv(), serializer } },
+    { validatorCompiler: fakeAjv(), serializerCompiler: serializer },
   );
 
   const { bootServer: boot } = require('../helpers/server.js');
@@ -590,7 +615,7 @@ describe('introspection carries input schema parts; client prevalidates with inj
           }),
         },
       },
-      { validation: { ajv: fakeAjv() } },
+      { validatorCompiler: fakeAjv() },
     );
 
   it('should hold the input parts only in info.schema', () => {
@@ -606,7 +631,7 @@ describe('introspection carries input schema parts; client prevalidates with inj
   it('should reject locally in the client, no request made', async (t) => {
     const { server, port } = await bootServer(t, { router: routerWithSchemas() });
     const client = await connectClient(t, `ws://127.0.0.1:${port}${server.rpc.basePath}`, {
-      validation: { ajv: fakeAjv() },
+      validatorCompiler: fakeAjv(),
     });
     await client.load('p');
     let requests = 0;

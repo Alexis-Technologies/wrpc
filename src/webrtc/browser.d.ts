@@ -14,7 +14,18 @@ import {
   WrpcTelemetryOptions,
   WrpcWritable,
 } from '../client.js';
-import { AskOptions, AskResult, AuthGate, Broadcast, Client, ClientHost, RoomRegistry, Router } from '../rpc.js';
+import {
+  AskOptions,
+  AskResult,
+  AuthGate,
+  Broadcast,
+  Client,
+  ClientHost,
+  RoomRegistry,
+  Router,
+  RouterHooks,
+  SettingsLevel,
+} from '../rpc.js';
 
 // A browser peer defines its router with these, which the main browser
 // entry deliberately leaves out (its byte budget); they are the same
@@ -360,8 +371,10 @@ export declare class RtcPeerTransport extends Emitter {
 // ---------------------------------------------------------------------------
 // PeerHost: the server half of a peer, browser-safe.
 
-export interface PeerHostOptions {
+export interface PeerHostOptions extends SettingsLevel {
   router: Router;
+  /** The host's hooks: in front of every router's, unit's and procedure's. */
+  hooks?: RouterHooks;
   codec?: WrpcCodec | null;
   /** Binary attachments in packets (see RpcServerOptions.attachments). Default true; off under a codec. */
   attachments?: boolean;

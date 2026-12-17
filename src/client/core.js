@@ -94,7 +94,7 @@ const HEARTBEAT = { interval: 30 * 1000, timeout: 10 * 1000 };
 const BATCH = { flush: 'microtask', maxSize: 16, maxBytes: 64 * 1024 };
 
 // Client-side pre-validation: the introspected input schema parts compiled
-// by an app-injected ajv (`validation: { ajv }`), so a doomed call rejects
+// by an app-injected `validatorCompiler` (ajv), so a doomed call rejects
 // locally with the SAME 400 + details it would earn from the server —
 // without the round trip. wrpc imports no schema library; without the
 // injection this costs nothing.
@@ -214,22 +214,34 @@ const LOCAL_FORBIDDEN = Object.freeze({
   details: { reason: 'forbidden', local: true },
 });
 
-const compilePrevalidate = (ajv, schema) => {
+// A compiled validator's issues, in either of fastify's spellings: ajv's
+// (a boolean, the issues on `.errors`) or { error } — null when it holds.
+const issuesOf = (validate, value) => {
+  const verdict = validate(value);
+  if (verdict === true) return null;
+  if (verdict !== null && typeof verdict === 'object') {
+    if (!verdict.error) return null;
+    return verdict.error.validation ?? [{ message: verdict.error.message, instancePath: '' }];
+  }
+  return verdict ? null : (validate.errors ?? []);
+};
+
+const compilePrevalidate = (compile, schema) => {
   const parts = [];
   for (const entry of PREVALIDATE_PARTS) {
     const part = entry[0];
     if (schema[part] === undefined) continue;
-    parts.push([part, entry[1], ajv.compile(schema[part])]);
+    parts.push([part, entry[1], compile({ schema: schema[part], httpPart: part })]);
   }
   if (parts.length === 0) return null;
   return (args) => {
     const value = args && typeof args === 'object' ? args : {};
     let issues = null;
     for (const entry of parts) {
-      const validate = entry[2];
-      if (validate(value[entry[1]] ?? {})) continue;
+      const found = issuesOf(entry[2], value[entry[1]] ?? {});
+      if (found === null) continue;
       issues ??= [];
-      for (const item of validate.errors ?? []) {
+      for (const item of found) {
         issues.push({ message: item.message, path: `/${entry[0]}${item.instancePath ?? ''}` });
       }
     }
@@ -631,7 +643,18 @@ class WrpcClient extends Emitter {
   constructor(url, transport, options = {}) {
     super({ warn: emitterWarning(options.logger) });
     this.#onDeadline = () => this.#expire();
-    const { callTimeout, proxy, random, generateId, logger, telemetry, querystring, validation, codec } = options;
+    const {
+      callTimeout,
+      proxy,
+      random,
+      generateId,
+      logger,
+      telemetry,
+      querystring,
+      validation,
+      validatorCompiler,
+      codec,
+    } = options;
     const { authenticate } = options;
     // Presents this connection's credential: awaited inside open() on the
     // first connect, and again on every reconnect BEFORE the subscriptions
@@ -742,9 +765,20 @@ class WrpcClient extends Emitter {
     // requests — the mirror of the server's `querystring` option, so array
     // encodings agree end to end.
     if (querystring && typeof querystring.stringify === 'function') this.#querystring = querystring;
-    // Structural, like every injection: anything with compile(schema) -> fn
-    // (ajv-shaped: boolean answer, `.errors` on failure).
-    if (validation?.ajv && typeof validation.ajv.compile === 'function') this.#validation = validation.ajv;
+    // fastify's validatorCompiler, ({ schema, httpPart }) => validate, or —
+    // structural, like every injection — anything with compile(schema):
+    // ajv itself. `validation: { ajv }` was its name before 4.0.
+    if (validation !== undefined) {
+      throw new ConfigError('WrpcClient: options.validation is validatorCompiler since 4.0 — pass the ajv there');
+    }
+    if (typeof validatorCompiler === 'function') this.#validation = validatorCompiler;
+    else if (validatorCompiler && typeof validatorCompiler.compile === 'function') {
+      this.#validation = ({ schema }) => validatorCompiler.compile(schema);
+    } else if (validatorCompiler !== undefined && validatorCompiler !== null) {
+      throw new ConfigError(
+        'WrpcClient: options.validatorCompiler must be a function or an object with compile(schema)',
+      );
+    }
     if (Array.isArray(options.transport)) this.#transportNames = [...options.transport];
     // The wire codec — the client half of the server's `codec` option. The
     // packet half must produce single-line text (SSE frames by line); the
