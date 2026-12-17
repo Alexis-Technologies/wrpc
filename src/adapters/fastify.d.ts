@@ -56,6 +56,15 @@ export interface WrpcFastifyOptions extends Partial<RpcServerOptions> {
    * app's own fastify error handling.
    */
   restErrors?: 'wrpc' | 'app';
+  /**
+   * Whose compilers a delegated REST route runs: 'wrpc' (default) — the
+   * `validatorCompiler`/`serializerCompiler` its procedure's levels resolve
+   * to, and without a serializer `JSON.stringify`, as on every other path —
+   * or 'fastify', the instance's own ajv and fast-json-stringify. A string
+   * for both, an object for each. `validation: { input: false }` and
+   * `serializer: false` hold either way.
+   */
+  routeCompilers?: 'wrpc' | 'fastify' | { validator?: 'wrpc' | 'fastify'; serializer?: 'wrpc' | 'fastify' };
 }
 
 /**

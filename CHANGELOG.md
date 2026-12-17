@@ -212,10 +212,14 @@ narrower promise — see
   answers 500 and says to set `serializer: false` on it. A packet codec and
   compiled serializers are no longer refused together.
 - **Breaking: a procedure's native fastify route runs the procedure's
-  levels.** The plugin hands the route the compilers the procedure's levels
-  resolve to — fastify's own only where no level gave one — so a router's
+  levels.** By default (`routeCompilers: 'wrpc'`) the plugin hands the route
+  the compilers the procedure's levels resolve to, so a router's
   `validatorCompiler` validates its delegated routes too, where fastify's
-  instance ajv did. `validation: { input: false }` and `serializer: false`
+  instance ajv did, and a procedure with no `serializerCompiler` answers
+  `JSON.stringify` of its result — as on every other path — where fastify's
+  fast-json-stringify trimmed it. `routeCompilers: 'fastify'` (or `{ validator,
+  serializer }`, each `'wrpc'` or `'fastify'`) keeps the instance's own, as in
+  3.x. `validation: { input: false }` and `serializer: false`
   hold there as on every other path, `validation: { output: true }` checks
   the result after the route's `preSerialization` hooks (a 500 like the
   core's), `preParsing` maps onto fastify's (its payload is the body stream),
@@ -272,6 +276,9 @@ narrower promise — see
   it serves. The client's `validation: { ajv }` becomes `validatorCompiler: ajv`.
 - A result that must be checked against `schema.response` or `output` asks
   for it: `validation: { output: true }`, on the level it applies to.
+- Under the fastify plugin, `routeCompilers: 'fastify'` keeps the delegated
+  routes on the instance's ajv and fast-json-stringify, as in 3.x — or give
+  the router a `serializerCompiler`, and every path projects alike.
 - A transport built by hand for `attach` writes
   `packetText(this, packet, serialized)` in its `send(packet, code,
   serialized)`, where it wrote the third argument (or `JSON.stringify(packet)`).

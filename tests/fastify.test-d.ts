@@ -56,6 +56,10 @@ expectAssignable<WrpcFastifyOptions>({ router, mirror: true });
 expectAssignable<WrpcFastifyOptions>({ router, drain: 5000, mirror: { allowHeaders: ['x-request-id'] } });
 expectError<WrpcFastifyOptions>({ router, mirror: { allowHeaders: 'x-request-id' } });
 expectError<WrpcFastifyOptions>({ router, drain: '5s' });
+// Whose compilers a delegated route runs
+expectAssignable<WrpcFastifyOptions>({ router, routeCompilers: 'fastify' });
+expectAssignable<WrpcFastifyOptions>({ router, routeCompilers: { serializer: 'fastify' } });
+expectError<WrpcFastifyOptions>({ router, routeCompilers: 'ajv' });
 expectAssignable<WrpcFastifyOptions>({
   router,
   restErrors: 'app',

@@ -100,18 +100,41 @@ const resolveEngine = (fastify, options) => {
 
 const argsOf = (request) => ({ params: request.params, query: request.query, body: request.body });
 
-// A procedure's compilers on its native route, so fastify validates and
-// serializes it the way the procedure's levels say (src/rpc/settings.js);
-// where no level gave one, fastify's own. A check a level switched off
-// keeps its schema — swagger reads it — and passes everything.
+// Whose compilers a native route runs (`routeCompilers`): 'wrpc' — the ones
+// its procedure's levels resolve to (src/rpc/settings.js), and without a
+// serializer JSON.stringify, as on every other path — or 'fastify', the
+// instance's own ajv and fast-json-stringify. A string for both, an object
+// for each. A check a level switched off keeps its schema — swagger reads
+// it — and passes everything, whoever compiles.
+const COMPILER_MODES = new Set(['wrpc', 'fastify']);
+const modeOf = (value, name) => {
+  if (value === undefined) return 'wrpc';
+  if (COMPILER_MODES.has(value)) return value;
+  throw new ConfigError(`wrpcFastify: ${name} must be 'wrpc' or 'fastify'`);
+};
+const routeCompilerModes = (value) => {
+  if (value === undefined || typeof value === 'string') {
+    const mode = modeOf(value, 'routeCompilers');
+    return { validator: mode, serializer: mode };
+  }
+  if (typeof value !== 'object' || value === null) {
+    throw new ConfigError("wrpcFastify: routeCompilers must be 'wrpc', 'fastify' or { validator, serializer }");
+  }
+  return {
+    validator: modeOf(value.validator, 'routeCompilers.validator'),
+    serializer: modeOf(value.serializer, 'routeCompilers.serializer'),
+  };
+};
 const ACCEPT_ALL = () => () => true;
 const PLAIN = () => (value) => JSON.stringify(value);
-const routeCompilers = (settings) => {
+const routeCompilers = (settings, modes) => {
   const compilers = {};
   if (!settings.input) compilers.validatorCompiler = ACCEPT_ALL;
-  else if (settings.validatorCompiler !== null) compilers.validatorCompiler = settings.validatorCompiler;
+  else if (modes.validator === 'wrpc' && settings.validatorCompiler !== null) {
+    compilers.validatorCompiler = settings.validatorCompiler;
+  }
   if (!settings.serializer) compilers.serializerCompiler = PLAIN;
-  else if (settings.serializerCompiler !== null) compilers.serializerCompiler = settings.serializerCompiler;
+  else if (modes.serializer === 'wrpc') compilers.serializerCompiler = settings.serializerCompiler ?? PLAIN;
   return compilers;
 };
 
@@ -122,6 +145,9 @@ const outputCheck = (output) => {
   if (output === null) return [];
   return [
     async (request, reply, payload) => {
+      // An error body an error handler sends goes through this phase too:
+      // it is no result of the procedure's.
+      if (reply.statusCode >= 400) return payload;
       try {
         const checked = runValidator(output, payload);
         return checked && typeof checked.then === 'function' ? await checked : checked;
@@ -183,6 +209,7 @@ const wireErrorHandler = (error, request, reply) => {
 const registerRestRoutes = (fastify, rpc, options) => {
   const routes = rpc.router.restRoutes();
   if (routes.length === 0) return;
+  const modes = routeCompilerModes(options.routeCompilers);
   const contexts = new WeakMap();
   // One request runs exactly one route, so the first caller's target wins —
   // and every caller for a given request passes that route's own target.
@@ -328,7 +355,7 @@ const registerRestRoutes = (fastify, rpc, options) => {
       url: `${base}${http.path === '/' ? '' : http.path}` || '/',
       config: { wrpc: true },
       schema,
-      ...routeCompilers(rpc.router.settingsFor(proc)),
+      ...routeCompilers(rpc.router.settingsFor(proc), modes),
       onRequest: [init, ...wrap(hooks.onRequest, (request) => request), accessGuard],
       preParsing: wrapShaping(hooks.preParsing),
       preValidation: wrap(hooks.preValidation, argsOf),
@@ -393,6 +420,8 @@ const registerRestRoutes = (fastify, rpc, options) => {
 
 const wrpcFastify = async (fastify, options = {}) => {
   const { cors = null, ws = {}, maxBodySize } = options;
+  // Checked up front, routes or not: a typo is a ConfigError at register.
+  routeCompilerModes(options.routeCompilers);
   // fastify's logger IS a pino, so it goes straight in: the core detects the
   // structured shape and calls child()/info(entry, message) natively.
   const logger = options.logger ?? fastify.log;

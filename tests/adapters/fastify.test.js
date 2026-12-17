@@ -615,7 +615,14 @@ describe('delegated REST', () => {
     before(async () => {
       if (noFastify) return;
       app = fastify({ logger: false });
-      await app.register(wrpcFastify, { router: restRouter(trace), logger: false });
+      // fast-json-stringify trims the body here, as fastify's own serializer
+      // does: the route is told to use it (`routeCompilers`), where wRPC's
+      // default answers JSON.stringify without a serializerCompiler.
+      await app.register(wrpcFastify, {
+        router: restRouter(trace),
+        logger: false,
+        routeCompilers: { serializer: 'fastify' },
+      });
       await app.ready();
     });
 
@@ -937,6 +944,38 @@ describe('delegated REST', () => {
         seen.find((entry) => Array.isArray(entry)),
         ['onSend', 'callback', 'string'],
       );
+    },
+  );
+
+  it(
+    "should run wRPC's compilers on a native route by default, and fastify's own under routeCompilers",
+    { skip: noFastify },
+    async (t) => {
+      const make = (options) => {
+        const app = fastify({ logger: false });
+        t.after(() => app.close());
+        return app.register(wrpcFastify, { router: restRouter(), logger: false, ...options }).then(() => app);
+      };
+      // Default 'wrpc': the router's validator, and no serializer — the
+      // result whole, as on every other path.
+      const wrpcApp = await make({});
+      const whole = await wrpcApp.inject({ method: 'POST', url: '/api/projects/42', payload: { name: 'Alpha' } });
+      assert.deepStrictEqual(whole.json(), { orgId: '42', name: 'Alpha', secret: 'trimmed by fjs' });
+      const short = await wrpcApp.inject({ method: 'POST', url: '/api/projects/42', payload: { name: 'A' } });
+      assert.strictEqual(short.statusCode, 400);
+      // 'fastify': the instance's own ajv and fast-json-stringify.
+      const fastifyApp = await make({ routeCompilers: 'fastify' });
+      const trimmed = await fastifyApp.inject({ method: 'POST', url: '/api/projects/42', payload: { name: 'Alpha' } });
+      assert.deepStrictEqual(trimmed.json(), { orgId: '42', name: 'Alpha' });
+      const refused = await fastifyApp.inject({ method: 'POST', url: '/api/projects/42', payload: { name: 'A' } });
+      assert.strictEqual(refused.statusCode, 400);
+      assert.match(refused.json().message, /fewer than 2 characters/);
+      const typo = fastify({ logger: false });
+      t.after(() => typo.close());
+      await assert.rejects(async () => {
+        await typo.register(wrpcFastify, { router: restRouter(), logger: false, routeCompilers: 'ajv' });
+        await typo.ready();
+      }, /routeCompilers must be 'wrpc' or 'fastify'/);
     },
   );
 

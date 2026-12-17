@@ -65,6 +65,7 @@ Everything [`RpcServer`](../server#rpc-options) takes, plus:
 | `engine` | Skip backend detection. |
 | `ws` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, … |
 | `maxBodySize` | A per-route `bodyLimit` for the RPC routes. |
+| `routeCompilers` | Whose compilers a [delegated REST route](#declarative-rest-routes) runs: `'wrpc'` (default) or `'fastify'`, or `{ validator, serializer }` for each. |
 
 `logger` defaults to `fastify.log`. That is a pino, which wRPC detects as a
 [structured logger](../logging) and calls natively — so your RPC entries land
@@ -143,12 +144,17 @@ body fastify serialized.
 
 Three things to know:
 
-- **Validation runs once, in fastify — with the procedure's compilers.** The
-  route is handed the `validatorCompiler` and `serializerCompiler` its
-  procedure's [levels](../router#levels) resolve to (fastify's own only where
-  no level gave one), so a router's ajv validates its native routes as it
-  does every other path. `validation: { input: false }` passes everything
-  there too, `serializer: false` writes the result whole.
+- **Validation runs once, in fastify — with the procedure's compilers.** By
+  default (`routeCompilers: 'wrpc'`) the route is handed the
+  `validatorCompiler` and `serializerCompiler` its procedure's
+  [levels](../router#levels) resolve to, so a router's ajv validates its
+  native routes as it does every other path, and a procedure without a
+  serializer answers `JSON.stringify` of its result, as everywhere else.
+  `routeCompilers: 'fastify'` (or `{ validator: 'fastify' }`,
+  `{ serializer: 'fastify' }`) gives the route the instance's own ajv and
+  fast-json-stringify instead — the 3.x behaviour, its `ajv-formats` and
+  custom options included. `validation: { input: false }` passes everything
+  and `serializer: false` writes the result whole either way.
 - **The output check is wRPC's.** Fastify checks no result; where a level
   turned `validation: { output: true }` on, the route checks it after its
   `preSerialization` hooks and answers 500 for one its schema refuses.
