@@ -3,7 +3,7 @@
 const { performance } = require('node:perf_hooks');
 
 const { RpcServer, rpcOptions, copyTraceHeaders } = require('../rpc/core.js');
-const { effectiveSchema } = require('../rpc/router.js');
+const { effectiveSchema, runValidator } = require('../rpc/router.js');
 const { admitCall } = require('../rpc/dispatcher.js');
 const { publicErrorMessage, publicErrorDetails } = require('../transport.js');
 const { createNodeEngine, isEngine } = require('../engine/index.js');
@@ -91,13 +91,57 @@ const resolveEngine = (fastify, options) => {
 //   onRequest        -> fastify onRequest,        payload = the request
 //   preValidation    -> fastify preValidation,    payload = { params, query, body } (raw)
 //   preHandler       -> fastify preHandler,       payload = the same args, validated
+//   preParsing       -> fastify preParsing,       payload = the request body stream (return replaces)
 //   preSerialization -> fastify preSerialization, payload = the result (return replaces)
-//   onSend           -> fastify onSend,           payload = the serialized body
+//   onSend           -> fastify onSend,           packet = { type, id }, payload = the serialized body
 //   onError          -> fastify onError,          payload = the error (observational)
 //   onResponse       -> fastify onResponse,       payload = null
 // onTimeout has no fastify phase; a 408 still reaches onError.
 
 const argsOf = (request) => ({ params: request.params, query: request.query, body: request.body });
+
+// A procedure's compilers on its native route, so fastify validates and
+// serializes it the way the procedure's levels say (src/rpc/settings.js);
+// where no level gave one, fastify's own. A check a level switched off
+// keeps its schema — swagger reads it — and passes everything.
+const ACCEPT_ALL = () => () => true;
+const PLAIN = () => (value) => JSON.stringify(value);
+const routeCompilers = (settings) => {
+  const compilers = {};
+  if (!settings.input) compilers.validatorCompiler = ACCEPT_ALL;
+  else if (settings.validatorCompiler !== null) compilers.validatorCompiler = settings.validatorCompiler;
+  if (!settings.serializer) compilers.serializerCompiler = PLAIN;
+  else if (settings.serializerCompiler !== null) compilers.serializerCompiler = settings.serializerCompiler;
+  return compilers;
+};
+
+// The output check a level turned on (`validation: { output: true }`),
+// where fastify has none of its own: after the route's preSerialization
+// hooks, before fastify serializes — a 500 like the core's.
+const outputCheck = (output) => {
+  if (output === null) return [];
+  return [
+    async (request, reply, payload) => {
+      try {
+        const checked = runValidator(output, payload);
+        return checked && typeof checked.then === 'function' ? await checked : checked;
+      } catch (error) {
+        throw new WrpcError(`Invalid procedure result: ${error.message}`, {
+          code: 500,
+          details: error.details,
+          expose: true,
+          statusCode: 500,
+          cause: error,
+        });
+      }
+    },
+  ];
+};
+
+// What an onSend hook reads of the answer on a native route: the packet a
+// core host would have written, without the result — fastify has already
+// serialized it into the payload the hook is handed.
+const answerOf = (request) => Object.freeze({ type: 'callback', id: String(request.id) });
 
 // fastify's own error handler reads statusCode; wrpc's reads code. Both
 // are set so `restErrors: 'app'` keeps the status too.
@@ -199,7 +243,22 @@ const registerRestRoutes = (fastify, rpc, options) => {
       }
       return wrapped;
     };
-    // Replacement semantics for the two payload-shaping phases: a wrpc hook
+    // onSend: the core's (context, packet, payload), the payload fastify
+    // serialized, a returned value replacing it.
+    const wrapSend = (list) => {
+      const wrapped = [];
+      for (let j = 0; j < list.length; j++) {
+        const hook = list[j];
+        wrapped.push(async (request, reply, payload) => {
+          const resolved = await settled(request, rpcTarget);
+          if (resolved === null) return payload;
+          const replaced = await hook(resolved.context, answerOf(request), payload);
+          return replaced === undefined ? payload : replaced;
+        });
+      }
+      return wrapped;
+    };
+    // Replacement semantics for the payload-shaping phases: a wrpc hook
     // returning undefined keeps the payload, anything else replaces it —
     // translated to fastify's "the returned value IS the payload".
     const wrapShaping = (list) => {
@@ -263,16 +322,19 @@ const registerRestRoutes = (fastify, rpc, options) => {
     // wire-shaped default error responses must not be documented — they
     // would re-serialize the app's error bodies into wrpc's shape.
     const schema = options.restErrors === 'app' ? (proc.schema ?? undefined) : effectiveSchema(proc);
+    const plan = rpc.router.compiledFor(proc);
     fastify.route({
       method: http.method,
       url: `${base}${http.path === '/' ? '' : http.path}` || '/',
       config: { wrpc: true },
       schema,
+      ...routeCompilers(rpc.router.settingsFor(proc)),
       onRequest: [init, ...wrap(hooks.onRequest, (request) => request), accessGuard],
+      preParsing: wrapShaping(hooks.preParsing),
       preValidation: wrap(hooks.preValidation, argsOf),
       preHandler: wrap(hooks.preHandler, argsOf),
-      preSerialization: wrapShaping(hooks.preSerialization),
-      onSend: wrapShaping(hooks.onSend),
+      preSerialization: [...wrapShaping(hooks.preSerialization), ...outputCheck(plan?.output ?? null)],
+      onSend: wrapSend(hooks.onSend),
       onError: wrapPayload(hooks.onError),
       onResponse: wrap(hooks.onResponse, () => null),
       ...(options.restErrors === 'app' ? {} : { errorHandler: wireErrorHandler }),

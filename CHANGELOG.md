@@ -209,6 +209,16 @@ narrower promise — see
   cannot go through a serializer (it would skip the projection): such a call
   answers 500 and says to set `serializer: false` on it. A packet codec and
   compiled serializers are no longer refused together.
+- **Breaking: a procedure's native fastify route runs the procedure's
+  levels.** The plugin hands the route the compilers the procedure's levels
+  resolve to — fastify's own only where no level gave one — so a router's
+  `validatorCompiler` validates its delegated routes too, where fastify's
+  instance ajv did. `validation: { input: false }` and `serializer: false`
+  hold there as on every other path, `validation: { output: true }` checks
+  the result after the route's `preSerialization` hooks (a 500 like the
+  core's), `preParsing` maps onto fastify's (its payload is the body stream),
+  and `onSend` is handed `(context, packet, payload)` — the packet
+  `{ type: 'callback', id }`, the body fastify serialized.
 - **Breaking: a REST body is parsed after access.** The body of a declared
   route or of the conventional `/:unit/:method` mode is parsed in the call's
   Parsing stage, after the session and the per-call gate and after

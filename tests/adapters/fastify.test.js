@@ -120,10 +120,32 @@ const fakeEngine = (overrides = {}) => {
 // fastify route — fastify owns routing, validation, serialization and error
 // shape; wrpc supplies the Context and the bare handler.
 
-// Ajv-shaped, permissive: the delegated HTTP path is validated by fastify's
-// real ajv; injecting one here satisfies the router's "a schema must have a
-// compiler" rule for the ws path without pulling ajv into devDependencies.
-const permissiveAjv = { compile: () => () => true };
+// Ajv-shaped, by hand — no schema library enters devDependencies: required
+// keys and minLength, with ajv's errors. The router's validator compiler is
+// a level of its procedures, so it is what their native fastify routes
+// validate with too (routeCompilers in src/adapters/fastify.js), as a
+// route's compiler is in fastify.
+const miniAjv = {
+  compile: (schema) => {
+    const validate = (value) => {
+      const errors = [];
+      const object = value ?? {};
+      for (const key of schema.required ?? []) {
+        if (object[key] !== undefined) continue;
+        errors.push({ instancePath: '', message: `must have required property '${key}'` });
+      }
+      for (const [key, rule] of Object.entries(schema.properties ?? {})) {
+        const field = object[key];
+        if (typeof field === 'string' && rule.minLength !== undefined && field.length < rule.minLength) {
+          errors.push({ instancePath: `/${key}`, message: `must NOT have fewer than ${rule.minLength} characters` });
+        }
+      }
+      validate.errors = errors.length > 0 ? errors : null;
+      return errors.length === 0;
+    };
+    return validate;
+  },
+};
 
 const restRouter = (trace = []) =>
   defineRouter(
@@ -179,7 +201,7 @@ const restRouter = (trace = []) =>
       },
     },
     {
-      validatorCompiler: permissiveAjv,
+      validatorCompiler: miniAjv,
       hooks: {
         onRequest: async () => void trace.push('router:onRequest'),
         onResponse: async () => void trace.push('router:onResponse'),
@@ -620,7 +642,7 @@ describe('delegated REST', () => {
         assert.strictEqual(body.code, 400);
         assert.match(body.message, /fewer than 2 characters/);
         assert.strictEqual(body.details.issues.length, 1);
-        // wrpc's own validator never ran — fastify's did, once.
+        // Fastify ran the procedure's compiler, once, before any handler.
         assert.strictEqual(trace.includes('handler'), false);
         assert.strictEqual(trace.at(-1), 'router:onResponse');
       },
@@ -651,7 +673,8 @@ describe('delegated REST', () => {
       { skip: noFastify },
       async () => {
         // The carve-out is structural — invokeBare runs no wrpc validators — so
-        // the ONLY headers check on this path is fastify's own.
+        // the ONLY headers check on this path is fastify's, with the
+        // procedure's compiler.
         const missing = await app.inject({ method: 'GET', url: '/api/projects-stamped' });
         assert.strictEqual(missing.statusCode, 400);
         assert.match(missing.json().message, /x-app-version/);
@@ -843,6 +866,79 @@ describe('delegated REST', () => {
     assert.strictEqual(seen[0][0], 'projects/find');
     assert.strictEqual(seen[0][1], router.getProcedure('projects', undefined, 'find'));
   });
+
+  it(
+    "should run a procedure's levels on its native route: the switches, the output check, preParsing, onSend",
+    { skip: noFastify },
+    async (t) => {
+      const seen = [];
+      const schema = (extra = {}) => ({
+        body: { type: 'object', properties: { name: { type: 'string', minLength: 2 } }, required: ['name'] },
+        response: { 200: { type: 'object', properties: { name: { type: 'string' } } } },
+        ...extra,
+      });
+      const router = defineRouter(
+        {
+          items: {
+            loose: procedure({
+              access: 'public',
+              http: { method: 'POST', path: '/loose' },
+              validation: { input: false },
+              serializer: false,
+              schema: schema(),
+              handler: async (_context, { body }) => ({ ...body, extra: true }),
+            }),
+            checked: procedure({
+              access: 'public',
+              http: { method: 'POST', path: '/checked' },
+              validation: { output: true },
+              schema: schema(),
+              preParsing: async () => void seen.push('preParsing'),
+              handler: async (_context, { body }) => (body.name === 'bad!' ? { name: 7 } : body),
+            }),
+          },
+        },
+        {
+          validatorCompiler: {
+            compile: (part) => {
+              const validate = (value) => {
+                const ok = part.properties?.name?.type !== 'string' || typeof value?.name === 'string';
+                const short = typeof value?.name === 'string' && value.name.length < 2;
+                validate.errors = ok && !short ? null : [{ instancePath: '/name', message: 'bad name' }];
+                return validate.errors === null;
+              };
+              return validate;
+            },
+          },
+          hooks: {
+            onSend: async (_context, packet, payload) => {
+              seen.push(['onSend', packet.type, typeof payload]);
+              return payload;
+            },
+          },
+        },
+      );
+      const app = fastify({ logger: false });
+      t.after(() => app.close());
+      await app.register(wrpcFastify, { router, logger: false });
+      await app.ready();
+      // Input off and no serializer: anything passes, and nothing is trimmed.
+      const loose = await app.inject({ method: 'POST', url: '/api/loose', payload: { name: 'x' } });
+      assert.strictEqual(loose.statusCode, 200);
+      assert.deepStrictEqual(loose.json(), { name: 'x', extra: true });
+      // The output check a level turned on: a result its schema refuses is a 500.
+      const good = await app.inject({ method: 'POST', url: '/api/checked', payload: { name: 'ok' } });
+      assert.strictEqual(good.statusCode, 200);
+      const bad = await app.inject({ method: 'POST', url: '/api/checked', payload: { name: 'bad!' } });
+      assert.strictEqual(bad.statusCode, 500);
+      assert.match(bad.json().message, /Invalid procedure result/);
+      assert.ok(seen.includes('preParsing'));
+      assert.deepStrictEqual(
+        seen.find((entry) => Array.isArray(entry)),
+        ['onSend', 'callback', 'string'],
+      );
+    },
+  );
 
   it('should register the prefixed url with rest.version', { skip: noFastify }, async (t) => {
     const seen = [];
