@@ -7,7 +7,7 @@ const { cacheHeadersFor, RESERVED_HEADERS, checkHeader } = require('./rpc/rest.j
 const { STATUS_CODES } = require('./status.js');
 const { publicErrorMessage, publicErrorDetails, wireError } = require('./rpc/errors.js');
 const { ServerTransport, frameOf, reshaped } = require('./rpc/server-transport.js');
-const { META_HEADER, META_PREFIX, CHANNEL_HEADER, CODEC_HEADER } = require('./wire.js');
+const { META_HEADER, META_PREFIX, CHANNEL_HEADER, CODEC_HEADER, CODEC_TYPE } = require('./wire.js');
 const { chooseEncoding, markEncoded } = require('./content-encoding.js');
 const { isPromise } = require('./compression/ids.js');
 const { hasBytes, encodeAttachments, decodeAttachments, isAttachmentsFrame } = require('./attachments.js');
@@ -357,6 +357,13 @@ class ServerHttpTransport extends ServerTransport {
     // 204 promises "no content": the result (if any) is discarded on the
     // wire by contract, not by accident.
     if (status === 204) return this.write('', 204);
+    // A result written by its schema, for a caller that asked for the
+    // codec's type (protocol.md#rest-bodies) — the result, not a projection.
+    const { typed } = this.#rest;
+    if (typed !== undefined && typed !== null && packet.result !== undefined) {
+      this.headers['Content-Type'] = `${CODEC_TYPE}; schema=${typed.id}`;
+      return this.#writeCacheable(JSON.stringify(typed.encode(packet.result)), status);
+    }
     if (payload === null || payload === undefined) return this.#writeCacheable(restBody(codec, packet.result), status);
     if (codec === null) return this.#writeCacheable(payload, status);
     // A body codec encodes the value: the projected one where a serializer

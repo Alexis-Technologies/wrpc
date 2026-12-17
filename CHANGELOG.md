@@ -69,6 +69,18 @@ narrower promise — see
   client takes them from `protoarrayCodec({ contract })` or from the
   snapshots `introspection: { snapshots: true }` carries. A typed result
   replaces the serializer; a typed payload that does not read is a `400`.
+- **REST bodies and the backplane under the codec**, where a level's
+  `codec.rest` / `codec.backplane` turns them on. A REST body is written by
+  a schema where it IS the value the schema describes: a conventional
+  call's args, named by `Content-Type: application/x-protoarray;
+  schema=<id>` (a `415` for a schema this server does not read it by), and
+  a declared route's result, for a request whose `Accept` asks (`Vary:
+  Accept`) — the client's REST leg asks where it holds the result's schema.
+  A room's event crosses the backplane as `wrpc-pa:<id>:` and the codec's
+  envelope, its data by its `emits` schema where it has one, compressed
+  and sealed after that as before; an instance without the codec drops it
+  and says `backplane.encoded` — so it is the second step of a rollout
+  whose first put the codec on every instance.
 
 - **A serializer for every value of a feed, and for outbound events.** A
   subscription whose `schema.response` a level gave a `serializerCompiler`

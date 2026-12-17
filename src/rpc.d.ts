@@ -682,6 +682,8 @@ export declare class Router {
    * null (protocol.md#typed-payloads).
    */
   payloadSource(key: string): { source: object; codec: ResolvedCodecSettings; enabled: boolean } | null;
+  /** The codec settings an outbound event is published under (protocol.md#backplane). */
+  eventCodec(name: string): ResolvedCodecSettings;
   /** The serializer of an outbound event's data (`emits.<e>.schema.data`), by its wire name. */
   eventSerializer(name: string): ((value: unknown) => string) | null;
   /** The check of an ask's answer (`emits.<e>.schema.returns`): the answer, or a WrpcError 400 thrown. */

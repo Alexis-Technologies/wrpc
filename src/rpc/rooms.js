@@ -547,6 +547,8 @@ class RoomsBackplane {
   // on the way in. Injected, so this browser-bundled file carries none of
   // zlib, base64 or the option parsing.
   #envelope;
+  #pack;
+  #unpack;
 
   constructor({
     backplane,
@@ -557,6 +559,8 @@ class RoomsBackplane {
     epoch = Math.random().toString(36).slice(2, 10),
     onGap = null,
     envelope = null,
+    pack = null,
+    unpack = null,
     maxTracked = DEFAULT_MAX_TRACKED,
   }) {
     if (!Number.isInteger(maxTracked) || maxTracked < 1) {
@@ -571,6 +575,12 @@ class RoomsBackplane {
     this.#epoch = `${epoch}`;
     this.#onGap = typeof onGap === 'function' ? onGap : null;
     this.#envelope = envelope;
+    // A room's event in the protoarray codec's backplane envelope
+    // (`wrpc-pa:<id>:`, protocol.md#backplane): `pack(envelope)` answers the
+    // text, or null where the event's `codec.backplane` is off; `unpack`
+    // reads one back, null for one this instance cannot.
+    this.#pack = pack;
+    this.#unpack = unpack;
   }
 
   /** The boot marker stamped on every envelope this instance publishes. */
@@ -730,7 +740,7 @@ class RoomsBackplane {
         }
         message = this.#envelope.encodeBytes(envelope, channel);
       } else {
-        message = JSON.stringify(envelope);
+        message = (this.#pack === null ? null : this.#pack(envelope)) ?? JSON.stringify(envelope);
       }
     } catch (error) {
       // Non-serializable payload: local delivery already happened, so this
@@ -778,7 +788,15 @@ class RoomsBackplane {
         return void this.#log.warn({ event: 'backplane.sealed', channel });
       }
     }
-    const envelope = typeof text === 'string' ? jsonParse(text) : text;
+    let envelope = text;
+    if (typeof text === 'string') {
+      // The codec's envelope: read by an instance that runs the codec — one
+      // that does not is the rollout's first step left out, and says so.
+      if (text.charCodeAt(0) === 119 && text.startsWith('wrpc-pa:')) {
+        envelope = this.#unpack === null ? null : this.#unpack(text);
+        if (envelope === null) return void this.#log.warn({ event: 'backplane.encoded', channel });
+      } else envelope = jsonParse(text);
+    }
     if (!envelope || typeof envelope !== 'object') return;
     // Echo suppression: every instance sees its own publishes.
     if (envelope.instance === this.#instance) return;

@@ -639,5 +639,67 @@ module.exports = {
         }
       }
     }
+  ],
+  "broadcast": [
+    {
+      "id": "eb3369c5",
+      "snapshot": {
+        "format": 1,
+        "root": "Broadcast",
+        "database": null,
+        "types": {},
+        "entities": {
+          "Broadcast": {
+            "kind": "struct",
+            "scope": "local",
+            "store": "memory",
+            "allow": "write",
+            "parent": "",
+            "unknown": "reject",
+            "custom": {},
+            "fields": {
+              "v": {
+                "type": "number",
+                "required": true
+              },
+              "instance": {
+                "type": "string",
+                "required": true
+              },
+              "epoch": {
+                "type": "json",
+                "required": true
+              },
+              "seq": {
+                "type": "number",
+                "required": true
+              },
+              "rooms": {
+                "type": "json",
+                "required": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "data": {
+                "type": "json",
+                "required": true
+              },
+              "unreliable": {
+                "type": "boolean",
+                "required": false
+              },
+              "typed": {
+                "type": "boolean",
+                "required": false
+              }
+            },
+            "indexes": {},
+            "relations": []
+          }
+        }
+      }
+    }
   ]
 };

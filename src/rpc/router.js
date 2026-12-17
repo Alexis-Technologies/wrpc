@@ -1456,6 +1456,17 @@ class Router {
     return isTypable(source) ? { source, codec, enabled } : null;
   }
 
+  /**
+   * The codec settings an outbound event is published under — its `emits`
+   * entry's levels, or the router's and the host's where it has none
+   * (protocol.md#backplane).
+   */
+  eventCodec(name) {
+    const origin = this.#eventOrigins.get(name);
+    if (origin !== undefined) return this.#eventSettings(origin).codec;
+    return resolveSettings([this.#host?.settings ?? EMPTY_SETTINGS, this.#settings]).codec;
+  }
+
   getProcedure(unit, version = DEFAULT_VERSION, method) {
     const entry = this.#units.get(unit)?.get(version);
     return entry?.methods.get(method) ?? null;

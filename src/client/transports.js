@@ -551,7 +551,7 @@ class ClientHttpTransport extends ClientTransport {
   // The PACKET codec's contentType belongs to write() below, never here:
   // a JSON REST body must say JSON.
   async request(method, url, body, signal, options = {}) {
-    const { rest = null, meta = null, trace = null } = options;
+    const { rest = null, meta = null, trace = null, accept = null } = options;
     // Declared first, wire headers after: the protocol's own always win.
     // A call's own meta merges over the connection's bag — per-call wins a
     // key collision — and only then becomes headers. `trace` is the REST
@@ -563,11 +563,13 @@ class ClientHttpTransport extends ClientTransport {
       ...trace,
       'Content-Type': rest?.contentType ?? 'application/json',
     };
+    if (accept !== null) headers.Accept = accept;
     const init = body === undefined ? { method, headers, signal } : { method, headers, body, signal };
     const doFetch = this.fetch;
     const res = await doFetch(url, init);
-    if (rest) return { status: res.status, body: new Uint8Array(await res.arrayBuffer()) };
-    return { status: res.status, text: await res.text() };
+    const type = res.headers?.get?.('content-type') ?? null;
+    if (rest) return { status: res.status, body: new Uint8Array(await res.arrayBuffer()), type };
+    return { status: res.status, text: await res.text(), type };
   }
 
   // One request's meta block: the connection bag with this request's own

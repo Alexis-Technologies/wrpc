@@ -51,6 +51,7 @@ const {
   FRAME_PROTOARRAY,
   TYPED_IN,
   TYPED_OUT,
+  CODEC_TYPE,
 } = require('../wire.js');
 
 // How many cancelled calls a client remembers the ids of (see #cancel).
@@ -420,6 +421,15 @@ const refusedStatus = (error) =>
   (error.statusCode === 400 || error.statusCode === 409 || error.statusCode === 426)
     ? error.statusCode
     : 503;
+
+// A REST result written by its schema: the body names the schema's id
+// (`; schema=<id>`), held to the one this client read it with.
+const typedRest = (compiled, res) => {
+  if (!res.type.includes(`schema=${compiled.id}`)) {
+    throw new WrpcError('A typed REST result of another schema', { code: 500, expose: true });
+  }
+  return compiled.decode(JSON.parse(res.text));
+};
 
 class ClientTransport extends Emitter {
   active = false;
@@ -2645,14 +2655,14 @@ class WrpcClient extends Emitter {
   // REAL traceparent/tracestate headers (there is no packet to carry tp/ts);
   // the server maps them back onto its synthetic packet (copyTraceHeaders).
   #restCall(http, args = {}, options = {}, target = http.path) {
-    if (!this.#otel.enabled) return this.#restCallOnce(http, args, options);
+    if (!this.#otel.enabled) return this.#restCallOnce(http, args, options, null, target);
     const started = now();
     return this.#otel.withSpan({ packet: { type: 'call' }, target }, (handle) => {
       const trace = {};
       // Injected INSIDE the span, like #callOnce: the header names this
       // call's span, which the server picks up as its parent.
       this.#otel.injectHeaders(trace);
-      return this.#restCallOnce(http, args, options, trace).then(
+      return this.#restCallOnce(http, args, options, trace, target).then(
         (result) => {
           this.#otel.endSpan(handle, { 'wrpc.status': 'ok' });
           this.#otel.recordCall(target, 'ok', now() - started);
@@ -2673,7 +2683,7 @@ class WrpcClient extends Emitter {
   // here they become the path, the query string and the JSON body. The
   // response is the plain result (or the wire error object) — external
   // REST semantics, not a callback envelope.
-  async #restCallOnce(http, args = {}, options = {}, trace = null) {
+  async #restCallOnce(http, args = {}, options = {}, trace = null, target = null) {
     const { signal, meta } = options;
     if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
     const method = http.method;
@@ -2691,7 +2701,14 @@ class WrpcClient extends Emitter {
       // bag into packet.meta. Merging is the existing semantics rather than
       // a workaround, and the per-call half wins. Safe from the batching
       // problem by construction: this leg is one call per request.
-      res = await this.#transport.request(method, url, body, signal, { rest, meta, trace });
+      // A result this client holds the schema of may come back written by
+      // it, where the server's `codec.rest` is on (protocol.md#rest-bodies).
+      const typed = target === null ? undefined : this.#payloadSchemas.get(`r:${target}`);
+      const accept = typed === undefined ? null : `${CODEC_TYPE}, application/json`;
+      res = await this.#transport.request(method, url, body, signal, { rest, meta, trace, accept });
+      if (typed !== undefined && res.status >= 200 && res.status < 300 && res.type?.startsWith(CODEC_TYPE)) {
+        return typedRest(typed, res);
+      }
     } catch (error) {
       if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
       throw new WrpcError(`HTTP request failed: ${error?.message ?? error}`, { code: 503, cause: error });

@@ -58,6 +58,7 @@ const {
   DEFAULT_MAX_BATCH,
   UNKNOWN_TARGET,
   levelFor,
+  parseTarget,
 } = require('./dispatcher.js');
 const { checkHeader } = require('./rest.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
@@ -271,6 +272,17 @@ const httpReply = (call, method, transport) => ({
 });
 
 // Engine-agnostic RPC core: no node:http imports on the request path.
+// What a REST body's Content-Type names of a typed body — its schema's id
+// (`application/x-protoarray; schema=<id>`) — or null; and whether an Accept
+// asks for one (protocol.md#rest-bodies).
+const SCHEMA_PARAM = /;\s*schema=([\w.-]+)/i;
+const schemaOfType = (type) => {
+  if (typeof type !== 'string' || !type.startsWith(CODEC_TYPE)) return null;
+  const found = SCHEMA_PARAM.exec(type);
+  return found === null ? null : found[1];
+};
+const acceptsCodec = (accept) => typeof accept === 'string' && accept.includes(CODEC_TYPE);
+
 // Sockets come in through attachSocket (any WrpcSocket-shaped engine
 // connection), HTTP calls through handleHttpCall (an abstract call
 // description), worker ports through attachPort.
@@ -631,6 +643,7 @@ class RpcServer extends Emitter {
       });
       return;
     }
+    const broadcast = this.#negotiated?.broadcast ?? null;
     const binder = new RoomsBackplane({
       backplane,
       instance: this.#instance,
@@ -638,6 +651,8 @@ class RpcServer extends Emitter {
       linger: roomsOptions?.linger,
       maxTracked: roomsOptions?.maxTracked,
       envelope,
+      pack: broadcast === null ? null : (event) => this.#packBroadcast(broadcast, event),
+      unpack: broadcast === null ? null : (message) => this.#unpackBroadcast(broadcast, message),
       // The producer-restart marker a resume cursor is validated against.
       // Accepted by RoomsBackplane all along; forwarded (and declared) only
       // now, so a deployment that pins it across restarts finally can.
@@ -923,6 +938,69 @@ class RpcServer extends Emitter {
     if (this.#attachments && offered.includes(WRPC_V2)) return WRPC_V2;
     if (offered.includes(WRPC_V1)) return WRPC_V1;
     return '';
+  }
+
+  // How a REST call's bodies are typed (protocol.md#rest-bodies): `input`,
+  // the schema a conventional call's body is read by — named by the
+  // request's Content-Type, `schema=<id>` — and `output`, the one a declared
+  // route's result is written by, where the request's Accept asks for the
+  // codec's type; `refused` for a body that names a schema this server does
+  // not read it by, `vary` where the answer depends on Accept.
+  #restTyping(route, rest, headers) {
+    const none = { input: null, output: null, refused: false, vary: false };
+    const named = schemaOfType(headers?.['content-type']);
+    const codec = this.#negotiated;
+    const compile = codec?.compile;
+    if (typeof compile !== 'function') return named === null ? none : { ...none, refused: true };
+    let proc = route ? route.proc : null;
+    if (proc === null) {
+      const target = parseTarget(rest);
+      proc = this.#router.getProcedure(target.unit, target.version, target.name);
+    }
+    if (proc === null || !this.#router.settingsFor(proc).codec.rest) {
+      return named === null ? none : { ...none, refused: true };
+    }
+    const typing = { ...none };
+    if (named !== null) {
+      const input = route ? null : compile(proc.input);
+      if (input === null || input.id !== named) return { ...none, refused: true };
+      typing.input = input;
+    }
+    if (route) {
+      const output = compile(proc.output);
+      typing.vary = output !== null;
+      if (output !== null && acceptsCodec(headers?.accept)) typing.output = output;
+    }
+    return typing;
+  }
+
+  // A room's event in the codec's backplane envelope, where its `emits`
+  // entry's `codec.backplane` is on — its data written by the entry's schema
+  // where it has one protoarray reads (protocol.md#backplane) — or null.
+  #packBroadcast(broadcast, envelope) {
+    if (!this.#router.eventCodec(envelope.name).backplane) return null;
+    const compiled = this.#eventSchema(envelope.name);
+    const packed = compiled === null ? envelope : { ...envelope, data: compiled.encode(envelope.data), typed: true };
+    return broadcast.encode(packed);
+  }
+
+  #unpackBroadcast(broadcast, message) {
+    const envelope = broadcast.decode(message);
+    if (envelope === null || envelope.typed !== true) return envelope;
+    const compiled = this.#eventSchema(envelope.name);
+    if (compiled === null) return null;
+    try {
+      envelope.data = compiled.decode(envelope.data);
+    } catch {
+      return null;
+    }
+    return envelope;
+  }
+
+  // The compiled schema of an outbound event's data, or null.
+  #eventSchema(name) {
+    const found = this.#router.payloadSource(`e:${name}`);
+    return found === null ? null : this.#negotiated.compile(found.source);
   }
 
   // The tokens this server's negotiated codec speaks on `carrier`, as the
@@ -2021,6 +2099,18 @@ class RpcServer extends Emitter {
       const headersWithAllow = { ...headers, Allow: route.allowed.join(', ') };
       return void new ServerHttpTransport(call, { headers: headersWithAllow, rest: { codec: restCodec } }).error(405);
     }
+    // A body written by the procedure's schema (protocol.md#rest-bodies),
+    // where a level's `codec.rest` turns it on: the body that IS the value
+    // a schema describes — a conventional call's args, a declared route's
+    // result. One that names a schema this server does not read it with is
+    // a 415 that read nothing.
+    const typing = this.#restTyping(route, rest, call.headers);
+    if (typing.refused) {
+      this.#otel.recordCall(UNKNOWN_TARGET, 'error', 415);
+      const refusal = new ServerHttpTransport(call, { headers, rest: route ? { codec: restCodec } : null });
+      return void refusal.error(415, { error: new WrpcError('Unsupported Media Type', { code: 415, expose: true }) });
+    }
+    if (typing.vary) addVary(headers, 'Accept');
     const transport = new ServerHttpTransport(call, {
       headers,
       compression: this.#compression,
@@ -2029,6 +2119,7 @@ class RpcServer extends Emitter {
         ? {
             status: route.http.status,
             codec: restCodec,
+            typed: typing.output,
             headers: route.http.headers,
             cache: route.http.cache,
             access: route.proc.access,
@@ -2068,6 +2159,7 @@ class RpcServer extends Emitter {
     // REST shape, never a throw upward.
     const decodeBody = (raw, fallback) => {
       if (raw === undefined || raw === null || raw.length === 0) return fallback;
+      if (typing.input !== null) return typing.input.decode(JSON.parse(typeof raw === 'string' ? raw : raw.toString()));
       // Converted by hand, as in #decodeBody (bench/http-call.js).
       if (!restCodec) return jsonParse(typeof raw === 'string' ? raw : raw.toString()) ?? fallback;
       return restCodec.decode(raw);

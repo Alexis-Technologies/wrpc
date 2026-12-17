@@ -21,6 +21,7 @@ const { openForm, payloadIndex } = require('./forms.js');
 const { isCompiled, createTable } = require('./payloads.js');
 
 const FORMS = ['text', 'binary'];
+const BROADCAST_PREFIX = 'wrpc-pa:';
 const PREFIX = { text: 'pa.t.', binary: 'pa.b.' };
 // The one carrier that cannot carry bytes: its data lines are text.
 const TEXT_ONLY = new Set(['sse']);
@@ -184,6 +185,24 @@ const protoarrayCodec = (options = {}) => {
   };
 
   const contract = contractOf(options.contract);
+  // The backplane's envelope of every version, by id: the built-in module's,
+  // or the injected protoarray's of the same snapshots.
+  const broadcasts = new Map();
+  const broadcastOf = (version) => {
+    const { id, snapshot } = history.broadcast[version];
+    let schema = broadcasts.get(id);
+    if (schema === undefined) {
+      if (protoarray === null) schema = require('./envelope.js')[`r${id}`];
+      else {
+        schema = protoarray.Schema.from(snapshot);
+        if (schema.id !== id) {
+          throw new ConfigError(`protoarrayCodec: the injected protoarray reads envelope ${id} as ${schema.id}`);
+        }
+      }
+      broadcasts.set(id, schema);
+    }
+    return schema;
+  };
   // A payload's schema, compiled once: a schema of protoarray's or of a
   // standalone module as it is, anything else (a metaschema Schema, a
   // snapshot) through the injected protoarray — null where there is none,
@@ -237,6 +256,35 @@ const protoarrayCodec = (options = {}) => {
     },
     /** A payload's schema, compiled, or null where it cannot be (protocol.md#typed-payloads). */
     compile,
+    /**
+     * A room's event across the backplane (protocol.md#backplane): the
+     * envelope as its newest version writes it, `wrpc-pa:<id>:` before
+     * it, and back — null for one of a version this end does not know.
+     */
+    broadcast: {
+      prefix: BROADCAST_PREFIX,
+      encode(envelope) {
+        const version = history.broadcast.length - 1;
+        return `${BROADCAST_PREFIX}${history.broadcast[version].id}:${broadcastOf(version).stringify(envelope)}`;
+      },
+      decode(message) {
+        const colon = message.indexOf(':', BROADCAST_PREFIX.length);
+        const id = colon < 0 ? '' : message.slice(BROADCAST_PREFIX.length, colon);
+        for (let version = 0; version < history.broadcast.length; version++) {
+          if (history.broadcast[version].id !== id) continue;
+          try {
+            const envelope = broadcastOf(version).parse(message.slice(colon + 1));
+            for (const key in envelope) {
+              if (envelope[key] === null && key !== 'data' && key !== 'rooms') envelope[key] = undefined;
+            }
+            return envelope;
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      },
+    },
     /** The tokens this end offers on `carrier`, preferred first. */
     offers(carrier = 'ws') {
       const own = formsFor(carrier);

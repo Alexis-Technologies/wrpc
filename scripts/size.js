@@ -331,11 +331,13 @@ const ENTRIES = [
   // codecs of every envelope version) and the two forms over it. Outside
   // every other entry: only a page that injects the codec pays for it.
   // Measured 17.1 KB when the row landed (17,542 B), the module alone 12.2.
+  // 18 -> 20 for typed payloads (contracts, compilation, the table) and the
+  // backplane's envelope, a third schema of the module: 19,702 B.
   {
     label: 'protoarray codec (@alexify/wrpc/protoarray)',
     entry: 'src/protoarray/index.js',
     platform: 'browser',
-    budget: 18,
+    budget: 20,
   },
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',
