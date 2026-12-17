@@ -216,3 +216,82 @@ describe('typed payloads', () => {
     assert.throws(() => protoarrayCodec({ contract: { 'a:users/hello': {} } }), /must be a protoarray schema/);
   });
 });
+
+describe('agreePayloads', () => {
+  const { agreePayloads, typedPayload } = require('../../src/rpc/payloads.js');
+  const codec = codecOf(['text', 'binary']);
+  const bound = router();
+  const id = protoarray.Schema.from(In).id;
+  const clientOf = (form, kind = 'ws') => {
+    const opened = codec.open(codec.offers().find((token) => token.startsWith(`pa.${form[0]}`)));
+    return { transportKind: kind, codec: opened };
+  };
+
+  it('should take nothing without a codec, a table, an offer or a carrier it knows', () => {
+    const client = clientOf('text');
+    assert.deepEqual(agreePayloads(null, bound, client, [['a:users/hello', id]]), []);
+    assert.deepEqual(agreePayloads(codec, bound, { transportKind: 'ws', codec: null }, []), []);
+    assert.deepEqual(agreePayloads(codec, bound, client, 'not a list'), []);
+    assert.deepEqual(agreePayloads(codec, bound, clientOf('text', 'smoke'), [['a:users/hello', id]]), []);
+    assert.equal(typedPayload({ codec: null }, 'a:users/hello', {}), null);
+  });
+
+  it("should skip what is no entry, no payload of the router's, another schema or one the form cannot write", () => {
+    const client = clientOf('text');
+    const offer = [
+      'loose',
+      [1, 2],
+      ['a:nobody/here', id],
+      ['a:users/hello', 'deadbeef'],
+      ['a:users/loose', id],
+      ['a:users/hello', id],
+    ];
+    assert.deepEqual(agreePayloads(codec, bound, client, offer), [5]);
+    const plain = protoarrayCodec({ protoarray });
+    const binaryClient = clientOf('binary');
+    assert.deepEqual(
+      agreePayloads(plain, bound, binaryClient, [['a:users/hello', id]]),
+      [],
+      'no binary wire to write it',
+    );
+  });
+
+  it('should take no key a level turned off on this carrier, and no more than an offer cap', () => {
+    const off = defineRouter(
+      { users: { hello: procedure({ access: 'public', input: In, handler: async () => 1 }) } },
+      { codec: { payloads: true, carriers: { port: false } } },
+    );
+    assert.deepEqual(agreePayloads(codec, off, clientOf('text', 'event'), [['a:users/hello', id]]), []);
+    const many = Array.from({ length: 5000 }, () => ['a:users/hello', id]);
+    assert.equal(agreePayloads(codec, off, clientOf('text'), many).length, 4096);
+  });
+});
+
+describe('typed payloads over a WebRTC link', () => {
+  it('should be agreed on by a peer host from its introspection', async (t) => {
+    const { WrpcPeer } = require('../../src/webrtc/index.js');
+    const { createFakeRtc } = require('../webrtc/fake-rtc.js');
+    const { FakeSignalHub } = require('../webrtc/fake-signal-hub.js');
+    const fake = createFakeRtc();
+    const hub = new FakeSignalHub();
+    t.after(() => fake.world.close());
+    const peer = (id) => {
+      const instance = new WrpcPeer({
+        router: router(),
+        signaler: hub.signaler(id),
+        rtc: fake.adapter,
+        logger: false,
+        host: { codec: codecOf(['text']), introspection: { snapshots: true } },
+        client: { heartbeat: false, reconnect: false, codec: codecOf(['text']) },
+      });
+      t.after(() => instance.close());
+      return instance;
+    };
+    const a = peer('a');
+    peer('b');
+    const ab = await a.connect('b');
+    await ab.load('users');
+    await waitFor(() => ab.remote.codec?.payloads?.size > 0, 'the link agreed on typed payloads');
+    assert.deepEqual(await ab.api.users.hello({ name: 'Rt', age: 1 }), { greeting: 'hi Rt 1', at: 1 });
+  });
+});

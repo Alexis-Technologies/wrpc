@@ -78,6 +78,7 @@ const rpcOptions = (options) => ({
   encryption: options.encryption,
   querystring: options.querystring,
   maxStreamBuffer: options.maxStreamBuffer,
+  codec: options.codec,
   logger: false,
 });
 

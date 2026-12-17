@@ -44,6 +44,10 @@ const { spawnSync } = require('node:child_process');
 // the server shell had no floor of their own, and the stream classes are
 // where a release's work was:
 //   src/*.js      96.9 / 87.9 / 93.0   (transport.js, server.js)
+//
+// Measured 2026-12-17, the protoarray codec (its generated envelope.js
+// and snapshots.js are outside coverage):
+//   protoarray    96.6 / 89.3 / 93.5   (index.js)
 const FLOORS = [
   { include: 'src/*.js', lines: 96, branches: 87, functions: 92 },
   { include: 'src/sse/**', lines: 94, branches: 88, functions: 95 },
@@ -66,6 +70,7 @@ const FLOORS = [
   { include: 'src/webrtc/**', lines: 95, branches: 87, functions: 93 },
   { include: 'src/compression/**', lines: 98, branches: 93, functions: 95 },
   { include: 'src/deflate/**', lines: 97, branches: 89, functions: 92 },
+  { include: 'src/protoarray/**', lines: 96, branches: 88, functions: 93 },
 ];
 
 const c8 = require.resolve('c8/bin/c8.js');
