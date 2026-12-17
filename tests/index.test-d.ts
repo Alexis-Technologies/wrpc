@@ -862,6 +862,7 @@ expectAssignable<wrpc.SettingsLevel>({
   serializer: false,
 });
 expectError(wrpc.defineRouter({}, { validation: { ajv: { compile: () => () => true } } }));
+wrpc.defineRouter({}, { strict: true, validatorCompiler: { compile: () => () => true } });
 const compiledRouter = wrpc.defineRouter(
   { unit: { serializer: false, validation: { output: true }, m: async () => 1 } },
   { validatorCompiler: { compile: () => () => true } },

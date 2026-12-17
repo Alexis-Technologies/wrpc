@@ -930,6 +930,9 @@ class Router {
   // The host this router was bound to (bindHost): its level of the settings
   // and its hooks, above the router's own. null for a router on its own.
   #host = null;
+  // `strict: true`: a schema needs its compiler at the router's own levels,
+  // refused when the router is built rather than when a host binds it.
+  #strict = false;
   // The rest.version strategy; `#rest` is taken by the trie above.
   #restOptions = null;
   // The router's level of the auth policy, and per procedure the levels
@@ -946,6 +949,10 @@ class Router {
     this.#auth = auth === null ? null : authLevel('router', auth, 'defineRouter');
     this.#hasAuth = this.#auth !== null;
     this.#settings = settingsOf(options, 'defineRouter');
+    if (options.strict !== undefined && typeof options.strict !== 'boolean') {
+      throw new ConfigError('defineRouter: strict must be a boolean');
+    }
+    this.#strict = options.strict === true;
     this.#restOptions = normalizeRestOptions(options.rest);
     const unitKeys = Object.keys(definition);
     for (let i = 0; i < unitKeys.length; i++) this.#addUnit(unitKeys[i], definition[unitKeys[i]]);
@@ -991,6 +998,7 @@ class Router {
   bindHost({ settings = EMPTY_SETTINGS, hooks = null } = {}, label = 'host') {
     const bound = new Router({}, { hooks: this.#hooks, rest: this.#restOptions ?? undefined });
     bound.#settings = this.#settings;
+    bound.#strict = this.#strict;
     bound.#auth = this.#auth;
     bound.#hasAuth = this.#hasAuth;
     bound.#host = Object.freeze({ settings, hooks: normalizeHooks(hooks, ROUTER_PHASES, label) });
@@ -1002,9 +1010,12 @@ class Router {
 
   #refuseMissing() {
     if (this.#missing.length === 0) return;
+    const where =
+      this.#host === null && this.#strict
+        ? "at the router's levels (strict) — pass validatorCompiler to defineRouter, the unit or the procedure"
+        : 'at any level — pass validatorCompiler to the server, defineRouter, the unit or the procedure';
     throw new ConfigError(
-      `Router: ${this.#missing[0]} declares schema validation but no validatorCompiler was given at any level — ` +
-        'pass validatorCompiler to the server, defineRouter, the unit or the procedure',
+      `Router: ${this.#missing[0]} declares schema validation but no validatorCompiler was given ${where}`,
     );
   }
 
@@ -1116,6 +1127,7 @@ class Router {
       const serialize = this.#eventSerializerFor(name, origin);
       if (serialize !== null) this.#eventSerializers.set(name, serialize);
     }
+    if (this.#strict) this.#refuseMissing();
   }
 
   #compileInto(proc, label) {
@@ -1433,6 +1445,7 @@ class Router {
     // level of the router it came from beneath them.
     merged.#settings = overlay(other.#settings, this.#settings);
     merged.#host = this.#host ?? other.#host;
+    merged.#strict = this.#strict || other.#strict;
     this.#addUnitsTo(merged, true);
     other.#addUnitsTo(merged, true);
     merged.#rebuildChains();

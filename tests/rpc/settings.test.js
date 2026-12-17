@@ -238,3 +238,24 @@ describe('settings: the host level', () => {
     assert.strictEqual(server.router.hooksFor(server.router.getProcedure('u', '*', 'm')).onRequest.length, 1);
   });
 });
+
+describe('settings: strict', () => {
+  it('should refuse at defineRouter a schema its own levels cannot compile, and not otherwise', () => {
+    const body = { access: 'public', schema: { body: { type: 'object' } }, handler: async () => 1 };
+    assert.throws(
+      () => defineRouter({ p: { make: procedure(body) } }, { strict: true }),
+      /p\/make declares schema validation but no validatorCompiler was given at the router's levels \(strict\)/,
+    );
+    assert.doesNotThrow(() => defineRouter({ p: { make: procedure(body) } }));
+    assert.doesNotThrow(() =>
+      defineRouter({ p: { validatorCompiler: named('unit'), make: procedure(body) } }, { strict: true }),
+    );
+    const strict = defineRouter({}, { strict: true });
+    assert.throws(() => strict.addUnit('q', { make: procedure(body) }), /strict/);
+    assert.throws(() => defineRouter({}, { strict: 'yes' }), /strict must be a boolean/);
+    assert.throws(
+      () => defineRouter({}, { strict: true }).merge(defineRouter({ p: { make: procedure(body) } })),
+      /strict/,
+    );
+  });
+});

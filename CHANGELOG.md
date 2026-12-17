@@ -185,7 +185,9 @@ narrower promise — see
   without repeating the rest, and a router merged into another keeps its own
   compilers beneath the merged router's. A schema whose checks no level can
   compile is refused when a host binds the router (it was refused by
-  `defineRouter`); the client's `validation: { ajv }` is `validatorCompiler`.
+  `defineRouter`, which still does under `strict: true`, for a router that
+  keeps its compilers at its own levels); the client's `validation: { ajv }`
+  is `validatorCompiler`.
 - **Breaking: `validation` is which checks run — `{ input, output }` — and
   the output is not checked unless a level asks.** A procedure's
   `schema.response` and its `output` validator (per value, for a

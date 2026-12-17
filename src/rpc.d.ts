@@ -589,6 +589,12 @@ export interface CompiledArtifacts {
 
 /** defineRouter's options: the router's level of the settings, its hooks, REST and auth. */
 export interface RouterOptions extends SettingsLevel {
+  /**
+   * A schema needs its validator compiler at the router's own levels (the
+   * router, a unit, a procedure): refused by defineRouter, where without it
+   * the server that binds the router refuses one no level can compile.
+   */
+  strict?: boolean;
   hooks?: RouterHooks;
   rest?: RestOptions;
   auth?: RouterAuth | boolean;

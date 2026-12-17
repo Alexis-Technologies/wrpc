@@ -147,7 +147,9 @@ procedure({
   level asks (`validation: { output: true }`), as in fastify.
 - A schema whose checks no level can compile is refused when the server
   binds the router: a declaration nothing enforces would be an authorization
-  bug in waiting. Under the [fastify adapter](./adapters/fastify) the
+  bug in waiting. `defineRouter(units, { strict: true })` refuses it at once,
+  for a router that keeps its compilers at its own levels rather than the
+  server's. Under the [fastify adapter](./adapters/fastify) the
   procedure's compilers are its native route's too.
 - `schema` and `input`/`output` are mutually exclusive on one procedure.
 - A result that holds bytes cannot go through a serializer — it would have
