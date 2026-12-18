@@ -83,6 +83,33 @@ describe('REST bodies under the protoarray codec', () => {
     assert.deepEqual(await plain.json(), { greeting: 'hi ada', at: 2 });
   });
 
+  it('should write what an onSend hook replaced the payload with, whoever asks for the typed body', async (t) => {
+    const masked = defineRouter(
+      {
+        users: {
+          get: procedure({
+            access: 'public',
+            output: Out,
+            http: { method: 'GET', path: '/people/:name' },
+            handler: async (_context, { params }) => ({ greeting: `hi ${params.name}`, at: 2 }),
+          }),
+        },
+      },
+      {
+        codec: { rest: true },
+        hooks: { onSend: (_context, _packet, payload) => JSON.stringify({ ...JSON.parse(payload), greeting: '***' }) },
+      },
+    );
+    const { origin } = await bootServer(t, { router: masked, codec: codec() });
+    // The hook's word is the answer — never the result written again by its
+    // schema, which a caller could ask for to read around the hook.
+    for (const headers of [{ Accept: 'application/x-protoarray' }, {}]) {
+      const res = await fetch(`${origin}/api/people/ada`, { headers });
+      assert.ok(!res.headers.get('content-type').startsWith('application/x-protoarray'));
+      assert.deepEqual(await res.json(), { greeting: '***', at: 2 });
+    }
+  });
+
   it("should read a typed result on the client's REST leg when it holds the schema", async (t) => {
     const { origin } = await bootServer(t, { router: router(), codec: codec() });
     const contract = { 'r:users/get': protoarray.Schema.from(Out) };

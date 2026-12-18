@@ -359,8 +359,11 @@ class ServerHttpTransport extends ServerTransport {
     if (status === 204) return this.write('', 204);
     // A result written by its schema, for a caller that asked for the
     // codec's type (protocol.md#rest-bodies) — the result, not a projection.
+    // An onSend hook that replaced the payload has the last word: its text
+    // is the body, whoever asked for the typed one.
     const { typed } = this.#rest;
-    if (typed !== undefined && typed !== null && packet.result !== undefined) {
+    const hooked = serialized !== null && serialized.replaced === true;
+    if (typed !== undefined && typed !== null && packet.result !== undefined && !hooked) {
       this.headers['Content-Type'] = `${CODEC_TYPE}; schema=${typed.id}`;
       return this.#writeCacheable(JSON.stringify(typed.encode(packet.result)), status);
     }

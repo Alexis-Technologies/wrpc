@@ -895,6 +895,8 @@ wrpc.defineRouter(
     hooks: {
       onSend: async (_context, packet, payload) => {
         expectType<string | number>(packet.id);
+        // The result is the payload, not a field of the packet.
+        expectError(packet.result);
         expectType<string | Uint8Array | undefined>(payload);
         return typeof payload === 'string' ? payload : undefined;
       },

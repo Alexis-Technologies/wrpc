@@ -7,7 +7,7 @@ const { negotiate } = require('../compression/index.js');
 const { hasBytes, encodeAttachments, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 const { FRAME_MARK, FRAME_PROTOARRAY, TYPED_IN } = require('../wire.js');
 const { runSubscription } = require('./subscriptions.js');
-const { written } = require('./server-transport.js');
+const { written, answerHead } = require('./server-transport.js');
 const { runHooks, runShaping, runHooksSafe } = require('./router.js');
 const { publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels } = require('./errors.js');
 const { SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
@@ -302,14 +302,17 @@ const serializeAnswer = (client, serialize, callback, hooked, method = null) => 
 
 // onSend: each hook is handed the payload the Serialization stage wrote —
 // a JSON string, or the attachments frame of an answer that holds bytes —
-// and one that answers a value replaces it, in the same form.
+// and one that answers a value replaces it, in the same form. The packet
+// it reads says which answer this is and holds no result (answerHead);
+// `replaced` tells a path that would write the result by a schema of its
+// own (a typed REST body) that the hook's word is the answer.
 const runSendHooks = async (hooks, context, packet, serialized) => {
-  Object.freeze(packet);
+  const head = answerHead(packet.id);
   let payload = serialized.payload;
   let replaced = false;
   for (let i = 0; i < hooks.length; i++) {
     const hook = hooks[i];
-    const next = await hook(context, packet, payload);
+    const next = await hook(context, head, payload);
     if (next === undefined) continue;
     payload = next;
     replaced = true;
@@ -318,7 +321,7 @@ const runSendHooks = async (hooks, context, packet, serialized) => {
   if (typeof payload !== 'string' && !(payload instanceof Uint8Array && isAttachmentsFrame(payload))) {
     throw new WrpcError('onSend must answer the payload as a string or an attachments frame', { code: 500 });
   }
-  return { field: serialized.field, payload, projected: true };
+  return { field: serialized.field, payload, projected: true, replaced: true };
 };
 
 // `parse`: the Parsing stage of a payload that arrived unparsed — a REST
@@ -463,7 +466,7 @@ const handleRpc = async (client, packet, router, parse = null) => {
         const callback = { type: 'callback', id, result };
         // Serialization, then onSend, as in fastify: what the hooks are
         // handed is the payload that will be written, and what they answer
-        // replaces it — the packet itself is theirs to read, not to change.
+        // replaces it — beside the head of the packet, not the packet.
         let serialized = serializeAnswer(
           client,
           compiled?.serialize ?? null,

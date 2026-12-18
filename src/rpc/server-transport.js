@@ -78,6 +78,13 @@ const reshaped = (packet, serialized) => {
 // static codec owns the bytes.
 const framesBytes = (codec) => codec === null || codec.negotiated === true;
 
+// What an onSend hook reads of the answer it is handed the payload of:
+// which answer it is, frozen — and not its result. The payload IS the
+// result, already written, so a hook that changed `packet.result` changed
+// nothing that leaves; without the field, a 3.x hook that redacts in place
+// throws instead of going quiet while the secret is sent.
+const answerHead = (id) => Object.freeze({ type: 'callback', id });
+
 // A serializer's word is the payload's text. Anything else — nothing at
 // all, an object, a promise — is refused: left unwritten the packet was
 // stringified whole, the projection skipped with it, and an object handed
@@ -179,6 +186,7 @@ module.exports = {
   frameOf,
   reshaped,
   framesBytes,
+  answerHead,
   written,
   serializedData,
   packetText,

@@ -5,6 +5,7 @@ const { performance } = require('node:perf_hooks');
 const { RpcServer, rpcOptions, copyTraceHeaders } = require('../rpc/core.js');
 const { effectiveSchema, runValidator } = require('../rpc/router.js');
 const { admitCall } = require('../rpc/dispatcher.js');
+const { answerHead } = require('../rpc/server-transport.js');
 const { publicErrorMessage, publicErrorDetails } = require('../transport.js');
 const { createNodeEngine, isEngine } = require('../engine/index.js');
 const { createUwsEngine } = require('./uws.js');
@@ -167,7 +168,7 @@ const outputCheck = (output) => {
 // What an onSend hook reads of the answer on a native route: the packet a
 // core host would have written, without the result — fastify has already
 // serialized it into the payload the hook is handed.
-const answerOf = (request) => Object.freeze({ type: 'callback', id: String(request.id) });
+const answerOf = (request) => answerHead(String(request.id));
 
 // fastify's own error handler reads statusCode; wrpc's reads code. Both
 // are set so `restErrors: 'app'` keeps the status too.

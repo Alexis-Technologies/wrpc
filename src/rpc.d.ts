@@ -163,15 +163,17 @@ export interface SubscriptionOptions {
 export type Hook = (context: Context, payload: unknown) => unknown | Promise<unknown>;
 
 /**
- * onSend, after the Serialization stage: the answer's packet, frozen — to
- * read, not to change — and the payload that will be written: the result's
- * JSON text (a serializer's projection where the procedure has one), or the
- * attachments frame of an answer that holds bytes. Returning a string or
- * such a frame replaces it.
+ * onSend, after the Serialization stage: which answer this is — its packet
+ * without the result, frozen — and the payload that will be written: the
+ * result's JSON text (a serializer's projection where the procedure has
+ * one), or the attachments frame of an answer that holds bytes. Returning a
+ * string or such a frame replaces it. The result is not on the packet: it
+ * is the payload, already written, so a hook that changed it in place (as
+ * 3.x hooks did) throws — a 500 — instead of changing nothing that leaves.
  */
 export type SendHook = (
   context: Context,
-  packet: Readonly<{ type: 'callback'; id: string | number; result?: unknown }>,
+  packet: Readonly<{ type: 'callback'; id: string | number }>,
   payload: string | Uint8Array | undefined,
 ) => string | Uint8Array | undefined | void | Promise<string | Uint8Array | undefined | void>;
 /**

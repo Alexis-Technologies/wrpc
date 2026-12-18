@@ -300,9 +300,14 @@ narrower promise — see
   that encodes objects (handed the projected value) — where 3.x used the
   serializer on a single call only and sent the whole result everywhere else,
   fields its schema leaves out included. `onSend(context, packet, payload)`
-  runs after it: `packet` is frozen — a hook that writes to it fails the call
-  with a 500 — and a hook that returns a string (or the attachments frame of
-  an answer holding bytes) replaces the payload. A result that holds bytes
+  runs after it: `packet` says which answer this is — `{ type, id }`, frozen,
+  **without `result`**, on every host as on a fastify native route — and a
+  hook that returns a string (or the attachments frame of an answer holding
+  bytes) replaces the payload. A hook that writes to the packet, or reaches
+  into `packet.result` as a 3.x hook did to redact it, throws and fails the
+  call with a 500: with the result on the packet such a hook ran clean and
+  the payload left as it had been written, secret included. A replaced
+  payload is the body of a REST answer too, whoever asked for it typed. A result that holds bytes
   cannot go through a serializer (it would skip the projection): such a call
   answers 500 and says to set `serializer: false` on it. A packet codec and
   compiled serializers are no longer refused together.
@@ -379,7 +384,9 @@ narrower promise — see
   serialized)`, where it wrote the third argument (or `JSON.stringify(packet)`).
 - An `onSend` hook that changed `packet.result` returns the new payload
   instead: `onSend: (context, packet, payload) => JSON.stringify({
-  ...JSON.parse(payload), stamped: true })`. A procedure whose result holds
+  ...JSON.parse(payload), stamped: true })`. `packet.result` is gone, so a
+  hook that still reads or redacts it throws (a 500) until it is moved —
+  to the payload, or to `preSerialization`, which is handed the result. A procedure whose result holds
   bytes and has a serializer sets `serializer: false`.
 - Rename a method called `validatorCompiler`, `serializerCompiler`,
   `validation`, `serializer` or `codec` inside a unit, as for `auth`.

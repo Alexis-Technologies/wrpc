@@ -193,6 +193,10 @@ describe('hooks', () => {
 
   it('should let preSerialization reshape the result and onSend replace the payload it is handed', async (t) => {
     const seen = [];
+    // Not strict, like a hook in a CommonJS file without the directive: only
+    // the Function constructor writes such code inside this strict file.
+    // oxlint-disable-next-line no-new-func
+    const redact = new Function('packet', 'delete packet.result.token;');
     const router = defineRouter(
       {
         unit: {
@@ -201,6 +205,7 @@ describe('hooks', () => {
             handler: async () => ({ user: 'ada', password: 'hunter2' }),
           }),
           mutating: procedure({ access: 'public', handler: async () => ({ n: 1 }) }),
+          redacting: procedure({ access: 'public', handler: async () => ({ user: 'ada', token: 't0k3n' }) }),
           wrong: procedure({ access: 'public', handler: async () => ({ n: 2 }) }),
         },
       },
@@ -212,8 +217,9 @@ describe('hooks', () => {
             return safe;
           },
           onSend: async (context, packet, payload) => {
-            seen.push([packet.type, typeof payload, Object.isFrozen(packet)]);
+            seen.push([Object.keys(packet), packet.type, typeof payload, Object.isFrozen(packet)]);
             if (context.method === 'unit/mutating') packet.result = { changed: true };
+            if (context.method === 'unit/redacting') return void redact(packet);
             if (context.method === 'unit/wrong') return { not: 'a payload' };
             return JSON.stringify({ ...JSON.parse(payload), stamped: true });
           },
@@ -225,10 +231,16 @@ describe('hooks', () => {
     await client.load('unit');
     seen.length = 0;
     assert.deepStrictEqual(await client.api.unit.secret(), { user: 'ada', stamped: true });
-    assert.deepStrictEqual(seen, [['callback', 'string', true]]);
-    // The packet is the hook's to read: a write to it throws, and the call
-    // answers 500 instead of sending what the hook meant to change.
+    // The packet says which answer this is, and holds no result: the payload
+    // is the result, already written.
+    assert.deepStrictEqual(seen, [[['type', 'id'], 'callback', 'string', true]]);
+    // A write to it throws, and the call answers 500 instead of sending what
+    // the hook meant to change —
     await assert.rejects(client.api.unit.mutating(), (error) => error.code === 500);
+    // — and so does a 3.x hook that redacts the result in place, in code that
+    // is not strict too: `packet.result` is not there to be changed quietly
+    // while the payload leaves as it was written.
+    await assert.rejects(client.api.unit.redacting(), (error) => error.code === 500);
     await assert.rejects(client.api.unit.wrong(), (error) => error.code === 500);
   });
 

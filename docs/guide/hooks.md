@@ -71,7 +71,7 @@ as in fastify.
 | `preValidation` | after parsing, before `input` validation | raw args | roles, tenant, ACL |
 | `preHandler` | after `input` validation | validated args | load the user, open a transaction |
 | `preSerialization` | after the handler, before output validation and serialization | the result | redact fields (return a value to replace) |
-| `onSend` | after serialization, before the write | `(context, packet, payload)` — the packet frozen, the payload the result's JSON text (or the attachments frame of an answer holding bytes); return a string to replace it | sign, stamp, compress a body |
+| `onSend` | after serialization, before the write | `(context, packet, payload)` — the packet `{ type, id }`, frozen; the payload the result's JSON text (or the attachments frame of an answer holding bytes); return a string to replace it | sign, stamp, redact, compress a body |
 | `onResponse` | after the write | the packet | audit, metrics |
 | `onError` | any failure | the error | reporting |
 | `onTimeout` | a 408 specifically (before `onError`) | the error | timeout-specific signals |
@@ -103,10 +103,13 @@ Rules that hold everywhere:
 - **`onDisconnect` receives `{ rooms }`** — a snapshot of the client's rooms
   taken before teardown emptied the registry; by the time the hook runs,
   `client.rooms` is already empty (see [Rooms](./rooms#joining-and-leaving)).
-- **`onSend` reads the packet and replaces the payload.** The packet is
-  frozen — a hook that writes to it throws, and the call answers 500 — and
-  a hook that returns a string (or an attachments frame) replaces what is
-  written. In 3.x `onSend` ran before serialization and mutated the packet;
+- **`onSend` is handed the payload, and replaces it.** The packet beside it
+  says which answer this is — `{ type, id }`, frozen — and holds no
+  `result`: the payload is the result, already written. A hook that returns
+  a string (or an attachments frame) replaces what is written; one that
+  writes to the packet, or reaches for `packet.result` to redact it in
+  place, throws, and the call answers 500 rather than send what the hook
+  meant to change. In 3.x `onSend` ran before serialization and mutated the packet;
   the [CHANGELOG](https://github.com/Alexis-Technologies/wrpc/blob/main/CHANGELOG.md)
   has the upgrade.
 - **Inbound events** run the invocation phases (`preParsing`,
