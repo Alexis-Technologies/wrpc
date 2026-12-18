@@ -135,7 +135,11 @@ procedure({
   object with `compile(schema)`, taken as it is: ajv itself,
   fast-json-stringify behind `{ compile }`. A validate function answers
   ajv's way (a boolean, the issues on `.errors`) or fastify's other one
-  (`{ error }` when it fails, `{ value }` with what it made of the value).
+  (`{ error }` when it fails, `{ value }` with what it made of the value) —
+  now, or as a promise the call waits for (a client's own validator answers
+  synchronously). A serialize function answers the payload's JSON text:
+  anything else — nothing, an object, a promise — answers the call `500`
+  rather than send what the schema leaves out.
 - `params`/`querystring` (or `query`)/`body` compile into ONE input
   validator; a failure answers 400 with part-prefixed issue paths in
   [`error.details`](../reference/errors#the-error-shape).

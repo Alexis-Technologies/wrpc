@@ -360,8 +360,7 @@ const issuesOfError = (error) => {
   return [{ message: error.message ?? String(error), instancePath: '' }];
 };
 
-const verdictOf = (validate, value, holder, key) => {
-  const verdict = validate(value);
+const readVerdict = (verdict, validate, holder, key) => {
   if (verdict === true) return null;
   if (verdict !== null && typeof verdict === 'object') {
     if (verdict.error) return issuesOfError(verdict.error);
@@ -369,6 +368,27 @@ const verdictOf = (validate, value, holder, key) => {
     return null;
   }
   return verdict ? null : (validate.errors ?? EMPTY_LIST);
+};
+
+const isThenable = (value) => value !== null && typeof value === 'object' && typeof value.then === 'function';
+
+// What ajv's `$async` validators reject with carries the issues; any other
+// rejection is the validator's own failure, and is thrown on as it was.
+const rejectedVerdict = (error) => {
+  if (Array.isArray(error?.errors)) return error.errors;
+  throw error;
+};
+
+// A validator may answer later, as fastify lets one: the verdict is then a
+// promise of the same, for whoever asked to wait on — never read as it is.
+// A promise is an object with no `.error`, and read as a verdict it let
+// every value through.
+const verdictOf = (validate, value, holder, key) => {
+  const verdict = validate(value);
+  if (isThenable(verdict)) {
+    return verdict.then((settled) => readVerdict(settled, validate, holder, key), rejectedVerdict);
+  }
+  return readVerdict(verdict, validate, holder, key);
 };
 
 // A compiled validator's issues, as issues under one part's path.
@@ -401,6 +421,17 @@ const compileWith = (compile, input, label, what) => {
   return compiled;
 };
 
+// The verdicts a validator answered later, `[part, promise, …]`, added to
+// the issues the synchronous ones already found — in the order of the parts.
+const awaitVerdicts = async (pending, issues) => {
+  let all = issues;
+  for (let i = 0; i < pending.length; i += 2) {
+    const found = await pending[i + 1];
+    if (found !== null) all = addIssues(all ?? [], found, pending[i]);
+  }
+  return all;
+};
+
 // Compiles the input parts into ONE function validator, fastify-style: each
 // part validates its slice of `{ params, query, body }`, issues carry
 // part-prefixed paths, and a compiler's own coercions land in place. The
@@ -424,13 +455,25 @@ const compileInput = (compiler, proc, schema, label) => {
     headersValidate = compileWith(compiler, input, label, 'schema.headers');
   }
   if (parts.length === 0 && !headersValidate) return null;
+  const conclude = (value, issues) => {
+    if (issues === null) return value;
+    const messages = [];
+    for (let i = 0; i < issues.length; i++) messages.push(`${issues[i].path} ${issues[i].message}`);
+    throw issuesError(messages, issues);
+  };
   return (args, context) => {
     const value = args && typeof args === 'object' ? args : {};
     let issues = null;
+    // The verdicts still on their way, where a validator answered a promise:
+    // `[part, promise]` each. None for a synchronous validator, which is
+    // answered in this turn as before (bench/bench.js).
+    let pending = null;
     for (let i = 0; i < parts.length; i++) {
       const { part, argsKey, validate } = parts[i];
       const found = verdictOf(validate, value[argsKey] ?? {}, value, argsKey);
-      if (found !== null) issues = addIssues(issues ?? [], found, part);
+      if (found === null) continue;
+      if (isThenable(found)) (pending ??= []).push(part, found);
+      else issues = addIssues(issues ?? [], found, part);
     }
     if (headersValidate) {
       // A COPY on purpose: client.meta.headers is frozen, and an injected
@@ -439,14 +482,11 @@ const compileInput = (compiler, proc, schema, label) => {
       // copy also keeps the snapshot honest — validation observes headers,
       // it never rewrites them.
       const found = verdictOf(headersValidate, { ...context?.meta?.headers }, null, null);
-      if (found !== null) issues = addIssues(issues ?? [], found, 'headers');
+      if (isThenable(found)) (pending ??= []).push('headers', found);
+      else if (found !== null) issues = addIssues(issues ?? [], found, 'headers');
     }
-    if (issues) {
-      const messages = [];
-      for (let i = 0; i < issues.length; i++) messages.push(`${issues[i].path} ${issues[i].message}`);
-      throw issuesError(messages, issues);
-    }
-    return value;
+    if (pending === null) return conclude(value, issues);
+    return awaitVerdicts(pending, issues).then((all) => conclude(value, all));
   };
 };
 
@@ -469,9 +509,7 @@ const successResponse = (proc) => {
 const compileOutput = (compiler, proc, success, label) => {
   const input = compilerInput(proc, label, success.schema, { httpPart: 'response', httpStatus: success.status });
   const validate = compileWith(compiler, input, label, 'schema.response');
-  return (result) => {
-    const holder = { result };
-    const errors = verdictOf(validate, result, holder, 'result');
+  const conclude = (holder, errors) => {
     if (errors === null) return holder.result;
     const issues = [];
     const messages = [];
@@ -481,14 +519,17 @@ const compileOutput = (compiler, proc, success, label) => {
     }
     throw issuesError(messages, issues);
   };
+  return (result) => {
+    const holder = { result };
+    const errors = verdictOf(validate, result, holder, 'result');
+    return isThenable(errors) ? errors.then((found) => conclude(holder, found)) : conclude(holder, errors);
+  };
 };
 
 // The check of an ask's answer: the answer, or a 400 that lists its issues.
 const compileAnswer = (compiler, schema, name) => {
   const validate = compileWith(compiler, { schema, httpPart: 'body', target: name }, `emits ${name}`, 'schema.returns');
-  return (answer) => {
-    const holder = { answer };
-    const errors = verdictOf(validate, answer, holder, 'answer');
+  const conclude = (holder, errors) => {
     if (errors === null) return holder.answer;
     const issues = [];
     const messages = [];
@@ -497,6 +538,11 @@ const compileAnswer = (compiler, schema, name) => {
       messages.push(`${errors[i].instancePath} ${errors[i].message}`);
     }
     throw new WrpcError(`Invalid answer: ${messages.join('; ')}`, { code: 400, details: { issues }, expose: true });
+  };
+  return (answer) => {
+    const holder = { answer };
+    const errors = verdictOf(validate, answer, holder, 'answer');
+    return isThenable(errors) ? errors.then((found) => conclude(holder, found)) : conclude(holder, errors);
   };
 };
 

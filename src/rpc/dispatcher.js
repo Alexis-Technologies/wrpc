@@ -7,6 +7,7 @@ const { negotiate } = require('../compression/index.js');
 const { hasBytes, encodeAttachments, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 const { FRAME_MARK, FRAME_PROTOARRAY, TYPED_IN } = require('../wire.js');
 const { runSubscription } = require('./subscriptions.js');
+const { written } = require('./server-transport.js');
 const { runHooks, runShaping, runHooksSafe } = require('./router.js');
 const { publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels } = require('./errors.js');
 const { SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
@@ -292,7 +293,9 @@ const serializeAnswer = (client, serialize, callback, hooked, method = null) => 
     const frame = codec === null ? encodeAttachments(callback) : codec.encode(callback, null, true);
     return { field: 'result', payload: frame, projected: false };
   }
-  if (serialize !== null) return { field: 'result', payload: serialize(result), projected: true };
+  if (serialize !== null) {
+    return { field: 'result', payload: written(serialize, result, method ?? 'a result'), projected: true };
+  }
   if (!hooked) return UNWRITTEN;
   return { field: 'result', payload: JSON.stringify(result), projected: false };
 };

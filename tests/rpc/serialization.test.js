@@ -115,6 +115,72 @@ describe('serialization: the projection on every path', () => {
   });
 });
 
+describe('serialization: a serializer that answers no string', () => {
+  // Left unwritten, the packet was stringified whole — the projection
+  // skipped — and an object or a promise left an HTTP call unanswered.
+  const ANSWERS = [
+    ['nothing', () => undefined],
+    ['an object', (value) => ({ id: value.id })],
+    ['a promise', async (value) => JSON.stringify({ id: value.id })],
+  ];
+  for (const [what, serialize] of ANSWERS) {
+    it(`should answer 500, and nothing of the result, when it answers ${what}`, async (t) => {
+      const router = defineRouter(units(), { validatorCompiler: ajv, serializerCompiler: () => serialize });
+      const { server, url, origin } = await bootServer(t, { router });
+      const base = server.rpc.basePath;
+      const client = await connectClient(t, url);
+      await assert.rejects(client.call('users/get', {}), (error) => error.code === 500);
+      const signal = AbortSignal.timeout(2000);
+      const res = await fetch(`${origin}${base}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'call', id: 'a', method: 'users/get', args: {} }),
+        signal,
+      });
+      const text = await res.text();
+      assert.strictEqual(JSON.parse(text).error.code, 500);
+      assert.ok(!text.includes('passwordHash'), text);
+      const rest = await fetch(`${origin}${base}/users/7`, { signal });
+      assert.strictEqual(rest.status, 500);
+      assert.ok(!(await rest.text()).includes('passwordHash'));
+    });
+  }
+
+  it('should end a feed, and refuse an event, whose serializer answers no string', async (t) => {
+    const router = defineRouter(
+      {
+        feed: {
+          ticks: procedure({
+            access: 'public',
+            subscription: true,
+            schema: RESPONSE,
+            handler: async function* () {
+              yield LEAKY;
+            },
+          }),
+          poke: procedure({
+            access: 'public',
+            handler: async (context) => context.client.sendEvent('feed/note', LEAKY),
+          }),
+          emits: { note: { schema: { data: RESPONSE.response[200] } } },
+        },
+      },
+      { validatorCompiler: ajv, serializerCompiler: () => () => undefined },
+    );
+    const { url } = await bootServer(t, { router });
+    const client = await connectClient(t, url);
+    await client.load('feed');
+    const values = [];
+    const ended = new Promise((resolve) => {
+      client.api.feed.ticks.subscribe({}, { onData: (value) => values.push(value), onError: resolve, onEnd: resolve });
+    });
+    const error = await ended;
+    assert.strictEqual(error?.code, 500);
+    assert.deepStrictEqual(values, []);
+    await assert.rejects(client.api.feed.poke(), (refused) => refused.code === 500);
+  });
+});
+
 describe('parsing: a REST body after access', () => {
   it('should hand preParsing the body as it arrived, parse it after, and answer 400 for one that does not parse', async (t) => {
     const seen = [];
@@ -423,6 +489,17 @@ describe('ask answers: shaped on the client by the introspected schema.returns',
     await unchecked.load('chat');
     unchecked.respond('chat/confirm', () => ({ nope: true }));
     assert.deepStrictEqual(await unchecked.api.chat.poke(), { answer: { nope: true } });
+  });
+
+  it('should refuse a client validator that answers a promise, which it does not wait for', async (t) => {
+    const { url } = await bootServer(t, { router: askRouter(), validatorCompiler: ajv, logger: false });
+    const later = () => async () => true;
+    const client = await connectClient(t, url, { validatorCompiler: later, validation: { output: true } });
+    await client.load('chat');
+    client.respond('chat/confirm', () => ({ nope: true }));
+    const refused = await client.api.chat.poke();
+    assert.strictEqual(refused.code, 500);
+    assert.match(refused.message, /Invalid answer: .*must answer synchronously/);
   });
 
   it("should refuse 3.x's validation: { ajv } on the client, and take the switches", async () => {

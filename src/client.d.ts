@@ -1574,8 +1574,11 @@ export interface WrpcClientOptions {
    * Client-side pre-validation: fastify's `validatorCompiler`, `({ schema,
    * httpPart }) => validate`, or anything with compile(schema) — ajv —
    * applied to the introspected input schema parts, so a doomed call rejects
-   * locally (WrpcError 400 + details) without the round trip. Named
-   * `validation: { ajv }` before 4.0, which is now a ConfigError.
+   * locally (WrpcError 400 + details) without the round trip. A client's
+   * validator answers synchronously: one that answers a promise refuses
+   * every value and says so (the server, which checks whatever a client
+   * sends, waits for its own). Named `validation: { ajv }` before 4.0,
+   * which is now a ConfigError.
    */
   validatorCompiler?:
     | ((input: {

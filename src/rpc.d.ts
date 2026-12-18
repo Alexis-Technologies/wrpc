@@ -289,12 +289,18 @@ export interface SerializerCompilerInput {
   target: string;
 }
 
+/** What a compiled validator says of a value: ajv's boolean, or `{ error }` / `{ value }`. */
+export type ValidatorVerdict = boolean | { error?: unknown; value?: unknown };
+
 /**
  * A compiled validator in either of fastify's spellings: ajv's (a boolean,
  * the issues on `.errors`) or the other one (`{ error }` when it fails,
- * `{ value }` with what it made of the value).
+ * `{ value }` with what it made of the value) — now, or as a promise the
+ * call waits for. A promise that rejects with ajv's `errors` (a `$async`
+ * schema) refuses the value by them; any other rejection is the
+ * validator's own failure, answered like a validator that throws.
  */
-export type CompiledValidator = ((value: unknown) => boolean | { error?: unknown; value?: unknown }) & {
+export type CompiledValidator = ((value: unknown) => ValidatorVerdict | PromiseLike<ValidatorVerdict>) & {
   errors?: Array<{ message?: string; instancePath?: string }> | null;
 };
 
@@ -309,6 +315,8 @@ export type ValidatorCompiler =
 /**
  * fastify's `serializerCompiler`, `({ schema, httpStatus }) => serialize` —
  * or anything with compile(schema): fast-json-stringify behind `{ compile }`.
+ * A serializer answers the payload's JSON text, synchronously: anything
+ * else — nothing, an object, a promise — answers the call 500.
  */
 export type SerializerCompiler =
   | ((input: SerializerCompilerInput) => (value: unknown) => string)

@@ -234,6 +234,12 @@ const issuesOf = (validate, value) => {
   const verdict = validate(value);
   if (verdict === true) return null;
   if (verdict !== null && typeof verdict === 'object') {
+    // A promise is no verdict this end waits for — the server checks what a
+    // client sends in any case — and read as one it let every value through.
+    if (typeof verdict.then === 'function') {
+      verdict.then(null, () => null);
+      return [{ message: 'a client validator must answer synchronously', instancePath: '' }];
+    }
     if (!verdict.error) return null;
     return verdict.error.validation ?? [{ message: verdict.error.message, instancePath: '' }];
   }

@@ -78,6 +78,16 @@ const reshaped = (packet, serialized) => {
 // static codec owns the bytes.
 const framesBytes = (codec) => codec === null || codec.negotiated === true;
 
+// A serializer's word is the payload's text. Anything else — nothing at
+// all, an object, a promise — is refused: left unwritten the packet was
+// stringified whole, the projection skipped with it, and an object handed
+// to a transport as a frame left an HTTP call unanswered.
+const written = (serialize, value, what) => {
+  const payload = serialize(value);
+  if (typeof payload === 'string') return payload;
+  throw new WrpcError(`The serializer of ${what} answered no string`, { code: 500 });
+};
+
 // A feed's value or an event's data through its serializer: the payload
 // spliced into its packet where it leaves. Bytes cannot pass a serializer —
 // it would have to skip them, and the projection with them — so they are a
@@ -91,7 +101,7 @@ const serializedData = (target, serialize, data, what) => {
       expose: true,
     });
   }
-  return { field: 'data', payload: serialize(data), projected: true };
+  return { field: 'data', payload: written(serialize, data, what.toLowerCase()), projected: true };
 };
 
 // A packet as one frame: the codec's, the Serialization stage's payload
@@ -169,6 +179,7 @@ module.exports = {
   frameOf,
   reshaped,
   framesBytes,
+  written,
   serializedData,
   packetText,
   ServerTransport,

@@ -271,7 +271,9 @@ narrower promise — see
   target }) => validate` and `({ schema, httpStatus, … }) => serialize` — or,
   as before, an object with `compile(schema)` (ajv, fast-json-stringify behind
   `{ compile }`). A compiled validator may answer ajv's way (a boolean, the
-  issues on `.errors`) or fastify's other one (`{ error }`, `{ value }`). The
+  issues on `.errors`) or fastify's other one (`{ error }`, `{ value }`),
+  now or as a promise the call waits for; a serializer that answers anything
+  but a string answers the call `500`. The
   same fields are set on the server (`RpcServer`, `Server`, the adapters,
   `PeerHost`), on the router, on a unit and on a procedure, and the nearest
   level wins field by field: a procedure turns off what its router turned on

@@ -193,6 +193,107 @@ describe('settings: the levels', () => {
     });
   });
 
+  it('should wait for a validator that answers a promise, and refuse what it refuses', async () => {
+    const invoke = (validatorCompiler, body, options = {}) => {
+      const router = defineRouter(
+        {
+          u: {
+            make: procedure({
+              access: 'public',
+              schema: { body: {}, ...options.schema },
+              handler: async (_c, args) => options.result ?? args,
+              ...options.procedure,
+            }),
+          },
+        },
+        { validatorCompiler },
+      );
+      const proc = router.getProcedure('u', '*', 'make');
+      return proc.invoke({ signal: null }, { body }, undefined, router.compiledFor(proc));
+    };
+    const later = (answer) => () => async (value) => answer(value);
+    // A promise read as a verdict has no `.error`: it let every value through.
+    await assert.rejects(
+      invoke(
+        later(() => ({ error: new Error('no') })),
+        {},
+      ),
+      (error) => {
+        assert.strictEqual(error.code, 400);
+        assert.deepStrictEqual(error.details.issues, [{ message: 'no', path: '/body' }]);
+        return true;
+      },
+    );
+    const ajvLater = () => {
+      const validate = async () => {
+        validate.errors = [{ message: 'bad', instancePath: '/n' }];
+        return false;
+      };
+      return validate;
+    };
+    await assert.rejects(invoke(ajvLater, {}), (error) => {
+      assert.strictEqual(error.code, 400);
+      assert.deepStrictEqual(error.details.issues, [{ message: 'bad', path: '/body/n' }]);
+      return true;
+    });
+    // ajv's `$async` way: a rejection that carries the issues.
+    const rejecting = () => async () => {
+      throw Object.assign(new Error('validation failed'), { errors: [{ message: 'nope', instancePath: '' }] });
+    };
+    await assert.rejects(invoke(rejecting, {}), (error) => {
+      assert.strictEqual(error.code, 400);
+      assert.strictEqual(error.details.issues[0].message, 'nope');
+      return true;
+    });
+    // Any other rejection is the validator's own failure, answered like a validator that throws.
+    const failing = () => async () => {
+      throw new Error('store down');
+    };
+    await assert.rejects(invoke(failing, {}), /Invalid arguments: store down/);
+    assert.deepStrictEqual(
+      await invoke(
+        later((value) => ({ value: { n: Number(value.n) } })),
+        { n: '7' },
+      ),
+      {
+        body: { n: 7 },
+      },
+    );
+    assert.deepStrictEqual(
+      await invoke(
+        later(() => true),
+        { n: 1 },
+      ),
+      { body: { n: 1 } },
+    );
+    // The output check, where a level turned it on, waits the same way.
+    const checked = {
+      schema: { response: { 200: {} } },
+      procedure: { validation: { output: true } },
+      result: { x: 1 },
+    };
+    const outputOnly = () => async (value) => (value.x === 1 ? { error: new Error('x is 1') } : true);
+    await assert.rejects(invoke(outputOnly, {}, checked), (error) => {
+      assert.strictEqual(error.code, 500);
+      assert.match(error.message, /Invalid procedure result/);
+      return true;
+    });
+  });
+
+  it("should wait for an ask's answer check that answers a promise", async () => {
+    const router = defineRouter(
+      { u: { emits: { poll: { schema: { returns: {} } } } } },
+      { validatorCompiler: () => async (value) => (value.ok === true ? { value } : { error: new Error('not ok') }) },
+    ).bindHost();
+    const check = router.answerValidator('u/poll');
+    assert.deepStrictEqual(await check({ ok: true }), { ok: true });
+    await assert.rejects(check({ ok: false }), (error) => {
+      assert.strictEqual(error.code, 400);
+      assert.match(error.message, /Invalid answer: {2}not ok/);
+      return true;
+    });
+  });
+
   it('should tell a compiler what fastify tells one, and the wire target', () => {
     const seen = [];
     const record = (input) => {
