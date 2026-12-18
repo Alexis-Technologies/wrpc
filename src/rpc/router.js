@@ -1027,6 +1027,11 @@ class Router {
   // wire name -> the check of an ask's answer (`emits.<e>.schema.returns`),
   // where the event's levels keep the input check on.
   #answerValidators = new Map();
+  // wire name -> the `codec` settings an outbound event is sent and
+  // published under, and the ones of an event no `emits` entry declares:
+  // read once a publish (`eventCodec`), so resolved when the router is built.
+  #eventCodecs = new Map();
+  #defaultCodec = null;
   // Labels of procedures whose schema needs a validator compiler that no
   // level gave: a router may still be bound to a host that gives one
   // (bindHost), and one that is not is refused there.
@@ -1037,6 +1042,9 @@ class Router {
   // `strict: true`: a schema needs its compiler at the router's own levels,
   // refused when the router is built rather than when a host binds it.
   #strict = false;
+  // How many times the set of units was built: what a cache keyed by this
+  // router (the agreements of src/rpc/payloads.js) is held to.
+  #epoch = 0;
   // The rest.version strategy; `#rest` is taken by the trie above.
   #restOptions = null;
   // The router's level of the auth policy, and per procedure the levels
@@ -1123,6 +1131,11 @@ class Router {
     );
   }
 
+  /** Counts up whenever the router's units change (`addUnit`): what a cache of what it holds is checked by. */
+  get epoch() {
+    return this.#epoch;
+  }
+
   /** The flattened pipeline for one procedure (host + router + unit + procedure). */
   hooksFor(proc) {
     return this.#chains.get(proc) ?? EMPTY_HOOKS;
@@ -1154,7 +1167,9 @@ class Router {
 
   /** One procedure's effective settings, after every level (src/rpc/settings.js). */
   settingsFor(proc) {
-    return resolveSettings(this.#levelsOf(proc));
+    // Resolved when the router was built: a REST request and a payload's
+    // agreement read the plan, never the levels again (232 ns a request).
+    return this.#compiled.get(proc)?.settings ?? resolveSettings(this.#levelsOf(proc));
   }
 
   /** One procedure's levels of the auth policy above the server's, top first. */
@@ -1198,6 +1213,7 @@ class Router {
   }
 
   #rebuildChains() {
+    this.#epoch++;
     this.#chains = new Map();
     for (const versions of this.#units.values()) {
       for (const entry of versions.values()) {
@@ -1237,11 +1253,16 @@ class Router {
     }
     this.#eventSerializers = new Map();
     this.#answerValidators = new Map();
-    for (const [name, origin] of this.#eventOrigins) {
+    this.#eventCodecs = new Map();
+    this.#defaultCodec = resolveSettings([this.#host?.settings ?? EMPTY_SETTINGS, this.#settings]).codec;
+    for (const entry of this.#eventOrigins) {
+      const name = entry[0];
+      const origin = entry[1];
       const serialize = this.#eventSerializerFor(name, origin);
       if (serialize !== null) this.#eventSerializers.set(name, serialize);
       const check = this.#answerValidatorFor(name, origin);
       if (check !== null) this.#answerValidators.set(name, check);
+      this.#eventCodecs.set(name, this.#eventSettings(origin).codec);
     }
     if (this.#strict) this.#refuseMissing();
   }
@@ -1493,9 +1514,10 @@ class Router {
       source = proc.input;
       enabled = codec.args;
     } else if (part === 'e' || part === 'q') {
-      const origin = this.#eventOrigins.get(`${unitName}/${name}`);
+      const event = `${unitName}/${name}`;
+      const origin = this.#eventOrigins.get(event);
       if (origin === undefined) return null;
-      codec = this.#eventSettings(origin).codec;
+      codec = this.#eventCodecs.get(event);
       source = part === 'e' ? origin.data : origin.returns;
       enabled = part === 'e' ? codec.data : codec.returns;
     } else return null;
@@ -1508,9 +1530,7 @@ class Router {
    * (protocol.md#backplane).
    */
   eventCodec(name) {
-    const origin = this.#eventOrigins.get(name);
-    if (origin !== undefined) return this.#eventSettings(origin).codec;
-    return resolveSettings([this.#host?.settings ?? EMPTY_SETTINGS, this.#settings]).codec;
+    return this.#eventCodecs.get(name) ?? this.#defaultCodec;
   }
 
   getProcedure(unit, version = DEFAULT_VERSION, method) {

@@ -152,7 +152,7 @@ then gzipped):
 | `@alexify/wrpc/auth` (token strategies) | 5.7 KB | **2.4 KB** | 3.0 KB |
 | `@alexify/wrpc/auth/gate` (the per-call auth gate, for a PeerHost) | 14.9 KB | **5.5 KB** | 6.0 KB |
 | `@alexify/wrpc/deflate` (pure-JS DEFLATE codec) | 12.1 KB | **4.8 KB** | 5.0 KB |
-| `@alexify/wrpc/protoarray` (the protoarray packet codec) | 80.7 KB | **19.2 KB** | 20.0 KB |
+| `@alexify/wrpc/protoarray` (the protoarray packet codec) | 82.9 KB | **20.0 KB** | 21.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 33.9 KB | **12.2 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 47.8 KB | 17.4 KB | — |
 | `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 237.2 KB | **78.0 KB** | 79.0 KB |

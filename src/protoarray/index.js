@@ -17,8 +17,8 @@
 
 const { ConfigError } = require('../errors.js');
 const history = require('./snapshots.js');
-const { openForm, payloadIndex } = require('./forms.js');
-const { isCompiled, utf8Schema, createTable } = require('./payloads.js');
+const { openForm, connectionOf, payloadIndex } = require('./forms.js');
+const { isCompiled, utf8Schema, createTable, STATELESS } = require('./payloads.js');
 
 const FORMS = ['text', 'binary'];
 const BROADCAST_PREFIX = 'wrpc-pa:';
@@ -184,6 +184,24 @@ const protoarrayCodec = (options = {}) => {
     return null;
   };
 
+  // The form of each token, made once and shared by its connections, and
+  // the one codec of a request/response carrier's requests. Only a token
+  // `read` knows gets an entry, so neither map outgrows the history.
+  const opened = new Map();
+  const stateless = new Map();
+  const formOf = (token) => {
+    let shared = opened.get(token);
+    if (shared !== undefined) return shared;
+    const found = read(token);
+    if (found === null) {
+      throw new ConfigError(`protoarrayCodec: ${JSON.stringify(token)} is no token this codec speaks`);
+    }
+    const { text, binary: wire } = codecsOf(found.version);
+    shared = openForm({ token, form: found.form, text, binary: wire, index: INDEX });
+    opened.set(token, shared);
+    return shared;
+  };
+
   const contract = contractOf(options.contract);
   // The backplane's envelope of every version, by id: the built-in module's,
   // or the injected protoarray's of the same snapshots.
@@ -313,15 +331,22 @@ const protoarrayCodec = (options = {}) => {
     speaks(token) {
       return read(token) !== null;
     },
-    /** The codec of one connection that agreed on `token`. */
-    open(token, payloads = null) {
-      const found = read(token);
-      if (found === null) {
-        throw new ConfigError(`protoarrayCodec: ${JSON.stringify(token)} is no token this codec speaks`);
+    /**
+     * The codec of one connection that agreed on `token`: the form every
+     * connection of the token shares, and a payload table of its own.
+     * `payloads: null` is a request/response carrier's — it has no
+     * connection to agree on a payload over, so every request of a token is
+     * handed the same frozen codec, and nothing is made for one.
+     */
+    open(token, payloads = undefined) {
+      const shared = formOf(token);
+      if (payloads !== null) return connectionOf(shared, payloads ?? createTable(shared.form));
+      let request = stateless.get(token);
+      if (request === undefined) {
+        request = Object.freeze(connectionOf(shared, STATELESS[shared.form]));
+        stateless.set(token, request);
       }
-      const { text, binary: wire } = codecsOf(found.version);
-      const table = payloads ?? createTable(found.form);
-      return openForm({ token, form: found.form, text, binary: wire, index: INDEX, payloads: table });
+      return request;
     },
   };
 };

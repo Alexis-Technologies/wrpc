@@ -524,14 +524,14 @@ class Client extends Emitter {
    * null — a host without one, a revision-1 connection, nothing in common.
    */
   selectCodec(offered, carrier) {
-    const codec = this.#server?.negotiatedCodec ?? null;
-    if (codec === null || !Array.isArray(offered) || this.revision !== 2) return null;
-    return codec.select(offered, carrier);
+    const host = this.#server;
+    if (this.revision !== 2 || typeof host?.selectCodec !== 'function') return null;
+    return host.selectCodec(offered, carrier);
   }
 
   /** Every packet of this connection from now on in the codec of `token`. */
-  openCodec(token) {
-    this.#transport.codec = this.#server.negotiatedCodec.open(token);
+  openCodec(token, carrier = 'port') {
+    this.#transport.codec = this.#server.openCodec(token, carrier);
   }
 
   /**

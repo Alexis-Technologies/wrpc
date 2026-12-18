@@ -212,6 +212,27 @@ describe('the protoarray codec past the WebSocket', () => {
     assert.equal(client.codec, null);
   });
 
+  it('should not read a codec body on a host that speaks revision 1, which offers none', async (t) => {
+    // `attachments: false`: the host says no `wrpc-codec` and selects no
+    // token — and used to read a body that named one all the same.
+    const { origin } = await bootServer(t, { router: router(), codec: protoarrayCodec(), attachments: false });
+    const [token] = protoarrayCodec().offers('http');
+    const body = protoarrayCodec()
+      .open(token)
+      .encode({ type: 'call', id: 'a', method: 'test/echo', args: { a: 1 } });
+    const res = await fetch(`${origin}/api`, {
+      method: 'POST',
+      headers: { 'content-type': `application/x-protoarray; codec=${token}` },
+      body,
+    });
+    assert.equal(res.headers.get('wrpc-codec'), null);
+    assert.equal(res.status, 415);
+    // A client with the codec is simply answered in JSON there.
+    const client = await connectClient(t, `${origin}/api`, { codec: protoarrayCodec() });
+    assert.deepEqual(await client.call('test/echo', { a: 2 }), { a: 2 });
+    assert.equal(client.codec, null);
+  });
+
   // A call is sent again only where a server said it read none: a 415, or
   // answers of its own that name no call. A proxy's answer proves nothing —
   // the upstream may have run the call before the proxy gave up on it.

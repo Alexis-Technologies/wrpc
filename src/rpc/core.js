@@ -320,7 +320,7 @@ class RpcServer extends Emitter {
   #sealing = null;
   #codec = null;
   // A codec the two ends negotiate per connection (@alexify/wrpc/protoarray),
-  // or null: each connection opens its own (`#openCodec`).
+  // or null: each connection opens its own (`openCodec`).
   #negotiated = null;
   #codecLists = null;
   #codecOption = null;
@@ -931,12 +931,51 @@ class RpcServer extends Emitter {
       for (let i = 0; i < offered.length; i++) {
         if (CODEC_TOKEN.test(offered[i])) tokens.push(offered[i].slice(CODEC_PROTOCOL.length));
       }
-      const token = this.#negotiated.select(tokens, 'ws');
+      const token = this.selectCodec(tokens, 'ws');
       if (token !== null) return `${CODEC_PROTOCOL}${token}`;
     }
     if (this.#attachments && offered.includes(WRPC_V2)) return WRPC_V2;
     if (offered.includes(WRPC_V1)) return WRPC_V1;
     return '';
+  }
+
+  /**
+   * The token this server's negotiated codec picks from what a client
+   * offered on `carrier` — a list, or the comma-joined text a header, a
+   * query or a field carries — or null, for JSON: no such codec, a server
+   * that speaks revision 1 (`attachments: false`; a codec connection
+   * speaks revision 2), nothing in common. The ONE place a carrier asks:
+   * the WebSocket's subprotocol, SSE's query, a port's first ping,
+   * WebTransport's capabilities, a broker session's hello.
+   */
+  selectCodec(offered, carrier) {
+    if (this.#negotiated === null || !this.#attachments) return null;
+    let tokens = offered;
+    if (typeof offered === 'string') {
+      tokens = offered.split(',');
+      for (let i = 0; i < tokens.length; i++) tokens[i] = tokens[i].trim();
+    }
+    return Array.isArray(tokens) ? this.#negotiated.select(tokens, carrier) : null;
+  }
+
+  /**
+   * The codec of a connection that agreed on `token`, or null for JSON: a
+   * token this server does not speak — an engine composed by hand that
+   * selected one anyway, an HTTP body written for another instance, a
+   * server that speaks revision 1 — is said (`codec.refused`, aloud once in
+   * a while: on HTTP it is a line a request) and spoken to in JSON.
+   * `stateless`: a request/response carrier's, which agrees on no payload
+   * and is handed the one codec every request of the token shares.
+   */
+  openCodec(token, carrier, stateless = false) {
+    const codec = this.#negotiated;
+    if (codec === null || !this.#attachments || typeof token !== 'string' || !codec.speaks(token)) {
+      if (typeof token === 'string' && token.length > 0) {
+        this.#log[levelFor(this, 'codec.refused')]({ event: 'codec.refused', carrier, token: clip(token, 64) });
+      }
+      return null;
+    }
+    return stateless ? codec.open(token, null) : codec.open(token);
   }
 
   // How a REST call's bodies are typed (protocol.md#rest-bodies): `input`,
@@ -1031,30 +1070,6 @@ class RpcServer extends Emitter {
    */
   agreePayloads(client, offer) {
     return agreePayloads(this.#negotiated, this.#router, client, offer);
-  }
-
-  // The codec of a connection whose client offered `tokens` (a comma list, as
-  // a carrier's own field or header has them), as this server's codec picks
-  // — null for JSON.
-  #selectCodec(tokens, carrier) {
-    if (this.#negotiated === null || !this.#attachments || typeof tokens !== 'string') return null;
-    const offered = tokens.split(',');
-    for (let i = 0; i < offered.length; i++) offered[i] = offered[i].trim();
-    const token = this.#negotiated.select(offered, carrier);
-    return token === null ? null : this.#negotiated.open(token);
-  }
-
-  // The codec of a connection that agreed on `token`, or null for JSON: a
-  // token this server's codec does not speak — an engine composed by hand
-  // that selected one anyway — is logged and spoken to in JSON.
-  #openCodec(token, carrier) {
-    if (this.#negotiated === null || typeof token !== 'string' || !this.#negotiated.speaks(token)) {
-      if (typeof token === 'string' && token.length > 0) {
-        this.#log.warn({ event: 'codec.refused', carrier, token: token.slice(0, 64) });
-      }
-      return null;
-    }
-    return this.#negotiated.open(token);
   }
 
   get clients() {
@@ -1527,15 +1542,15 @@ class RpcServer extends Emitter {
       // And the codec, from the tokens the client announced: JSON until they
       // arrive, the codec this server picks after (protocol.md#packet-codecs).
       const pick = (tokens) => {
-        const token = this.#negotiated === null ? null : this.#negotiated.select(tokens, 'wt');
-        if (token !== null && this.#attachments) transport.codec = this.#negotiated.open(token);
+        const token = this.selectCodec(tokens, 'wt');
+        if (token !== null) transport.codec = this.openCodec(token, 'wt');
       };
       if (Array.isArray(raw.peerCodecs)) pick(raw.peerCodecs);
       else raw.once?.('codecs', pick);
     } else if (typeof socket.protocol === 'string' && CODEC_TOKEN.test(socket.protocol)) {
       // A codec's token (protocol.md#packet-codecs): revision 2, its packets
       // in the codec's form from the first one.
-      transport.codec = this.#openCodec(socket.protocol.slice(CODEC_PROTOCOL.length), 'ws');
+      transport.codec = this.openCodec(socket.protocol.slice(CODEC_PROTOCOL.length), 'ws');
       if (!this.#attachments) this.#speakRevision1(transport);
     } else if (socket.protocol !== WRPC_V2) {
       this.#speakRevision1(transport);
@@ -2024,7 +2039,8 @@ class RpcServer extends Emitter {
     const lastEventId = call.headers?.['last-event-id'] ?? query.lastEventId ?? null;
     // A new channel's codec, from the tokens in the query: its text form —
     // a data line is text. A re-attach keeps the channel's own.
-    const codec = this.#selectCodec(query[CODEC_PARAM], 'sse');
+    const offered = this.selectCodec(query[CODEC_PARAM], 'sse');
+    const codec = offered === null ? null : this.openCodec(offered, 'sse');
     this.#sse.open(call, { channelId: ref?.id ?? null, secret: ref?.secret ?? '', lastEventId, headers, codec });
   }
 
@@ -2035,7 +2051,7 @@ class RpcServer extends Emitter {
     // instance of a fleet that knows another envelope version — is a 415 its
     // `wrpc-codec` header says what to pick instead of; nothing was read.
     const token = codecOfType(call.headers?.['content-type']);
-    const codec = token === null ? null : this.#openCodec(token, 'http');
+    const codec = token === null ? null : this.openCodec(token, 'http', true);
     if (token !== null && codec === null) {
       this.#otel.recordCall(UNKNOWN_TARGET, 'error', 415);
       const error = new WrpcError('Unsupported packet codec', { code: 415, expose: true });

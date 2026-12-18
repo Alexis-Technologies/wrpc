@@ -333,11 +333,14 @@ const ENTRIES = [
   // Measured 17.1 KB when the row landed (17,542 B), the module alone 12.2.
   // 18 -> 20 for typed payloads (contracts, compilation, the table) and the
   // backplane's envelope, a third schema of the module: 19,702 B.
+  // 20 -> 21: one form a token, shared by its connections, and a payload
+  // table a host can seal and hand to every connection that makes the same
+  // offer (58 KiB a connection became 0.15) — 20,488 B against 20,480.
   {
     label: 'protoarray codec (@alexify/wrpc/protoarray)',
     entry: 'src/protoarray/index.js',
     platform: 'browser',
-    budget: 20,
+    budget: 21,
   },
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',

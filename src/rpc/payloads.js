@@ -28,14 +28,43 @@ const CARRIER_OF = {
 };
 // An offer is the peer's: more keys than an application has are no keys.
 const MAX_OFFER = 4096;
+const NOTHING = Object.freeze([]);
 
-const agreePayloads = (codec, router, client, offer) => {
+// The agreements a host has made, by its codec and router: the offer as it
+// was written, on a carrier and in a form → the table of it, sealed, and
+// the indices taken. The clients of an application make the same offer —
+// a few hundred keys, the same ones — and a table for each of them was
+// the same two maps again: 58 KiB a connection for 800 keys, and 250 µs to
+// fill them. A second connection with that offer is handed the first one's
+// table. The offer is the key as text, never a digest: a collision would
+// read a payload by another schema.
+const AGREEMENTS = new WeakMap();
+const MAX_AGREEMENTS = 64;
+
+const agreementsOf = (codec, router) => {
+  let byRouter = AGREEMENTS.get(codec);
+  if (byRouter === undefined) AGREEMENTS.set(codec, (byRouter = new WeakMap()));
+  let made = byRouter.get(router);
+  // A router whose units changed since (`addUnit`) agrees anew.
+  if (made === undefined || made.epoch !== router.epoch) {
+    made = { epoch: router.epoch, offers: new Map() };
+    byRouter.set(router, made);
+  }
+  return made.offers;
+};
+
+// The newest MAX_AGREEMENTS are kept, a hit counting as new: an offer per
+// build of a client, times the carriers and forms it connects by.
+const remember = (offers, key, agreement) => {
+  offers.delete(key);
+  offers.set(key, agreement);
+  if (offers.size > MAX_AGREEMENTS) offers.delete(offers.keys().next().value);
+  return agreement;
+};
+
+// The keys of an offer a connection's table takes, as the offer's indices.
+const take = (codec, router, table, carrier, offer, count) => {
   const accepted = [];
-  const table = client.codec?.payloads ?? null;
-  if (codec === null || table === null || table === undefined || !Array.isArray(offer)) return accepted;
-  const carrier = CARRIER_OF[client.transportKind] ?? null;
-  if (carrier === null) return accepted;
-  const count = offer.length < MAX_OFFER ? offer.length : MAX_OFFER;
   for (let i = 0; i < count; i++) {
     const entry = offer[i];
     if (!Array.isArray(entry) || typeof entry[0] !== 'string' || typeof entry[1] !== 'string') continue;
@@ -49,6 +78,42 @@ const agreePayloads = (codec, router, client, offer) => {
     accepted.push(i);
   }
   return accepted;
+};
+
+const agreePayloads = (codec, router, client, offer) => {
+  const connection = client.codec ?? null;
+  let table = connection === null ? null : (connection.payloads ?? null);
+  if (codec === null || table === null || !Array.isArray(offer)) return NOTHING;
+  // A request/response carrier has no connection to agree anything over.
+  if (table.stateless === true) return NOTHING;
+  const carrier = CARRIER_OF[client.transportKind] ?? null;
+  if (carrier === null) return NOTHING;
+  const count = offer.length < MAX_OFFER ? offer.length : MAX_OFFER;
+  if (count < offer.length) {
+    client.log?.debug?.({ event: 'payloads.capped', offered: offer.length, read: MAX_OFFER });
+  }
+  // A connection's first offer is its application's: shared by whoever
+  // makes the same one. A later one — a unit it loaded since — is taken
+  // into a table of the connection's own.
+  const shareable = table.size === 0 && table.sealed === false && typeof table.seal === 'function';
+  if (!shareable) {
+    if (table.sealed === true) {
+      table = table.fork();
+      connection.payloads = table;
+    }
+    return take(codec, router, table, carrier, offer, count);
+  }
+  const offers = agreementsOf(codec, router);
+  const key = `${carrier}/${table.form}/${JSON.stringify(count === offer.length ? offer : offer.slice(0, count))}`;
+  const made = offers.get(key);
+  if (made !== undefined) {
+    connection.payloads = made.table;
+    return remember(offers, key, made).accepted;
+  }
+  const accepted = Object.freeze(take(codec, router, table, carrier, offer, count));
+  // Nothing taken: nothing worth keeping the offer's text for.
+  if (accepted.length === 0) return accepted;
+  return remember(offers, key, { table: table.seal(), accepted }).accepted;
 };
 
 /**

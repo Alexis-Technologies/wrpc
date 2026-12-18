@@ -1750,7 +1750,8 @@ its part and its target:
 | `q:<unit>/<event>` | the `callback` `result` that answers an ask |
 
 A client offers the keys it holds a schema of on a `ping` — `pt`, a list of
-`[key, schema id]` — and the server answers with a `pong` whose `pt` lists
+`[key, schema id]`, of which a server reads the first 4096 — and the server
+answers with a `pong` whose `pt` lists
 the indices of the offer it takes: those it holds the same schema of (the
 same id) and types on this carrier. From the `pong` on, either end MAY
 write an agreed payload typed; a typed packet says so by its tag (`call~`,

@@ -308,6 +308,8 @@ describe('typed payloads', () => {
     // The server's half of the table is what reads: a schema of another shape
     // in its place makes the args the client wrote unreadable.
     const Short = protoarray.Schema.from(new Schema('In', { name: 'string', age: 'string' }));
+    // The table of the agreement is shared, and sealed: this connection reads by a copy of its own.
+    peer.codec.payloads = peer.codec.payloads.fork();
     peer.codec.payloads.offer('a:users/hello', { ...Short, id: Short.id, decode: (wire) => Short.decode(wire) });
     await assert.rejects(client.api.users.hello({ name: 'D', age: 4 }), (error) => error.code === 400);
   });
@@ -356,6 +358,61 @@ describe('agreePayloads', () => {
       [],
       'no binary wire to write it',
     );
+  });
+
+  it('should hand the connections that make one offer one table, and a later offer a table of its own', () => {
+    const outId = protoarray.Schema.from(Out).id;
+    const offer = () => [
+      ['a:users/hello', id],
+      ['r:users/hello', outId],
+    ];
+    const first = clientOf('text');
+    const second = clientOf('text');
+    const binaryOne = clientOf('binary');
+    assert.deepEqual(agreePayloads(codec, bound, first, offer()), [0, 1]);
+    assert.deepEqual(agreePayloads(codec, bound, second, offer()), [0, 1]);
+    assert.strictEqual(second.codec.payloads, first.codec.payloads, 'the same offer, the same table');
+    assert.equal(first.codec.payloads.sealed, true);
+    assert.deepEqual(agreePayloads(codec, bound, binaryOne, offer()), [0, 1]);
+    assert.notStrictEqual(binaryOne.codec.payloads, first.codec.payloads, 'another form writes another wire');
+    assert.deepEqual(typedPayload(second, 'r:users/hello', { greeting: 'hi', at: 1 }), ['hi', 1]);
+    // What a connection offers later — a unit it loaded since — is its own.
+    assert.deepEqual(agreePayloads(codec, bound, second, [['a:users/feed', id]]), [0]);
+    assert.equal(second.codec.payloads.size, 3);
+    assert.equal(second.codec.payloads.sealed, false);
+    assert.equal(first.codec.payloads.size, 2, 'the table it shared is as it was');
+    assert.equal(typedPayload(first, 'a:users/feed', { name: 'x', age: 1 }), null);
+    // Another offer, another table; and a router whose units changed agrees anew.
+    const third = clientOf('text');
+    assert.deepEqual(agreePayloads(codec, bound, third, [['a:users/hello', id]]), [0]);
+    assert.notStrictEqual(third.codec.payloads, first.codec.payloads);
+    const grown = router();
+    const before = clientOf('text');
+    agreePayloads(codec, grown, before, offer());
+    grown.addUnit('later', { ping: procedure({ access: 'public', handler: async () => 1 }) });
+    const after = clientOf('text');
+    assert.deepEqual(agreePayloads(codec, grown, after, offer()), [0, 1]);
+    assert.notStrictEqual(after.codec.payloads, before.codec.payloads);
+  });
+
+  it('should open one form for every connection of a token, and one codec for every request of it', () => {
+    const token = codec.offers().find((offered) => offered.startsWith('pa.t'));
+    const one = codec.open(token);
+    const other = codec.open(token);
+    assert.strictEqual(one.encode, other.encode);
+    assert.strictEqual(one.decode, other.decode);
+    assert.notStrictEqual(one.payloads, other.payloads);
+    // A request/response carrier agrees on no payload: nothing is made for a request.
+    const request = codec.open(token, null);
+    assert.strictEqual(codec.open(token, null), request);
+    assert.ok(Object.isFrozen(request));
+    assert.equal(request.payloads.size, 0);
+    assert.deepEqual(
+      agreePayloads(codec, bound, { transportKind: 'http', codec: request }, [['a:users/hello', id]]),
+      [],
+    );
+    assert.equal(request.payloads.size, 0);
+    assert.equal(request.decode(request.encode({ type: 'ping' })).type, 'ping');
   });
 
   it('should take no key a level turned off on this carrier, and no more than an offer cap', () => {

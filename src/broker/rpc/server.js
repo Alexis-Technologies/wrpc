@@ -56,12 +56,9 @@ const { ConfigError } = require('../../errors.js');
 // The codec a hello's `wrpc-codec` offer agrees on with the service's own,
 // opened, or null for JSON.
 const sessionCodec = (rpc, offer) => {
-  const codec = rpc.negotiatedCodec ?? null;
-  if (codec === null || rpc.revision !== 2 || typeof offer !== 'string') return null;
-  const offered = offer.split(',');
-  for (let i = 0; i < offered.length; i++) offered[i] = offered[i].trim();
-  const token = codec.select(offered, 'broker');
-  return token === null ? null : codec.open(token);
+  if (typeof rpc.selectCodec !== 'function') return null;
+  const token = rpc.selectCodec(offer, 'broker');
+  return token === null ? null : rpc.openCodec(token, 'broker');
 };
 
 const DEFAULT_IDLE_TIMEOUT = 90_000; // 3x the client's 30 s heartbeat

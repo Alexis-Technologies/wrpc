@@ -138,7 +138,8 @@ const client = await WrpcClient.connect(url, { codec: protoarrayCodec({ contract
 
 The client offers the schemas it holds on a ping, and the server takes
 those it holds the same schema of (the same id), on this carrier, where a
-level types them. A schema that changed at one end is not agreed on, and
+level types them — the first 4096 keys of an offer; the clients of one
+build make one offer, and the server keeps one table for all of them. A schema that changed at one end is not agreed on, and
 that payload travels as JSON. A typed result replaces the serializer — the
 schema is the projection; a typed payload that does not read is a `400`.
 

@@ -40,42 +40,97 @@ const utf8Schema = (protoarray, source) => {
 };
 
 /**
- * The payload table of one connection, in its form. `offer(key, compiled)`
- * makes a key readable, `agree(key)` writable (an offered key only).
+ * The payload table of a connection, in its form: what it reads typed
+ * (`offer(key, compiled)`) and what it writes typed (`agree(key)`, an
+ * offered key only).
+ *
+ * A table is one connection's until it is SEALED: a host seals the table
+ * of an agreement and hands it to every connection that makes the same
+ * offer (`agreePayloads` in src/rpc/payloads.js) — an application's clients
+ * offer the same few hundred keys, and a table for each of them was the
+ * same two maps again, 58 KiB a connection for 800 keys. A sealed table
+ * takes no key; a connection that offers more afterwards takes a `fork`.
+ * The maps are made with the first key: a connection that agrees on
+ * nothing holds none.
  */
-const createTable = (form) => {
-  const readable = new Map();
-  const writable = new Map();
-  return {
-    form,
-    offer(key, compiled) {
-      readable.set(key, compiled);
-    },
-    agree(key) {
-      const compiled = readable.get(key);
-      if (compiled !== undefined) writable.set(key, compiled);
-    },
-    /** How many keys this connection writes typed. */
-    get size() {
-      return writable.size;
-    },
-    /** Whether this connection writes `key` typed. */
-    has(key) {
-      return writable.has(key);
-    },
-    /** The payload in the wire of its key's schema, in this form — or null where the key is not agreed. */
-    write(key, value) {
-      const compiled = writable.get(key);
-      if (compiled === undefined) return null;
-      return form === 'text' ? compiled.encode(value) : compiled.toBinary(value);
-    },
-    /** The value of a typed payload; throws for a key this end never offered or accepted. */
-    read(key, raw) {
-      const compiled = readable.get(key);
-      if (compiled === undefined) throw new TypeError(`protoarray: a typed payload of ${key}, which was never agreed`);
-      return form === 'text' ? compiled.decode(raw) : compiled.fromBinary(raw);
-    },
-  };
-};
+class PayloadTable {
+  #readable = null;
+  #writable = null;
+  #sealed = false;
 
-module.exports = { isCompiled, utf8Schema, createTable };
+  // `stateless`: the table of a request/response carrier, which has no
+  // connection to agree on anything — it takes no key, and never will.
+  constructor(form, stateless = false) {
+    this.form = form;
+    this.stateless = stateless;
+    this.#sealed = stateless;
+  }
+
+  /** Whether this table is shared, and takes no further key. */
+  get sealed() {
+    return this.#sealed;
+  }
+
+  /** How many keys this connection writes typed. */
+  get size() {
+    return this.#writable === null ? 0 : this.#writable.size;
+  }
+
+  offer(key, compiled) {
+    if (this.#sealed) return;
+    this.#readable ??= new Map();
+    this.#readable.set(key, compiled);
+  }
+
+  agree(key) {
+    if (this.#sealed || this.#readable === null) return;
+    const compiled = this.#readable.get(key);
+    if (compiled === undefined) return;
+    this.#writable ??= new Map();
+    this.#writable.set(key, compiled);
+  }
+
+  /** Whether this connection writes `key` typed. */
+  has(key) {
+    return this.#writable !== null && this.#writable.has(key);
+  }
+
+  /** The payload in the wire of its key's schema, in this form — or null where the key is not agreed. */
+  write(key, value) {
+    const compiled = this.#writable === null ? undefined : this.#writable.get(key);
+    if (compiled === undefined) return null;
+    return this.form === 'text' ? compiled.encode(value) : compiled.toBinary(value);
+  }
+
+  /** The value of a typed payload; throws for a key this end never offered or accepted. */
+  read(key, raw) {
+    const compiled = this.#readable === null ? undefined : this.#readable.get(key);
+    if (compiled === undefined) throw new TypeError(`protoarray: a typed payload of ${key}, which was never agreed`);
+    return this.form === 'text' ? compiled.decode(raw) : compiled.fromBinary(raw);
+  }
+
+  /** This table, shared from here on: it takes no further key. */
+  seal() {
+    this.#sealed = true;
+    return this;
+  }
+
+  /** A table of its own with the same keys, for a connection that offers more. */
+  fork() {
+    const copy = new PayloadTable(this.form);
+    if (this.#readable !== null) copy.#readable = new Map(this.#readable);
+    if (this.#writable !== null) copy.#writable = new Map(this.#writable);
+    return copy;
+  }
+}
+
+const createTable = (form) => new PayloadTable(form);
+
+// The table of every request of a request/response carrier, by form.
+const STATELESS = Object.freeze({
+  __proto__: null,
+  text: Object.freeze(new PayloadTable('text', true)),
+  binary: Object.freeze(new PayloadTable('binary', true)),
+});
+
+module.exports = { isCompiled, utf8Schema, createTable, STATELESS };

@@ -89,8 +89,12 @@ export interface WrpcConnectionCodec {
   encode(value: unknown, serialized?: unknown, frames?: boolean): string | Uint8Array;
   /** The packet or batch of a message; throws for one this codec did not write. */
   decode(data: string | Uint8Array): unknown;
-  /** The typed payloads this connection reads and writes (protocol.md#typed-payloads). */
-  readonly payloads?: WrpcPayloadTable | null;
+  /**
+   * The typed payloads this connection reads and writes
+   * (protocol.md#typed-payloads). A host puts the table of an agreement
+   * here — one it shares with the connections that made the same offer.
+   */
+  payloads?: WrpcPayloadTable | null;
 }
 
 /** A payload's schema as a negotiated codec compiled it. */
@@ -112,6 +116,18 @@ export interface WrpcPayloadTable {
   has(key: string): boolean;
   write(key: string, value: unknown): unknown;
   read(key: string, raw: unknown): unknown;
+  /**
+   * Whether this table is shared and takes no further key: a host hands the
+   * connections that make one offer one table. A table without `seal` and
+   * `fork` is simply never shared.
+   */
+  readonly sealed?: boolean;
+  /** The table of a request/response carrier: it agrees on nothing. */
+  readonly stateless?: boolean;
+  /** This table, shared from here on. */
+  seal?(): WrpcPayloadTable;
+  /** A table of its own with the same keys, for a connection that offers more. */
+  fork?(): WrpcPayloadTable;
 }
 
 /**
@@ -127,8 +143,12 @@ export interface WrpcNegotiatedCodec {
   select(offered: ReadonlyArray<string>, carrier?: WrpcCodecCarrier): string | null;
   /** Whether this end speaks `token`. */
   speaks(token: string): boolean;
-  /** The codec of one connection that agreed on `token`. */
-  open(token: string): WrpcConnectionCodec;
+  /**
+   * The codec of one connection that agreed on `token`. `payloads: null` is
+   * a request/response carrier's: it agrees on no payload, so a codec may
+   * hand every such request the same one.
+   */
+  open(token: string, payloads?: WrpcPayloadTable | null): WrpcConnectionCodec;
   /** REST bodies, as a static codec's `rest` section. */
   readonly rest?: WrpcRestCodec;
   /** A payload's schema, compiled, or null (protocol.md#typed-payloads). */

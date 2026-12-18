@@ -162,6 +162,15 @@ class RoomRegistry {
 // An immutable, chainable delivery target. Every modifier returns a NEW
 // Broadcast, so `const room = server.to('chat')` can be kept and reused
 // without later `.except()` calls leaking into it.
+// The message one emit already built for a codec's token and a member's
+// flags, in its `[token, flags, message, …]` — or null.
+const codedFor = (coded, token, flags) => {
+  for (let i = 0; i < coded.length; i += 3) {
+    if (coded[i] === token && coded[i + 1] === flags) return coded[i + 2];
+  }
+  return null;
+};
+
 class Broadcast {
   #registry;
   #clients;
@@ -338,8 +347,12 @@ class Broadcast {
     let plain = null;
     // The same event in each negotiated codec's form, built on the first
     // recipient that speaks it (protocol.md#packet-codecs): one encode per
-    // form, however many members speak it.
+    // form, however many members speak it. `[token, flags, message, …]` — a
+    // handful of forms at most, found by comparing: a key written for every
+    // member (two template strings and a Map) cost a member of a codec room
+    // 270 ns where a JSON member costs 50 (bench/broadcast-revisions.js).
     let coded = null;
+    let eventKey = null;
     let sent = 0;
     for (const client of this.#recipients()) {
       if (this.#excluded?.has(client)) continue;
@@ -349,20 +362,23 @@ class Broadcast {
         let shared = message;
         const { codec } = client;
         if (codec?.negotiated === true) {
-          coded ??= new Map();
+          coded ??= [];
+          eventKey ??= `e:${name}`;
           // Typed where the member's connection agreed on the event's
           // schema: one more form, the same across every such member.
-          const agreed = codec.payloads?.has?.(`e:${name}`) === true;
-          const key = `${codec.token}/${client.attachments ? 2 : 1}/${agreed ? 1 : 0}`;
-          shared = coded.get(key);
-          if (shared === undefined) {
+          const table = codec.payloads;
+          const agreed = table !== undefined && table !== null && table.size > 0 && table.has(eventKey);
+          const flags = (client.attachments ? 2 : 0) + (agreed ? 1 : 0);
+          const { token } = codec;
+          shared = codedFor(coded, token, flags);
+          if (shared === null) {
             // Data that does not fit the schema comes back null, and this
             // form's members get the event untyped — written once for all
             // of them, like any other form.
-            const typed = agreed ? typedData(client, `e:${name}`, data) : null;
+            const typed = agreed ? typedData(client, eventKey, data) : null;
             const own = codec.encode(packet, typed ?? serialized, typed === null && client.attachments);
             shared = { text: own, frames: null, inner: null, compress: message.compress };
-            coded.set(key, shared);
+            coded.push(token, flags, shared);
           }
         } else if (binary && !client.attachments) {
           // Its own slots: `message.frames` may already hold the frame an

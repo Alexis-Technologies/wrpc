@@ -35,6 +35,7 @@ import {
   WrpcCodec,
   WrpcNegotiatedCodec,
   WrpcConnectionCodec,
+  WrpcCodecCarrier,
   CompressionOptions,
   Compressor,
 } from './src/client.js';
@@ -638,8 +639,23 @@ export declare class RpcServer extends Emitter {
    * codec token this server's codec picks, else the newest revision offered.
    */
   selectProtocol(offered: ReadonlyArray<string>): string;
+  /**
+   * The token this server's negotiated codec picks from what a client
+   * offered on `carrier` — a list, or the comma-joined text a header or a
+   * query carries — or null for JSON: no such codec, a server that speaks
+   * revision 1 (`attachments: false`), nothing in common. The one place
+   * every carrier asks.
+   */
+  selectCodec(offered: unknown, carrier: WrpcCodecCarrier): string | null;
+  /**
+   * The codec of a connection that agreed on `token`, or null for JSON (a
+   * token this server does not speak is logged as `codec.refused`).
+   * `stateless`: the one codec every request of a request/response carrier
+   * shares — it agrees on no payload.
+   */
+  openCodec(token: string, carrier: WrpcCodecCarrier, stateless?: boolean): WrpcConnectionCodec | null;
   /** The indices of a client's typed-payload offer this connection types (protocol.md#typed-payloads). */
-  agreePayloads(client: Client, offer: unknown): number[];
+  agreePayloads(client: Client, offer: unknown): ReadonlyArray<number>;
   /** Where the SSE stream lives: `${basePath}/events`. */
   readonly eventsPath: string;
   /** The SSE channel registry, or null when `sse: false`. */

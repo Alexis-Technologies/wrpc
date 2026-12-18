@@ -680,6 +680,8 @@ export declare class Router {
   addUnit(unitKey: string, definition: UnitDefinition): this;
   /** Adds a router-level hook after construction. Returns the router. */
   addHook(name: keyof RouterHooks, fn: Hook | SendHook | ConnectionHook): this;
+  /** Counts up whenever the router's units change: what a cache of what it holds is checked by. */
+  readonly epoch: number;
   /** The flattened pipeline for one procedure (host + router + unit + procedure). */
   hooksFor(proc: Procedure): Readonly<Record<string, ReadonlyArray<Hook>>>;
   /** The plan for one procedure — null for one this router does not hold. */
@@ -1295,9 +1297,9 @@ export class Client extends Emitter {
    */
   selectCodec(offered: unknown, carrier: string): string | null;
   /** Every packet of this connection from now on in the codec of `token`. */
-  openCodec(token: string): void;
+  openCodec(token: string, carrier?: string): void;
   /** The indices of a typed-payload offer (`pt` on a ping) this connection types from now on. */
-  agreePayloads(offer: unknown): number[];
+  agreePayloads(offer: unknown): ReadonlyArray<number>;
   /** The host this client belongs to (an RpcServer, a PeerHost); null for a standalone Client. */
   readonly server: ClientHost | null;
   /**

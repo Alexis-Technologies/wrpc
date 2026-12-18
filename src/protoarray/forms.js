@@ -78,13 +78,13 @@ const payloadIndex = (snapshot) => {
 // A decoded packet as the dispatcher expects one: the typed tag named, a
 // field the wire left out undefined — a null `auth` or `timeout` would be a
 // value there — and a payload left out null.
-const settle = (packet, payloads) => {
+const settle = (packet) => {
   const { type } = packet;
   if (type.charCodeAt(type.length - 1) === TILDE) {
     packet.type = type.slice(0, -1);
-    if (payloads === null) throw malformed(`a typed ${packet.type} on a connection that agreed on no payload`);
     // Its payload stays the wire of its schema: whoever knows which schema
-    // reads it (the table's read), after the checks a call goes through.
+    // reads it (the connection's table — a key it never agreed on is a
+    // 400 there), after the checks a call goes through.
     packet[TYPED_IN] = true;
   }
   for (const key in packet) {
@@ -134,16 +134,18 @@ const readUvar = (bytes, reader) => {
 };
 
 /**
- * One connection's codec, of one envelope version in one form. `text` and
- * `binary` are that version's envelope codecs (protoarray Schemas, or the
- * built-in standalone ones): `{ encode, decode, stringify }` and
- * `{ toBinary, fromBinary }`. `payloads` is the connection's payload table
- * (src/protoarray/payloads.js), or null.
+ * The codec of one token — one envelope version in one form — which every
+ * connection that agreed on it shares: it holds nothing of a connection
+ * (the payload table is the connection's own, beside it — `connectionOf`).
+ * `text` and `binary` are that version's envelope codecs (protoarray
+ * Schemas, or the built-in standalone ones): `{ encode, decode, stringify }`
+ * and `{ toBinary, fromBinary }`. Made per connection, its fifteen closures
+ * were 2.2 KiB of every connection — and of every HTTP request.
  */
-const openForm = ({ token, form, text, binary, index, payloads = null }) => {
+const openForm = ({ token, form, text, binary, index }) => {
   const fromWire = (wire) => {
     if (!Array.isArray(wire)) throw malformed('a packet is an array');
-    return settle(text.decode(wire), payloads);
+    return settle(text.decode(wire));
   };
   // The header of an attachments frame: the text wire of the packet, or of
   // each packet of a batch.
@@ -256,7 +258,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     const field = PAYLOAD_FIELD[kind];
     if (head === 0) {
       if (field !== undefined) packet[field] = null;
-      return settle(packet, payloads);
+      return settle(packet);
     }
     if (field === undefined) throw malformed(`a payload on a ${kind}`);
     const stop = reader.pos + head - 1;
@@ -266,7 +268,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     if (kind !== type) {
       // Typed: the payload table reads its bytes once the tag is named.
       packet[field] = body;
-      return settle(packet, payloads);
+      return settle(packet);
     }
     let value = null;
     try {
@@ -275,7 +277,7 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
       throw malformed('payload is not JSON');
     }
     packet[field] = value;
-    return settle(packet, payloads);
+    return settle(packet);
   };
 
   const decodeBinary = (bytes) => {
@@ -312,12 +314,11 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
     return frameOf(messages, true);
   };
 
-  return {
+  return Object.freeze({
     negotiated: true,
     token,
     form,
     contentType: form === 'text' ? TEXT_TYPE : BINARY_TYPE,
-    payloads,
     /**
      * A packet or a batch as this connection writes it. `serialized`: what
      * the Serialization stage made of the payload (one per packet of a
@@ -342,7 +343,21 @@ const openForm = ({ token, form, text, binary, index, payloads = null }) => {
       }
       return decodeText(decoder.decode(data));
     },
-  };
+  });
 };
 
-module.exports = { TEXT_TYPE, BINARY_TYPE, TYPED, PAYLOAD_FIELD, payloadIndex, openForm };
+/**
+ * One connection's codec: the form its token's connections share, and the
+ * payload table that is its own (src/protoarray/payloads.js).
+ */
+const connectionOf = (shared, payloads) => ({
+  negotiated: true,
+  token: shared.token,
+  form: shared.form,
+  contentType: shared.contentType,
+  payloads,
+  encode: shared.encode,
+  decode: shared.decode,
+});
+
+module.exports = { TEXT_TYPE, BINARY_TYPE, TYPED, PAYLOAD_FIELD, payloadIndex, openForm, connectionOf };
