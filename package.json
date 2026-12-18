@@ -321,7 +321,7 @@
     "socket.io": "^4.8.3",
     "socket.io-client": "^4.8.3",
     "tsd": "^0.33.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.69.0",
     "vitepress": "^1.6.4",
     "vitepress-plugin-mermaid": "^2.0.17",
