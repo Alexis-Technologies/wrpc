@@ -184,7 +184,13 @@ const ENTRIES = [
   // the client's offer of the schemas it holds (a contract, or the snapshots
   // introspection carries), and its payloads written and read by them —
   // 40,486 B against 39,936.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 40 },
+  // 40 -> 41 for review 8 on the client: an HTTP call under the codec sent
+  // again only on a server's word that it read none, a gateway's JSON error
+  // told from wRPC's answer, a typed payload that does not fit sent as JSON,
+  // and typed payloads in a module of their own (src/client/payloads.js —
+  // the class and the host it is handed are most of it): 41,151 B against
+  // 40,960.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 41 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -505,7 +511,11 @@ const ENTRIES = [
   // waited for, a serializer's word checked, an onSend hook handed the
   // answer without its result, a typed payload that does not fit sent as
   // JSON — 79,909 B against 79,872.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 79 },
+  // 79 -> 80 for the rest of that review: one table for the connections
+  // that make one offer, what an offer came to said in the host's log, and
+  // the client's typed payloads in a module of their own — 80,907 B
+  // against 80,896.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 80 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

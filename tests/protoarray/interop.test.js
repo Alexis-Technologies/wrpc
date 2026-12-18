@@ -65,6 +65,14 @@ describe('the protoarray codec against a published release', () => {
       });
     }
 
+    it(`should speak JSON over SSE to a ${version} server from a client with the codec`, { skip }, async (t) => {
+      require('../../src/sse/index.js');
+      const { http } = await boot(t, lib);
+      const client = await connect(t, next, http, { codec: protoarrayCodec(), transport: 'sse' });
+      assert.deepEqual(await client.api.echo.say({ a: 1 }), { a: 1 });
+      assert.equal(client.codec, null);
+    });
+
     it(`should serve a ${version} client over HTTP in JSON from a server with the codec`, { skip }, async (t) => {
       const { http } = await boot(t, next, { codec: protoarrayCodec() });
       const client = await connect(t, lib, http);

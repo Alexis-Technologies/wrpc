@@ -1045,6 +1045,7 @@ class Router {
   // How many times the set of units was built: what a cache keyed by this
   // router (the agreements of src/rpc/payloads.js) is held to.
   #epoch = 0;
+  #connectionHooks = null;
   // The rest.version strategy; `#rest` is taken by the trie above.
   #restOptions = null;
   // The router's level of the auth policy, and per procedure the levels
@@ -1204,16 +1205,23 @@ class Router {
 
   /** The host's and the router's connection lifecycle hooks, consumed by the host. */
   get connectionHooks() {
+    return this.#connectionHooks;
+  }
+
+  // Put together once, when the router is built or bound: a host reads
+  // them for every connection it attaches.
+  #connectionHooksOf() {
     const host = this.#host?.hooks;
     if (!host) return { onConnect: this.#hooks.onConnect, onDisconnect: this.#hooks.onDisconnect };
     return {
-      onConnect: [...host.onConnect, ...this.#hooks.onConnect],
-      onDisconnect: [...host.onDisconnect, ...this.#hooks.onDisconnect],
+      onConnect: host.onConnect.concat(this.#hooks.onConnect),
+      onDisconnect: host.onDisconnect.concat(this.#hooks.onDisconnect),
     };
   }
 
   #rebuildChains() {
     this.#epoch++;
+    this.#connectionHooks = this.#connectionHooksOf();
     this.#chains = new Map();
     for (const versions of this.#units.values()) {
       for (const entry of versions.values()) {

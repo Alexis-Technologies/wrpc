@@ -155,7 +155,7 @@ const HEAD_READS = {
   },
   'src/broker/redis/index.js': { 'const entry = buffered.shift();': 'a Deque' },
   'src/broker/tail.js': { 'const entry = reader.queue.shift();': 'a Deque' },
-  'src/client/core.js': {
+  'src/client/payloads.js': {
     'const offer = this.#offers.shift();':
       'the typed-payload offers of ONE connection whose pong has not come: one per open and per load()',
   },

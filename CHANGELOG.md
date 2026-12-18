@@ -90,6 +90,26 @@ narrower promise — see
   and sealed after that as before; an instance without the codec drops it
   and says `backplane.encoded` — so it is the second step of a rollout
   whose first put the codec on every instance.
+- **The codec in the logs and the metrics.** `codec.agreed` (debug) and the
+  counter `wrpc.server.codecs`, by carrier and form, for a connection that
+  agreed on it; `payloads.agreed` (debug) for what an offer of typed
+  payloads came to, `payloads.stale` for a client whose contract is of
+  another build — its payloads travel as JSON until it is deployed again —
+  and `payloads.uncompiled` for a schema the server's codec cannot compile,
+  with the reason (no protoarray injected, or protoarray's error); the
+  last two, like `codec.refused` and `payload.untyped`, aloud once in a
+  while on a host. `backplane.encoded` names why an envelope was not read
+  (`reason`: `compression`, `codec`, `envelope`, `schema`, `data`).
+- **One table for the clients of one build.** The connections that make
+  the same offer of typed payloads share the server's table of it, and
+  every connection of a token shares its codec: a connection that agreed
+  on 800 payloads holds 0.15 KiB where it would have held 58, an HTTP
+  request under the codec allocates nothing for it, and a room's event
+  reaches a member under the codec at about twice a JSON member's cost
+  (`bench/broadcast-revisions.js`). An offer is read up to 4096 keys.
+  `RpcServer#selectCodec` and `#openCodec` are the one place a carrier
+  asks which codec a connection speaks — a host at revision 1
+  (`attachments: false`) speaks none, on HTTP too.
 - **`wrpc types --protoarray <path>`** writes the codecs of every payload a
   server types — from the snapshots of `introspection: { snapshots: true }`
   — as one standalone module of protoarray's `inline` runtime (both wires),
@@ -345,8 +365,8 @@ narrower promise — see
   `400` first.
 - **Breaking: `validatorCompiler`, `serializerCompiler`, `validation`,
   `serializer` and `codec` are reserved keys of a unit**, like `hooks` and
-  `auth`: the unit's level of those settings (`codec` is the packet codec's,
-  from 4.1, and takes no value yet). A method under one of the names is
+  `auth`: the unit's level of those settings (`codec` is the packet codec's:
+  what it types, and where). A method under one of the names is
   refused with a `ConfigError` that says so.
 
 ### Fixed

@@ -192,10 +192,32 @@ describe('the protoarray codec over a WebSocket', () => {
             codec: protoarrayCodec({ forms }),
             engine: engine(),
           });
-          const client = await connectClient(t, url, { codec: protoarrayCodec({ forms }), batch: true });
+          // What the client's connection encoded: a packet each, or a batch.
+          const encoded = [];
+          const inner = protoarrayCodec({ forms });
+          const counting = {
+            ...inner,
+            open(token) {
+              const opened = inner.open(token);
+              return {
+                ...opened,
+                encode(value, serialized = null, frames = false) {
+                  encoded.push(Array.isArray(value) ? 'batch' : value.type);
+                  return opened.encode(value, serialized, frames);
+                },
+              };
+            },
+          };
+          const client = await connectClient(t, url, { codec: counting, batch: true });
           await client.load('test');
+          encoded.length = 0;
           const answers = await Promise.all([client.api.test.echo({ n: 1 }), client.api.test.echo({ n: 2 })]);
           assert.deepEqual(answers, [{ n: 1 }, { n: 2 }]);
+          // The text form frames a batch as JSON does — an array of its
+          // packets — so the texts written as the calls were queued ARE the
+          // batch; the binary form's frame is written from the packets.
+          const expected = forms[0] === 'text' ? ['call', 'call'] : ['call', 'call', 'batch'];
+          assert.deepEqual(encoded, expected);
         });
       });
     }

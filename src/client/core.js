@@ -38,6 +38,7 @@ const {
 } = require('../streams.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { pause, Renewal } = require('./renewal.js');
+const { typedRest, Payloads } = require('./payloads.js');
 const { createClientTelemetry } = require('../telemetry/client.js');
 const {
   META_HEADER,
@@ -50,7 +51,6 @@ const {
   FRAME_ATTACHMENTS,
   FRAME_PROTOARRAY,
   TYPED_IN,
-  TYPED_OUT,
   CODEC_TYPE,
 } = require('../wire.js');
 
@@ -428,19 +428,6 @@ const refusedStatus = (error) =>
     ? error.statusCode
     : 503;
 
-// A REST result written by its schema: the body names the schema's id
-// (`; schema=<id>`), held to the one this client read it with.
-const typedRest = (compiled, res) => {
-  if (!res.type.includes(`schema=${compiled.id}`)) {
-    throw new WrpcError('A typed REST result of another schema', { code: 500, expose: true });
-  }
-  try {
-    return compiled.decode(JSON.parse(res.text));
-  } catch (cause) {
-    throw new WrpcError('Invalid typed result', { code: 500, cause });
-  }
-};
-
 class ClientTransport extends Emitter {
   active = false;
   // Whether the connection stays open: only a persistent one can carry a
@@ -638,12 +625,17 @@ class WrpcClient extends Emitter {
   // A codec negotiated per connection (@alexify/wrpc/protoarray), or null:
   // each transport offers its tokens and opens the one the server picked.
   #negotiated = null;
-  // Typed payloads (protocol.md#typed-payloads): the schemas this client
-  // holds by payload key — its codec's contract, and what introspection's
-  // snapshots compiled to — and the offers whose pong has not come yet, in
-  // the order their pings left.
-  #payloadSchemas = new Map();
-  #offers = [];
+  // Typed payloads (protocol.md#typed-payloads), in src/client/payloads.js:
+  // the schemas this client holds, their offer and what the connection
+  // agreed on. It is handed what only the client knows of its connection.
+  #payloads = new Payloads({
+    table: () => this.#transport?.codec?.payloads ?? null,
+    offers: () => !this.#proxyPacket && Boolean(this.#transport.persistent),
+    compiles: () => typeof this.#negotiated?.compile === 'function',
+    compile: (snapshot) => this.#negotiated.compile(snapshot),
+    send: (packet) => this.send(packet),
+    debug: (entry) => this.#log.debug(entry),
+  });
   // Binary attachments (attachments.js): on by default, `attachments:
   // false` sends every packet as JSON as revision 1 did.
   #attachments = true;
@@ -869,7 +861,7 @@ class WrpcClient extends Emitter {
     if (codec !== undefined && codec !== null) {
       if (isNegotiatedCodec(codec)) {
         this.#negotiated = codec;
-        this.#learnContract(codec);
+        this.#payloads.learnContract(codec);
       } else if (!isCodec(codec)) {
         throw new ConfigError(
           'WrpcClient: options.codec must provide encode(packet)/decode(text), a rest section, or both — or be a negotiated codec (protoarrayCodec)',
@@ -1182,8 +1174,7 @@ class WrpcClient extends Emitter {
       // must surface through #escalate, not as an unhandled rejection.
       if (!this.#authenticate && !this.#renewal.carries) {
         this.emit('open').catch((error) => this.#escalate(error, 'listener.open'));
-        this.#offers = [];
-        this.#offerPayloads(null);
+        this.#payloads.opened();
         this.#renewal.reconnected();
         if (reconnected) this.#restore(attempts).catch((error) => this.#escalate(error, 'reconnect.restore'));
         return;
@@ -1316,81 +1307,8 @@ class WrpcClient extends Emitter {
     // is an observer, and one that throws must not take the restore with it.
     this.emit('open').catch((error) => this.#escalate(error, 'listener.open'));
     // A new connection agreed on nothing yet: everything held is offered.
-    this.#offers = [];
-    this.#offerPayloads(null);
+    this.#payloads.opened();
     if (reconnected) await this.#restore(attempts);
-  }
-
-  // The payloads this client holds a schema of, offered to the server on a
-  // ping (`pt`: `[key, schema id]`), which its pong answers with the ones it
-  // types (protocol.md#typed-payloads). Every key offered is readable from
-  // here on; one is written typed once the pong took it. `keys`: the keys
-  // a load just learned, or null for all — on a connection that agreed on
-  // a negotiated codec, and never behind a worker proxy, which forwards the
-  // server's packets to pages as they are.
-  #offerPayloads(keys) {
-    const table = this.#transport.codec?.payloads;
-    if (table === undefined || table === null || this.#proxyPacket || this.#payloadSchemas.size === 0) return;
-    // A request/response carrier has no connection to agree on: every
-    // request meets a server that knows nothing of the last one's.
-    if (!this.#transport.persistent) return;
-    const offer = [];
-    const entries = [];
-    for (const key of keys ?? this.#payloadSchemas.keys()) {
-      const compiled = this.#payloadSchemas.get(key);
-      if (compiled === undefined || (table.form === 'binary' && compiled.toBinary === null)) continue;
-      table.offer(key, compiled);
-      offer.push([key, compiled.id]);
-      entries.push(key);
-    }
-    if (offer.length === 0) return;
-    this.#offers.push({ table, keys: entries });
-    try {
-      this.send({ type: 'ping', pt: offer });
-    } catch {
-      // Not connected: the next open offers everything again.
-      this.#offers.pop();
-    }
-  }
-
-  // The pong of an offer: the indices it took, typed from here on.
-  #agreed(taken) {
-    const offer = this.#offers.shift();
-    if (offer === undefined || offer.table !== this.#transport.codec?.payloads || !Array.isArray(taken)) return;
-    for (const index of taken) {
-      if (Number.isInteger(index) && offer.keys[index] !== undefined) offer.table.agree(offer.keys[index]);
-    }
-  }
-
-  // The schemas a negotiated codec's `contract` holds, by payload key.
-  #learnContract(codec) {
-    if (typeof codec.contract !== 'function') return;
-    for (const [key, compiled] of codec.contract()) {
-      if (compiled !== null) this.#payloadSchemas.set(key, compiled);
-    }
-  }
-
-  // An outbound packet's payload written by its schema, where the connection
-  // agreed on `key`: the codec writes it under the payload's typed tag.
-  #typed(packet, key, value) {
-    const table = this.#transport.codec?.payloads;
-    if (table === undefined || table === null || table.size === 0 || value === undefined) return packet;
-    try {
-      const typed = table.write(key, value);
-      if (typed !== null) packet[TYPED_OUT] = typed;
-    } catch (error) {
-      // What its schema does not describe leaves as JSON, for the far end
-      // to answer as it answers a JSON client — a 400 from its own check —
-      // where the throw came out of the call before it left.
-      this.#log.debug({ event: 'payload.untyped', key, err: error });
-    }
-    return packet;
-  }
-
-  // An inbound payload, read by its schema where it arrived typed.
-  #untyped(packet, key, value) {
-    if (packet[TYPED_IN] !== true) return value;
-    return this.#transport.codec.payloads.read(key, value);
   }
 
   // A connection that failed its credential or its restore never proved
@@ -1847,7 +1765,10 @@ class WrpcClient extends Emitter {
     }
     if (pending.length > 1) {
       const { codec } = this.#transport;
-      if (codec) {
+      // A negotiated codec's text form frames a batch as JSON does — an
+      // array of its packets — so the texts written at enqueue are the
+      // batch, and no call is encoded twice.
+      if (codec && !(codec.negotiated === true && codec.form === 'text')) {
         // Only the codec knows its framing, so the batch array is encoded
         // whole — per-item texts served the size accounting (a documented
         // double encode on this deliberate slow path).
@@ -2014,7 +1935,7 @@ class WrpcClient extends Emitter {
     // Heartbeat first, and before the proxy hand-off: the pong answers a
     // ping this client sent, so it is never anyone else's packet.
     if (type === 'pong') {
-      if (packet.pt !== undefined) this.#agreed(packet.pt);
+      if (packet.pt !== undefined) this.#payloads.agreed(packet.pt);
       return void this.#onPong();
     }
     if (type === 'ping') return void this.send({ type: 'pong' });
@@ -2027,7 +1948,7 @@ class WrpcClient extends Emitter {
     if (type === 'event') {
       // An event carrying an id is an ask: the server wants an answer, and
       // that is a different contract from fan-out delivery to listeners.
-      const data = this.#untyped(packet, `e:${name}`, packet.data);
+      const data = this.#payloads.untyped(packet, 'e', name, packet.data);
       if (typeof id === 'string' && id) await this.#answerAsk(name, data, id);
       else await this.#handleEvent(name, data);
       return;
@@ -2046,7 +1967,7 @@ class WrpcClient extends Emitter {
     if (!packet.error) {
       if (packet[TYPED_IN] !== true) return void call.resolve(packet.result);
       try {
-        return void call.resolve(this.#untyped(packet, `r:${call.target}`, packet.result));
+        return void call.resolve(this.#payloads.untyped(packet, 'r', call.target, packet.result));
       } catch (error) {
         return void call.reject(new WrpcError('Invalid typed result', { code: 500, cause: error }));
       }
@@ -2094,7 +2015,7 @@ class WrpcClient extends Emitter {
       // A delivered value proves the credential works again: the NEXT
       // expiry, hours from now, earns its own one-shot refresh.
       record.renewedAt = 0;
-      const data = this.#untyped(packet, `d:${record.target}`, packet.data);
+      const data = this.#payloads.untyped(packet, 'd', record.target, packet.data);
       record.onData?.(data);
       record.stream?.push(data);
       return;
@@ -2166,7 +2087,7 @@ class WrpcClient extends Emitter {
     }
     try {
       const result = this.#shapeAnswer(name, await responder(data));
-      this.send(this.#typed({ type: 'callback', id, result }, `q:${name}`, result));
+      this.send(this.#payloads.typed({ type: 'callback', id, result }, 'q', name, result));
     } catch (error) {
       const code = typeof error?.code === 'number' ? error.code : 500;
       // Same exposure rule the server applies, to the message as to the
@@ -2446,46 +2367,9 @@ class WrpcClient extends Emitter {
     }
   }
 
-  // The schemas of a unit's typed payloads, from the snapshots its
-  // introspection carried (`introspection: { snapshots: true }`), compiled by
-  // the codec's injected protoarray — and offered on the connection.
-  #learnPayloads(unit, instance) {
-    if (this.#negotiated === null || typeof this.#negotiated.compile !== 'function') return;
-    const learnt = [];
-    const learn = (key, snapshot) => {
-      if (snapshot === undefined || this.#payloadSchemas.has(key)) return;
-      const compiled = this.#negotiated.compile(snapshot);
-      if (compiled === null) return;
-      this.#payloadSchemas.set(key, compiled);
-      learnt.push(key);
-    };
-    for (const name of Object.keys(instance)) {
-      const info = instance[name];
-      if (typeof info !== 'object' || info === null) continue;
-      if (name === 'on' || name === 'emits') {
-        for (const event of Object.keys(info)) {
-          const snapshots = info[event]?.snapshots;
-          if (typeof snapshots !== 'object' || snapshots === null) continue;
-          if (name === 'on') learn(`o:${unit}/${event}`, snapshots.args);
-          else {
-            learn(`e:${unit}/${event}`, snapshots.data);
-            learn(`q:${unit}/${event}`, snapshots.returns);
-          }
-        }
-        continue;
-      }
-      const { snapshots } = info;
-      if (typeof snapshots !== 'object' || snapshots === null) continue;
-      learn(`a:${unit}/${name}`, snapshots.args);
-      learn(`r:${unit}/${name}`, snapshots.result);
-      learn(`d:${unit}/${name}`, snapshots.data);
-    }
-    if (learnt.length > 0 && this.active) this.#offerPayloads(learnt);
-  }
-
   #scaffoldUnit(unit, instance) {
     this.#learnAnswers(unit, instance.emits);
-    this.#learnPayloads(unit, instance);
+    this.#payloads.learnUnit(unit, instance, this.active);
     // Reuse the unit's emitter when it already exists: a reconnect reloads
     // every unit, and replacing the object would silently drop every event
     // listener the caller registered on it.
@@ -2532,7 +2416,7 @@ class WrpcClient extends Emitter {
    * where the transport has none or the packet does not fit in one.
    */
   sendEvent(name, data, options = null) {
-    const packet = this.#typed({ type: 'event', name, data }, `o:${name}`, data);
+    const packet = this.#payloads.typed({ type: 'event', name, data }, 'o', name, data);
     const { credential } = this.#renewal;
     if (credential !== null) packet.auth = credential;
     // Fire-and-forget still deserves a parent: the server opens a CONSUMER
@@ -2633,7 +2517,7 @@ class WrpcClient extends Emitter {
   #callOnce(target, args, options = {}) {
     const id = this.#generateId();
     const { signal } = options;
-    const packet = this.#typed({ type: 'call', id, method: target, args }, `a:${target}`, args);
+    const packet = this.#payloads.typed({ type: 'call', id, method: target, args }, 'a', target, args);
     const { credential } = this.#renewal;
     if (credential !== null) packet.auth = credential;
     if (options.meta !== undefined) packet.meta = options.meta;
@@ -2722,7 +2606,7 @@ class WrpcClient extends Emitter {
       // problem by construction: this leg is one call per request.
       // A result this client holds the schema of may come back written by
       // it, where the server's `codec.rest` is on (protocol.md#rest-bodies).
-      typed = target === null ? undefined : this.#payloadSchemas.get(`r:${target}`);
+      typed = target === null ? undefined : this.#payloads.schemaOf('r', target);
       const accept = typed === undefined ? null : `${CODEC_TYPE}, application/json`;
       res = await this.#transport.request(method, url, body, signal, { rest, meta, trace, accept });
     } catch (error) {
@@ -2972,11 +2856,8 @@ class WrpcClient extends Emitter {
   }
 
   #openSubscription(record) {
-    const packet = this.#typed(
-      { type: 'subscribe', id: record.id, method: record.target, args: record.args },
-      `a:${record.target}`,
-      record.args,
-    );
+    const subscribe = { type: 'subscribe', id: record.id, method: record.target, args: record.args };
+    const packet = this.#payloads.typed(subscribe, 'a', record.target, record.args);
     const { credential } = this.#renewal;
     if (credential !== null) packet.auth = credential;
     record.generation = this.#renewal.generation;

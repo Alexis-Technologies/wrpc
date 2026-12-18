@@ -274,7 +274,7 @@ const protoarrayCodec = (options = {}) => {
     /** A client's schemas of the payloads it may type, by key, compiled — empty without a contract. */
     contract() {
       const out = new Map();
-      if (contract !== null) for (const [key, schema] of contract) out.set(key, compile(schema));
+      if (contract !== null) for (const entry of contract) out.set(entry[0], compile(entry[1]));
       return out;
     },
     /** A payload's schema, compiled, or null where it cannot be (protocol.md#typed-payloads). */

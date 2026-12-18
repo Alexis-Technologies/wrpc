@@ -179,5 +179,20 @@ of a rollout whose first put the codec on every instance.
   WebSockets speak JSON.
 - An absent payload — a procedure that returns nothing — arrives as `null`
   on a codec connection: the wire does not tell the two apart.
+- A typed payload arrives as its schema gives it: a field the value left
+  out is **present, and `null`** — `{ name: 'Ada' }` sent by a schema with
+  an optional `age` is read as `{ name: 'Ada', age: null }`, where a JSON
+  connection hands the handler `{ name: 'Ada' }`. Test a field for a value
+  (`args.age == null`), not for its presence (`'age' in args`), in code
+  that serves both.
+- The codec types a result by the procedure's `output` — its metaschema
+  schema — and a serializer writes it by `schema.response`. Where a
+  procedure declares both, keep them one shape: a client that agreed on the
+  schema gets the fields `output` names, a JSON client the ones
+  `schema.response` does.
+- On packet-mode HTTP a call written with the codec is sent again, as JSON,
+  only when a server said it read none of it — a `415`, or the answers of an
+  instance without the codec, which name no call — and once. A gateway's
+  own answer sends nothing again: the call fails with its status.
 - A stateless broker request stays JSON; a session negotiates.
 - `WrpcClientProxy` posts its pages JSON whatever its own uplink speaks.

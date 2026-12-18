@@ -12,7 +12,7 @@
 // A version is a list of packet kinds, each a union branch picked by
 // `type`. The envelope evolves by appending: a new version may add a branch
 // at the end of the union or a field at the end of a branch, never move,
-// rename or retype one (tests/protoarray/envelope.test.js holds each version
+// rename or retype one (tests/protoarray/codec.test.js holds each version
 // to the one before it with protoarray's ./evolve), so the two ends of a
 // connection pick the newest version both know (`select` in
 // src/protoarray/index.js) and every older version stays readable. The
