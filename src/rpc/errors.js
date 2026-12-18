@@ -78,4 +78,16 @@ const lineLevels = (interval = LOUD_INTERVAL, max = 0) => {
   };
 };
 
-module.exports = { LOUD_INTERVAL, publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels };
+// The level of a line about what a PEER did — or about what its packets
+// made this side do, over and over: `warn` for the first of a kind on a
+// host, `debug` for LOUD_INTERVAL after it. One limiter per host (a server,
+// a peer host; a client on its own is its own), made on its first line.
+const spoken = new WeakMap();
+const levelFor = (client, kind) => {
+  const host = client.server ?? client;
+  let levels = spoken.get(host);
+  if (levels === undefined) spoken.set(host, (levels = lineLevels()));
+  return levels(kind);
+};
+
+module.exports = { LOUD_INTERVAL, publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels, levelFor };

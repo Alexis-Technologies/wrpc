@@ -13,6 +13,7 @@ const { Schema } = require('@alexify/metaschema');
 const { defineRouter, procedure } = require('../../index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { recorder } = require('../helpers/recorder.js');
 
 const In = new Schema('In', { name: 'string', age: 'number' });
 const Out = new Schema('Out', { greeting: 'string', at: 'number' });
@@ -132,6 +133,107 @@ describe('typed payloads', () => {
         client.respond('users/poll', async () => ({ choice: 'b' }));
         const [peer] = server.rpc.clients;
         assert.deepEqual(await peer.ask('users/poll', {}), { choice: 'b' });
+      });
+
+      // A value its schema does not describe is no reason to fail what holds
+      // it — nor to fail it for the clients that agreed on the schema alone:
+      // that one payload leaves as JSON, and the line names its key.
+      it('should send a payload that does not fit its schema as JSON, say so once, and keep typing the rest', async (t) => {
+        const log = recorder();
+        let odd = null;
+        const misfit = defineRouter(
+          {
+            users: {
+              hello: procedure({
+                access: 'public',
+                input: In,
+                output: Out,
+                handler: async (_context, { name }) => odd ?? { greeting: `hi ${name}`, at: 1 },
+              }),
+              feed: procedure({
+                access: 'public',
+                subscription: true,
+                output: Out,
+                handler: async function* () {
+                  yield { greeting: 'a', at: 1 };
+                  yield [1, 2];
+                  yield { greeting: 'b', at: 2 };
+                },
+              }),
+              shout: procedure({
+                access: 'public',
+                handler: async (context, { data }) => ({ sent: context.server.broadcast('users/tick', data) }),
+              }),
+              emits: { tick: { data: Tick } },
+            },
+          },
+          { codec: { payloads: true } },
+        );
+        const serverCodec = spied(codecOf([form]));
+        const boots = { router: misfit, codec: serverCodec, introspection: { snapshots: true }, logger: log.writer };
+        const { url } = await bootServer(t, boots);
+        const json = await connectClient(t, url);
+        const typed = await connectClient(t, url, { codec: codecOf([form]) });
+        await json.load('users');
+        await typed.load('users');
+        await waitFor(() => typed.codec?.payloads?.size > 0, 'the offer was answered');
+        const args = { name: 'A', age: 1 };
+        for (const value of [[1, 2], ['x']]) {
+          odd = value;
+          assert.deepEqual(await typed.api.users.hello(args), await json.api.users.hello(args));
+        }
+        odd = null;
+        const before = serverCodec.written.length;
+        assert.deepEqual(await typed.api.users.hello(args), { greeting: 'hi A', at: 1 });
+        const answer = serverCodec.written[before];
+        // The next result is typed again: `callback~`, tag 3.
+        if (form === 'text') assert.match(answer, /^\[3,/);
+        else assert.equal(answer[4], 3);
+        const said = log.all('payload.untyped');
+        assert.deepEqual(
+          said.map((entry) => [entry.level, entry.key]),
+          [
+            ['warn', 'r:users/hello'],
+            ['debug', 'r:users/hello'],
+          ],
+          'said aloud once for the key, not once a packet',
+        );
+        const seen = [];
+        for await (const value of typed.api.users.feed.iterate({})) seen.push(value);
+        assert.deepEqual(seen, [{ greeting: 'a', at: 1 }, [1, 2], { greeting: 'b', at: 2 }]);
+        // A room: every member that agreed on the schema still hears the
+        // event, written once for all of them.
+        const members = [typed];
+        for (let i = 0; i < 4; i++) {
+          const member = await connectClient(t, url, { codec: codecOf([form]) });
+          await member.load('users');
+          members.push(member);
+        }
+        await waitFor(() => members.every((member) => member.codec?.payloads?.size > 0), 'every member agreed');
+        const ticks = [];
+        for (const member of members) member.api.users.on('tick', (data) => ticks.push(data));
+        const written = serverCodec.written.length;
+        assert.deepEqual(await json.api.users.shout({ data: 'not a tick' }), { sent: 6 });
+        await waitFor(() => ticks.length === 5, 'every typed member heard it');
+        assert.deepEqual(ticks, Array(5).fill('not a tick'));
+        assert.equal(serverCodec.written.length - written, 1, 'one encode for the five');
+        assert.deepEqual(
+          log.entries.filter((entry) => entry.level === 'error'),
+          [],
+        );
+        assert.deepEqual(
+          log.loud().map((entry) => entry.key),
+          ['r:users/hello', 'd:users/feed', 'e:users/tick'],
+          'one line aloud for each key',
+        );
+      });
+
+      it('should send args that do not fit their schema as JSON, for the server to answer as it answers JSON', async (t) => {
+        const { client } = await boot(t, [form]);
+        // Written by the schema this threw out of the call, before it left;
+        // as JSON the server's own check answers, as it does a JSON client.
+        await assert.rejects(client.api.users.hello('not the args'), (error) => error.code === 400);
+        assert.deepEqual(await client.api.users.hello({ name: 'Ada', age: 36 }), { greeting: 'hi Ada 36', at: 1 });
       });
     });
   }

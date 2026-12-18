@@ -498,7 +498,11 @@ const ENTRIES = [
   // 75 -> 78 for typed payloads on both halves: the client's, and the host's
   // agreement, the router's `codec` settings at every level (their checks
   // say what is wrong by name) and its snapshots — 79,165 B against 76,800.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 78 },
+  // 78 -> 79 for review 8's fixes on the host's half: a validator's promise
+  // waited for, a serializer's word checked, an onSend hook handed the
+  // answer without its result, a typed payload that does not fit sent as
+  // JSON — 79,909 B against 79,872.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 79 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

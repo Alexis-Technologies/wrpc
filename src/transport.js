@@ -364,8 +364,11 @@ class ServerHttpTransport extends ServerTransport {
     const { typed } = this.#rest;
     const hooked = serialized !== null && serialized.replaced === true;
     if (typed !== undefined && typed !== null && packet.result !== undefined && !hooked) {
-      this.headers['Content-Type'] = `${CODEC_TYPE}; schema=${typed.id}`;
-      return this.#writeCacheable(JSON.stringify(typed.encode(packet.result)), status);
+      const wire = this.#typedResult(typed, packet.result);
+      if (wire !== null) {
+        this.headers['Content-Type'] = `${CODEC_TYPE}; schema=${typed.id}`;
+        return this.#writeCacheable(JSON.stringify(wire), status);
+      }
     }
     if (payload === null || payload === undefined) return this.#writeCacheable(restBody(codec, packet.result), status);
     if (codec === null) return this.#writeCacheable(payload, status);
@@ -373,6 +376,17 @@ class ServerHttpTransport extends ServerTransport {
     // or a hook wrote the payload.
     const value = serialized.projected ? reshaped(packet, serialized).result : packet.result;
     return this.#writeCacheable(codec.encode(value === undefined ? null : value), status);
+  }
+
+  // A result by its schema — or null for one the schema does not describe:
+  // it leaves as the JSON every caller reads, and `rest.untyped` is told.
+  #typedResult(typed, result) {
+    try {
+      return typed.encode(result);
+    } catch (error) {
+      this.#rest.untyped?.(error);
+      return null;
+    }
   }
 
   // One batch answer: the codec's framing, an attachments frame when any

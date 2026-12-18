@@ -15,6 +15,7 @@ const { Schema } = require('@alexify/metaschema');
 const { defineRouter, procedure } = require('../../index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
+const { recorder } = require('../helpers/recorder.js');
 
 const In = new Schema('In', { name: 'string', age: 'number' });
 const Out = new Schema('Out', { greeting: 'string', at: 'number' });
@@ -81,6 +82,32 @@ describe('REST bodies under the protoarray codec', () => {
     assert.match(typed.headers.get('vary') ?? '', /Accept/);
     const plain = await fetch(`${origin}/api/people/ada`);
     assert.deepEqual(await plain.json(), { greeting: 'hi ada', at: 2 });
+  });
+
+  it('should write a result that does not fit its schema as JSON, to a caller that asked for it typed too', async (t) => {
+    const log = recorder();
+    const odd = defineRouter(
+      {
+        users: {
+          get: procedure({
+            access: 'public',
+            output: Out,
+            http: { method: 'GET', path: '/people/:name' },
+            handler: async () => ['not', 'an', 'Out'],
+          }),
+        },
+      },
+      { codec: { rest: true } },
+    );
+    const { origin } = await bootServer(t, { router: odd, codec: codec(), logger: log.writer });
+    const res = await fetch(`${origin}/api/people/ada`, { headers: { Accept: 'application/x-protoarray' } });
+    assert.equal(res.status, 200);
+    assert.ok(!res.headers.get('content-type').startsWith('application/x-protoarray'));
+    assert.deepEqual(await res.json(), ['not', 'an', 'Out']);
+    assert.deepEqual(
+      log.loud().map((entry) => [entry.level, entry.event, entry.key]),
+      [['warn', 'payload.untyped', 'r:users/get']],
+    );
   });
 
   it('should refuse a typed result that does not hold by its schema with a 500, not as a request that failed', async (t) => {

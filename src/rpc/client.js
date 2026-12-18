@@ -25,8 +25,8 @@ const { clip } = require('./errors.js');
 // host, a standalone Client) must not pull the whole server facade into a
 // browser bundle for it.
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
-const { packetText, serializedData } = require('./server-transport.js');
-const { typedPayload } = require('./payloads.js');
+const { packetText } = require('./server-transport.js');
+const { types, dataPayload } = require('./payloads.js');
 const { TYPED_IN } = require('../wire.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
@@ -559,10 +559,8 @@ class Client extends Emitter {
   // (`schema.data`), or null where it has none.
   #eventData(name, data) {
     // Typed, where the connection agreed on the event's schema.
-    const typed = typedPayload(this, `e:${name}`, data);
-    if (typed !== null) return { field: 'data', payload: undefined, projected: true, typed };
     const serialize = this.#server?.router?.eventSerializer?.(name) ?? null;
-    return serialize === null ? null : serializedData(this, serialize, data, 'An event');
+    return dataPayload(this, types(this) ? `e:${name}` : null, serialize, data, 'An event');
   }
 
   /**

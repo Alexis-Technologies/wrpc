@@ -74,6 +74,10 @@ narrower promise — see
   client takes them from `protoarrayCodec({ contract })` or from the
   snapshots `introspection: { snapshots: true }` carries. A typed result
   replaces the serializer; a typed payload that does not read is a `400`.
+  A value its schema does not describe (a result of `null`, an array where
+  the schema is a record) leaves as JSON — that one payload, with a
+  `payload.untyped` line naming its key — so a call answers a client that
+  agreed on the schema as it answers a JSON one.
 - **REST bodies and the backplane under the codec**, where a level's
   `codec.rest` / `codec.backplane` turns them on. A REST body is written by
   a schema where it IS the value the schema describes: a conventional

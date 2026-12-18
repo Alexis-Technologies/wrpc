@@ -1761,6 +1761,15 @@ A typed payload that does not read is the call's `400`. A schema's id is
 the fingerprint of its canonical form, so a schema that changed at one end
 is simply not agreed on.
 
+Typing is per packet, never a promise: an end MAY write any payload of an
+agreed key untyped, as JSON under the plain tag, and the other end reads
+it as it reads any JSON payload. wRPC does so for a value its schema does
+not describe — a result of `null`, an array where the schema is a record —
+so that one packet leaves as JSON (and the end that wrote it logs
+`payload.untyped` with the key), and the peers that agreed on the schema
+are answered as a JSON peer is. A typed payload decodes as its schema
+gives it: a field the value left out is present, and `null`.
+
 `introspection: { snapshots: true }` puts the metaschema snapshot of each
 schema a payload is typed by into introspection — `snapshots: { args,
 result | data }` on a method, `{ args }` on an `on` handler, `{ data,

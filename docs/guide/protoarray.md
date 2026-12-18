@@ -142,6 +142,16 @@ level types them. A schema that changed at one end is not agreed on, and
 that payload travels as JSON. A typed result replaces the serializer — the
 schema is the projection; a typed payload that does not read is a `400`.
 
+A value its schema does not describe — a handler that answers `null`, or
+an array where the schema is a record — is not an error of the codec's:
+that one payload leaves as JSON, the server logs `payload.untyped` with
+its key, and the client that agreed on the schema is answered exactly as a
+JSON client is. That covers what cannot be written. A value that can be
+written and is still wrong — a number where the schema says string — is
+written, and refused by the end that reads it (`Invalid typed result`): to
+catch those where they are made, check results against their schema while
+you test, with `validation: { output: true }` on the level they belong to.
+
 ## REST bodies {#rest-bodies}
 
 With `codec.rest` on a level, a REST body is written by a schema where it

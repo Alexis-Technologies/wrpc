@@ -1375,8 +1375,15 @@ class WrpcClient extends Emitter {
   #typed(packet, key, value) {
     const table = this.#transport.codec?.payloads;
     if (table === undefined || table === null || table.size === 0 || value === undefined) return packet;
-    const typed = table.write(key, value);
-    if (typed !== null) packet[TYPED_OUT] = typed;
+    try {
+      const typed = table.write(key, value);
+      if (typed !== null) packet[TYPED_OUT] = typed;
+    } catch (error) {
+      // What its schema does not describe leaves as JSON, for the far end
+      // to answer as it answers a JSON client — a 400 from its own check —
+      // where the throw came out of the call before it left.
+      this.#log.debug({ event: 'payload.untyped', key, err: error });
+    }
     return packet;
   }
 

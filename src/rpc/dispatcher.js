@@ -8,8 +8,9 @@ const { hasBytes, encodeAttachments, isAttachmentsFrame, decodeAttachments } = r
 const { FRAME_MARK, FRAME_PROTOARRAY, TYPED_IN } = require('../wire.js');
 const { runSubscription } = require('./subscriptions.js');
 const { written, answerHead } = require('./server-transport.js');
+const { types, typedData } = require('./payloads.js');
 const { runHooks, runShaping, runHooksSafe } = require('./router.js');
-const { publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels } = require('./errors.js');
+const { publicErrorMessage, publicErrorDetails, wireError, clip, levelFor } = require('./errors.js');
 const { SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { WrpcError, ClosedError } = require('../errors.js');
 
@@ -46,8 +47,9 @@ const PROTO_KEY = '__proto__';
 // be a warn (or an error with a stack) for every packet, so a peer wrote
 // the log at the speed it could send. Per host and per kind, not per
 // connection: on HTTP every request is a connection of its own. The kinds
-// are this file's own names — a closed set — so the table cannot grow.
-const spoken = new WeakMap();
+// are names of the code's own — a closed set — so the table cannot grow
+// (`levelFor` in src/rpc/errors.js, which the payload table and the
+// backplane share).
 
 // What unresolved method/event names become in metric series and span
 // names. The raw string is peer-controlled: a scanner spraying random
@@ -111,12 +113,6 @@ const sanitizeMeta = (value, limit) => {
   // for the sake of application code that would spread the bag into a config.
   if (Object.hasOwn(value, PROTO_KEY)) delete value[PROTO_KEY];
   return Object.freeze(value);
-};
-const levelFor = (client, kind) => {
-  const host = client.server ?? client;
-  let levels = spoken.get(host);
-  if (levels === undefined) spoken.set(host, (levels = lineLevels()));
-  return levels(kind);
 };
 
 const isError = (value) => value?.constructor?.name?.includes('Error') || false;
@@ -275,11 +271,13 @@ const serializeAnswer = (client, serialize, callback, hooked, method = null) => 
   // projection a schema already is. A hook is handed the JSON.
   const { codec } = client;
   // The key is built only on a connection that agreed on any: a JSON one
-  // pays one read here, never a string per call.
-  if (method !== null && codec !== null && codec.negotiated === true && codec.payloads?.size > 0) {
-    const typed = codec.payloads.write(`r:${method}`, result);
+  // pays one read here, never a string per call. A result that does not
+  // fit its schema comes back null, and is written as any other below.
+  if (method !== null && types(client)) {
+    const typed = typedData(client, `r:${method}`, result, 'result');
     if (typed !== null) {
-      return { field: 'result', payload: hooked ? JSON.stringify(result) : undefined, projected: true, typed };
+      if (hooked) typed.payload = JSON.stringify(result);
+      return typed;
     }
   }
   if (client.attachments && (codec === null || codec.negotiated === true) && hasBytes(result)) {
@@ -1272,7 +1270,6 @@ module.exports = {
   DEFAULT_MAX_BATCH,
   UNKNOWN_TARGET,
   sanitizeMeta,
-  levelFor,
   isError,
   split,
   parseParams,

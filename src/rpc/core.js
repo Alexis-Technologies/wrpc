@@ -57,7 +57,6 @@ const {
   parseParams,
   DEFAULT_MAX_BATCH,
   UNKNOWN_TARGET,
-  levelFor,
   parseTarget,
 } = require('./dispatcher.js');
 const { checkHeader } = require('./rest.js');
@@ -78,7 +77,7 @@ const {
 const { DEFAULT_META_MAX, declaredData } = require('./meta.js');
 const { readDeclared, normalizeDeclaredHeaders } = require('./handshake.js');
 const { AMBIENT_HEADERS } = require('./reserved.js');
-const { clip, lineLevels } = require('./errors.js');
+const { clip, lineLevels, levelFor } = require('./errors.js');
 const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 const { createAuthGate, gateFor } = require('../auth/gate.js');
 const { isInactive, sayInactive } = require('../auth/inactive.js');
@@ -1001,6 +1000,14 @@ class RpcServer extends Emitter {
   #eventSchema(name) {
     const found = this.#router.payloadSource(`e:${name}`);
     return found === null ? null : this.#negotiated.compile(found.source);
+  }
+
+  // A declared route's result its schema does not describe left as JSON
+  // (`#typedResult` in src/transport.js): said like a packet's
+  // (`writeTyped` in src/rpc/payloads.js), once in a while per key.
+  #untyped(route, error) {
+    const key = `r:${route.unitKey}/${route.methodName}`;
+    this.#log[levelFor(this, `payload.untyped ${key}`)]({ event: 'payload.untyped', key, err: error });
   }
 
   // The tokens this server's negotiated codec speaks on `carrier`, as the
@@ -2120,6 +2127,7 @@ class RpcServer extends Emitter {
             status: route.http.status,
             codec: restCodec,
             typed: typing.output,
+            untyped: typing.output === null ? null : (error) => this.#untyped(route, error),
             headers: route.http.headers,
             cache: route.http.cache,
             access: route.proc.access,

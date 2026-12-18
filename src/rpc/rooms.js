@@ -4,7 +4,7 @@ const { jsonParse, backoffDelay } = require('../utils.js');
 const { createLoggerWriter } = require('../logging.js');
 const { hasBytes, encodeAttachments } = require('../attachments.js');
 const { packetText, reshaped, serializedData } = require('./server-transport.js');
-const { typedPayload } = require('./payloads.js');
+const { types, typedData } = require('./payloads.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
 
 // Rooms: named groups of clients, layered on top of the existing
@@ -356,11 +356,11 @@ class Broadcast {
           const key = `${codec.token}/${client.attachments ? 2 : 1}/${agreed ? 1 : 0}`;
           shared = coded.get(key);
           if (shared === undefined) {
-            const typed = agreed ? codec.payloads.write(`e:${name}`, data) : null;
-            const own =
-              typed === null
-                ? codec.encode(packet, serialized, client.attachments)
-                : codec.encode(packet, { field: 'data', payload: undefined, projected: true, typed });
+            // Data that does not fit the schema comes back null, and this
+            // form's members get the event untyped — written once for all
+            // of them, like any other form.
+            const typed = agreed ? typedData(client, `e:${name}`, data) : null;
+            const own = codec.encode(packet, typed ?? serialized, typed === null && client.attachments);
             shared = { text: own, frames: null, inner: null, compress: message.compress };
             coded.set(key, shared);
           }
@@ -473,9 +473,8 @@ class Broadcast {
           const { codec } = client;
           let frame = null;
           if (codec?.negotiated === true) {
-            const typed = typedPayload(client, `e:${name}`, data);
-            const own = typed === null ? serialized : { field: 'data', payload: undefined, projected: true, typed };
-            frame = codec.encode({ type: 'event', name, data, id }, own, client.attachments);
+            const typed = types(client) ? typedData(client, `e:${name}`, data) : null;
+            frame = codec.encode({ type: 'event', name, data, id }, typed ?? serialized, client.attachments);
           } else if (this.#codec) frame = this.#codec.encode(reshaped({ type: 'event', name, data, id }, serialized));
           else frame = `${prefix},"id":${JSON.stringify(id)}}`;
           client.sendRaw(frame);

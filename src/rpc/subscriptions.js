@@ -28,8 +28,7 @@
 const { EventStream, createEventStream } = require('../utils.js');
 const { publicErrorMessage, wireError, clip } = require('./errors.js');
 const { ConfigError } = require('../errors.js');
-const { serializedData } = require('./server-transport.js');
-const { typedPayload } = require('./payloads.js');
+const { dataPayload } = require('./payloads.js');
 
 const TRACKED = Symbol.for('wrpc.tracked');
 
@@ -106,12 +105,8 @@ const runSubscription = async (
       const packet = isTracked(value)
         ? { type: 'data', id, eventId: value.id, data: value.data }
         : { type: 'data', id, data: value };
-      const typed = key === null ? null : typedPayload(client, key, packet.data);
-      let flushed = true;
-      if (typed !== null) {
-        flushed = client.send(packet, { serialized: { field: 'data', payload: undefined, projected: true, typed } });
-      } else if (serialize === null) flushed = client.send(packet);
-      else flushed = client.send(packet, { serialized: serializedData(client, serialize, packet.data, 'A value') });
+      const serialized = dataPayload(client, key, serialize, packet.data, 'A value');
+      const flushed = serialized === null ? client.send(packet) : client.send(packet, { serialized });
       if (stats) stats.values++;
       if (flushed === false) {
         client.otel.recordBackpressure(client.transportKind);
