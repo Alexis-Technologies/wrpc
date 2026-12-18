@@ -395,6 +395,29 @@ describe('agreePayloads', () => {
     assert.notStrictEqual(after.codec.payloads, before.codec.payloads);
   });
 
+  it('should keep no offer that names nothing of the router, nor one past an ordinary size', () => {
+    // What a peer offers is its text, and a kept offer is this host's
+    // memory: garbage is answered and forgotten, each connection for itself.
+    const garbage = () => [['a:nobody/here', 'deadbeef']];
+    const one = clientOf('text');
+    const two = clientOf('text');
+    assert.deepEqual(agreePayloads(codec, bound, one, garbage()), []);
+    assert.deepEqual(agreePayloads(codec, bound, two, garbage()), []);
+    assert.equal(one.codec.payloads.sealed, false);
+    assert.notStrictEqual(two.codec.payloads, one.codec.payloads);
+    // A real key in an offer too long to be an application's: taken, not kept.
+    const long = () => [
+      ['a:users/hello', id],
+      ...Array.from({ length: 4000 }, (_, i) => [`a:none/${'x'.repeat(80)}${i}`, id]),
+    ];
+    const big = clientOf('text');
+    const next = clientOf('text');
+    assert.deepEqual(agreePayloads(codec, bound, big, long()), [0]);
+    assert.deepEqual(agreePayloads(codec, bound, next, long()), [0]);
+    assert.notStrictEqual(next.codec.payloads, big.codec.payloads);
+    assert.equal(big.codec.payloads.sealed, false);
+  });
+
   it('should say what an offer came to, and aloud a contract of another build or a schema it cannot compile', () => {
     const { createLoggerWriter } = require('../../src/logging.js');
     const log = recorder();

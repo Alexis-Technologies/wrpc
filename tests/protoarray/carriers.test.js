@@ -329,13 +329,14 @@ describe('the protoarray codec past the WebSocket', () => {
       return new Response(JSON.stringify(error), { status: 415, headers });
     };
     const TOKENS = protoarrayCodec().offers('http').join(', ');
-    const client = await connectClient(t, `${origin}/api`, { codec: protoarrayCodec(), fetch, callTimeout: 300 });
+    const client = await connectClient(t, `${origin}/api`, { codec: protoarrayCodec(), fetch, callTimeout: 30_000 });
     client.on('error', () => {});
     await client.call('pay/charge', {});
     await client.call('pay/charge', {});
     refusing = true;
     requests = 0;
-    await assert.rejects(client.call('pay/charge', {}));
+    // Refused twice, the call fails with that status — at once, not at its timeout.
+    await assert.rejects(client.call('pay/charge', {}), (error) => error.code === 415);
     assert.equal(requests, 2, 'the body, and the same packets once more');
     assert.equal(state.runs, 2);
   });

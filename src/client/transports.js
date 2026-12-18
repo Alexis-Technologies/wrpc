@@ -702,10 +702,14 @@ class ClientHttpTransport extends ClientTransport {
         // else proves nothing: a gateway's 504 comes after the server behind
         // it may have run the call, and sending it again ran it twice.
         const unread = codec !== null && !read && (res.status === 415 || namesNoCall(jsonParse(text)));
+        // Refused a second time: these calls fail now, with that status,
+        // rather than wait out their timeout on answers that name none of
+        // them (before the codec changes: `data` is read back by its own).
+        if (unread && resent) return void this.failPackets(data, res.status);
         // A proxy's own answer says nothing of what the server behind it
         // speaks: the codec changes on a server's word only.
         if (offered !== null || unread) this.#adopt(offered);
-        if (unread && !resent) return void this.write(this.#rewritten(codec, data), meta, true);
+        if (unread) return void this.write(this.#rewritten(codec, data), meta, true);
         // A frame reached a server that does not say 2 — a 1.0 instance
         // behind the same address as 2.x ones, a rollback — and wrpc
         // answered it (a proxy's page has no packet in it, and says nothing

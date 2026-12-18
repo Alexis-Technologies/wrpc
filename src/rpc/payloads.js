@@ -40,6 +40,12 @@ const NOTHING = Object.freeze([]);
 // read a payload by another schema.
 const AGREEMENTS = new WeakMap();
 const MAX_AGREEMENTS = 64;
+// An offer is the peer's text, and a kept one is this host's memory: only an
+// offer of ordinary size is kept (4096 keys of sixty characters fit), and
+// only one that named a payload of this router — so what a peer can make a
+// host hold is 64 such texts, 16 MiB at the very most, never 64 messages of
+// whatever `maxMessage` lets through.
+const MAX_OFFER_TEXT = 256 * 1024;
 
 const agreementsOf = (codec, router) => {
   let byRouter = AGREEMENTS.get(codec);
@@ -142,7 +148,8 @@ const agreePayloads = (codec, router, client, offer) => {
     return accepted;
   }
   const offers = agreementsOf(codec, router);
-  const key = `${carrier}/${table.form}/${JSON.stringify(count === offer.length ? offer : offer.slice(0, count))}`;
+  const text = JSON.stringify(count === offer.length ? offer : offer.slice(0, count));
+  const key = `${carrier}/${table.form}/${text}`;
   const made = offers.get(key);
   if (made !== undefined) {
     connection.payloads = made.table;
@@ -152,8 +159,12 @@ const agreePayloads = (codec, router, client, offer) => {
   const tally = newTally();
   const accepted = Object.freeze(take(codec, router, table, carrier, offer, count, tally));
   say(client, codec, count, accepted.length, tally, false);
-  // An offer nothing was taken of is kept too: a fleet of clients whose
-  // contract is of another build makes it on every connection.
+  // Kept where it named a payload of this router — taken, or typed here by
+  // another schema: a fleet of clients whose contract is of another build
+  // makes that offer on every connection. An offer of nothing this router
+  // knows, or one past an ordinary size, stays the connection's own.
+  const known = accepted.length > 0 || tally.stale > 0;
+  if (!known || text.length > MAX_OFFER_TEXT) return accepted;
   return remember(offers, key, { table: table.seal(), accepted, tally }).accepted;
 };
 
