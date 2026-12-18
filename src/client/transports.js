@@ -465,6 +465,28 @@ class ClientWsTransport extends ClientTransport {
   }
 }
 
+// A body is wRPC's when it holds packets: a gateway's JSON error parses,
+// and is as much the gateway's own as its HTML page.
+const holdsPackets = (parsed) => {
+  const first = Array.isArray(parsed) ? parsed[0] : parsed;
+  return first !== null && typeof first === 'object' && typeof first.type === 'string';
+};
+
+// wRPC's own answers that name no call: what a server makes of a body it
+// could not read — every one an error under no id. A server that read a
+// call answers under that call's id.
+const namesNoCall = (parsed) => {
+  if (parsed === null || typeof parsed !== 'object') return false;
+  const packets = Array.isArray(parsed) ? parsed : [parsed];
+  if (packets.length === 0) return false;
+  for (let i = 0; i < packets.length; i++) {
+    const packet = packets[i];
+    if (packet === null || typeof packet !== 'object') return false;
+    if (packet.type !== 'callback' || packet.id || !packet.error) return false;
+  }
+  return true;
+};
+
 class ClientHttpTransport extends ClientTransport {
   // Carries `options.encryption`: no session here, so every request is
   // sealed to the pinned server key on its own (HPKE) — by wrapping fetch.
@@ -626,7 +648,9 @@ class ClientHttpTransport extends ClientTransport {
     return frames && hasBytes(packets) ? encodeAttachments(packets) : JSON.stringify(packets);
   }
 
-  write(data, meta) {
+  // `resent`: these packets were already sent once, with a codec the server
+  // did not read them with — and are not sent a third time.
+  write(data, meta, resent = false) {
     // A batch's aggregated per-call meta (see client core flush) merges over
     // the connection bag for THIS request only. It is a summary: one POST
     // has one header block, so a key carried by several calls shows the last
@@ -653,25 +677,35 @@ class ClientHttpTransport extends ClientTransport {
         // sends travel as bytes.
         const modern = res.headers.get('wrpc-version') === '2';
         if (modern) this.revision = 2;
-        this.#adopt(res.headers.get(CODEC_HEADER));
-        // Written with a codec this server did not read it with — an instance
-        // without the codec, or of another envelope version (415) — it read
-        // no call out of it: the same packets again, as this side writes now.
-        if (codec !== null && this.codec !== codec) {
-          return void this.write(this.#rewritten(codec, data), meta);
-        }
+        const offered = res.headers.get(CODEC_HEADER);
         const type = res.headers.get('content-type') ?? '';
+        const answeredBy = codecOfType(type);
+        // An answer in the request's own codec: the server read it with it,
+        // whatever became of the headers on the way back.
+        const read = codec !== null && answeredBy === codec.token;
         // A frame answer (a result holding bytes) is read as bytes and
         // handed on as one; the core classifies it — and so is an answer of
         // the codec's binary form.
-        const answeredBy = codecOfType(type);
         if (
           res.ok &&
           (type === 'application/octet-stream' || (answeredBy !== null && answeredBy.startsWith('pa.b.')))
         ) {
+          if (offered !== null) this.#adopt(offered);
           return void this.emit('message', new Uint8Array(await res.arrayBuffer()));
         }
         const text = await res.text();
+        // Written with a codec this server did not read it with — an instance
+        // without the codec, or of another envelope version — it read no
+        // call out of it, and SAYS so: a 415, or answers of its own that name
+        // no call (what 1.0 to 3.x make of such a body). Only then do the
+        // same packets go again, once, as this side writes now. Anything
+        // else proves nothing: a gateway's 504 comes after the server behind
+        // it may have run the call, and sending it again ran it twice.
+        const unread = codec !== null && !read && (res.status === 415 || namesNoCall(jsonParse(text)));
+        // A proxy's own answer says nothing of what the server behind it
+        // speaks: the codec changes on a server's word only.
+        if (offered !== null || unread) this.#adopt(offered);
+        if (unread && !resent) return void this.write(this.#rewritten(codec, data), meta, true);
         // A frame reached a server that does not say 2 — a 1.0 instance
         // behind the same address as 2.x ones, a rollback — and wrpc
         // answered it (a proxy's page has no packet in it, and says nothing
@@ -684,10 +718,10 @@ class ClientHttpTransport extends ClientTransport {
         }
         // Error statuses normally still carry wrpc callback packets (the
         // server answers errors as JSON with the same code). Only when the
-        // body is NOT wrpc's — a proxy's HTML 502, an empty body — are
-        // answers synthesized, so the exact calls this request carried
-        // settle now instead of waiting out callTimeout.
-        if (res.ok || this.#decode(text) !== null) return void this.emit('message', text);
+        // body is NOT wrpc's — a proxy's HTML 502, its JSON error, an empty
+        // body — are answers synthesized, so the exact calls this request
+        // carried settle now instead of waiting out callTimeout.
+        if (res.ok || holdsPackets(this.#decode(text))) return void this.emit('message', text);
         // The synthesized per-id answers live on the base class now — the
         // SSE transport's outbound half fails the same way (see failPackets).
         this.failPackets(data, res.status);

@@ -83,6 +83,26 @@ describe('REST bodies under the protoarray codec', () => {
     assert.deepEqual(await plain.json(), { greeting: 'hi ada', at: 2 });
   });
 
+  it('should refuse a typed result that does not hold by its schema with a 500, not as a request that failed', async (t) => {
+    const { origin } = await bootServer(t, { router: router(), codec: codec() });
+    const contract = { 'r:users/get': protoarray.Schema.from(Out) };
+    // The typed body, mangled on the way back: its type still names the schema.
+    const mangled = async (url, init) => {
+      const res = await globalThis.fetch(url, init);
+      const type = res.headers.get('content-type') ?? '';
+      if (!type.startsWith('application/x-protoarray')) return res;
+      await res.arrayBuffer();
+      return new Response('"not the wire of Out"', { status: 200, headers: { 'content-type': type } });
+    };
+    const client = await connectClient(t, `${origin}/api`, { codec: codec({ contract }), fetch: mangled });
+    await client.load('users');
+    await assert.rejects(client.api.users.get({ params: { name: 'bo' } }), (error) => {
+      assert.equal(error.code, 500);
+      assert.equal(error.message, 'Invalid typed result');
+      return true;
+    });
+  });
+
   it('should write what an onSend hook replaced the payload with, whoever asks for the typed body', async (t) => {
     const masked = defineRouter(
       {

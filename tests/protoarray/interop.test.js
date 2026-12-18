@@ -40,5 +40,35 @@ describe('the protoarray codec against a published release', () => {
       await client.api.echo.nudge({ n: 2 });
       assert.deepEqual(await poke, { n: 2 });
     });
+
+    // Behind ONE address with instances that run the codec: a body written
+    // with it reaches the release, which reads no call out of it and says so
+    // by answers that name none — the same packets then go once more, as JSON.
+    for (const form of ['text', 'binary']) {
+      it(`should send a ${form} codec body again as JSON to a ${version} server it reached`, { skip }, async (t) => {
+        const coded = await boot(t, next, { codec: protoarrayCodec() });
+        const release = await boot(t, lib);
+        let target = coded.http;
+        let requests = 0;
+        const fetch = (url, init) => {
+          requests++;
+          return globalThis.fetch(url.replace(coded.http, target), init);
+        };
+        const client = await connect(t, next, coded.http, { codec: protoarrayCodec({ forms: [form] }), fetch });
+        assert.deepEqual(await client.api.echo.say({ a: 1 }), { a: 1 });
+        assert.equal(client.codec.form, form);
+        target = release.http;
+        requests = 0;
+        assert.deepEqual(await client.api.echo.say({ a: 2 }), { a: 2 });
+        assert.equal(requests, 2, 'the codec body, and the same call once more');
+        assert.equal(client.codec, null);
+      });
+    }
+
+    it(`should serve a ${version} client over HTTP in JSON from a server with the codec`, { skip }, async (t) => {
+      const { http } = await boot(t, next, { codec: protoarrayCodec() });
+      const client = await connect(t, lib, http);
+      assert.deepEqual(await client.api.echo.say({ a: 1, text: 'hi' }), { a: 1, text: 'hi' });
+    });
   }
 });

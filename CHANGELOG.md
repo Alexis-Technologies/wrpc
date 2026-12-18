@@ -44,8 +44,9 @@ narrower promise — see
   HTTP (every response says `wrpc-codec`, the server's tokens in its order;
   a client takes the first it speaks for its next request, whose
   `Content-Type: application/x-protoarray; codec=<token>` names it — a 415,
-  or an instance that answers without the header, and the same packets go
-  again as JSON); SSE (the `wrpc_codec` query of the event stream, `codec`
+  or an instance without the codec that answers errors naming no call, and
+  the same packets go again as JSON, once; a gateway's own answer sends
+  nothing again, since the server behind it may have run the call); SSE (the `wrpc_codec` query of the event stream, `codec`
   on its `ready` frame — the text form only); a worker port (`codec` on its
   first `ping` and `pong`; a `WrpcClientProxy` posts its pages JSON whatever
   its own uplink speaks); WebTransport (`codec` in the capabilities each end
@@ -346,6 +347,11 @@ narrower promise — see
 
 ### Fixed
 
+- **A gateway's JSON error left an HTTP call waiting out its timeout.** A
+  body that parsed was taken for wRPC's answer, so `{"message": "Endpoint
+  request timed out"}` under a `504` settled no call; a body is wRPC's when
+  it holds packets, and such a call now fails at once with the gateway's
+  status, like one answered with a page.
 - **A feed resumed on an SSE channel went quiet.** The channel outlives its
   stream, so a reconnecting client opens its feeds again under the same ids;
   the feed each one replaced then said its `end` under that id, and the client

@@ -211,4 +211,75 @@ describe('the protoarray codec past the WebSocket', () => {
     assert.deepEqual(await client.call('test/echo', { a: 2 }), { a: 2 }, 'the same call again, as JSON');
     assert.equal(client.codec, null);
   });
+
+  // A call is sent again only where a server said it read none: a 415, or
+  // answers of its own that name no call. A proxy's answer proves nothing —
+  // the upstream may have run the call before the proxy gave up on it.
+  const counting = () => {
+    const state = { runs: 0 };
+    const counted = defineRouter({
+      pay: {
+        charge: procedure({ access: 'public', handler: async () => ({ n: ++state.runs }) }),
+      },
+    });
+    return { state, counted };
+  };
+
+  for (const [what, body, type] of [
+    ['a page', 'upstream timed out', 'text/plain'],
+    ['JSON of its own', '{"message":"Endpoint request timed out"}', 'application/json'],
+  ]) {
+    it(`should not send a call again when a gateway answers ${what} for a server that ran it`, async (t) => {
+      const { state, counted } = counting();
+      const { origin } = await bootServer(t, { router: counted, codec: protoarrayCodec() });
+      let requests = 0;
+      let failing = false;
+      const fetch = async (url, init) => {
+        requests++;
+        const res = await globalThis.fetch(url, init);
+        if (!failing) return res;
+        await res.arrayBuffer();
+        return new Response(body, { status: 504, headers: { 'content-type': type } });
+      };
+      const client = await connectClient(t, `${origin}/api`, { codec: protoarrayCodec(), fetch });
+      client.on('error', () => {});
+      await client.call('pay/charge', {});
+      await client.call('pay/charge', {});
+      assert.equal(client.codec.form, 'text');
+      failing = true;
+      requests = 0;
+      await assert.rejects(client.call('pay/charge', {}), (error) => error.code === 504);
+      assert.equal(state.runs, 3, 'the call behind the gateway ran once');
+      assert.equal(requests, 1);
+      // The gateway said nothing of the server behind it: the codec stays.
+      failing = false;
+      assert.deepEqual(await client.call('pay/charge', {}), { n: 4 });
+      assert.equal(client.codec.form, 'text');
+    });
+  }
+
+  it('should send a refused body again once, not for as long as it is refused', async (t) => {
+    const { state, counted } = counting();
+    const { origin } = await bootServer(t, { router: counted, codec: protoarrayCodec() });
+    let requests = 0;
+    let refusing = false;
+    const fetch = async (url, init) => {
+      requests++;
+      if (!refusing) return globalThis.fetch(url, init);
+      // An instance that refuses every body, and names the client's own token.
+      const error = { type: 'callback', id: '', error: { message: 'Unsupported packet codec', code: 415 } };
+      const headers = { 'content-type': 'application/json', 'wrpc-version': '2', 'wrpc-codec': TOKENS };
+      return new Response(JSON.stringify(error), { status: 415, headers });
+    };
+    const TOKENS = protoarrayCodec().offers('http').join(', ');
+    const client = await connectClient(t, `${origin}/api`, { codec: protoarrayCodec(), fetch, callTimeout: 300 });
+    client.on('error', () => {});
+    await client.call('pay/charge', {});
+    await client.call('pay/charge', {});
+    refusing = true;
+    requests = 0;
+    await assert.rejects(client.call('pay/charge', {}));
+    assert.equal(requests, 2, 'the body, and the same packets once more');
+    assert.equal(state.runs, 2);
+  });
 });

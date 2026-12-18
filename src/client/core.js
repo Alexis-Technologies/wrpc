@@ -434,7 +434,11 @@ const typedRest = (compiled, res) => {
   if (!res.type.includes(`schema=${compiled.id}`)) {
     throw new WrpcError('A typed REST result of another schema', { code: 500, expose: true });
   }
-  return compiled.decode(JSON.parse(res.text));
+  try {
+    return compiled.decode(JSON.parse(res.text));
+  } catch (cause) {
+    throw new WrpcError('Invalid typed result', { code: 500, cause });
+  }
 };
 
 class ClientTransport extends Emitter {
@@ -2701,6 +2705,8 @@ class WrpcClient extends Emitter {
     const body = safeMethod || args?.body === undefined ? undefined : encodeBody();
     const url = this.#restUrl(http, args);
     let res = null;
+    // The schema this client holds of the result, where it holds one.
+    let typed = undefined;
     try {
       // On REST there is no packet, so per-call meta and connection meta are
       // the SAME channel — the server unpacks the request's whole declared
@@ -2709,15 +2715,18 @@ class WrpcClient extends Emitter {
       // problem by construction: this leg is one call per request.
       // A result this client holds the schema of may come back written by
       // it, where the server's `codec.rest` is on (protocol.md#rest-bodies).
-      const typed = target === null ? undefined : this.#payloadSchemas.get(`r:${target}`);
+      typed = target === null ? undefined : this.#payloadSchemas.get(`r:${target}`);
       const accept = typed === undefined ? null : `${CODEC_TYPE}, application/json`;
       res = await this.#transport.request(method, url, body, signal, { rest, meta, trace, accept });
-      if (typed !== undefined && res.status >= 200 && res.status < 300 && res.type?.startsWith(CODEC_TYPE)) {
-        return typedRest(typed, res);
-      }
     } catch (error) {
       if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
       throw new WrpcError(`HTTP request failed: ${error?.message ?? error}`, { code: 503, cause: error });
+    }
+    // Read past the transport's catch: a result that does not hold by its
+    // schema is a 500 of the contract, never a request that failed (503) —
+    // which a retry and a breaker would take for the network's.
+    if (typed !== undefined && res.status >= 200 && res.status < 300 && res.type?.startsWith(CODEC_TYPE)) {
+      return typedRest(typed, res);
     }
     if (res.status === 204) return undefined;
     const parsed = rest ? decodeRest(rest, res.body) : jsonParse(res.text);
