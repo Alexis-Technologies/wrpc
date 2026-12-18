@@ -1723,9 +1723,12 @@ message:   uvar envLen  envelope  uvar payloadLen+1  payload
 
 `envelope` is protoarray's binary wire of the packet without its payload
 (an envelope of its own, `pa.b.<id>`); the payload follows as its JSON in
-UTF-8 — protoarray's binary wire writes a string past 21 characters as
-UTF-16, which would double a JSON payload — or as its schema's bytes when
-typed; `0` is no payload. Both forms carry a packet that holds bytes as an
+UTF-8 — kept out of the envelope, whose writer may write a string past 21
+characters as UTF-16, which would double a JSON payload — or as its
+schema's bytes when typed; `0` is no payload. A string of the envelope past
+21 characters is UTF-8 or UTF-16 at the writer's choice — wRPC writes UTF-8
+where its protoarray has `strings: 'utf8'` (3.1, and the built-in module) —
+and a reader reads both. Both forms carry a packet that holds bytes as an
 [attachments frame](#binary-chunks) whose header holds the text form's
 array instead of the packet object.
 

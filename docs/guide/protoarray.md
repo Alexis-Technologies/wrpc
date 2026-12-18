@@ -35,7 +35,7 @@ values (`bench/protoarray-codec.js`, Node 24):
 | --- | ---: | ---: | ---: | ---: |
 | JSON | 596 | 376 | 5.1 M/s | 3.2 M/s |
 | protoarray, text | 431 | 309 | 5.1 M/s | 3.6 M/s |
-| protoarray, binary | 563 | 366 | 1.6 M/s | 2.1 M/s |
+| protoarray, binary | 446 | 333 | 1.7 M/s | 2.3 M/s |
 
 The envelope alone takes a packet's keys off the wire; [typed
 payloads](#typed-payloads) take its payload's too.
@@ -50,13 +50,12 @@ by default. A server answers with its own first form the client offered.
 - **binary** (`pa.b.<id>`) — framed message kind 7: protoarray's binary
   wire of the envelope, the payload after it. It pays off for typed
   payloads of numbers, dates and bytes. A string past 21 characters — a
-  uuid id, a token, a chat message — is written as UTF-8 by an injected
-  protoarray 3.1 or later (its `strings: 'utf8'`, which the codec asks
-  for), and as UTF-16 by an injected 3.0 and by the built-in module,
-  which makes packets whose ids are uuids larger than the text form's
-  there: inject protoarray 3.1, or pick a short `generateId`, where you
-  prefer binary. Every reader reads both, so the two ends need not
-  agree on it.
+  uuid id, a token, a chat message — is written as UTF-8 by the built-in
+  module and by an injected protoarray 3.1 or later (its
+  `strings: 'utf8'`, which the codec asks for). An injected 3.0 writes
+  it as UTF-16, which makes packets whose ids are uuids larger than the
+  text form's: inject 3.1 or later where you prefer binary. Every reader
+  reads both, so the two ends need not agree on it.
 
 ```js
 protoarrayCodec({ forms: ['binary', 'text'] });

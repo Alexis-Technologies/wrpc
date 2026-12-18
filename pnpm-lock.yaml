@@ -15,8 +15,8 @@ importers:
         specifier: ^1.2.0
         version: 1.2.0
       '@alexify/protoarray':
-        specifier: ^3.0.0
-        version: 3.0.0
+        specifier: ^3.1.0
+        version: 3.1.0
       '@confluentinc/kafka-javascript':
         specifier: ^1.10.1
         version: 1.10.1
@@ -167,8 +167,8 @@ packages:
     engines: {node: '>=18.0.0'}
     hasBin: true
 
-  '@alexify/protoarray@3.0.0':
-    resolution: {integrity: sha512-WhOtyFRAx2Sc35qHAeXDzJRa5Cd/QjW/LtgIu8mj89h1Br8enmGxw+WUSR0FQsXGjM42xW9GaBruBglf2BmQoQ==}
+  '@alexify/protoarray@3.1.0':
+    resolution: {integrity: sha512-ZDaDQm4NYHFNaGJq0+ljX5Izc/2GLlnPt9rSWKidsupQuBzQurVkW7sWVRuh5QHTX0asOBPxrmhZXcUgrUznvg==}
     engines: {node: '>=18.0.0'}
     hasBin: true
 
@@ -3783,7 +3783,7 @@ snapshots:
 
   '@alexify/metaskills@1.2.0': {}
 
-  '@alexify/protoarray@3.0.0': {}
+  '@alexify/protoarray@3.1.0': {}
 
   '@alexify/wrpc@1.0.0': {}
 

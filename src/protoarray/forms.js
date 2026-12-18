@@ -17,9 +17,9 @@
 //
 // The envelope is protoarray's binary wire of the packet without its
 // payload; the payload follows as its JSON in UTF-8 (0 for none) — where
-// the binary wire writes a string past 21 characters as UTF-16, which
-// would double every JSON payload — or as the bytes of its own schema when
-// typed.
+// a writer without protoarray 3.1's `strings: 'utf8'` writes a string past
+// 21 characters as UTF-16, which would double every JSON payload — or as
+// the bytes of its own schema when typed.
 //
 // Text that is plain JSON — a packet object, or a batch of them — is read
 // as it is: what a peer wrote before the codec was agreed on.

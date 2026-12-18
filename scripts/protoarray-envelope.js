@@ -105,17 +105,10 @@ const definitionOf = (kinds, form) => {
 };
 
 // The binary envelope writes its long strings — a uuid id, a JWT, a long
-// method name — as UTF-8 where the protoarray that writes the module has the
-// option (`strings: 'utf8'`, 3.1): every reader reads both forms, so the
-// envelope's bytes change and its id does not.
-const BINARY_OPTIONS = (() => {
-  try {
-    Schema.from(new Definition('Probe', { a: 'string' }).toSnapshot(), { strings: 'utf8' });
-    return { strings: 'utf8' };
-  } catch {
-    return {};
-  }
-})();
+// method name — as UTF-8 (protoarray 3.1's `strings: 'utf8'`, which the
+// devDependency has): every reader since protoarray 2.1 reads both forms,
+// and neither the id nor the text form depends on it.
+const BINARY_OPTIONS = Object.freeze({ strings: 'utf8' });
 
 const build = () => {
   const history = { text: [], binary: [], broadcast: [] };
