@@ -212,6 +212,42 @@ describe('the protoarray codec past the WebSocket', () => {
     assert.equal(client.codec, null);
   });
 
+  it('should count the connections that agreed on the codec, by carrier and form, and say each at debug', async (t) => {
+    const { createMetrics, point } = require('../helpers/metrics.js');
+    const { recorder } = require('../helpers/recorder.js');
+    const { meter, collect, provider } = createMetrics();
+    t.after(() => provider.shutdown());
+    const log = recorder();
+    const boots = { router: router(), codec: protoarrayCodec(), telemetry: { meter }, logger: log.writer };
+    const { url, origin } = await bootServer(t, boots);
+    const text = await connectClient(t, url, { codec: protoarrayCodec({ forms: ['text'] }) });
+    const binary = await connectClient(t, url, { codec: protoarrayCodec({ forms: ['binary'] }) });
+    const json = await connectClient(t, url);
+    const http = await connectClient(t, `${origin}/api`, { codec: protoarrayCodec() });
+    for (const client of [text, binary, json, http, http]) {
+      assert.deepEqual(await client.call('test/echo', { a: 1 }), { a: 1 });
+    }
+    const exported = await collect();
+    const counted = (form) =>
+      point(
+        exported,
+        'wrpc.server.codecs',
+        (attrs) => attrs['wrpc.transport'] === 'ws' && attrs['wrpc.codec'] === form,
+      );
+    assert.equal(counted('pa.t').value, 1);
+    assert.equal(counted('pa.b').value, 1);
+    // A request agrees on nothing that lasts: it is neither counted nor said.
+    const codecs = exported.find((metric) => metric.descriptor.name === 'wrpc.server.codecs');
+    assert.equal(codecs.dataPoints.length, 2);
+    assert.deepEqual(
+      log.all('codec.agreed').map((entry) => [entry.level, entry.carrier, entry.codec]),
+      [
+        ['debug', 'ws', 'pa.t'],
+        ['debug', 'ws', 'pa.b'],
+      ],
+    );
+  });
+
   it('should not read a codec body on a host that speaks revision 1, which offers none', async (t) => {
     // `attachments: false`: the host says no `wrpc-codec` and selects no
     // token — and used to read a body that named one all the same.

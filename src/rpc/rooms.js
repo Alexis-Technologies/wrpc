@@ -5,6 +5,7 @@ const { createLoggerWriter } = require('../logging.js');
 const { hasBytes, encodeAttachments } = require('../attachments.js');
 const { packetText, reshaped, serializedData } = require('./server-transport.js');
 const { types, typedData } = require('./payloads.js');
+const { lineLevels } = require('./errors.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
 
 // Rooms: named groups of clients, layered on top of the existing
@@ -564,6 +565,7 @@ class RoomsBackplane {
   #envelope;
   #pack;
   #unpack;
+  #levels = lineLevels();
 
   constructor({
     backplane,
@@ -593,7 +595,7 @@ class RoomsBackplane {
     // A room's event in the protoarray codec's backplane envelope
     // (`wrpc-pa:<id>:`, protocol.md#backplane): `pack(envelope)` answers the
     // text, or null where the event's `codec.backplane` is off; `unpack`
-    // reads one back, null for one this instance cannot.
+    // reads one back — or answers, as a word, why this instance cannot.
     this.#pack = pack;
     this.#unpack = unpack;
   }
@@ -783,6 +785,17 @@ class RoomsBackplane {
     }
   }
 
+  // An envelope this instance cannot read, and why (`reason`): its
+  // compression codec is not held here, or the packet codec's envelope is
+  // not read — no codec on this instance, a version or a schema it does not
+  // know, data that does not read. Named, because the alternative is an
+  // event that silently never arrives; and the first of a reason aloud, the
+  // rest at debug for a while — in a rollout done out of order it is a line
+  // for every event every other instance publishes.
+  #encoded(channel, reason) {
+    this.#log[this.#levels(reason)]({ event: 'backplane.encoded', channel, reason });
+  }
+
   #receive(channel, message) {
     if (this.#closed) return;
     let text = message;
@@ -793,7 +806,7 @@ class RoomsBackplane {
       // rolling-deploy symptom this option's documentation warns about.
       if (this.#envelope !== null) text = this.#envelope.decode(message, channel);
       else if (message.charCodeAt(0) === 119 && message.startsWith('wrpc-enc:')) text = null;
-      if (text === null) return void this.#log.warn({ event: 'backplane.encoded', channel });
+      if (text === null) return void this.#encoded(channel, 'compression');
       // Refused by a sealing envelope, which reported why — or our own echo.
       if (text === undefined) return;
       // Still sealed: this instance holds no keys (with or without a
@@ -808,8 +821,8 @@ class RoomsBackplane {
       // The codec's envelope: read by an instance that runs the codec — one
       // that does not is the rollout's first step left out, and says so.
       if (text.charCodeAt(0) === 119 && text.startsWith('wrpc-pa:')) {
-        envelope = this.#unpack === null ? null : this.#unpack(text);
-        if (envelope === null) return void this.#log.warn({ event: 'backplane.encoded', channel });
+        envelope = this.#unpack === null ? 'codec' : this.#unpack(text);
+        if (typeof envelope === 'string') return void this.#encoded(channel, envelope);
       } else envelope = jsonParse(text);
     }
     if (!envelope || typeof envelope !== 'object') return;

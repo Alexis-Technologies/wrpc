@@ -81,6 +81,7 @@ const createServerTelemetry = (telemetry) => {
   let clusterRequests = null;
   let clusterInstances = null;
   let sseEvents = null;
+  let codecs = null;
   let rtcLinks = null;
   let rtcRedials = null;
   let rtcRestarts = null;
@@ -168,6 +169,10 @@ const createServerTelemetry = (telemetry) => {
         unit: '{event}',
         description: 'SSE channel lifecycle events (open/reattach/replay/gap/expired)',
       });
+      codecs = meter.createCounter('wrpc.server.codecs', {
+        unit: '{connection}',
+        description: 'Connections that agreed on a negotiated packet codec, by carrier and by form',
+      });
       brokerDeliveries = meter.createCounter('wrpc.broker.deliveries', {
         unit: '{message}',
         description: 'Broker messages consumed into procedures, by broker and settlement',
@@ -231,6 +236,7 @@ const createServerTelemetry = (telemetry) => {
       clusterMessages = null;
       clusterRequests = null;
       sseEvents = null;
+      codecs = null;
       rtcRedials = null;
       rtcRestarts = null;
       brokerDeliveries = null;
@@ -452,6 +458,18 @@ const createServerTelemetry = (telemetry) => {
     recordSseChannel(delta) {
       try {
         sseChannels?.add(delta);
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    recordCodec(carrier, form) {
+      try {
+        // A connection that agreed on a negotiated packet codec, by the
+        // carrier it came by and the codec's form (`pa.t`, `pa.b`) — beside
+        // wrpc.server.connections, the share of the fleet's connections
+        // that speak it. Both closed sets.
+        codecs?.add(1, { 'wrpc.transport': carrier, 'wrpc.codec': form });
       } catch {
         // An SDK that throws must not break the call it measures.
       }

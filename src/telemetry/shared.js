@@ -197,6 +197,7 @@ const DISABLED = Object.freeze({
   recordSession: noop,
   recordSseChannel: noop,
   recordSseEvent: noop,
+  recordCodec: noop,
   recordClusterMessage: noop,
   recordClusterRequest: noop,
   recordClusterInstances: noop,

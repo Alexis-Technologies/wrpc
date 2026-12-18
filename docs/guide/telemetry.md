@@ -111,6 +111,7 @@ credential, not an identity, and the two do not share a switch.
 | `wrpc.server.encryption` | Counter | `{handshake}` — session handshakes established and refusals, by `wrpc.kind` (`ws`, `wt`, `http`) and `wrpc.outcome` (`established`, or the refusal reason the `encryption.refused` line carries — a closed set) |
 | `wrpc.server.sse.channels` | UpDownCounter | `{channel}` |
 | `wrpc.server.sse.events` | Counter | `{event}` |
+| `wrpc.server.codecs` | Counter | `{connection}` — connections that agreed on a [negotiated packet codec](./protoarray), by `wrpc.transport` (the carrier: `ws`, `sse`, `port`, `wt`, `broker`) and `wrpc.codec` (its form); beside `wrpc.server.connections`, the share of connections that speak it. An HTTP request is not a connection, and is not counted |
 | `wrpc.cluster.messages` | Counter | `{message}` |
 | `wrpc.cluster.requests` | Counter | `{request}` |
 | `wrpc.cluster.instances` | UpDownCounter | `{instance}` |
@@ -236,6 +237,7 @@ nothing is `<unknown>`).
 | `wrpc.session.op` | `wrpc.server.sessions` | `create`, `restore`, `revalidate`, `revoke`, `touch`, `destroy`, `evict`, `expire` |
 | `wrpc.session.result` | `wrpc.server.sessions` | `ok`, `error`; for a `restore` and a `revalidate`, `hit`, `miss`, `error` |
 | `wrpc.sse.event` | `wrpc.server.sse.events` | `open`, `reattach`, `replay`, `gap`, `expired` |
+| `wrpc.codec` | `wrpc.server.codecs` | `pa.t`, `pa.b` — the protoarray codec's text and binary form |
 | `wrpc.kind`, `wrpc.outcome` | `wrpc.server.encryption` | `ws`, `wt`, `http`; `established` or the refusal's reason |
 | `wrpc.cluster.type` | `wrpc.cluster.messages` | the envelope's type — `hello`, `state`, `digest`, `sync`, `delta`, `bye` (presence), `e`, `q`, `a`, `cmd` (events, asks, answers, commands) — or `<unknown>` for anything else published to the channel |
 | `wrpc.cluster.op`, `wrpc.cluster.complete` | `wrpc.cluster.requests` | `fetch`, `emit`, `bask`; `false` when a node did not answer in time |

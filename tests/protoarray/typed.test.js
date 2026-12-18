@@ -395,6 +395,42 @@ describe('agreePayloads', () => {
     assert.notStrictEqual(after.codec.payloads, before.codec.payloads);
   });
 
+  it('should say what an offer came to, and aloud a contract of another build or a schema it cannot compile', () => {
+    const { createLoggerWriter } = require('../../src/logging.js');
+    const log = recorder();
+    // One host for the lines' limiter: what a connection's `server` is.
+    const host = {};
+    const speaker = (codecOfClient = clientOf('text')) => ({
+      ...codecOfClient,
+      log: createLoggerWriter(log.writer),
+      server: host,
+    });
+    const offer = () => [
+      ['a:users/hello', id],
+      ['r:users/hello', 'deadbeef'],
+    ];
+    assert.deepEqual(agreePayloads(codec, bound, speaker(), offer()), [0]);
+    const agreed = log.find('payloads.agreed');
+    assert.deepEqual(
+      [agreed.level, agreed.offered, agreed.taken, agreed.stale, agreed.shared],
+      ['debug', 2, 1, 1, false],
+    );
+    const stale = log.find('payloads.stale');
+    assert.deepEqual([stale.level, stale.stale, stale.key], ['warn', 1, 'r:users/hello']);
+    // The next client of that build: the table is shared, and the line is not aloud again.
+    assert.deepEqual(agreePayloads(codec, bound, speaker(), offer()), [0]);
+    assert.equal(log.all('payloads.agreed')[1].shared, true);
+    assert.equal(log.all('payloads.stale')[1].level, 'debug');
+    // A codec with nothing to compile a schema with types nothing — and says why.
+    const bare = protoarrayCodec();
+    const lone = speaker({ transportKind: 'ws', codec: bare.open(bare.offers()[0]) });
+    assert.deepEqual(agreePayloads(bare, bound, lone, [['a:users/hello', id]]), []);
+    const uncompiled = log.find('payloads.uncompiled');
+    assert.deepEqual([uncompiled.level, uncompiled.count, uncompiled.key], ['warn', 1, 'a:users/hello']);
+    assert.match(uncompiled.reason, /no protoarray was injected/);
+    assert.equal(codec.why(In), null, 'a source that compiled was never refused');
+  });
+
   it('should open one form for every connection of a token, and one codec for every request of it', () => {
     const token = codec.offers().find((offered) => offered.startsWith('pa.t'));
     const one = codec.open(token);

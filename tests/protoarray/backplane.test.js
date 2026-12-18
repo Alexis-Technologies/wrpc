@@ -15,6 +15,7 @@ const { defineRouter, procedure } = require('../../index.js');
 const { MemoryBackplane } = require('../../src/scaling/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { recorder } = require('../helpers/recorder.js');
 
 const Tick = new Schema('Tick', { n: 'number', label: 'string' });
 
@@ -95,16 +96,50 @@ describe('the backplane under the protoarray codec', () => {
 
   it('should drop, and say, what an instance without the codec cannot read', async (t) => {
     const { backplane } = tapped();
-    const lines = [];
-    const logger = { warn: (entry) => lines.push(entry), info() {}, debug() {}, error() {}, child: () => logger };
+    const log = recorder();
     const a = await bootServer(t, { router: router(true), backplane, codec: protoarrayCodec({ protoarray }) });
-    const b = await bootServer(t, { router: router(true), backplane, logger });
+    const b = await bootServer(t, { router: router(true), backplane, logger: log.writer });
     const listener = await connectClient(t, b.url);
     await listener.load('room');
     await listener.api.room.join();
     const speaker = await connectClient(t, a.url);
     await speaker.load('room');
-    await speaker.api.room.tick({ n: 3, label: 'three' });
-    await waitFor(() => lines.some((line) => line?.event === 'backplane.encoded'), 'the drop was said');
+    for (let n = 0; n < 5; n++) await speaker.api.room.tick({ n, label: 'tick' });
+    await waitFor(() => log.all('backplane.encoded').length === 5, 'every drop was said');
+    // The reason, and the first of it aloud: in a rollout done out of order
+    // it is a line for every event every other instance publishes.
+    assert.deepEqual(
+      log.all('backplane.encoded').map((entry) => [entry.level, entry.reason]),
+      [['warn', 'codec'], ...Array(4).fill(['debug', 'codec'])],
+    );
+  });
+
+  it('should say why an instance with the codec cannot read an envelope: its version, a schema, the data', async (t) => {
+    const { backplane } = tapped();
+    const log = recorder();
+    const options = { backplane, codec: protoarrayCodec({ protoarray }), logger: log.writer };
+    const b = await bootServer(t, { router: router(true), ...options });
+    const listener = await connectClient(t, b.url);
+    await listener.load('room');
+    await listener.api.room.join();
+    const heard = [];
+    listener.api.room.on('tick', (data) => heard.push(data));
+    const codec = protoarrayCodec({ protoarray });
+    const envelope = { v: 1, instance: 'other', epoch: 'e', seq: 1, rooms: ['r'], name: 'room/tick', data: null };
+    const typed = { ...envelope, typed: true };
+    // A version this instance does not know, typed data of an event it holds no schema for, data that does not read.
+    await backplane.publish('room:r', 'wrpc-pa:00000000:[]');
+    await backplane.publish('room:r', codec.broadcast.encode({ ...typed, name: 'room/unknown', data: [1], seq: 2 }));
+    await backplane.publish('room:r', codec.broadcast.encode({ ...typed, data: 'not the wire of a tick', seq: 3 }));
+    await waitFor(() => log.all('backplane.encoded').length === 3, 'each was said');
+    assert.deepEqual(
+      log.all('backplane.encoded').map((entry) => [entry.level, entry.reason]),
+      [
+        ['warn', 'envelope'],
+        ['warn', 'schema'],
+        ['warn', 'data'],
+      ],
+    );
+    assert.deepEqual(heard, []);
   });
 });

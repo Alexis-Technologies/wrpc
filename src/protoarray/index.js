@@ -245,6 +245,10 @@ const protoarrayCodec = (options = {}) => {
     decode: (wire) => schema.decode(wire),
     ...binaryOf(schema),
   });
+  // Why a source compiled to nothing: protoarray's own error, by source —
+  // what `why` answers, so a host can say it once instead of typing
+  // nothing in silence.
+  const refused = new WeakMap();
   const compile = (source) => {
     if (source === null || typeof source !== 'object') return null;
     if (compiledOf.has(source)) return compiledOf.get(source);
@@ -253,9 +257,10 @@ const protoarrayCodec = (options = {}) => {
     else if (protoarray !== null) {
       try {
         compiled = wrap(binary === null ? protoarray.Schema.from(source) : utf8Schema(protoarray, source));
-      } catch {
+      } catch (error) {
         // Not a schema protoarray reads: the payload travels as JSON.
         compiled = null;
+        refused.set(source, error);
       }
     }
     compiledOf.set(source, compiled);
@@ -274,6 +279,16 @@ const protoarrayCodec = (options = {}) => {
     },
     /** A payload's schema, compiled, or null where it cannot be (protocol.md#typed-payloads). */
     compile,
+    /**
+     * Why `compile` answered null for `source`: the injected protoarray's
+     * error, the words for a codec that has none to compile with, or null
+     * for a source it never refused.
+     */
+    why(source) {
+      if (source === null || typeof source !== 'object' || isCompiled(source)) return null;
+      if (protoarray === null) return 'no protoarray was injected to compile schemas with';
+      return refused.get(source) ?? null;
+    },
     /**
      * A room's event across the backplane (protocol.md#backplane): the
      * envelope as its newest version writes it, `wrpc-pa:<id>:` before

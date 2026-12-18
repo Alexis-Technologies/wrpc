@@ -62,8 +62,11 @@ const remember = (offers, key, agreement) => {
   return agreement;
 };
 
-// The keys of an offer a connection's table takes, as the offer's indices.
-const take = (codec, router, table, carrier, offer, count) => {
+// The keys of an offer a connection's table takes, as the offer's indices —
+// and, in `tally`, what was not taken for a reason worth a line: a key this
+// host types by ANOTHER schema (`stale`: the client's contract is of
+// another build) and one whose schema the codec could not compile.
+const take = (codec, router, table, carrier, offer, count, tally) => {
   const accepted = [];
   for (let i = 0; i < count; i++) {
     const entry = offer[i];
@@ -71,13 +74,45 @@ const take = (codec, router, table, carrier, offer, count) => {
     const found = router.payloadSource(entry[0]);
     if (found === null || !found.enabled || found.codec.carriers[carrier] === false) continue;
     const compiled = codec.compile(found.source);
-    if (compiled === null || compiled.id !== entry[1]) continue;
+    if (compiled === null) {
+      if (tally.uncompiled++ === 0) tally.source = found.source;
+      tally.key ??= entry[0];
+      continue;
+    }
+    if (compiled.id !== entry[1]) {
+      if (tally.stale++ === 0) tally.staleKey = entry[0];
+      continue;
+    }
     if (table.form === 'binary' && compiled.toBinary === null) continue;
     table.offer(entry[0], compiled);
     table.agree(entry[0]);
     accepted.push(i);
   }
   return accepted;
+};
+
+const newTally = () => ({ stale: 0, staleKey: null, uncompiled: 0, key: null, source: null });
+
+// What an offer came to, where somebody reads it: every agreement at debug,
+// and — aloud once in a while on a host — a client whose schemas are of
+// another build (its payloads travel as JSON until it is deployed again)
+// and a schema this host's codec cannot compile at all, with its reason.
+const say = (client, codec, offered, taken, tally, shared) => {
+  const { log } = client;
+  if (log === undefined || log === null) return;
+  if (log.debugEnabled) {
+    log.debug({ event: 'payloads.agreed', offered, taken, stale: tally.stale, shared });
+  }
+  if (tally.stale > 0) {
+    log[levelFor(client, 'payloads.stale')]({ event: 'payloads.stale', stale: tally.stale, key: clip(tally.staleKey) });
+  }
+  if (tally.uncompiled > 0) {
+    const reason = typeof codec.why === 'function' ? codec.why(tally.source) : null;
+    const entry = { event: 'payloads.uncompiled', count: tally.uncompiled, key: clip(tally.key) };
+    if (reason instanceof Error) entry.err = reason;
+    else if (reason !== null) entry.reason = reason;
+    log[levelFor(client, 'payloads.uncompiled')](entry);
+  }
 };
 
 const agreePayloads = (codec, router, client, offer) => {
@@ -101,19 +136,25 @@ const agreePayloads = (codec, router, client, offer) => {
       table = table.fork();
       connection.payloads = table;
     }
-    return take(codec, router, table, carrier, offer, count);
+    const tally = newTally();
+    const accepted = take(codec, router, table, carrier, offer, count, tally);
+    say(client, codec, count, accepted.length, tally, false);
+    return accepted;
   }
   const offers = agreementsOf(codec, router);
   const key = `${carrier}/${table.form}/${JSON.stringify(count === offer.length ? offer : offer.slice(0, count))}`;
   const made = offers.get(key);
   if (made !== undefined) {
     connection.payloads = made.table;
+    say(client, codec, count, made.accepted.length, made.tally, true);
     return remember(offers, key, made).accepted;
   }
-  const accepted = Object.freeze(take(codec, router, table, carrier, offer, count));
-  // Nothing taken: nothing worth keeping the offer's text for.
-  if (accepted.length === 0) return accepted;
-  return remember(offers, key, { table: table.seal(), accepted }).accepted;
+  const tally = newTally();
+  const accepted = Object.freeze(take(codec, router, table, carrier, offer, count, tally));
+  say(client, codec, count, accepted.length, tally, false);
+  // An offer nothing was taken of is kept too: a fleet of clients whose
+  // contract is of another build makes it on every connection.
+  return remember(offers, key, { table: table.seal(), accepted, tally }).accepted;
 };
 
 /**

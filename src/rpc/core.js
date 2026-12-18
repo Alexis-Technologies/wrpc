@@ -975,7 +975,15 @@ class RpcServer extends Emitter {
       }
       return null;
     }
-    return stateless ? codec.open(token, null) : codec.open(token);
+    if (stateless) return codec.open(token, null);
+    // Which connections speak the codec, and in which form: a debug line a
+    // connection, and a count by carrier and form beside the connections'.
+    const form = token.slice(0, token.lastIndexOf('.'));
+    if (this.#log.debugEnabled) {
+      this.#log.debug({ event: 'codec.agreed', carrier, codec: form, token: clip(token, 64) });
+    }
+    this.#otel.recordCodec(carrier, form);
+    return codec.open(token);
   }
 
   // How a REST call's bodies are typed (protocol.md#rest-bodies): `input`,
@@ -1022,15 +1030,20 @@ class RpcServer extends Emitter {
     return broadcast.encode(packed);
   }
 
+  // The envelope of a message the codec wrote — or, as a word, why this
+  // instance cannot read it: `envelope` (a version it does not know, or
+  // text that is not one), `schema` (the event's data was written by a
+  // schema this instance holds none of), `data` (it does not read by it).
   #unpackBroadcast(broadcast, message) {
     const envelope = broadcast.decode(message);
-    if (envelope === null || envelope.typed !== true) return envelope;
+    if (envelope === null) return 'envelope';
+    if (envelope.typed !== true) return envelope;
     const compiled = this.#eventSchema(envelope.name);
-    if (compiled === null) return null;
+    if (compiled === null) return 'schema';
     try {
       envelope.data = compiled.decode(envelope.data);
     } catch {
-      return null;
+      return 'data';
     }
     return envelope;
   }

@@ -153,6 +153,8 @@ export interface WrpcNegotiatedCodec {
   readonly rest?: WrpcRestCodec;
   /** A payload's schema, compiled, or null (protocol.md#typed-payloads). */
   compile?(source: object): WrpcCompiledPayload | null;
+  /** Why `compile` answered null for a source — an error, or words — or null. */
+  why?(source: object): unknown;
   /** A client's schemas of the payloads it may type, by key. */
   contract?(): Map<string, WrpcCompiledPayload | null>;
   /** The host's level of the `codec` setting. */
