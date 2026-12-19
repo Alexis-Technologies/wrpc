@@ -32,8 +32,12 @@ areas where a report matters most:
 - **The auth surfaces** (`src/auth/`, the `sessions.transport` seam in
   `src/rpc/sessions.js`): where the session token travels on the wire —
   bearer/payload carriers, the ws subprotocol carrier, client token stores
-  — and the `authenticate`/`refresh` client lifecycle around it. The most
-  security-sensitive recent code in the package.
+  — and the `authenticate`/`refresh` client lifecycle around it; the
+  per-call gate (`src/auth/gate.js`, the `auth` policy): a call, a feed or
+  an ask let in without its identity or its right checked, a policy level
+  that does not hold, a credential that reaches a hook or a log line, a
+  revoked session that goes on. The most security-sensitive recent code in
+  the package.
 - **The cluster surface** (`src/rpc/cluster.js`): the backplane is a trust
   peer of every node; the opt-in `cluster.secret` HMAC and the command
   shape validation exist to be unbreakable too.
@@ -54,7 +58,9 @@ areas where a report matters most:
   (the binary attachments frame), `src/webrtc/framing.js` and
   `src/webrtc/assertions.js` (data-channel framing, the JWS trust
   assertions and the SDP fingerprint they bind to), `src/broker/ids.js`
-  and `src/broker/sealing.js` (resume tokens, sealed broker messages).
+  and `src/broker/sealing.js` (resume tokens, sealed broker messages),
+  `src/protoarray/` (the negotiated packet codec: its envelope in both
+  forms, the offer of typed payloads, a payload read by a schema).
 
 Denial-of-service through resource exhaustion on any of these surfaces is
 in scope; the limits exist to be unbreakable. Subpaths marked
@@ -76,13 +82,15 @@ about where a limit lies is very much wanted.
 
 | Version | Supported |
 | --- | --- |
-| `3.x` (the latest published minor) | ✔ security fixes |
-| `2.x` | ✖ not supported — upgrade to `3.x` ("Upgrading from 2.2" in the [CHANGELOG](./CHANGELOG.md) lists every breaking change; the wire is unchanged, so the ends upgrade in any order) |
-| `1.x` | ✖ not supported — upgrade to `3.x` (the [migration notes](./CHANGELOG.md) list every breaking change) |
+| `4.x` (the latest published minor) | ✔ security fixes |
+| `3.x` | ✖ not supported — upgrade to `4.x` ("Upgrading from 3.1" in the [CHANGELOG](./CHANGELOG.md) lists every breaking change; what 4.0 added to the wire is negotiated or opted into, so the ends upgrade in any order) |
+| `2.x` | ✖ not supported — upgrade to `4.x` ("Upgrading from 2.2" and "Upgrading from 3.1" in the [CHANGELOG](./CHANGELOG.md)) |
+| `1.x` | ✖ not supported — upgrade to `4.x` (the [migration notes](./CHANGELOG.md) list every breaking change) |
 | Older releases | ✖ upgrade to the latest |
 
-There is no maintenance branch for `1.x` or `2.x`: 3.0 changed the
-JavaScript API and not the wire, and the 3.0 line is where every fix lands.
+There is no maintenance branch for an older major: 3.0 and 4.0 changed the
+JavaScript API and kept every older peer on the wire, and the 4.x line is
+where every fix lands.
 
 The wire protocol carries its own compatibility promise
 ([protocol.md](./docs/reference/protocol.md#stability)) — a security fix

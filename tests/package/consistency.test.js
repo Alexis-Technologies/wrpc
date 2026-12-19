@@ -732,6 +732,7 @@ describe('the docs', () => {
       'src/attachments.js',
       'src/webrtc/assertions.js',
       'src/broker/sealing.js',
+      'src/protoarray/',
     ]) {
       assert.ok(text.includes(surface), `SECURITY.md scope names ${surface}`);
     }

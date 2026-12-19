@@ -1,6 +1,6 @@
 # Stability & deprecation
 
-What 3.x promises, in one place — the consumer-facing copy of the policy
+What 4.x promises, in one place — the consumer-facing copy of the policy
 [CONTRIBUTING.md](https://github.com/Alexis-Technologies/wrpc/blob/main/CONTRIBUTING.md#stability-and-deprecation)
 holds for contributors.
 

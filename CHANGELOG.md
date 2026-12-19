@@ -11,6 +11,10 @@ narrower promise — see
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+## [4.0.0] - 2026-12-19
+
 ### Added
 
 - **The official protoarray packet codec, `@alexify/wrpc/protoarray`.**
@@ -117,7 +121,6 @@ narrower promise — see
   `protoarrayCodec({ contract })`: a page types its payloads with no
   protoarray and no code generation at run time. protoarray is resolved
   from the project the command runs in; `--format esm` works for it too.
-
 - **A serializer for every value of a feed, and for outbound events.** A
   subscription whose `schema.response` a level gave a `serializerCompiler`
   writes each value through it — the projection of its schema, with no hook
@@ -147,7 +150,6 @@ narrower promise — see
   included. `preParsing` is a phase of every level, a procedure's too: after
   access, the payload of a call, a subscribe or an inbound event as it
   arrived; a hook that answers a value replaces it for the stages after it.
-
 - **Per-call authentication and authorization: `auth`.** A session used to
   be a fact about the connection: restored once from the handshake's token,
   and an `access: 'session'` procedure only asked whether it was still
@@ -268,7 +270,7 @@ narrower promise — see
   responder's `authz` — and is handed it; a refusal is an `errors` entry
   (`'403 forbidden'`). It needs `cluster.secret`. A WebRTC peer host:
   `PeerHost({ auth })` takes a gate built by `createAuthGate` of the new
-  subpath **`@alexify/wrpc/auth/gate`** (5 KB budget), so a page that checks
+  subpath **`@alexify/wrpc/auth/gate`** (6 KB budget), so a page that checks
   nothing does not carry it; its principal is the link's facts, now also its
   pseudo-session's `state`, and a router that declares `auth` without a gate
   is refused.
@@ -389,6 +391,14 @@ narrower promise — see
 
 ### Upgrading from 3.1
 
+- **The two ends upgrade in any order.** Nothing 4.0 added to the wire
+  reaches a peer that did not ask for it: the codec and its typed payloads
+  are negotiated per connection, per-call auth is the server's `auth`. Three
+  things wait until every instance (or the server) is on 4.0:
+  `codec.backplane`, whose envelope an older instance drops; a session ended
+  by `revoke` or a broadcast logout, which an older instance does not hear;
+  and the client's `credential`, which an older server ignores and hands to
+  its hooks.
 - A refresh that failed without a code of `refresh.fatal` is tried again
   now, and `bearerAuth` keeps the token pair on it (it clears the pair on a
   sign-out, through `onSignOut`). `refresh: { handler, retry: false,
@@ -420,6 +430,31 @@ narrower promise — see
   bytes and has a serializer sets `serializer: false`.
 - Rename a method called `validatorCompiler`, `serializerCompiler`,
   `validation`, `serializer` or `codec` inside a unit, as for `auth`.
+
+### Documentation
+
+- **[The protoarray codec](./docs/guide/protoarray.md)** has a guide of its
+  own, and the protocol reference a [Packet codecs](./docs/reference/protocol.md#packet-codecs)
+  section; what each 4.0 addition meets in an older peer is in its table of
+  changes. [Authentication](./docs/guide/auth.md#per-call-checks) covers the
+  per-call policy level by level, [Hooks](./docs/guide/hooks.md) the new
+  order of a call.
+- **The size figures** are this release's: the main browser entry is 40.2 KB
+  min+gzip under a 41 KB budget (34.8 in 3.1), SSE 41.7 under 42, WebRTC
+  79.0 under 80, the protoarray codec 20.1 under 21. The home page, the
+  README and four guides still quoted older ones.
+- **SECURITY.md** supports `4.x`, and names the per-call gate and the
+  protoarray codec among the surfaces where a report matters most.
+
+### Tooling
+
+- **Per-call auth is run against the published 3.0.0**, both ways
+  (`tests/interop/auth.test.js`): an older client meets the `401` of a server
+  with `auth`, and a 4.0 client's credential an older server.
+- `src/protoarray` has a coverage floor, and `scripts/protoarray-envelope.js`
+  generates its two modules; `@alexify/protoarray` and `@alexify/metaschema`
+  are devDependencies, for the generator and the tests only.
+- TypeScript 7.1.2 checks the typings (`pnpm check:dts`).
 
 ## [3.1.0] - 2026-12-12
 
@@ -6323,7 +6358,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...v4.0.0
 [3.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.1.0...v2.2.0

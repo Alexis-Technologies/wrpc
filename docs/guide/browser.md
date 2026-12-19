@@ -87,7 +87,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/protoarray` | 83.1 KB | **20.1 KB** | 21.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.2 KB | **12.3 KB** | 13.0 KB |
 | `@alexify/wrpc/webrtc` — browser | 239.9 KB | **79.0 KB** | 80.0 KB |
-| `@alexify/wrpc` — node | 408.0 KB | 138.3 KB | — |
+| `@alexify/wrpc` — node | 408.1 KB | 138.3 KB | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping
 cost; they are measured so a regression is *visible*, not gated.

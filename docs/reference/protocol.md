@@ -12,7 +12,8 @@ client code work over any, and behind a worker.
 ## Stability
 
 **This page is the wire protocol at revision 2** — what `@alexify/wrpc` has
-spoken since 2.0 (3.0 changed the JavaScript API, not the wire), next to
+spoken since 2.0 (3.0 changed the JavaScript API, not the wire; what 4.0
+added to the wire is negotiated or opted into), next to
 revision 1, which it still speaks to a 1.0 peer ([Versioning](#versioning)).
 An independent implementation written against it keeps working for the life
 of the revision. It has three tiers, and the promise differs by tier:
