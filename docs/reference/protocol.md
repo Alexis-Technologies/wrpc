@@ -1151,7 +1151,9 @@ token itself never travels), or `subject`, a principal id, with `except`,
 the hash of the one token to spare; `reason: 'expired'` says the token was
 renewed, not revoked, and `done: true` is the second word of the same
 revocation, once its rows are gone — in between no instance restores what it
-names. An older instance ignores the op. These
+names. A `cmd` of op `recheck` (since 4.0) carries a `subject` alone: every
+instance asks about that principal's identities now (`RpcServer#recheck`).
+An older instance ignores both ops. These
 envelopes are an implementation
 detail of `@alexify/wrpc`'s own cluster layer, not part of the frozen wire
 protocol clients speak — they never reach a client connection.

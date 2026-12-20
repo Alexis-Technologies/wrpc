@@ -962,6 +962,23 @@ describe('cluster replay', () => {
 });
 
 describe('cluster: commands, events and bytes', () => {
+  it('should run a recheck that names a subject, and drop one that names none', async (t) => {
+    const backplane = new MemoryBackplane();
+    const log = recorder();
+    boot(t, backplane, { instanceId: 'a' });
+    boot(t, backplane, { instanceId: 'b', logger: log.writer });
+    await settle(20);
+    const post = (body) => backplane.publish('cluster', JSON.stringify({ v: 1, from: 'a', epoch: 'e', ...body }));
+    post({ t: 'cmd', op: 'recheck', sel: {} });
+    post({ t: 'cmd', op: 'recheck', sel: {}, subject: { id: 'u1' } });
+    post({ t: 'cmd', op: 'recheck', sel: {}, subject: 'u1' });
+    await settle(20);
+    assert.deepEqual(
+      log.all('session.rechecked').map((entry) => entry.subject),
+      ['u1'],
+    );
+  });
+
   it('should drop malformed cmd shapes before they run', async (t) => {
     const backplane = new MemoryBackplane();
     const a = boot(t, backplane, { instanceId: 'a' });
@@ -974,6 +991,8 @@ describe('cluster: commands, events and bytes', () => {
     post({ t: 'cmd', op: 'disconnect', sel: 'everyone' }); // non-object sel
     post({ t: 'cmd', op: 'leave', sel: {}, rooms: 'news' }); // rooms not an array
     post({ t: 'cmd', op: 'leave', sel: {}, rooms: [7] }); // rooms not strings
+    post({ t: 'cmd', op: 'recheck', sel: {} }); // a recheck of nobody
+    post({ t: 'cmd', op: 'recheck', sel: {}, subject: 7 }); // a subject that is no string
     await settle(20);
     assert.strictEqual(b.clients.size, 1, 'the client survived every malformed command');
     assert.strictEqual(a.cluster.count('news') + b.cluster.count('news') > 0, true, 'the room membership survived');

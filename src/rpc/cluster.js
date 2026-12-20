@@ -136,6 +136,9 @@ const principalOf = (as) => {
   return principal;
 };
 
+// A `recheck` command names a subject, and nothing else.
+const isRecheckSpec = ({ subject }) => subject !== undefined && isRevokeField(subject);
+
 // `reason`: 'expired' for a token that was renewed; anything else — an older
 // peer's silence included — is a revocation.
 const isRevokeSpec = ({ token, subject, except, reason }) =>
@@ -203,6 +206,7 @@ class Cluster extends Emitter {
    *   event(selector, name, data)   — deliver one event to the selected client(s)
    *   ask(rooms, name, data, timeout, onCount) -> Promise<{answers, errors}>
    *   revoke({ token?, subject?, except? }) — end the matching sessions here
+   *   recheck({ subject }) -> Promise<number> — ask about a subject's identities here now
    */
   constructor({
     backplane = null,
@@ -915,6 +919,21 @@ class Cluster extends Emitter {
   }
 
   /**
+   * Asks every instance — this one too — about a subject's identities now,
+   * rather than at their next `revalidate`: their rows are read again and
+   * what they admitted takes its admission (`RpcServer#recheck`). Settles
+   * with how many identities THIS instance asked about; the others hear it
+   * fire-and-forget, and an instance older than 4.0 ignores the op.
+   */
+  recheck(spec) {
+    if (!isRecheckSpec(spec)) throw new ArgumentError('Cluster.recheck: a subject, as a string');
+    const args = { subject: spec.subject };
+    const here = this.#local.recheck(args);
+    if (this.#backplane && !this.#closed) this.#post(CLUSTER_CHANNEL, { t: 'cmd', op: 'recheck', sel: {}, ...args });
+    return here;
+  }
+
+  /**
    * One event to ONE client, wherever it is connected: the id names the
    * instance, so this is an addressed command — one publish, one receiver
    * — never a broadcast-and-filter. `room` narrows delivery to a client
@@ -946,6 +965,7 @@ class Cluster extends Emitter {
     else if (op === 'disconnect') this.#local.disconnect(selector);
     else if (op === 'event') this.#local.event(selector, args.name, args.data);
     else if (op === 'revoke') this.#local.revoke(args);
+    else if (op === 'recheck') void this.#local.recheck({ subject: args.subject });
     else return false;
     return true;
   }
@@ -1243,6 +1263,7 @@ class Cluster extends Emitter {
         if (rooms !== undefined && (!Array.isArray(rooms) || !isStringList(rooms))) return;
         if (op === 'event' && (typeof name !== 'string' || name.length === 0)) return;
         if (op === 'revoke' && !isRevokeSpec({ token, subject, except, reason })) return;
+        if (op === 'recheck' && !isRecheckSpec({ subject })) return;
         try {
           // `op` arrived from a peer: an unrecognised one is ignored, the same
           // way the switch's own default ignores an unrecognised envelope type.

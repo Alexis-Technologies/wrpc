@@ -1143,6 +1143,8 @@ expectAssignable<ErrorCode>(configError.code);
   expectType<wrpc.IdentityWatch>(({} as wrpc.Client).watchIdentity({} as wrpc.Context));
   expectError(({} as wrpc.Context).watch('soon'));
   expectType<wrpc.AuthGate | null>(({} as wrpc.RpcServer).authGate);
+  expectType<Promise<{ checked: number }>>(({} as wrpc.RpcServer).recheck({ subject: 'u1' }));
+  expectError(({} as wrpc.RpcServer).recheck({ token: 't' }));
   expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
   // The router keeps what was written and checks nothing; the gate does.
   for (const { label, levels } of guarded.authLevels()) {

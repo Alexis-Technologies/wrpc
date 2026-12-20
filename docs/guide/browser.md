@@ -82,7 +82,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/sse` — browser | 123.5 KB | **41.7 KB** | 42.0 KB |
 | `@alexify/wrpc/query` | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` | 6.0 KB | **2.6 KB** | 3.0 KB |
-| `@alexify/wrpc/auth/gate` | 14.9 KB | **5.5 KB** | 6.0 KB |
+| `@alexify/wrpc/auth/gate` | 16.6 KB | **6.1 KB** | 7.0 KB |
 | `@alexify/wrpc/deflate` | 12.1 KB | **4.8 KB** | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 83.1 KB | **20.1 KB** | 21.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.2 KB | **12.3 KB** | 13.0 KB |

@@ -84,6 +84,11 @@ const createState = (session, credential, checkedAt, own = false) => ({
   lost: null,
   // When the store last vouched for it; 0 when it was never asked.
   checkedAt,
+  // How many times its row was asked for NOW (a recheck), and of which of
+  // those times the last read that came back began after: a read already
+  // on its way when the row changed says nothing of the change.
+  wanted: 0,
+  known: 0,
   // The last store read failed, how many did in a row, and when the next is.
   failed: false,
   failures: 0,
@@ -349,6 +354,9 @@ class AuthGate {
     if (typeof session.end !== 'function') return null;
     if (policy.identity !== 'call' || client.transportKind === 'http') return null;
     const rested = Math.max(state.retryAt, this.#sessions.retryAt);
+    // Asked for now, whatever `revalidate` says, `0` included; a store that
+    // is resting is asked once it may be, and the row in hand stands.
+    if (state.known !== state.wanted) return now >= rested ? 'now' : null;
     const { revalidate } = policy;
     if (revalidate === 'call') return now >= rested ? 'now' : 'owed';
     if (!(revalidate > 0) || now < rested) return null;
@@ -373,6 +381,9 @@ class AuthGate {
   async #identify(client, context, policy, state, read) {
     if (read) {
       await this.#read(client, state);
+      // A recheck came while that read was on its way: the read it asks for
+      // is the one that counts.
+      while (state.known !== state.wanted && !state.failed) await this.#read(client, state);
       const over = overOf(state, Date.now());
       if (over !== null) return refusal(401, over);
     }
@@ -450,8 +461,10 @@ class AuthGate {
   // read again in place; a credential is looked up. A store that could not
   // be asked leaves what is known, and is asked again after a growing wait.
   #read(client, state) {
+    const { wanted } = state;
     state.pending ??= (state.session === null ? this.#lookup(client, state) : this.#reread(state)).then(
       () => {
+        state.known = wanted;
         state.pending = null;
         state.failed = false;
         state.failures = 0;
@@ -819,6 +832,50 @@ class AuthGate {
     } catch (error) {
       said(error);
     }
+  }
+
+  /**
+   * Asks about every identity of this connection that is `subject`'s now,
+   * rather than at its next `revalidate` (`0` included): its row is read
+   * again — a read already on its way does not count — and what it admitted,
+   * feeds and watches, takes its admission at once: a right taken away ends
+   * it with a 403, a role changed is its principal from here on and its
+   * `onAdmitted` is told. Nothing ends because the store failed. Answers how
+   * many identities it asked about.
+   */
+  async recheck(client, subject) {
+    this.#connectionState(client);
+    const memory = client.authState;
+    const states = new Set();
+    const isSubject = (state) => state.principal?.id === subject || state.admitted?.id === subject;
+    if (memory.own !== null && isSubject(memory.own)) states.add(memory.own);
+    if (memory.states !== null) {
+      for (const state of memory.states.values()) if (isSubject(state)) states.add(state);
+    }
+    const reads = [];
+    for (const state of states) {
+      state.wanted++;
+      if (this.#sessions !== null && typeof state.session?.end === 'function') reads.push(this.#fresh(client, state));
+    }
+    await Promise.all(reads);
+    // A feed admitted under a policy of its own may run as somebody its
+    // state does not name.
+    let due = false;
+    if (memory.feeds !== null) {
+      for (const entry of memory.feeds.values()) {
+        if (!states.has(entry.state) && entry.principal?.id !== subject) continue;
+        entry.dueAt = 0;
+        due = true;
+      }
+    }
+    if (due) await this.#sweep(client, memory);
+    return states.size;
+  }
+
+  // A row read after now: one on its way began before, and is waited for.
+  async #fresh(client, state) {
+    if (state.pending !== null) await state.pending;
+    if (state.known !== state.wanted) await this.#read(client, state);
   }
 
   /**

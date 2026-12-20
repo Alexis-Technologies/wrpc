@@ -243,6 +243,16 @@ narrower promise — see
   hold per identity and procedure, whatever the number of joins: the gate
   asks once per interval. `client.join` is unchanged; on a host without
   `auth`, and for a call nobody is behind, `context.join` is `client.join`.
+- **`RpcServer#recheck({ subject })`: a changed right noticed now.** A role
+  removed or granted without a logout was noticed at the next `revalidate` of
+  each connection — never, under `revalidate: 0`. `recheck` makes every
+  instance (under `revocation: 'broadcast'`; a cluster command `recheck`,
+  ignored by an older instance) read the rows of the subject's sessions
+  again — not taking a read that was already on its way — and every feed and
+  watch they admitted take its admission at once: a right taken away ends
+  them `403`, a changed role is the principal from here on and a watch's
+  `onAdmitted` hears it. No session ends; a store that fails ends nothing.
+  `server.cluster.recheck` is the same, settling with this instance's count.
 - **Revocation across instances: `RpcServer#revoke` and a logout that
   travels.** A logout ended its session on the connections of its own
   instance only; the others kept it until they reconnected. Under the gate's

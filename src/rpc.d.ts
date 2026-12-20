@@ -914,6 +914,8 @@ export interface AuthGate {
   sessionEnded(client: Client, reason?: 'revoked' | 'expired'): void;
   /** The connection has another session (a renewed token): its feeds go on if the caller is the same. */
   sessionReplaced(client: Client): void;
+  /** Asks about `subject`'s identities on this connection now; answers how many. */
+  recheck(client: Client, subject: string): Promise<number>;
   /** Ends what `names` names on this connection; answers how many holders that was. */
   revoke(
     client: Client,

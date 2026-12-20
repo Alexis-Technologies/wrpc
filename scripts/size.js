@@ -308,8 +308,12 @@ const ENTRIES = [
   // what review 7 found missing: a feed takes a call's admission again at each
   // `revalidate`, its watch goes by controller and survives a renewed token,
   // and a connection that presents made-up credentials is held off. Measured
-  // 5,596 B against 5,120.
-  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 6 },
+  // 5,596 B against 5,120. 6 -> 7 for what outlives a call: a call's watch
+  // (`Context#watch`) and the state it was admitted as, a credential renewed
+  // before the one it replaces ran out handing its feeds over (`#finish`),
+  // and `recheck` with its read that must begin after it. Measured 6,210 B
+  // against 6,144.
+  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 7 },
   // The pure-JS DEFLATE codec: inflate (stored, fixed, dynamic) and a
   // fixed-Huffman encoder against a preset dictionary — browser-reachable
   // by design, and deliberately OUTSIDE every other entry so only a page

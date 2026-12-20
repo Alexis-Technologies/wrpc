@@ -234,7 +234,7 @@ nothing is `<unknown>`).
 | `wrpc.stream.direction`, `wrpc.stream.outcome` | `wrpc.server.stream.bytes` (direction only), `wrpc.server.streams` | the table below |
 | `wrpc.channel.kind` | `wrpc.server.backplane.gaps` | `room`, `broadcast` |
 | `wrpc.compression.carrier`, `wrpc.compression.direction` | `wrpc.compression.failures` | the carrier; `encode`, `decode` |
-| `wrpc.session.op` | `wrpc.server.sessions` | `create`, `restore`, `revalidate`, `revoke`, `touch`, `destroy`, `evict`, `expire` |
+| `wrpc.session.op` | `wrpc.server.sessions` | `create`, `restore`, `revalidate`, `recheck`, `revoke`, `touch`, `destroy`, `evict`, `expire` |
 | `wrpc.session.result` | `wrpc.server.sessions` | `ok`, `error`; for a `restore` and a `revalidate`, `hit`, `miss`, `error` |
 | `wrpc.sse.event` | `wrpc.server.sse.events` | `open`, `reattach`, `replay`, `gap`, `expired` |
 | `wrpc.codec` | `wrpc.server.codecs` | `pa.t`, `pa.b` — the protoarray codec's text and binary form |

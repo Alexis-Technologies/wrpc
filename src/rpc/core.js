@@ -770,6 +770,8 @@ class RpcServer extends Emitter {
       // The local leg of a revocation (Cluster#revoke): the hashes and the
       // subject it names, ended on this instance's connections.
       revoke: (spec) => this.#revokeHere(spec),
+      // The local leg of a recheck (Cluster#recheck): never rejects.
+      recheck: (spec) => this.#recheckHere(spec),
       // The local leg of Cluster.send / RpcServer.sendTo: a per-request HTTP
       // client cannot receive one, and is skipped the way Broadcast skips it.
       event: (selector, name, data) => {
@@ -1148,6 +1150,45 @@ class RpcServer extends Emitter {
     else if (await this.#sessions.destroy(token)) rows = 1;
     this.#revoke(hashed, true);
     return { rows };
+  }
+
+  /**
+   * Asks about every identity of `subject` now — on this instance and,
+   * under `auth.revocation: 'broadcast'`, on every other — rather than at
+   * their next `revalidate` (`0` included): the session rows are read again,
+   * and every feed and watch they admitted takes its admission at once. A
+   * right taken away ends them with a 403; a role changed is the principal
+   * from here on, and a watch's `onAdmitted` hears it. No session ends for
+   * it, and a store that fails ends nothing. Settles once this instance has
+   * asked, with how many identities that was.
+   */
+  async recheck(spec = {}) {
+    const { subject } = spec;
+    if (subject === undefined || !isRevokeText(subject)) {
+      throw new ArgumentError('RpcServer.recheck: { subject }, as a non-empty string');
+    }
+    const broadcast = (this.#gate?.revocation ?? 'broadcast') === 'broadcast';
+    const checked = broadcast ? await this.#cluster.recheck({ subject }) : await this.#recheckHere({ subject });
+    return { checked };
+  }
+
+  // The identities of a subject this instance holds, asked about now.
+  async #recheckHere({ subject }) {
+    const asked = [];
+    for (const client of this.#clients) {
+      // The client's own gate: a broker binding's stands in for the server's.
+      if (client.gate && client.persistent) asked.push(client.gate.recheck(client, subject));
+    }
+    const settled = await Promise.allSettled(asked);
+    let checked = 0;
+    for (let i = 0; i < settled.length; i++) {
+      const outcome = settled[i];
+      if (outcome.status === 'fulfilled') checked += outcome.value;
+      else this.#log.error({ event: 'session.recheck', err: outcome.reason });
+    }
+    this.#otel.recordSession('recheck', 'ok');
+    this.#log.info({ event: 'session.rechecked', subject, checked });
+    return checked;
   }
 
   // To every instance, or to this one alone (`revocation: 'local'`).

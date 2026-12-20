@@ -332,6 +332,12 @@ export declare class Cluster extends Emitter {
    */
   revoke(spec: { token?: string; subject?: string; except?: string; reason?: 'expired'; done?: boolean }): void;
   /**
+   * Asks every instance — this one too — about a subject's identities now
+   * (`RpcServer#recheck`); settles with how many THIS instance asked about.
+   * Fire-and-forget for the others; an instance older than 4.0 ignores it.
+   */
+  recheck(spec: { subject: string }): Promise<number>;
+  /**
    * One event to ONE client by id — an addressed command, so only the
    * instance its id names hears it. `room` narrows delivery to a client
    * still in that room. Fire-and-forget, at-most-once.
@@ -672,6 +678,17 @@ export declare class RpcServer extends Emitter {
    * whose row stayed gets in again at the next request or reconnect.
    */
   revoke(spec: { token: string } | { subject: string; except?: string }): Promise<{ rows: number | null }>;
+  /**
+   * Asks about every identity of `subject` now — here and, under
+   * `auth.revocation: 'broadcast'`, on every instance — rather than at its
+   * next `revalidate` (`0` included): its session rows are read again and
+   * every feed and watch it admitted takes its admission at once. A right
+   * taken away ends them with a 403; a changed role is the principal from
+   * here on and a watch's `onAdmitted` hears it. No session ends for it, and
+   * a store that fails ends nothing. `checked`: the identities this instance
+   * asked about.
+   */
+  recheck(spec: { subject: string }): Promise<{ checked: number }>;
   /**
    * What `Client#finalizeSession` tells its host of a logout, and a renewed
    * token (`'expired'`) with it: every other holder of that token — that

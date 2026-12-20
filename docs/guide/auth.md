@@ -237,6 +237,25 @@ revocation names. Each instance that ended something says `session.revoked`.
 `revocation: 'local'` keeps every revocation on its instance; the others then
 notice at their next `revalidate`.
 
+A right that changed without a logout — a role an administrator removed or
+granted — is noticed at the next `revalidate` of each connection. To have it
+noticed now:
+
+```js
+await users.setRole(user.id, 'viewer');
+await server.rpc.recheck({ subject: user.id }); // { checked }: identities asked about here
+```
+
+Every instance (under `revocation: 'broadcast'`) reads the rows of that
+subject's sessions again — a read already on its way does not count, and a
+call that was waiting for it takes the fresh one — and every feed and
+[watch](#what-outlives-the-call) they admitted takes its admission at once,
+`authenticate` and `authorize` included, also under `revalidate: 0`. A right
+taken away ends them with `403`; a changed role is the principal from here
+on, and a watch's `onAdmitted` hears it. No session ends for it, and a store
+that fails ends nothing. A principal kept in the row is re-read; one that an
+`authenticate` function builds is as fresh as what the function reads.
+
 ### Surfaces
 
 `auth` on the server checks the calls of its own connections — WebSocket,
