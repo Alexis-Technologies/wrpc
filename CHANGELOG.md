@@ -388,6 +388,11 @@ narrower promise — see
   come, a growing wait apart, until the store answers.
 - A feed unsubscribed, or disconnected, while its `onSubscribe` hook was
   awaited still started its handler.
+- **A handler that woke after its client left could join it to a room for
+  good.** `client.join` on a client that is gone now answers `false` and joins
+  nothing; the client used to stay a member — counted by `rooms.count`, in the
+  cluster's presence — for the life of the process. In every release that has
+  rooms.
 
 ### Upgrading from 3.1
 

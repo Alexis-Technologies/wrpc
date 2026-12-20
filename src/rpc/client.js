@@ -174,6 +174,8 @@ class Client extends Emitter {
   // The timer of the next sweep of the streams of both directions, while
   // there are any — and never again once the connection is gone.
   #sweeper = null;
+  // The connection is gone: a stream opened on it is not swept, a room is
+  // not joined.
   #gone = false;
   #ready = null;
   #isReady = false;
@@ -677,7 +679,11 @@ class Client extends Emitter {
   // Rooms. The registry owns both directions, so this client keeps no room
   // state of its own that a missed leave could leave stale.
 
+  // A handler that wakes after the disconnect joins nothing: the client is
+  // out of the registry's reach then — its leaveAll ran — and stayed a member
+  // of the room for the life of the process.
   join(room) {
+    if (this.#gone) return false;
     return this.#rooms.join(this, room);
   }
 
@@ -920,6 +926,9 @@ class Client extends Emitter {
   // Sessions end via finalizeSession or store-side expiry only.
   destroy() {
     const log = this.#log;
+    // First: what runs below — a listener of the abort, of 'close' — may join
+    // a room or open a stream on a client that is going.
+    this.#gone = true;
     this.#rooms.leaveAll(this);
     // A gone peer cannot receive an answer, so everything still running on
     // its behalf is told to stop — this is what runs a subscription
@@ -961,9 +970,6 @@ class Client extends Emitter {
     this.streams.clear();
     clearTimeout(this.#sweeper);
     this.#sweeper = null;
-    // A handler may still open a stream on a client that left: it is not
-    // swept for a connection that is not there.
-    this.#gone = true;
     // Each writable leaves at the transport's 'close' by itself; a transport
     // that announces none is covered here.
     this.#writables.clear();

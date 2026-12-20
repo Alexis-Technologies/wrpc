@@ -1450,7 +1450,7 @@ export class Client extends Emitter {
   }): boolean;
   /** Diagnostics for inbound packets with no id to answer on. */
   warn(message: string): void;
-  /** Joins a room; false when already a member. */
+  /** Joins a room; false when already a member, or when the connection is gone. */
   join(room: string): boolean;
   leave(room: string): boolean;
   in(room: string): boolean;
