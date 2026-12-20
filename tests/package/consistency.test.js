@@ -799,6 +799,29 @@ describe('the docs', () => {
     assert.ok(contributing.includes(`with ${word} carve-outs`), `CONTRIBUTING.md must say "${word} carve-outs"`);
   });
 
+  // A `;` ends a statement in a mermaid sequence diagram, so one inside a
+  // message (a Content-Type with its parameter) breaks the parse, and the page
+  // shows an empty space: mermaid draws in the browser, docs:build never
+  // parses it. `#59;` writes the character; an entity's own `;` is fine.
+  it('should keep a bare semicolon out of every sequence diagram of the docs', () => {
+    const pages = require('node:fs')
+      .readdirSync(path.join(ROOT, 'docs'), { recursive: true })
+      .map((file) => file.split(path.sep).join('/'))
+      .filter((file) => file.endsWith('.md') && !file.includes('.vitepress/') && !file.includes('node_modules/'));
+    const broken = [];
+    let checked = 0;
+    for (const page of pages) {
+      for (const [, diagram] of read(`docs/${page}`).matchAll(/^```mermaid\r?\n(sequenceDiagram[^]*?)^```/gm)) {
+        checked++;
+        for (const line of diagram.split('\n')) {
+          if (line.replace(/[#&]\w+;/g, '').includes(';')) broken.push(`docs/${page}: ${line.trim()}`);
+        }
+      }
+    }
+    assert.ok(checked > 0, 'no sequence diagram was read');
+    assert.deepStrictEqual(broken, [], 'write `#59;` for a semicolon in a sequence diagram');
+  });
+
   // protocol.md is the wire reference: every `## ` section 1.0 did not have
   // carries a "since" badge, so a reader knows what an older peer never saw,
   // and the experimental carriers say so in their first paragraph. The list of

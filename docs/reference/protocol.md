@@ -1662,7 +1662,7 @@ sequenceDiagram
   Note over C,S: HTTP — a response says, the next request uses
   C->>S: POST, JSON body
   S-->>C: wrpc-codec: pa.t.6833230d, pa.b.80d9dead
-  C->>S: POST, Content-Type: application/x-protoarray; codec=pa.t.6833230d
+  C->>S: POST, Content-Type:<br>application/x-protoarray#59;<br>codec=pa.t.6833230d
   Note over C,S: worker port — the first ping
   C->>S: { "type": "ping", "v": 2, "codec": ["pa.t.6833230d"] }
   S-->>C: { "type": "pong", "v": 2, "pace": true, "codec": "pa.t.6833230d" }
