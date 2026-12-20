@@ -698,6 +698,10 @@ class AuthGate {
       client.log.error({ event: 'auth.watch', err: error, method: context.method });
     }
     if (!memory.feeds.has(entry.controller)) return;
+    // Moved meanwhile — a token renewed while the row of the one before was
+    // read again: what was said is of that one, whose end is its renewal,
+    // and the feed's next look is the new session's.
+    if (entry.state !== state) return;
     if (refused !== null) {
       context.principal = before;
       if (refused !== LATE && isFinal(refused)) return void this.#end(memory, entry, refused);

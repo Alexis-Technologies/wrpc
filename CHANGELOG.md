@@ -388,6 +388,10 @@ narrower promise — see
   come, a growing wait apart, until the store answers.
 - A feed unsubscribed, or disconnected, while its `onSubscribe` hook was
   awaited still started its handler.
+- **A token renewed while the row of the one before was read again ended the
+  feeds.** The read answered for the old session, which the renewal had just
+  ended, and its `401 expired` was taken for the feed's; the feed now goes on
+  under the new session, which its next look checks.
 - **A handler that woke after its client left could join it to a room for
   good.** `client.join` on a client that is gone now answers `false` and joins
   nothing; the client used to stay a member — counted by `rooms.count`, in the

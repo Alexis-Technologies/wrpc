@@ -319,6 +319,18 @@ describe('per-call auth: a token renewed on a live connection', () => {
     });
   }
 
+  it('should go on when the token is renewed while the row of the old one is being read again', async (t) => {
+    const { url, store } = await boot(t, { auth: { revalidate: 60 } });
+    const client = await connectClient(t, url, bearer('t'));
+    const seen = await open(client);
+    store.getDelay = 300;
+    const reads = store.reads.length;
+    await waitFor(() => store.reads.length > reads, 'the row of the old token is being read again');
+    await client.call('p/renew', { token: 't2', id: 'u1' });
+    await timers.setTimeout(400);
+    await stillRuns(seen);
+  });
+
   it('should tell the other holders of the old token `expired`, never `revoked`', async (t) => {
     const { url } = await boot(t);
     const client = await connectClient(t, url, bearer('t'));
