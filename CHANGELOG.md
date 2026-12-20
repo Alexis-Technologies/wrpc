@@ -388,6 +388,12 @@ narrower promise — see
   come, a growing wait apart, until the store answers.
 - A feed unsubscribed, or disconnected, while its `onSubscribe` hook was
   awaited still started its handler.
+- **A feed's handler that threw an error with `details` ended the feed
+  without them**, where a call's answer carried them: a `403` with `reason:
+  'forbidden'` arrived as a bare `403`, and a client with `403` in
+  `refresh.on` refreshed and opened the feed again, again and again. The
+  `end` carries them under the rule a callback does (a `5xx` only with
+  `expose`). In every release that has feeds.
 - **Another user signing in on a connection that came with a JWT left the
   JWT's feeds running.** Calls went on as the new user, the feeds as the one
   before; they now end `401 expired`, as a session's do, and go on when the

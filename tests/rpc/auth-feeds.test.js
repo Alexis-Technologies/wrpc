@@ -357,6 +357,51 @@ describe('per-call auth: a token renewed on a live connection', () => {
   });
 });
 
+describe("a feed's own refusal", () => {
+  const units = {
+    denied: procedure({
+      handler: async function* () {
+        yield 1;
+        throw new WrpcError('Not in your scopes', { code: 403, details: { reason: 'forbidden', check: 'SCOPES' } });
+      },
+    }),
+    broken: procedure({
+      handler: async function* () {
+        yield 1;
+        throw new WrpcError('db at 10.0.0.7 is down', { code: 503, details: { host: '10.0.0.7' } });
+      },
+    }),
+  };
+  const ended = (client, method) =>
+    new Promise((resolve) => client.api.p[method].subscribe({}, { onData: () => {}, onError: resolve }));
+
+  it('should reach the client with its details, and refresh nothing for a 403 forbidden', async (t) => {
+    let refreshes = 0;
+    const { url } = await boot(t, { units });
+    const handler = async () => void refreshes++;
+    const client = await connectClient(t, url, { ...bearer('t'), refresh: { on: [401, 403], handler } });
+    await client.load('p');
+    let error = null;
+    void ended(client, 'denied').then((value) => (error = value));
+    // A refresh that ran is the failure: the client then opens the feed again,
+    // for as long as its refusal says nothing it can act on.
+    await waitFor(() => error !== null || refreshes > 0, 'the feed ended');
+    assert.equal(refreshes, 0);
+    assert.equal(error.code, 403);
+    assert.deepEqual(error.details, { reason: 'forbidden', check: 'SCOPES' });
+  });
+
+  it('should keep the details of a 5xx that does not expose them on the server', async (t) => {
+    const { url } = await boot(t, { units });
+    const client = await connectClient(t, url, bearer('t'));
+    await client.load('p');
+    const error = await ended(client, 'broken');
+    assert.equal(error.code, 503);
+    assert.equal(error.details, undefined);
+    assert.doesNotMatch(error.message, /10\.0\.0\.7/);
+  });
+});
+
 describe('per-call auth: a session started on a connection that came with a JWT', () => {
   // `jwt:<id>` stands for a token no store knows: a function vouches for it.
   const auth = {

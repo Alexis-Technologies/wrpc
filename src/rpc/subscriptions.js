@@ -26,7 +26,7 @@
 // needs the same primitive to back `subscription.iterate()`, and it is no
 // more subscription-specific than Emitter is.
 const { EventStream, createEventStream } = require('../utils.js');
-const { publicErrorMessage, wireError, clip } = require('./errors.js');
+const { wireError, clip } = require('./errors.js');
 const { ConfigError } = require('../errors.js');
 const { dataPayload } = require('./payloads.js');
 
@@ -116,8 +116,11 @@ const runSubscription = async (
     }
   } catch (error) {
     if (!signal.aborted) {
+      // The one builder every wire error goes through: a feed that refused
+      // with a reason (a 403 `forbidden`) used to arrive without its
+      // `details`, and a client refreshed and opened it again, for good.
       const code = typeof error.code === 'number' ? error.code : 500;
-      terminal = { type: 'end', id, error: { message: publicErrorMessage(code, error), code } };
+      terminal = { type: 'end', id, error: wireError(code, error) };
     } else {
       // Aborted: the terminal packet stays clean because the peer asked to
       // stop, so this error reaches nobody unless it is logged here.
