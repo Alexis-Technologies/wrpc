@@ -17,7 +17,7 @@ const {
   MAX_STREAMS: DEFAULT_MAX_STREAMS,
   MAX_STREAM_BUFFER: DEFAULT_MAX_STREAM_BUFFER,
 } = require('../streams.js');
-const { RoomRegistry } = require('./rooms.js');
+const { RoomRegistry, checkRoom } = require('./rooms.js');
 const { DEFAULT_META_MAX } = require('./meta.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { clip } = require('./errors.js');
@@ -27,7 +27,8 @@ const { clip } = require('./errors.js');
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
 const { packetText } = require('./server-transport.js');
 const { types, dataPayload } = require('./payloads.js');
-const { TYPED_IN } = require('../wire.js');
+const { Memberships } = require('./memberships.js');
+const { TYPED_IN, ROOMS_LEFT } = require('../wire.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
 // One peer holding thousands of open generators is a denial of service the
@@ -127,6 +128,14 @@ class Context {
     return this.client.watchIdentity(this, onAdmitted);
   }
 
+  /**
+   * Joins `room` for as long as the identity this invocation was admitted
+   * as lasts on the connection (`Client#joinAs`); `client.join` is for good.
+   */
+  join(room) {
+    return this.client.joinAs(this, room);
+  }
+
   get session() {
     return this.client.session;
   }
@@ -195,6 +204,8 @@ class Client extends Emitter {
   // The watches of what outlives an invocation (Context#watch), by their
   // controllers: aborted when the connection goes. Made on the first.
   #watches = null;
+  // The rooms calls joined for their identities (Context#join).
+  #memberships = null;
   #ready = null;
   #isReady = false;
   /** The REST response seam (see Context.http); null except on a REST call. */
@@ -702,11 +713,56 @@ class Client extends Emitter {
   // of the room for the life of the process.
   join(room) {
     if (this.#gone) return false;
+    // Joined for good: no identity's end takes it away any more.
+    this.#memberships?.forget(room);
     return this.#rooms.join(this, room);
   }
 
   leave(room) {
+    this.#memberships?.forget(room);
     return this.#rooms.leave(this, room);
+  }
+
+  /**
+   * What `context.join(room)` calls: `room` joined for as long as the
+   * identity `context` was admitted as lasts on this connection — left when
+   * the watch of it (`watchIdentity`) aborts, once no other identity's call
+   * keeps it, and the peer told so by a `system/rooms-left` event. A room
+   * this client is in for good (`join`) stays so, and one joined with no
+   * identity to follow — no gate, a connection that is nobody — is joined
+   * for good. Answers whether the membership is new.
+   */
+  joinAs(context, room) {
+    checkRoom(room);
+    if (this.#gone) return false;
+    const memberships = this.#memberships;
+    if (this.in(room) && (memberships === null || !memberships.holds(room))) return false;
+    const watch = this.#follow(context, null, false);
+    if (watch.entry === null) {
+      watch.release();
+      return watch.signal.aborted ? false : this.join(room);
+    }
+    this.#memberships ??= new Memberships({
+      enter: (name) => this.#rooms.join(this, name),
+      exit: (name) => this.#rooms.leave(this, name),
+      say: (rooms, refused) => this.#left(rooms, refused),
+      max: this.maxSubscriptions,
+    });
+    return this.#memberships.join(watch, room);
+  }
+
+  // The peer is told which rooms it was taken out of, and why: it may renew
+  // its credential and join them again. A connection that cannot carry an
+  // event has nobody to tell.
+  #left(rooms, refused) {
+    const reason = refused.details?.reason;
+    this.#log.debug({ event: 'rooms.left', count: rooms.length, code: refused.code, reason });
+    if (this.#gone || !this.persistent) return;
+    try {
+      this.sendEvent(ROOMS_LEFT, { rooms, code: refused.code, reason });
+    } catch (error) {
+      this.#log.debug({ event: 'rooms.left', err: error });
+    }
   }
 
   /** The rooms this client is in — a copy, safe to iterate while leaving. */
@@ -850,22 +906,31 @@ class Client extends Emitter {
     if (onAdmitted !== null && typeof onAdmitted !== 'function') {
       throw new ArgumentError('Context.watch: onAdmitted must be a function');
     }
+    const { signal, release } = this.#follow(context, onAdmitted, true);
+    return { signal, release };
+  }
+
+  // A watch, and the gate's entry of it — null where nothing follows the
+  // identity but the close. Capped where an application holds it; the holds
+  // of rooms are capped by themselves (Memberships).
+  #follow(context, onAdmitted, capped) {
     const controller = new AbortController();
     const { signal } = controller;
     if (this.#gone) {
       controller.abort(new ClosedError('Client disconnected'));
-      return { signal, release: noop };
+      return { signal, release: noop, entry: null };
     }
     const watches = (this.#watches ??= new Set());
-    if (watches.size >= this.maxSubscriptions) throw new WrpcError('Too many watches', { code: 429 });
+    if (capped && watches.size >= this.maxSubscriptions) throw new WrpcError('Too many watches', { code: 429 });
     watches.add(controller);
     const release = () => {
       if (watches.delete(controller)) this.gate?.unwatch(this, controller);
     };
     signal.addEventListener('abort', release, { once: true });
     const { gate } = this;
-    if (gate !== null) gate.watch(this, controller, this.#policyOf(gate, context.procedure), context, onAdmitted);
-    return { signal, release };
+    const policy = gate === null ? null : this.#policyOf(gate, context.procedure);
+    const entry = gate === null ? null : gate.watch(this, controller, policy, context, onAdmitted);
+    return { signal, release, entry };
   }
 
   // The policy the gate admitted an invocation of `procedure` under, or null

@@ -88,6 +88,11 @@ const CODEC_TYPE = 'application/x-protoarray';
 // already written in the connection's form. Symbols, so JSON never sees them.
 const TYPED_IN = Symbol.for('alexify.wrpc.typed');
 const TYPED_OUT = Symbol.for('alexify.wrpc.typedPayload');
+// The event a server sends a connection it took out of rooms a call joined
+// for an identity that is over (`Context#join`): `{ rooms, code, reason }`
+// (protocol.md#rooms-left). An older client takes it for an event of a unit
+// it never loaded.
+const ROOMS_LEFT = 'system/rooms-left';
 
 module.exports = {
   CHANNEL_HEADER,
@@ -116,4 +121,5 @@ module.exports = {
   CODEC_TYPE,
   TYPED_IN,
   TYPED_OUT,
+  ROOMS_LEFT,
 };

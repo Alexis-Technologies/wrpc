@@ -1256,6 +1256,12 @@ export declare class Context {
    * when the connection goes (see `Client#watchIdentity`).
    */
   watch(onAdmitted?: ((principal: Principal) => unknown) | null): IdentityWatch;
+  /**
+   * Joins `room` for as long as this invocation's identity lasts on the
+   * connection (`Client#joinAs`) — where `client.join` is for good. Answers
+   * whether the membership is new.
+   */
+  join(room: string): boolean;
   constructor(
     client: Client,
     signal?: AbortSignal | null,
@@ -1312,6 +1318,15 @@ export class Client extends Emitter {
    * connection holds `maxSubscriptions` of them at most: past that, a 429.
    */
   watchIdentity(context: Context, onAdmitted?: ((principal: Principal) => unknown) | null): IdentityWatch;
+  /**
+   * What `context.join()` calls: `room` joined for as long as the identity
+   * `context` was admitted as lasts on this connection. It is left once that
+   * identity is over and no other identity's call keeps the room, and the
+   * peer is sent `system/rooms-left` with `{ rooms, code, reason }`. A room
+   * joined with `join` stays for good; with nothing to follow (no gate, a
+   * connection that is nobody) the room is joined for good.
+   */
+  joinAs(context: Context, room: string): boolean;
   /** True for transports that stay open (WebSocket, worker port). */
   readonly persistent: boolean;
   /**

@@ -926,4 +926,12 @@ class RoomsBackplane {
   }
 }
 
-module.exports = { BROADCAST_CHANNEL, ENVELOPE_VERSION, roomChannel, RoomRegistry, Broadcast, RoomsBackplane };
+module.exports = {
+  BROADCAST_CHANNEL,
+  ENVELOPE_VERSION,
+  roomChannel,
+  checkRoom,
+  RoomRegistry,
+  Broadcast,
+  RoomsBackplane,
+};

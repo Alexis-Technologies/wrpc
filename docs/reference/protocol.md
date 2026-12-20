@@ -214,6 +214,7 @@ has the upgrade order.
 | `headers` and `cache` on a procedure's `http` descriptor in **introspection** | [Introspection](#introspection) | Additive: unknown keys of a descriptor are ignored. | nothing |
 | `schema.returns` on an `emits` entry in **introspection** (since 4.0), and an ask's answer checked by it | [Introspection](#introspection), [Asks](#asks-an-event-with-an-id) | Additive: an older client ignores the key and answers as it always did; a 4.0 server checks that answer like a newer client's, a `400` for one that does not hold. | nothing |
 | **Per-call auth** (since 4.0): `401` with `details.reason` and `403` with `reason: 'forbidden'` from a server with `auth`; the **`auth`** credential on `call`, `subscribe` and `event`; `authz` in **introspection** under `introspection: { authz: true }` | [Sessions](#sessions), [`call`](#call-client-server) | Opt-in on the server. An older client is answered `401` where it was answered `403`, and refreshes if `401` is in its `refresh.on` (the default); it never sends `auth`. An older server answers `403` without a reason, and a 4.0 client treats that as before — a refresh when `403` is listed. A 4.0 client that sends `auth` to an older server is checked by its connection's session, and that server's hooks see the field. | send `auth` only to a 4.0 server |
+| **`system/rooms-left`** (since 4.0): the event that says a connection left the rooms calls joined for an identity that is over | [Leaving with an identity](#rooms-left) | Additive: an older client takes it for an event of a unit it never loaded — an `unhandled-event`, nothing else; an older server never sends it. | nothing |
 | **Packet codecs** (since 4.0): the `wrpc.pa.*` subprotocol tokens, `wrpc-codec` on an HTTP response and a body's `codec=` type, `wrpc_codec` on an SSE stream and `codec` on its `ready` frame, `codec` on a port's first `ping`/`pong`, in WebTransport capabilities, a WebRTC description's caps and a broker session's `hello`/`welcome`; framed message kind 7 | [Packet codecs](#packet-codecs) | Negotiated: a peer that offers no token is selected none and spoken to in JSON; an older server ignores the tokens, the header, the query and the fields, and an older client sends none. | nothing |
 | **Typed payloads** (since 4.0): `pt` on a `ping`/`pong`, the `~` tags of the codec's envelope; `snapshots` in introspection under `introspection: { snapshots: true }` | [Typed payloads](#typed-payloads) | Inside a negotiated codec only: an older peer never negotiates one. Introspection's new key is ignored by an older client. | nothing |
 | A codec's **REST bodies** (`application/x-protoarray; schema=<id>`) and its **backplane envelope** (`wrpc-pa:<id>:`), since 4.0 | [REST bodies](#rest-bodies), [The backplane](#backplane) | REST: opt-in per request, by the caller's `Content-Type` and `Accept`. The backplane: **not additive** — an instance without the codec drops the envelope and logs `backplane.encoded`. | the backplane: turn `codec.backplane` on only once every instance runs the codec — a two-step rollout |
@@ -1040,6 +1041,22 @@ Rooms are released automatically when a client disconnects. `to(...rooms)`
 is a union — a client in several targeted rooms still gets one copy — and
 `to()` with no rooms reaches **nobody**, so a computed room list that came
 back empty never falls back to every connected client.
+
+### Leaving with an identity {#rooms-left}
+
+A room a call joined for the identity it was admitted as (`context.join`,
+since 4.0) is left once that identity is over on the connection, and the
+server says so with an ordinary event:
+
+```json
+{ "type": "event", "name": "system/rooms-left", "data": { "rooms": ["team:42"], "code": 401, "reason": "expired" } }
+```
+
+`code` and `reason` are those of the refusal that ended the identity
+([Per-call checks](#per-call-checks)): `401` with `revoked` or `expired`, `403`
+with `forbidden`. Nothing is sent for a room left by the application or by the
+connection's close. An older client takes it for an event of a unit it never
+loaded.
 
 ### Across instances
 

@@ -221,6 +221,7 @@ The first table is the request path and the engines; the ones after it are
 | `backplane.unsealed`, `cluster.unsealed` | warn | A plaintext envelope reached an instance that seals and does not `acceptPlaintext` — an instance left behind by the rollout, or somebody publishing by hand |
 | `backplane.bytes` | warn | Bytes in an event that a rooms registry wired by hand — without the envelope an `RpcServer` injects — was asked to send across instances (`name`): delivered locally only |
 | `rooms.option` | warn | An unknown key under `rooms` (`key`) — a typo that would otherwise be a silently ignored option |
+| `rooms.left` | debug | A connection was taken out of the rooms calls [joined for an identity](./rooms#joining-and-leaving) that is over (`count`, `code`, `reason`), and told so with `system/rooms-left`; `err` when that event could not be sent |
 | `cluster.join` | info | An instance joined the cluster (`instance`) |
 | `cluster.evict` | warn | An instance went silent past `presenceTimeout` and was dropped from presence (`instance`, `reason: 'timeout'`) — partitioned, or dead without a goodbye. A routine goodbye is not logged |
 | `cluster.fetch.incomplete`, `cluster.fetch.truncated` | warn | `fetchClients` returned less than the fleet has (`received`): an instance did not answer in time, or one answered only its first `maxFetch` clients |

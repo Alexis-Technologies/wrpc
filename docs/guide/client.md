@@ -553,6 +553,7 @@ client.on('signed-out', ({ reason, error }) => {});
 client.on('heartbeat-timeout', () => {});
 client.on('transport-fallback', ({ from, to }) => {});
 client.on('drain', () => {}); // a paced transport takes more
+client.on('rooms-left', ({ rooms, code, reason }) => {}); // rooms a call joined for an identity that is over
 client.on('unhandled-event', ({ name, data }) => {});
 client.on('error', (error) => {});
 ```

@@ -81,11 +81,38 @@ in the server log and nothing comes back. If you need an answer, it is a call.
 ## Joining and leaving
 
 ```js
-context.client.join('lobby');      // true when it was not already a member
+context.join('team:42');           // for as long as this caller's identity lasts (since 4.0)
+context.client.join('lobby');      // for good: true when it was not already a member
 context.client.leave('lobby');
 context.client.in('lobby');        // boolean
 context.client.rooms;              // Set<string>, a copy
 ```
+
+**`client.join` outlives the user.** A room joined with it stays until it is
+left or the connection goes — through a logout, a `revoke()`, an expired
+token, another user signing in on the same connection. That is right for a
+room every connection may be in. A room that belongs to a user is joined with
+`context.join(room)`: under [`auth`](./auth#what-outlives-the-call) the
+connection leaves it once the identity the call was admitted as is over —
+revoked, expired, signed out, a right a look at `revalidate` found taken away
+— unless another call that still holds it keeps it (two identities behind one
+worker). A token renewed for the same user keeps it. On a host without `auth`,
+and for a call nobody is behind, `context.join` is `client.join`.
+
+When the server takes a connection out of such rooms it says so, with the
+`system/rooms-left` event; the client emits `'rooms-left'`:
+
+```js
+client.on('rooms-left', ({ rooms, code, reason }) => {
+  if (code === 403) return; // the right is gone: a new credential will not bring it back
+  for (const room of rooms) client.api.chat.join({ room }).catch(() => {}); // a 401 refreshes first
+});
+```
+
+Joining again is the application's: the call that does it is refused like any
+other while the credential is stale, and its `refresh` renews it. A client
+with no listener for `'rooms-left'` sees an `unhandled-event`, as an older
+release does.
 
 Rooms are released automatically when a client disconnects — there is no
 cleanup to forget. The registry owns both directions (which clients a room
@@ -321,7 +348,7 @@ const router = defineRouter(
     chat: {
       join: procedure({
         handler: async (context, { room }) => {
-          context.client.join(room);
+          context.join(room);
           // The session is what survives the connection.
           const rooms = new Set(context.session.state.rooms ?? []);
           rooms.add(room);
@@ -335,7 +362,9 @@ const router = defineRouter(
     hooks: {
       onConnect: async (client) => {
         await client.sessionReady;
-        for (const room of client.session?.state.rooms ?? []) client.join(room);
+        // A context of its own: the rooms end with the session, as the call's would.
+        const context = client.createContext();
+        for (const room of client.session?.state.rooms ?? []) context.join(room);
       },
     },
   },

@@ -52,6 +52,7 @@ const {
   FRAME_PROTOARRAY,
   TYPED_IN,
   CODEC_TYPE,
+  ROOMS_LEFT,
 } = require('../wire.js');
 
 // How many cancelled calls a client remembers the ids of (see #cancel).
@@ -2107,6 +2108,9 @@ class WrpcClient extends Emitter {
   // 'unhandled-event' rather than vanishing: a silently dropped broadcast is
   // indistinguishable from a broken server.
   async #handleEvent(name, data) {
+    // The rooms the server took this connection out of, the identity their
+    // calls were admitted as being over: the application's to join again.
+    if (name === ROOMS_LEFT && this.listenerCount('rooms-left') > 0) return void (await this.emit('rooms-left', data));
     if (typeof name === 'string') {
       const slash = name.indexOf('/');
       if (slash > 0) {

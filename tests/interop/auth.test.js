@@ -9,7 +9,8 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { next, last, boot } = require('./peers.js');
+const { next, legacy, previous, last, boot } = require('./peers.js');
+const { waitFor } = require('../helpers/wait.js');
 
 const skip = last ? false : 'wrpc-v3 (the published 3.0.0) is not installed';
 
@@ -23,6 +24,14 @@ const routerOf = (lib, seen = []) =>
     },
     { hooks: { onRequest: async (context, packet) => void seen.push(Object.hasOwn(packet, 'auth')) } },
   );
+
+const defineRouterOf = (lib) =>
+  lib.defineRouter({
+    room: {
+      join: lib.procedure({ handler: async (context) => context.join('r') }),
+      ping: lib.procedure({ access: 'public', handler: async () => 'pong' }),
+    },
+  });
 
 const connectRaw = async (t, lib, url, options = {}) => {
   const client = await lib.WrpcClient.connect(url, { heartbeat: false, reconnect: false, ...options });
@@ -71,4 +80,43 @@ describe('per-call auth with the published 3.0', () => {
       assert.deepEqual(seen, [true, true]);
     },
   );
+});
+
+describe('a room left with its identity, against the published clients', () => {
+  const store = () => {
+    const rows = new Map([['t', { id: 'u1' }]]);
+    return {
+      get: async (token) => rows.get(token) ?? null,
+      set: async (token, data) => void rows.set(token, data),
+      delete: async (token) => void rows.delete(token),
+    };
+  };
+  const rooms = defineRouterOf(next);
+
+  for (const [version, lib] of [
+    ['1.0', legacy],
+    ['2.0.1', previous],
+    ['3.0', last],
+  ]) {
+    it(
+      `should reach a ${version} client as an event it takes in silence`,
+      { skip: !lib && `${version} is not installed` },
+      async (t) => {
+        const { bearerTransport } = require('../../src/auth/index.js');
+        const { server, ws } = await boot(t, next, {
+          router: rooms,
+          sessions: { store: store(), transport: bearerTransport() },
+          auth: {},
+        });
+        const errors = [];
+        const client = await connectRaw(t, lib, ws, { headers: { authorization: 'Bearer t' }, logger: false });
+        client.on('error', (error) => errors.push(error));
+        assert.equal(await client.call('room/join'), true);
+        await server.rpc.revoke({ subject: 'u1' });
+        await waitFor(() => server.rpc.rooms.count('r') === 0, 'the room was left');
+        assert.equal(await client.call('room/ping'), 'pong');
+        assert.deepEqual(errors, []);
+      },
+    );
+  }
 });

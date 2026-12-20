@@ -232,6 +232,17 @@ narrower promise — see
   holds `maxSubscriptions` of them (`429` past it). The gate's feeds and
   watches share one timer per connection; `bench/auth-gate.js` moved within
   its spread.
+- **Rooms that end with their user: `context.join(room)`.** `client.join`
+  lasts until the room is left or the connection goes, so a room of a user's
+  went on delivering after a logout, a `revoke()`, an expiry or another
+  user's sign-in on the connection. A room joined with `context.join` is left
+  once the identity its call was admitted as is over — unless another
+  identity's call on the connection still holds it — and the connection is
+  told with an event, `system/rooms-left` `{ rooms, code, reason }`, which a
+  client emits as `'rooms-left'` (an older one as an `unhandled-event`). One
+  hold per identity and procedure, whatever the number of joins: the gate
+  asks once per interval. `client.join` is unchanged; on a host without
+  `auth`, and for a call nobody is behind, `context.join` is `client.join`.
 - **Revocation across instances: `RpcServer#revoke` and a logout that
   travels.** A logout ended its session on the connections of its own
   instance only; the others kept it until they reconnected. Under the gate's
