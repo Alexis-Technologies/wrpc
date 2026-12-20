@@ -895,14 +895,20 @@ export interface AuthGate {
     principal: Principal | null,
     auth: Readonly<Record<string, unknown>> | null,
   ): Promise<Error | null>;
-  /** Keeps an admitted feed under watch; its controller is aborted with the refusal that ends it. */
+  /**
+   * Keeps what an invocation admitted under watch — a feed, or a call's
+   * `Context#watch` — its controller aborted with the refusal that ends it.
+   * Under `policy` null nothing admitted the invocation: it follows the
+   * connection's own identity, if somebody vouched for it. Answers the
+   * entry it keeps, or null for nothing to watch.
+   */
   watch(
     client: Client,
     controller: AbortController,
-    policy: EffectiveAuthPolicy,
+    policy: EffectiveAuthPolicy | null,
     context: Context,
-    credential?: string | null,
-  ): void;
+    onAdmitted?: ((principal: Principal) => unknown) | null,
+  ): object | null;
   unwatch(client: Client, controller: AbortController): void;
   /** The connection's session ended: the feeds it admitted end with it. */
   sessionEnded(client: Client, reason?: 'revoked' | 'expired'): void;
@@ -1241,11 +1247,33 @@ export declare class Context {
   readonly callMeta: Readonly<Record<string, unknown>>;
   /** Who the invocation runs as once a per-call gate admitted it; null where none runs. */
   principal: Principal | null;
+  /** The gate's record of who it admitted the invocation as: the gate's to write and read. */
+  admission: Record<string, unknown> | null;
+  /**
+   * A watch of the identity this invocation was admitted as, for what
+   * outlives it — `signal` aborts with the refusal a feed would end with
+   * once that identity is over on the connection, and with a ClosedError
+   * when the connection goes (see `Client#watchIdentity`).
+   */
+  watch(onAdmitted?: ((principal: Principal) => unknown) | null): IdentityWatch;
   constructor(
     client: Client,
     signal?: AbortSignal | null,
     target?: { method?: string; procedure?: Procedure; callMeta?: Record<string, unknown> | null } | null,
   );
+}
+
+/** What `Context#watch` answers. */
+export interface IdentityWatch {
+  /**
+   * Aborts once the identity is over on this connection — `reason` a
+   * `WrpcError` 401 (`revoked`, `expired`, `invalid`) or 403 `forbidden` — or
+   * with a ClosedError when the connection goes. A credential renewed for
+   * the same caller does not abort it.
+   */
+  readonly signal: AbortSignal;
+  /** Lets go of it: nothing is checked for it any more. Idempotent. */
+  release(): void;
 }
 
 export class Client extends Emitter {
@@ -1274,6 +1302,16 @@ export class Client extends Emitter {
   recovery: { attempt(): Promise<void> } | null;
   /** Makes `session` the connection's: its end — a logout elsewhere, a revocation, a row gone — is the connection's to hear. */
   holdSession(session: Session): void;
+  /**
+   * What `context.watch()` calls: a watch of the identity `context` was
+   * admitted as — revoked, signed out, expired, another user's sign-in on
+   * the connection, a right a look found taken away. An invocation the gate
+   * did not admit (a public procedure, a hook's `createContext()`) follows
+   * the connection's session where there is one; without a gate only the
+   * close ends it. `onAdmitted(principal)` hears every look that passed. A
+   * connection holds `maxSubscriptions` of them at most: past that, a 429.
+   */
+  watchIdentity(context: Context, onAdmitted?: ((principal: Principal) => unknown) | null): IdentityWatch;
   /** True for transports that stay open (WebSocket, worker port). */
   readonly persistent: boolean;
   /**

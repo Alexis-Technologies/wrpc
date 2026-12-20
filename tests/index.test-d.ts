@@ -1136,6 +1136,12 @@ expectAssignable<ErrorCode>(configError.code);
   expectError(wrpc.procedure({ auth: { revocation: 'local' }, handler: async () => 'x' }));
   expectError<wrpc.ServerAuth>({ authz: { action: 'read' } });
   expectType<wrpc.Principal | null>(({} as wrpc.Context).principal);
+  const watch = ({} as wrpc.Context).watch((principal) => expectType<wrpc.Principal>(principal));
+  expectType<wrpc.IdentityWatch>(watch);
+  expectType<AbortSignal>(watch.signal);
+  expectType<void>(watch.release());
+  expectType<wrpc.IdentityWatch>(({} as wrpc.Client).watchIdentity({} as wrpc.Context));
+  expectError(({} as wrpc.Context).watch('soon'));
   expectType<wrpc.AuthGate | null>(({} as wrpc.RpcServer).authGate);
   expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
   // The router keeps what was written and checks nothing; the gate does.

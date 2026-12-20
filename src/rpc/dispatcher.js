@@ -654,7 +654,7 @@ const handleSubscribe = async (client, packet, router, parse = null) => {
           publicErrorDetails(code, refused),
         );
       }
-      client.gate.watch(client, controller, policy, context, credential);
+      client.gate.watch(client, controller, policy, context);
     }
     if (hooks.onSubscribe.length > 0) await runHooks(hooks.onSubscribe, context, packet);
     if (hooks.preParsing.length > 0) input = await runShaping(hooks.preParsing, context, input);

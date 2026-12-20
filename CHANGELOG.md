@@ -218,6 +218,20 @@ narrower promise — see
   goes on under the newest credential of the same `id` on the connection,
   checked as that one is — a revocation of the old one still ends it. One
   timer per connection; a feed with `auth: false` runs as in 3.1.
+- **What outlives a call: `context.watch()`.** A call's answer is the end of
+  its check, but not of what it leaves behind — state a handler keeps for the
+  connection, a room it joined. `context.watch(onAdmitted?)` answers `{
+  signal, release }`: `signal` aborts with the refusal a feed ends with once
+  the identity the call was admitted as is over on its connection — `401
+  revoked`, `401 expired` (its `expiresAt`, its row, another user's sign-in on
+  the connection), a `403` that a look at `revalidate` found — and with a
+  `ClosedError` when the connection goes. A credential renewed for the same
+  `id` does not abort it; `onAdmitted(principal)` hears every look that
+  passed. A call the gate did not admit (a public `signIn`, a hook's
+  `client.createContext()`) follows the connection's session. A connection
+  holds `maxSubscriptions` of them (`429` past it). The gate's feeds and
+  watches share one timer per connection; `bench/auth-gate.js` moved within
+  its spread.
 - **Revocation across instances: `RpcServer#revoke` and a logout that
   travels.** A logout ended its session on the connections of its own
   instance only; the others kept it until they reconnected. Under the gate's

@@ -90,7 +90,8 @@ const createState = (session, credential, checkedAt, own = false) => ({
   retryAt: 0,
   // The read in flight, shared by every call that needs it.
   pending: null,
-  // The feeds that run on it: it is not forgotten while there are any.
+  // The feeds and watches that run on it: it is not forgotten while there
+  // are any.
   feeds: 0,
   // Its token's hash, once a revocation asked (`tokenHashOf`).
   tokenHash: null,
@@ -111,9 +112,10 @@ const createMemory = () => ({
   refused: 0,
   since: 0,
   lookups: null,
-  // The feeds the gate admitted, by the controller each runs under — never
-  // by id: a feed opened again under the id of one that is still ending is
-  // another feed — and the timer of their next look.
+  // The feeds the gate admitted, and the watches of what outlives a call
+  // (`Context#watch`), by the controller each runs under — never by id: a
+  // feed opened again under the id of one that is still ending is another
+  // feed — and the timer of their next look.
   feeds: null,
   timer: null,
 });
@@ -191,6 +193,9 @@ class AuthGate {
   // The host's SessionManager, what `revalidate` asks; null on a host
   // without a store (a peer host), where there is nothing to re-read.
   #sessions = null;
+  // The policy a watch of an invocation no level admitted lives by
+  // (`#identityPolicy`), made on the first one.
+  #identity = null;
 
   // `parent`: the gate of the server a host level stands under (a broker
   // binding): its level goes on top of this one, and its server fields hold.
@@ -397,6 +402,9 @@ class AuthGate {
     if (principal === null && state.session === null) return refusal(401, 'invalid');
     state.admitted = principal;
     context.principal = principal;
+    // Who it was admitted as, for what outlives it (`Context#watch`): read
+    // after an await, the connection's session may be another caller's.
+    context.admission = state;
     return this.#authorize(client, context, policy, state, 0);
   }
 
@@ -549,28 +557,62 @@ class AuthGate {
   // Feeds
 
   /**
-   * Keeps an admitted subscription under the gate for as long as it runs: it
-   * is ended with a 401 — `expired` when its principal's `expiresAt` passes
-   * or its row is gone, `revoked` when its session is ended — and once per
-   * `revalidate` it takes the admission a call takes, which a right taken
-   * away ends with a 403. One timer per connection. `credential` is the
-   * packet's, as `check` was given it. `unwatch` when the feed is over.
+   * Keeps what an invocation admitted under the gate for as long as it runs —
+   * a subscription, or a watch of a call (`Context#watch`): it is ended with
+   * a 401 — `expired` when its principal's `expiresAt` passes or its row is
+   * gone, `revoked` when its session is ended — and once per `revalidate` it
+   * takes the admission a call takes, which a right taken away ends with a
+   * 403. One timer per connection. Under `policy` null nothing admitted the
+   * invocation (a public procedure, a hook): it follows the connection's own
+   * identity, if somebody vouched for it, under the host's levels and no
+   * right. `onAdmitted(principal)` is told every look that passed. Answers
+   * the entry it keeps, or null for nothing to watch. `unwatch` when it is
+   * over.
    */
-  watch(client, controller, policy, context, credential = null) {
-    const own = credential === null || credential === undefined;
-    const state = own ? this.#connectionState(client) : this.#stateOf(client, credential);
+  watch(client, controller, policy, context, onAdmitted = null) {
+    let state = policy === null ? null : (context.admission ?? null);
+    let rule = policy;
+    if (state === null) {
+      state = this.#vouched(client);
+      if (state === null) return null;
+      rule = this.#identityPolicy();
+    }
     const memory = client.authState;
-    const entry = { controller, policy, context, principal: context.principal, state, dueAt: 0, subject: undefined };
-    const interval = intervalOf(policy);
+    const principal = context.principal ?? state.admitted ?? state.principal;
+    const entry = { controller, policy: rule, context, principal, state, dueAt: 0, subject: undefined, onAdmitted };
+    const interval = intervalOf(rule);
     entry.dueAt = interval > 0 ? state.checkedAt + this.#spread(interval) : Infinity;
     state.feeds++;
     memory.feeds ??= new Map();
     memory.feeds.set(controller, entry);
+    // The connection signed somebody in while the invocation was awaiting:
+    // whose that session is, is asked now.
+    const current = state.own ? this.#connectionState(client) : state;
+    if (current !== state) {
+      this.#move(entry, current);
+      void this.#sweep(client, memory);
+      return entry;
+    }
     // Over already: whatever ended it came between the verdict and here.
     const over = overOf(state, Date.now());
-    if (over !== null && !this.#finish(memory, entry, refusal(401, over))) return;
     if (over === null) this.#arm(client, memory);
-    else void this.#sweep(client, memory);
+    else if (this.#finish(memory, entry, refusal(401, over))) void this.#sweep(client, memory);
+    return entry;
+  }
+
+  // The connection's own identity, when somebody vouched for it: a session
+  // that lives, or the token it came with that a function admitted. A
+  // connection that is nobody's is watched by nothing but its close.
+  #vouched(client) {
+    const state = this.#connectionState(client);
+    if (state === null || overOf(state, Date.now()) !== null) return null;
+    return state.session !== null || state.admitted !== null ? state : null;
+  }
+
+  // Who the caller is, by the host's levels, and no right: nothing asked one.
+  #identityPolicy() {
+    this.#identity ??= Object.freeze({ ...resolveAuth(this.#levels), enabled: true, authorize: EMPTY_LEVELS });
+    return this.#identity;
   }
 
   unwatch(client, controller) {
@@ -762,8 +804,21 @@ class AuthGate {
     entry.subject = undefined;
     // Another caller's session, or one that cannot say whose it is.
     const moved = subject !== undefined && (subject === null || entry.principal?.id !== subject);
-    if (moved) this.#end(memory, entry, refusal(401, 'expired'));
-    else this.#arm(client, memory);
+    if (moved) return void this.#end(memory, entry, refusal(401, 'expired'));
+    this.#arm(client, memory);
+    if (entry.onAdmitted !== null) this.#tell(client, entry);
+  }
+
+  // What a watch is told of a look that passed: the principal, its roles as
+  // they are now. A listener that throws is said and ends nothing.
+  #tell(client, entry) {
+    const said = (error) => client.log.error({ event: 'auth.watch', err: error, method: entry.context.method });
+    try {
+      const answer = entry.onAdmitted(entry.principal);
+      if (isThenable(answer)) answer.then(null, said);
+    } catch (error) {
+      said(error);
+    }
   }
 
   /**

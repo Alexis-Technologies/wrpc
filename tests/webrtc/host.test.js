@@ -421,6 +421,30 @@ describe('PeerHost: per-call auth', () => {
     assert.equal(byId.w1.error.code, 403);
   });
 
+  it('should end a watch of a call with its link', async () => {
+    const ended = [];
+    const router = defineRouter({
+      doc: {
+        hold: procedure({
+          auth: true,
+          handler: async (context) => {
+            const { signal } = context.watch();
+            signal.addEventListener('abort', () => ended.push(signal.reason.name));
+          },
+        }),
+      },
+    });
+    const host = new PeerHost({ router, logger: quiet, auth: createAuthGate(true, { level: 'host' }) });
+    const transport = new FakePeerTransport('them');
+    host.attach(transport, { peer: 'them' });
+    transport.packet({ type: 'call', id: 'h1', method: 'doc/hold', args: {} });
+    await waitFor(() => transport.sent.length === 1, 'answered');
+    assert.deepEqual(ended, []);
+    transport.close();
+    await waitFor(() => ended.length === 1, 'the watch ended');
+    assert.deepEqual(ended, ['ClosedError']);
+  });
+
   it("should answer 401 on a link without a session under trust: 'none'", async () => {
     const host = new PeerHost({
       router: guarded(),

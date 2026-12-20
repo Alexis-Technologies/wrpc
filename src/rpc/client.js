@@ -48,6 +48,8 @@ const MAX_STOPPED = 64;
 // default call timeout: an ask is a call travelling the other way.
 const DEFAULT_ASK_TIMEOUT = 7_000;
 
+const noop = () => {};
+
 // The empty halves of a ClientMeta. Null-prototyped: header names and
 // declared metadata keys are peer-controlled, and a plain literal would
 // answer meta.headers['toString'] with a real function.
@@ -110,6 +112,19 @@ class Context {
     // Who this invocation runs as, once the per-call gate admitted it (the
     // host's `auth`); null where no gate runs — read `session` there.
     this.principal = null;
+    // Last, so the fields every call reads keep their slots
+    // (bench/auth-gate.js). The gate's record of who it admitted the
+    // invocation as — the gate's to write and read (`watch`).
+    this.admission = null;
+  }
+
+  /**
+   * What tells the code of this invocation, past its end, that the identity
+   * it was admitted as is over (`{ signal, release }`): see
+   * `Client#watchIdentity`.
+   */
+  watch(onAdmitted = null) {
+    return this.client.watchIdentity(this, onAdmitted);
   }
 
   get session() {
@@ -177,6 +192,9 @@ class Client extends Emitter {
   // The connection is gone: a stream opened on it is not swept, a room is
   // not joined.
   #gone = false;
+  // The watches of what outlives an invocation (Context#watch), by their
+  // controllers: aborted when the connection goes. Made on the first.
+  #watches = null;
   #ready = null;
   #isReady = false;
   /** The REST response seam (see Context.http); null except on a REST call. */
@@ -815,6 +833,49 @@ class Client extends Emitter {
     }
   }
 
+  /**
+   * A watch of the identity `context` was admitted as, for what outlives the
+   * invocation — a room it joined, state a handler keeps: `signal` aborts,
+   * with the refusal that a feed would end with (401 or 403 and its
+   * reason), once that identity is over on this connection — revoked,
+   * signed out, expired, another user's sign-in, a right taken away at a
+   * look — and with a ClosedError when the connection goes. A credential
+   * renewed for the same caller does not abort it. An invocation the gate
+   * did not admit follows the connection's session, where there is one;
+   * without a gate only the close ends it. `onAdmitted(principal)` hears
+   * every look that passed. `release()` when nothing needs it any more:
+   * the connection holds `maxSubscriptions` of them at most (429).
+   */
+  watchIdentity(context, onAdmitted = null) {
+    if (onAdmitted !== null && typeof onAdmitted !== 'function') {
+      throw new ArgumentError('Context.watch: onAdmitted must be a function');
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    if (this.#gone) {
+      controller.abort(new ClosedError('Client disconnected'));
+      return { signal, release: noop };
+    }
+    const watches = (this.#watches ??= new Set());
+    if (watches.size >= this.maxSubscriptions) throw new WrpcError('Too many watches', { code: 429 });
+    watches.add(controller);
+    const release = () => {
+      if (watches.delete(controller)) this.gate?.unwatch(this, controller);
+    };
+    signal.addEventListener('abort', release, { once: true });
+    const { gate } = this;
+    if (gate !== null) gate.watch(this, controller, this.#policyOf(gate, context.procedure), context, onAdmitted);
+    return { signal, release };
+  }
+
+  // The policy the gate admitted an invocation of `procedure` under, or null
+  // where it admitted none — the dispatcher's own choice.
+  #policyOf(gate, procedure) {
+    const router = this.#server?.router;
+    if (procedure === null || procedure.access === 'public' || !router) return null;
+    return gate.policyFor(router, procedure);
+  }
+
   // A host with no session manager (a browser-side peer host, a standalone
   // Client) refuses the session calls with a coded error instead of a
   // TypeError from inside a handler.
@@ -944,6 +1005,13 @@ class Client extends Emitter {
       for (const controller of this.subscriptions.values()) controller.abort(disconnected);
       this.calls.clear();
       this.subscriptions.clear();
+    }
+    // Every watch: aborted, and so let go of by the gate. A copy — each
+    // takes itself out of the set as it aborts.
+    if (this.#watches !== null && this.#watches.size > 0) {
+      const closed = new ClosedError('Client disconnected');
+      const watches = Array.from(this.#watches);
+      for (let i = 0; i < watches.length; i++) watches[i].abort(closed);
     }
     // An answer can no longer arrive: whoever asked is settled NOW instead
     // of waiting out the ask timeout on a peer that is gone.

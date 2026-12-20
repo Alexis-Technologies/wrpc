@@ -276,8 +276,47 @@ and end `401` `expired` for anyone else. A packet credential renewed before the
 one a feed was opened under runs out (`bearerAuth({ perCall: true })`, a JWT)
 does too: once the old one expires, the feed goes on under the newest
 credential of the same `id` the connection presented, after the checks a call
-under it takes; a revocation of the old one still ends it. A store that fails keeps the feed; a feed with `auth: false` runs as
-in 3.1.
+under it takes; a revocation of the old one still ends it. A store that fails
+keeps the feed; a feed with `auth: false` runs as in 3.1.
+
+### What outlives the call {#what-outlives-the-call}
+
+A feed is watched because it runs. A call answers and is done — but what it
+leaves behind may belong to the user it ran for: state a handler keeps for
+the connection, a room it joined. `context.watch()` hands the code of a call
+the end of that user:
+
+```js
+const hello = procedure({
+  handler: async (context, args) => {
+    const state = startSync(context.client, args);
+    const { signal, release } = context.watch((principal) => state.refresh(principal));
+    signal.addEventListener('abort', () => state.stop(signal.reason)); // 401 or 403, or a ClosedError
+    state.onStop = release;
+    return state.answer();
+  },
+});
+```
+
+`signal` aborts with the refusal a feed would end with, once the identity the
+call was admitted as is over on this connection: `401` `revoked` (a logout of
+its token, `revoke()`), `401` `expired` (its `expiresAt`, its row gone, another
+user's sign-in on the connection), `403` `forbidden` when a look at its
+`revalidate` finds the right taken away. A credential renewed for the same `id`
+does not abort it — a session renewed on the connection, a packet credential
+renewed before the old one ran out. `onAdmitted(principal)` is told every look
+that passed, with the roles as they are now. A `ClosedError` is the connection
+going; that ends every watch, with or without `auth`.
+
+A call the gate did not admit — `access: 'public'`, `auth: false`, a hook —
+has no identity of its own, and its watch follows the connection's: the
+session a public `signIn` just started, or the one `onConnect` restored
+(`client.createContext().watch()` after `await client.sessionReady`). A
+connection that is nobody's, and a host without `auth`, end it only at the
+close. Inside such a watch `authorize` is not asked: no right was.
+
+Release what you no longer need: a connection holds `maxSubscriptions` watches
+at most, and the next is refused with a `429`.
 
 `introspection: { authz: true }` adds each method's effective `authz` to
 introspection, for a client that checks a right before it calls; the server
