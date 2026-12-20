@@ -213,8 +213,11 @@ narrower promise — see
   `403`, while a function that threw leaves it for the next look. A token
   renewed on the live connection (`startSession`) carries its feeds to the new
   session when the state's `id` is the same, and whoever else holds the old
-  token is told `expired`, never `revoked`. One timer per connection; a feed
-  with `auth: false` runs as in 3.1.
+  token is told `expired`, never `revoked`. So does a packet credential renewed
+  before the one a feed was opened under runs out: at its `expiresAt` the feed
+  goes on under the newest credential of the same `id` on the connection,
+  checked as that one is — a revocation of the old one still ends it. One
+  timer per connection; a feed with `auth: false` runs as in 3.1.
 - **Revocation across instances: `RpcServer#revoke` and a logout that
   travels.** A logout ended its session on the connections of its own
   instance only; the others kept it until they reconnected. Under the gate's

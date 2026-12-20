@@ -568,8 +568,9 @@ class AuthGate {
     memory.feeds.set(controller, entry);
     // Over already: whatever ended it came between the verdict and here.
     const over = overOf(state, Date.now());
-    if (over !== null) return void this.#end(memory, entry, refusal(401, over));
-    this.#arm(client, memory);
+    if (over !== null && !this.#finish(memory, entry, refusal(401, over))) return;
+    if (over === null) this.#arm(client, memory);
+    else void this.#sweep(client, memory);
   }
 
   unwatch(client, controller) {
@@ -618,12 +619,47 @@ class AuthGate {
     const memory = client.authState;
     if (memory === null || memory.feeds === null) return;
     const entries = Array.from(memory.feeds.values());
+    let moved = false;
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (state === null ? entry.state.credential === null : entry.state === state) {
-        this.#end(memory, entry, refusal(401, reason));
+        if (this.#finish(memory, entry, refusal(401, reason))) moved = true;
       }
     }
+    if (moved) void this.#sweep(client, memory);
+  }
+
+  // The end of what a state admitted, unless its credential ran out and
+  // another of this connection is the same caller's — a packet credential
+  // renewed before the one it replaces expired: then the feed goes on under
+  // that one, which its next look checks (`subject`). A revocation and a
+  // right taken away are ends whatever else the connection holds. Answers
+  // whether it moved.
+  #finish(memory, entry, refused) {
+    const heir = refused.details?.reason === 'expired' ? this.#heirOf(memory, entry) : null;
+    if (heir === null) {
+      this.#end(memory, entry, refused);
+      return false;
+    }
+    this.#move(entry, heir);
+    return true;
+  }
+
+  // The freshest state of this connection that a function or the store last
+  // said is the caller `entry` was admitted for, and that still holds.
+  #heirOf(memory, entry) {
+    const id = entry.subject ?? entry.principal?.id;
+    if (typeof id !== 'string') return null;
+    const now = Date.now();
+    const fits = (state) =>
+      state !== entry.state &&
+      state.admitted?.id === id &&
+      overOf(state, now) === null &&
+      !isExpired(state.admitted, now);
+    let heir = memory.own !== null && fits(memory.own) ? memory.own : null;
+    if (memory.states === null) return heir;
+    for (const state of memory.states.values()) if (fits(state)) heir = state;
+    return heir;
   }
 
   // Dropped before it is told: a hook of the feed's that never settles must
@@ -675,9 +711,9 @@ class AuthGate {
       // A feed on its way to another session is asked about below.
       const moving = entry.subject !== undefined;
       const over = overOf(entry.state, now) ?? (!moving && isExpired(entry.principal, now) ? 'expired' : null);
-      if (over !== null) {
-        this.#end(memory, entry, refusal(401, over));
-      } else if (entry.dueAt <= now) {
+      // One that moved to a renewed credential is due at once.
+      if (over !== null && !this.#finish(memory, entry, refusal(401, over))) continue;
+      if (entry.dueAt <= now) {
         const interval = intervalOf(entry.policy);
         entry.dueAt = interval > 0 ? now + this.#spread(interval) : Infinity;
         due.push(entry);
@@ -712,7 +748,10 @@ class AuthGate {
     if (entry.state !== state) return;
     if (refused !== null) {
       context.principal = before;
-      if (refused !== LATE && isFinal(refused)) return void this.#end(memory, entry, refused);
+      if (refused !== LATE && isFinal(refused)) {
+        if (this.#finish(memory, entry, refused)) void this.#sweep(client, memory);
+        return;
+      }
       // Whose session this is now is still to be told: soon, not at the next
       // interval — there may be none.
       if (subject === undefined) return;
@@ -763,7 +802,8 @@ class AuthGate {
     for (const entry of Array.from(feeds.values())) {
       const holder = entry.state.session ?? entry.state;
       const token = entry.state.credential ?? entry.state.session?.token;
-      if (names(holder, token, entry.principal?.id)) this.#end(client.authState, entry, refusal(401, reason));
+      if (!names(holder, token, entry.principal?.id)) continue;
+      if (this.#finish(client.authState, entry, refusal(401, reason))) void this.#sweep(client, client.authState);
     }
     return ended;
   }

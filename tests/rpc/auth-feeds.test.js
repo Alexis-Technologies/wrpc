@@ -357,6 +357,61 @@ describe('per-call auth: a token renewed on a live connection', () => {
   });
 });
 
+describe('per-call auth: a packet credential renewed before it runs out', () => {
+  // `jwt:<id>:<role>:<expiresAt>` stands for a JWT: no row, a function judges it.
+  const authenticate = (context, { credential, principal }) => {
+    if (principal !== null) return principal;
+    if (!credential?.startsWith('jwt:')) return null;
+    const parts = credential.split(':');
+    return { id: parts[1], role: parts[2], expiresAt: Number(parts[3]) };
+  };
+  const jwt = (id, ms, role = 'user') => `jwt:${id}:${role}:${Date.now() + ms}`;
+  const call = (id, auth) => ({ type: 'call', id, method: 'p/whoami', args: {}, auth });
+
+  const renewed = async (t, next, auth = {}) => {
+    const { url } = await boot(t, { auth: { authenticate, revalidate: 0, ...auth }, rows: {} });
+    const feed = await peer(t, url);
+    feed.send(subscribe('S', { auth: jwt('u1', 300) }));
+    await waitFor(() => feed.of('data').length > 0);
+    feed.send(call('c', next));
+    await waitFor(() => feed.of('callback').length === 1);
+    await timers.setTimeout(400);
+    return feed;
+  };
+
+  it('should hand its feeds to the new credential of the same user', async (t) => {
+    const feed = await renewed(t, jwt('u1', 60_000));
+    assert.deepEqual(feed.of('end'), []);
+    const count = feed.of('data').length;
+    await waitFor(() => feed.of('data').length > count + 2, 'the feed goes on');
+  });
+
+  it("should not hand them to another user's credential", async (t) => {
+    const feed = await renewed(t, jwt('u2', 60_000));
+    await waitFor(() => feed.of('end').length === 1);
+    assert.equal(feed.of('end')[0].error.details.reason, 'expired');
+  });
+
+  it('should check the right under the new credential', async (t) => {
+    const authorize = (context, principal) => principal.role === 'user';
+    const feed = await renewed(t, jwt('u1', 60_000, 'guest'), { authorize });
+    await waitFor(() => feed.of('end').length === 1);
+    assert.deepEqual(feed.of('end')[0].error.details, { reason: 'forbidden' });
+  });
+
+  it('should end with a revocation of its own token, though the new one is good', async (t) => {
+    const { server, url } = await boot(t, { rows: { t: { id: 'u1' }, t2: { id: 'u1' } } });
+    const feed = await peer(t, url);
+    feed.send(subscribe('S', { auth: 't' }));
+    await waitFor(() => feed.of('data').length > 0);
+    feed.send(call('c', 't2'));
+    await waitFor(() => feed.of('callback').length === 1);
+    await server.rpc.revoke({ token: 't' });
+    await waitFor(() => feed.of('end').length === 1);
+    assert.equal(feed.of('end')[0].error.details.reason, 'revoked');
+  });
+});
+
 describe("a feed's own refusal", () => {
   const units = {
     denied: procedure({

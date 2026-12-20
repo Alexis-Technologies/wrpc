@@ -272,7 +272,11 @@ it. A token renewed on the live connection (`startSession` in the refresh)
 carries its feeds along: they go on under the new session when its state has the
 same `id`. A session started on a connection that came with a token no store
 knows (a JWT) takes over the same way: the JWT's feeds go on for the same `id`
-and end `401` `expired` for anyone else. A store that fails keeps the feed; a feed with `auth: false` runs as
+and end `401` `expired` for anyone else. A packet credential renewed before the
+one a feed was opened under runs out (`bearerAuth({ perCall: true })`, a JWT)
+does too: once the old one expires, the feed goes on under the newest
+credential of the same `id` the connection presented, after the checks a call
+under it takes; a revocation of the old one still ends it. A store that fails keeps the feed; a feed with `auth: false` runs as
 in 3.1.
 
 `introspection: { authz: true }` adds each method's effective `authz` to
