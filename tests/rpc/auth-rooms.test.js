@@ -168,6 +168,35 @@ describe('Context#join: holds', () => {
     assert.equal(client.rooms.size, 10);
   });
 
+  it('should fold the holds a renewed credential brought together, and leave all their rooms at once', async (t) => {
+    const booted = await boot(t, { auth: { authenticate, revalidate: 0 }, rows: {} });
+    const socket = await peer(t, booted.url);
+    const renewed = jwt('u1', 60_000);
+    await socket.call('p/join', { room: 'r1' }, jwt('u1', 300));
+    await socket.call('p/join', { room: 'r2' }, renewed);
+    const client = [...booted.server.rpc.clients][0];
+    assert.equal(client.authState.feeds.size, 2, 'one hold for each credential');
+    await timers.setTimeout(400);
+    await socket.call('p/join', { room: 'r3' }, renewed);
+    assert.equal(client.authState.feeds.size, 1, 'the first moved to the renewed one, and the two are one');
+    assert.deepEqual(socket.left(), []);
+    await booted.server.rpc.revoke({ token: renewed });
+    await waitFor(() => socket.left().length === 1);
+    assert.deepEqual(socket.left()[0].rooms.toSorted(), ['r1', 'r2', 'r3']);
+  });
+
+  it('should refuse a hold past maxSubscriptions, and join nothing for it', async (t) => {
+    const rows = { a: { id: 'uA' }, b: { id: 'uB' }, c: { id: 'uC' } };
+    const booted = await boot(t, { rows, options: { maxSubscriptions: 2 } });
+    const socket = await peer(t, booted.url);
+    await socket.call('p/join', { room: 'ra' }, 'a');
+    await socket.call('p/join', { room: 'rb' }, 'b');
+    const refused = await socket.call('p/join', { room: 'rc' }, 'c');
+    assert.equal(refused.error.code, 429);
+    assert.equal(booted.server.rpc.rooms.count('rc'), 0);
+    assert.equal([...booted.server.rpc.clients][0].authState.feeds.size, 2);
+  });
+
   for (const [title, first, second] of [
     ['a room joined for good after a call joined it', 'p/join', 'p/forGood'],
     ['a room a call joins that was joined for good', 'p/forGood', 'p/join'],

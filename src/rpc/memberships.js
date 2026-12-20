@@ -21,7 +21,7 @@ const { WrpcError } = require('../errors.js');
 const sameHold = (a, b) => a.state === b.state && a.policy === b.policy;
 
 class Memberships {
-  #holds = [];
+  #holds = new Set();
   #enter;
   #exit;
   #say;
@@ -38,8 +38,7 @@ class Memberships {
 
   /** Whether some hold keeps `room`. */
   holds(room) {
-    const holds = this.#holds;
-    for (let i = 0; i < holds.length; i++) if (holds[i].rooms.has(room)) return true;
+    for (const hold of this.#holds) if (hold.rooms.has(room)) return true;
     return false;
   }
 
@@ -52,7 +51,8 @@ class Memberships {
   join(watch, room) {
     if (watch.signal.aborted) return false;
     let hold = null;
-    const holds = this.#holds;
+    // A copy: folding takes holds out of the set being walked.
+    const holds = Array.from(this.#holds);
     for (let i = 0; i < holds.length; i++) {
       const other = holds[i];
       if (!sameHold(other.watch.entry, watch.entry)) continue;
@@ -67,22 +67,20 @@ class Memberships {
 
   /** `room` is not any hold's any more: left, or joined for good. */
   forget(room) {
-    const holds = this.#holds.slice();
-    for (let i = 0; i < holds.length; i++) {
-      const hold = holds[i];
+    for (const hold of Array.from(this.#holds)) {
       if (!hold.rooms.delete(room) || hold.rooms.size > 0) continue;
-      this.#drop(hold);
+      this.#holds.delete(hold);
       hold.watch.release();
     }
   }
 
   #hold(watch) {
-    if (this.#holds.length >= this.#max) {
+    if (this.#holds.size >= this.#max) {
       watch.release();
       throw new WrpcError('Too many watches', { code: 429 });
     }
     const hold = { watch, rooms: new Set() };
-    this.#holds.push(hold);
+    this.#holds.add(hold);
     watch.signal.addEventListener('abort', () => this.#end(hold, watch.signal.reason), { once: true });
     return hold;
   }
@@ -90,20 +88,15 @@ class Memberships {
   // Two holds of one identity, which a renewal made: one is enough.
   #fold(from, into) {
     for (const room of from.rooms) into.rooms.add(room);
-    this.#drop(from);
+    this.#holds.delete(from);
     from.watch.release();
-  }
-
-  #drop(hold) {
-    const index = this.#holds.indexOf(hold);
-    if (index >= 0) this.#holds.splice(index, 1);
   }
 
   // The identity is over: out of every room no other hold keeps, and the
   // peer is told — unless the connection itself went (a ClosedError), when
   // nobody is left to tell and the registry let go of it already.
   #end(hold, reason) {
-    this.#drop(hold);
+    this.#holds.delete(hold);
     const left = [];
     for (const room of hold.rooms) {
       if (!this.holds(room) && this.#exit(room)) left.push(room);
