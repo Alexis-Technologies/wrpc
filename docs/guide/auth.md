@@ -270,7 +270,9 @@ After a `401` the client's `refresh` renews the credential and opens the feed
 again, resuming from `lastEventId` where it was tracked; a `403` is the end of
 it. A token renewed on the live connection (`startSession` in the refresh)
 carries its feeds along: they go on under the new session when its state has the
-same `id`. A store that fails keeps the feed; a feed with `auth: false` runs as
+same `id`. A session started on a connection that came with a token no store
+knows (a JWT) takes over the same way: the JWT's feeds go on for the same `id`
+and end `401` `expired` for anyone else. A store that fails keeps the feed; a feed with `auth: false` runs as
 in 3.1.
 
 `introspection: { authz: true }` adds each method's effective `authz` to

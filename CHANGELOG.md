@@ -388,6 +388,10 @@ narrower promise — see
   come, a growing wait apart, until the store answers.
 - A feed unsubscribed, or disconnected, while its `onSubscribe` hook was
   awaited still started its handler.
+- **Another user signing in on a connection that came with a JWT left the
+  JWT's feeds running.** Calls went on as the new user, the feeds as the one
+  before; they now end `401 expired`, as a session's do, and go on when the
+  user is the same.
 - **A token renewed while the row of the one before was read again ended the
   feeds.** The read answered for the old session, which the renewal had just
   ended, and its `401 expired` was taken for the feed's; the feed now goes on

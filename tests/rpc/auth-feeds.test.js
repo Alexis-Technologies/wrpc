@@ -357,6 +357,35 @@ describe('per-call auth: a token renewed on a live connection', () => {
   });
 });
 
+describe('per-call auth: a session started on a connection that came with a JWT', () => {
+  // `jwt:<id>` stands for a token no store knows: a function vouches for it.
+  const auth = {
+    authenticate: (context, { credential, principal }) => {
+      if (principal !== null) return principal;
+      return credential?.startsWith('jwt:') ? { id: credential.slice(4) } : null;
+    },
+  };
+
+  it("should end the JWT's feeds once another user signs in on the connection", async (t) => {
+    const { url } = await boot(t, { auth, rows: {} });
+    const client = await connectClient(t, url, bearer('jwt:u1'));
+    const seen = await open(client);
+    await client.call('p/renew', { token: 't2', id: 'u2' });
+    await waitFor(() => seen.error !== null, "the other user's feed ended");
+    assert.deepEqual(seen.error, [401, 'expired']);
+    assert.equal(await client.call('p/whoami'), 'u2');
+  });
+
+  it('should keep them when the same user signs in', async (t) => {
+    const { url } = await boot(t, { auth, rows: {} });
+    const client = await connectClient(t, url, bearer('jwt:u1'));
+    const seen = await open(client);
+    await client.call('p/renew', { token: 't2', id: 'u1' });
+    await timers.setTimeout(60);
+    await stillRuns(seen);
+  });
+});
+
 describe('a feed resumed on an SSE channel', () => {
   it('should go on after its stream was dropped', async (t) => {
     let starts = 0;

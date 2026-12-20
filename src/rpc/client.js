@@ -827,11 +827,13 @@ class Client extends Emitter {
     const sessions = this.#requireSessions('initializeSession');
     const { session } = this;
     this.holdSession(sessions.create(token, data));
-    if (!session) return true;
-    // The feeds of the session before go on under this one, once a per-call
-    // gate finds it to be the same caller's: a token renewed on a live
-    // connection is not a logout.
+    // The feeds of the session before — or of the token the connection came
+    // with, which no store knew (a JWT) — go on under this one, once a
+    // per-call gate finds it to be the same caller's: a token renewed on a
+    // live connection is not a logout, and another user's sign-in is the end
+    // of what the one before was admitted to.
     this.gate?.sessionReplaced(this);
+    if (!session) return true;
     // Re-initializing the SAME token must not finalize it: with an async
     // store the fire-and-forget delete(token) could land after the new
     // set(token) and silently wipe the fresh session. Whoever else holds the

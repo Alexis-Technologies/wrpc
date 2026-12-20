@@ -65,11 +65,14 @@ const isExpired = (principal, now) => {
 // Whose identity an invocation runs under, and what the gate knows of it.
 // One per connection session (replaced with the session object: a sign-in, a
 // renewal) and one per credential a connection presented.
-const createState = (session, credential, checkedAt) => ({
+const createState = (session, credential, checkedAt, own = false) => ({
   // The token itself where no session of the connection says who it is: a
   // packet's credential, or a connection token the store does not know.
   credential,
   session,
+  // Whether it is the connection's own — its session's, or the token it came
+  // with — rather than a packet's: what a sign-in on the connection replaces.
+  own,
   // Who it stands for: the session's state — the live object, so a fresher
   // row is a fresher principal — or null until a function says.
   principal: session?.state ?? null,
@@ -117,7 +120,7 @@ const createMemory = () => ({
 
 // Vouched for when the store was read for it, not when the first gated call
 // came: a session restored hours ago is due at once.
-const sessionState = (session) => createState(session, null, session.readAt ?? Date.now());
+const sessionState = (session) => createState(session, null, session.readAt ?? Date.now(), true);
 
 // Why an identity may not go on, whatever the policy: it was revoked, its
 // session ended (its own word says how), or it expired.
@@ -317,7 +320,7 @@ class AuthGate {
       memory.own = sessionState(session);
     } else if (client.unknownToken !== null && client.unknownToken !== undefined) {
       if (state !== null && state.credential !== null) return state;
-      memory.own = createState(null, client.unknownToken, Date.now());
+      memory.own = createState(null, client.unknownToken, Date.now(), true);
     }
     return memory.own;
   }
@@ -586,23 +589,28 @@ class AuthGate {
 
   /**
    * The connection has another session now — its token was renewed, or
-   * somebody signed in on it: the feeds of the one before go on under it once
-   * it is found to be the same caller's, and end `expired` otherwise.
+   * somebody signed in on it, the token it came with included (a JWT): what
+   * the one before admitted goes on under it once it is found to be the same
+   * caller's, and ends `expired` otherwise. A packet's credential is its own.
    */
   sessionReplaced(client) {
     const memory = client.authState;
     if (memory === null || memory.feeds === null || memory.feeds.size === 0) return;
     const next = this.#connectionState(client);
     for (const entry of memory.feeds.values()) {
-      const { state } = entry;
-      if (state.session === null || state.credential !== null || state === next) continue;
-      state.feeds--;
-      next.feeds++;
-      entry.state = next;
-      entry.subject = entry.principal?.id ?? null;
-      entry.dueAt = 0;
+      if (entry.state.own && entry.state !== next) this.#move(entry, next);
     }
     void this.#sweep(client, memory);
+  }
+
+  // Onto another state of the connection, to be looked at at once: the
+  // caller it was admitted for is asked to be the same (`subject`).
+  #move(entry, next) {
+    entry.state.feeds--;
+    next.feeds++;
+    entry.state = next;
+    entry.subject = entry.principal?.id ?? null;
+    entry.dueAt = 0;
   }
 
   // Ends the feeds of one state; of the connection's session with `state` null.
