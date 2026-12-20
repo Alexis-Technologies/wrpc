@@ -496,10 +496,18 @@ narrower promise — see
   changes. [Authentication](./docs/guide/auth.md#per-call-checks) covers the
   per-call policy level by level, [Hooks](./docs/guide/hooks.md) the new
   order of a call.
+- **[Accounts and tenants](./docs/guide/accounts.md)**: one connection per
+  account — a client, a token key, a worker and a local database each — and a
+  tenant as rights and rooms inside it; why a connection is one account's
+  (room events name no recipient, `client.data` and a client's sign-out are
+  one), and when several users on one connection are right (a backend that
+  calls for many). [Authentication](./docs/guide/auth.md#what-outlives-the-call)
+  has what outlives a call, [Rooms](./docs/guide/rooms.md#joining-and-leaving)
+  says that `client.join` outlives the user.
 - **The size figures** are this release's: the main browser entry is 40.2 KB
   min+gzip under a 41 KB budget (34.8 in 3.1), SSE 41.7 under 42, WebRTC
-  79.0 under 80, the protoarray codec 20.1 under 21. The home page, the
-  README and four guides still quoted older ones.
+  79.9 under 80, the auth gate 6.1 under 7, the protoarray codec 20.1 under
+  21. The home page, the README and four guides still quoted older ones.
 - **SECURITY.md** supports `4.x`, and names the per-call gate and the
   protoarray codec among the surfaces where a report matters most.
 

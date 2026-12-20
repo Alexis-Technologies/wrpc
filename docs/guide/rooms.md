@@ -97,7 +97,9 @@ connection leaves it once the identity the call was admitted as is over —
 revoked, expired, signed out, a right a look at `revalidate` found taken away
 — unless another call that still holds it keeps it (two identities behind one
 worker). A token renewed for the same user keeps it. On a host without `auth`,
-and for a call nobody is behind, `context.join` is `client.join`.
+and for a call nobody is behind, `context.join` is `client.join`. Rooms carry no
+recipient, so a connection is one account's: see
+[Accounts and tenants](./accounts).
 
 When the server takes a connection out of such rooms it says so, with the
 `system/rooms-left` event; the client emits `'rooms-left'`:

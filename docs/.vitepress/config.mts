@@ -233,6 +233,7 @@ export default withMermaid({
               { text: 'Client', link: '/guide/client' },
               { text: 'Typed client', link: '/guide/typed-client' },
               { text: 'Multiple backends', link: '/guide/multiple-backends' },
+              { text: 'Accounts and tenants', link: '/guide/accounts' },
               { text: 'Browser & bundling', link: '/guide/browser' },
               { text: 'Codegen CLI', link: '/guide/cli' },
               { text: 'TanStack Query', link: '/guide/query' },

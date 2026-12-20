@@ -337,6 +337,11 @@ close. Inside such a watch `authorize` is not asked: no right was.
 Release what you no longer need: a connection holds `maxSubscriptions` watches
 at most, and the next is refused with a `429`.
 
+Several users' credentials on one connection are checked apart, call by call
+and feed by feed — what a backend that calls on behalf of many needs. A
+browser that shows several accounts opens a connection per account:
+[Accounts and tenants](./accounts) says why.
+
 `introspection: { authz: true }` adds each method's effective `authz` to
 introspection, for a client that checks a right before it calls; the server
 checks it regardless.
