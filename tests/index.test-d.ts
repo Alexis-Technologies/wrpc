@@ -354,6 +354,7 @@ expectAssignable<wrpc.ConnectionHook>((_client: Client, payload: { rooms: Set<st
 expectType<Client['log']>(client.log);
 expectType<string>(client.transportKind);
 expectType<boolean>(client.persistent);
+expectType<boolean>(client.gone);
 expectType<boolean>(client.binary);
 expectType<string>(client.generateId());
 expectType<number>(client.maxCalls);

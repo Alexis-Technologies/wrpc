@@ -52,7 +52,7 @@ These live on `context.client`:
 | --- | --- |
 | `startSession(token?, data?)` | Creates a session **and** sends the cookie. What a login calls. |
 | `initializeSession(token?, data?)` | Creates it without touching cookies. |
-| `restoreSession(token)` | Loads one from the store. `false` if it is gone. |
+| `restoreSession(token)` | Loads one from the store. `false` if it is gone. Under [`auth`](./auth#feeds), what the session before admitted — feeds, watches, rooms of `context.join` — goes on only when it is the same user's. |
 | `finalizeSession()` | Deletes it from the store and drops it — and ends it on this instance's other connections that restored the same token. `false` if there was none. |
 
 `token` defaults to a freshly generated one; pass your own to adopt an existing

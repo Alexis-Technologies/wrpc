@@ -288,4 +288,20 @@ describe('a client that left', () => {
     assert.deepEqual(joined, [false]);
     assert.equal(server.rpc.rooms.count('late'), 0, 'no member that nothing can reach or remove');
   });
+
+  it('should take no member into the registry once its client is gone', async (t) => {
+    let held = null;
+    const router = defineRouter({
+      chat: { hold: procedure({ access: 'public', handler: async (context) => void (held = context.client) }) },
+    });
+    const { server, url } = await bootServer(t, { router });
+    const client = await connectClient(t, url);
+    await client.call('chat/hold');
+    assert.equal(held.gone, false);
+    await client.close();
+    await waitFor(() => server.rpc.clients.size === 0, 'the server let the client go');
+    assert.equal(held.gone, true);
+    assert.equal(server.rpc.rooms.join(held, 'late'), false);
+    assert.equal(server.rpc.rooms.count('late'), 0, 'no member that nothing can reach or remove');
+  });
 });

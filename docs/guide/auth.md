@@ -287,9 +287,10 @@ value — with an `end` of
 
 After a `401` the client's `refresh` renews the credential and opens the feed
 again, resuming from `lastEventId` where it was tracked; a `403` is the end of
-it. A token renewed on the live connection (`startSession` in the refresh)
-carries its feeds along: they go on under the new session when its state has the
-same `id`. A session started on a connection that came with a token no store
+it. A token renewed on the live connection (`startSession` in the refresh, or
+`restoreSession` of another token) carries its feeds along: they go on under the
+new session when its state has the same `id`, and end `401` `expired` when it is
+another user's. A session started on a connection that came with a token no store
 knows (a JWT) takes over the same way: the JWT's feeds go on for the same `id`
 and end `401` `expired` for anyone else. A packet credential renewed before the
 one a feed was opened under runs out (`bearerAuth({ perCall: true })`, a JWT)

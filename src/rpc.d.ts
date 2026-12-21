@@ -1332,6 +1332,11 @@ export class Client extends Emitter {
   /** True for transports that stay open (WebSocket, worker port). */
   readonly persistent: boolean;
   /**
+   * True once the connection is gone: it joins no room any more — through
+   * `join` or the registry — and a stream opened on it is not swept.
+   */
+  readonly gone: boolean;
+  /**
    * The protocol revision this connection speaks (protocol.md#versioning):
    * 2 when the peer reads framed messages, 1 for a 1.0 peer — whose bytes
    * arrive, and are sent, as the JSON 1.0 made of them — and on every SSE

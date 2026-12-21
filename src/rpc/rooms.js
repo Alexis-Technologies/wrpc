@@ -108,6 +108,10 @@ class RoomRegistry {
 
   join(client, room) {
     checkRoom(room);
+    // A handler that wakes after the disconnect — through `client.join` or
+    // `server.rooms.join` — joins nothing: the client's leaveAll ran, and it
+    // stayed a member for the life of the process.
+    if (client.gone === true) return false;
     let members = this.#rooms.get(room);
     const created = !members;
     if (created) {

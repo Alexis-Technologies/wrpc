@@ -216,7 +216,10 @@ narrower promise — see
   token is told `expired`, never `revoked`. So does a packet credential renewed
   before the one a feed was opened under runs out: at its `expiresAt` the feed
   goes on under the newest credential of the same `id` on the connection,
-  checked as that one is — a revocation of the old one still ends it. One
+  checked as that one is — a revocation of the old one still ends it. Every
+  session the connection takes from here on is such a renewal —
+  `startSession`, `initializeSession`, `restoreSession` of another token —
+  and ends what the one before admitted when it is another user's. One
   timer per connection; a feed with `auth: false` runs as in 3.1.
 - **What outlives a call: `context.watch()`.** A call's answer is the end of
   its check, but not of what it leaves behind — state a handler keeps for the
@@ -441,10 +444,10 @@ narrower promise — see
   ended, and its `401 expired` was taken for the feed's; the feed now goes on
   under the new session, which its next look checks.
 - **A handler that woke after its client left could join it to a room for
-  good.** `client.join` on a client that is gone now answers `false` and joins
-  nothing; the client used to stay a member — counted by `rooms.count`, in the
-  cluster's presence — for the life of the process. In every release that has
-  rooms.
+  good.** `client.join` and `server.rooms.join` on a client that is gone now
+  answer `false` and join nothing (`client.gone` says it is); the client used
+  to stay a member — counted by `rooms.count`, in the cluster's presence — for
+  the life of the process. In every release that has rooms.
 
 ### Upgrading from 3.1
 

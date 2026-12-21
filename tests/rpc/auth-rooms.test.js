@@ -34,6 +34,10 @@ const router = () =>
         access: 'public',
         handler: async (context, { token, id }) => context.client.startSession(token, { id }),
       }),
+      restore: procedure({
+        access: 'public',
+        handler: async (context, { token }) => context.client.restoreSession(token),
+      }),
     },
   });
 
@@ -122,6 +126,14 @@ describe('Context#join: a room the identity of its call holds', () => {
     const socket = await peer(t, booted.url, { authorization: 'Bearer t' });
     await socket.call('p/join', { room: 'r' });
     const left = await silenced(booted, socket, () => socket.call('p/renew', { token: 't2', id: 'u2' }));
+    assert.deepEqual(left, { rooms: ['r'], code: 401, reason: 'expired' });
+  });
+
+  it('should leave it once a session of another user is restored on the connection', async (t) => {
+    const booted = await boot(t, { rows: { t: { id: 'u1' }, t2: { id: 'u2' } } });
+    const socket = await peer(t, booted.url, { authorization: 'Bearer t' });
+    await socket.call('p/join', { room: 'r' });
+    const left = await silenced(booted, socket, () => socket.call('p/restore', { token: 't2' }));
     assert.deepEqual(left, { rooms: ['r'], code: 401, reason: 'expired' });
   });
 

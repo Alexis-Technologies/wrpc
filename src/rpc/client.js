@@ -708,14 +708,19 @@ class Client extends Emitter {
   // Rooms. The registry owns both directions, so this client keeps no room
   // state of its own that a missed leave could leave stale.
 
-  // A handler that wakes after the disconnect joins nothing: the client is
-  // out of the registry's reach then — its leaveAll ran — and stayed a member
-  // of the room for the life of the process.
+  // A client that is gone joins nothing — the registry asks `gone`.
   join(room) {
-    if (this.#gone) return false;
     // Joined for good: no identity's end takes it away any more.
     this.#memberships?.forget(room);
     return this.#rooms.join(this, room);
+  }
+
+  /**
+   * True once the connection is gone (`destroy` ran): the registry takes it
+   * into no room, and a stream opened on it is not swept.
+   */
+  get gone() {
+    return this.#gone;
   }
 
   leave(room) {
@@ -953,12 +958,6 @@ class Client extends Emitter {
     const sessions = this.#requireSessions('initializeSession');
     const { session } = this;
     this.holdSession(sessions.create(token, data));
-    // The feeds of the session before — or of the token the connection came
-    // with, which no store knew (a JWT) — go on under this one, once a
-    // per-call gate finds it to be the same caller's: a token renewed on a
-    // live connection is not a logout, and another user's sign-in is the end
-    // of what the one before was admitted to.
-    this.gate?.sessionReplaced(this);
     if (!session) return true;
     // Re-initializing the SAME token must not finalize it: with an async
     // store the fire-and-forget delete(token) could land after the new
@@ -983,6 +982,14 @@ class Client extends Emitter {
     session.onEnd((reason) => {
       if (this.session === session) this.gate?.sessionEnded(this, reason);
     });
+    // What the identity before admitted — a session's, or the token the
+    // connection came with, which no store knew (a JWT) — goes on under this
+    // one once a per-call gate finds it to be the same caller's: a token
+    // renewed on a live connection is not a logout, and another user's
+    // session is the end of it. Here, and not in initializeSession: a
+    // `restoreSession` of another user's token used to leave the feeds, the
+    // watches and the rooms of the one before running.
+    this.gate?.sessionReplaced(this);
   }
 
   async finalizeSession() {

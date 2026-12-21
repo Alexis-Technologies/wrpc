@@ -36,6 +36,10 @@ const boot = async (t, { auth = {}, rows = { t: { id: 'u1' } }, hooks, units = {
           access: 'public',
           handler: async (context, { token, id }) => context.client.startSession(token, { id }),
         }),
+        restore: procedure({
+          access: 'public',
+          handler: async (context, { token }) => context.client.restoreSession(token),
+        }),
         ...units,
       },
     },
@@ -481,6 +485,27 @@ describe('per-call auth: a session started on a connection that came with a JWT'
     const client = await connectClient(t, url, bearer('jwt:u1'));
     const seen = await open(client);
     await client.call('p/renew', { token: 't2', id: 'u1' });
+    await timers.setTimeout(60);
+    await stillRuns(seen);
+  });
+});
+
+describe('per-call auth: a session restored on a live connection', () => {
+  it("should end the feeds of the one before once it is another user's", async (t) => {
+    const { url } = await boot(t, { rows: { t: { id: 'u1' }, t2: { id: 'u2' } } });
+    const client = await connectClient(t, url, bearer('t'));
+    const seen = await open(client);
+    assert.equal(await client.call('p/restore', { token: 't2' }), true);
+    await waitFor(() => seen.error !== null, "the other user's feed ended");
+    assert.deepEqual(seen.error, [401, 'expired']);
+    assert.equal(await client.call('p/whoami'), 'u2');
+  });
+
+  it("should keep them when it is the same user's", async (t) => {
+    const { url } = await boot(t, { rows: { t: { id: 'u1' }, t2: { id: 'u1' } } });
+    const client = await connectClient(t, url, bearer('t'));
+    const seen = await open(client);
+    assert.equal(await client.call('p/restore', { token: 't2' }), true);
     await timers.setTimeout(60);
     await stillRuns(seen);
   });

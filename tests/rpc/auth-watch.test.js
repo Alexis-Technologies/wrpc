@@ -61,6 +61,10 @@ const boot = async (t, { auth = {}, rows = { t: { id: 'u1' } }, hooks, units = {
           access: 'public',
           handler: async (context, { token, id }) => context.client.startSession(token, { id }),
         }),
+        restore: procedure({
+          access: 'public',
+          handler: async (context, { token }) => context.client.restoreSession(token),
+        }),
         ...units,
       },
     },
@@ -143,6 +147,15 @@ describe('Context#watch: the end of the identity a call was admitted as', () => 
     assert.deepEqual(booted.seen.ended, [[401, 'expired']]);
   });
 
+  it('should abort `expired` once a session of another user is restored on the connection', async (t) => {
+    const booted = await boot(t, { rows: { t: { id: 'u1' }, t2: { id: 'u2' } } });
+    const client = await watching(t, booted);
+    assert.equal(await client.call('p/restore', { token: 't2' }), true);
+    await waitFor(() => booted.seen.ended.length === 1);
+    assert.deepEqual(booted.seen.ended, [[401, 'expired']]);
+    assert.equal(await client.call('p/whoami'), 'u2');
+  });
+
   it('should abort at the expiresAt of a JWT the connection came with', async (t) => {
     const booted = await boot(t, { auth: { authenticate }, rows: {} });
     await watching(t, booted, bearer(jwt('u1', 300)));
@@ -164,6 +177,17 @@ describe('Context#watch: what does not end it', () => {
     const booted = await boot(t);
     const client = await watching(t, booted);
     await client.call('p/renew', { token: 't2', id: 'u1' });
+    await timers.setTimeout(80);
+    assert.deepEqual(booted.seen.ended, []);
+    await booted.server.rpc.revoke({ token: 't2' });
+    await waitFor(() => booted.seen.ended.length === 1);
+    assert.deepEqual(booted.seen.ended, [[401, 'revoked']]);
+  });
+
+  it('should stay through a session of the same user restored on the connection', async (t) => {
+    const booted = await boot(t, { rows: { t: { id: 'u1' }, t2: { id: 'u1' } } });
+    const client = await watching(t, booted);
+    assert.equal(await client.call('p/restore', { token: 't2' }), true);
     await timers.setTimeout(80);
     assert.deepEqual(booted.seen.ended, []);
     await booted.server.rpc.revoke({ token: 't2' });
