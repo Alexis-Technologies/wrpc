@@ -37,6 +37,12 @@ const RETRY_MAX = 30_000;
 // How long one feed's second look may take before the sweep goes on without
 // it: a function that hangs must not keep the feeds behind it unchecked.
 const RECHECK_DEADLINE = 5_000;
+// The looks a recheck asks for that may say nothing — a function that threw
+// or hung, a 408, a 429, a 5xx — before what they ask about ends 403: the
+// owner's word, a right nobody could confirm after a recheck is not kept.
+const RECHECK_ATTEMPTS = 3;
+// The first line of a kind in this long is a warning, the rest debug.
+const LOUD_INTERVAL = 10_000;
 
 const EMPTY_LEVELS = Object.freeze([]);
 // The longest delay a timer holds.
@@ -53,7 +59,14 @@ const refusal = (code, reason, cause = undefined) => {
 
 // The store could not be asked: retryable, and the server's doing, not the
 // caller's — never a 401 that would make a client refresh or sign out.
-const unavailable = () => new WrpcError('Session store unavailable', { code: 503, expose: true });
+// Known by the refusal itself, not its text: a store that could not be asked
+// counts no attempt of a recheck's (`#owe`).
+const STORE_DOWN = new WeakSet();
+const unavailable = () => {
+  const error = new WrpcError('Session store unavailable', { code: 503, expose: true });
+  STORE_DOWN.add(error);
+  return error;
+};
 
 const isThenable = (value) => value !== null && typeof value === 'object' && typeof value.then === 'function';
 
@@ -147,6 +160,9 @@ const missingReason = (client, state) => {
   return over ?? (client.presentedToken === true ? 'invalid' : 'missing');
 };
 
+// Whether a state is `subject`'s: by its row, or by what a function admitted.
+const isSubjectOf = (state, subject) => state.principal?.id === subject || state.admitted?.id === subject;
+
 const hasFunctions = (policy) => policy.identity === 'call' && policy.authenticate.length > 0;
 
 // What of `revalidate` a feed lives by: a value is not a call, so `'call'`
@@ -206,6 +222,8 @@ class AuthGate {
   // vouched for a state where the host has none, the ones it borrows.
   #identity = null;
   #borrowed = new WeakMap();
+  // When the last loud line of a recheck's undecided look was said.
+  #said = 0;
 
   // `parent`: the gate of the server a host level stands under (a broker
   // binding): its level goes on top of this one, and its server fields hold.
@@ -626,6 +644,11 @@ class AuthGate {
       // The first word on a token nobody had judged, while it is on its way:
       // what `Memberships` enters a room on.
       judged: null,
+      // The looks a recheck asked for that may still say nothing (`#owe`),
+      // 0 when none is owed; and whether a look is being taken now — two
+      // sweeps (the timer's and a recheck's) used to look at it twice.
+      owed: 0,
+      looking: false,
     };
     state.feeds++;
     memory.feeds ??= new Map();
@@ -830,11 +853,13 @@ class AuthGate {
     clearTimeout(memory.timer);
     memory.timer = null;
     let at = Infinity;
-    for (const { principal, state, dueAt, subject } of memory.feeds.values()) {
+    for (const { principal, state, dueAt, subject, looking } of memory.feeds.values()) {
       // One on its way to another session has outlived the principal it had.
       const own = subject === undefined ? principal?.expiresAt : undefined;
       const held = state.principal?.expiresAt;
-      at = Math.min(at, dueAt, typeof own === 'number' ? own : at, typeof held === 'number' ? held : at);
+      // One whose look is being taken is armed for once that look is over.
+      const next = looking ? at : dueAt;
+      at = Math.min(at, next, typeof own === 'number' ? own : at, typeof held === 'number' ? held : at);
     }
     if (at === Infinity) return;
     const delay = Math.min(MAX_TIMER, Math.max(0, at - Date.now()));
@@ -854,7 +879,7 @@ class AuthGate {
       const over = overOf(entry.state, now) ?? (!moving && isExpired(entry.principal, now) ? 'expired' : null);
       // One that moved to a renewed credential is due at once.
       if (over !== null && !this.#finish(memory, entry, refusal(401, over))) continue;
-      if (entry.dueAt <= now) {
+      if (entry.dueAt <= now && !entry.looking) {
         const interval = intervalOf(entry.policy);
         entry.dueAt = interval > 0 ? now + this.#spread(interval) : Infinity;
         due.push(entry);
@@ -864,8 +889,18 @@ class AuthGate {
     // One at a time: a connection's feeds share its store read, and an
     // application's functions are asked as one caller would ask them.
     for (let i = 0; i < due.length; i++) {
-      if (memory.feeds.has(due[i].controller)) await this.#recheck(client, memory, due[i]);
+      const entry = due[i];
+      if (!memory.feeds.has(entry.controller) || entry.looking) continue;
+      entry.looking = true;
+      try {
+        await this.#recheck(client, memory, entry);
+      } finally {
+        entry.looking = false;
+      }
     }
+    // What a look set while it was being taken — a retry, a recheck that came
+    // meanwhile — is armed once the looks are over.
+    if (due.length > 0) this.#arm(client, memory);
   }
 
   // The admission a call takes, for a feed that runs; a row read for this
@@ -893,6 +928,9 @@ class AuthGate {
         if (this.#finish(memory, entry, refused)) void this.#sweep(client, memory);
         return;
       }
+      // A look a recheck asked for said nothing: asked again, and not for
+      // ever (`#owe`). Under `revalidate: 0` there used to be no next look.
+      if (entry.owed > 0) return void this.#owe(client, memory, entry, refused);
       // Whose session this is now is still to be told: soon, not at the next
       // interval — there may be none.
       if (subject === undefined) return;
@@ -904,8 +942,36 @@ class AuthGate {
     // Another caller's session, or one that cannot say whose it is.
     const moved = subject !== undefined && (subject === null || entry.principal?.id !== subject);
     if (moved) return void this.#end(memory, entry, refusal(401, 'expired'));
+    // Passed on the row a recheck asked for: what it owed is said. Passed on
+    // the row in hand, the store having been resting: asked once more.
+    if (entry.owed > 0) {
+      if (state.known === state.wanted) entry.owed = 0;
+      else entry.dueAt = Date.now() + RETRY_BASE;
+    }
     this.#arm(client, memory);
     if (entry.onAdmitted !== null) this.#tell(client, entry);
+  }
+
+  // A look a recheck asked for that said nothing — a function threw or hung,
+  // a 408, a 429, a 5xx: asked again a growing wait apart, and refused 403
+  // after the last of RECHECK_ATTEMPTS. A store that could not be asked
+  // counts none: a store that fails ends nothing.
+  #owe(client, memory, entry, refused) {
+    const now = Date.now();
+    if (refused !== LATE && STORE_DOWN.has(refused)) {
+      entry.dueAt = now + RETRY_BASE;
+      return void this.#arm(client, memory);
+    }
+    entry.owed--;
+    const left = entry.owed;
+    // Late, or a function that threw (said as `auth.watch`): nothing to name.
+    const cause = refused === LATE ? undefined : refused;
+    const level = now - this.#said < LOUD_INTERVAL ? 'debug' : 'warn';
+    if (level === 'warn') this.#said = now;
+    client.log[level]({ event: 'auth.recheck.undecided', method: entry.context.method, code: cause?.code, left });
+    if (left === 0) return void this.#end(memory, entry, refusal(403, 'forbidden', cause));
+    entry.dueAt = now + RETRY_BASE * 2 ** (RECHECK_ATTEMPTS - left - 1);
+    this.#arm(client, memory);
   }
 
   // What a watch is told of a look that passed: the principal, its roles as
@@ -930,32 +996,65 @@ class AuthGate {
    * many identities it asked about.
    */
   async recheck(client, subject) {
-    this.#connectionState(client);
+    if (client.session) this.#connectionState(client);
     const memory = client.authState;
-    const states = new Set();
-    const isSubject = (state) => state.principal?.id === subject || state.admitted?.id === subject;
-    if (memory.own !== null && isSubject(memory.own)) states.add(memory.own);
+    if (memory === null) return 0;
+    const states = this.#statesOf(memory, subject);
+    // Settles by RECHECK_DEADLINE whatever hangs: a look that is late by
+    // then is owed (`#owe`), and goes on.
+    await within(this.#recheckNow(client, memory, subject, states), RECHECK_DEADLINE);
+    return states.size;
+  }
+
+  /**
+   * Whether anything this connection holds is `subject`'s — its session, a
+   * credential it presented, what a feed or watch was admitted as: what a
+   * recheck is worth asking about. Synchronous, and allocates nothing.
+   */
+  holds(client, subject) {
+    if (client.session?.state?.id === subject) return true;
+    const memory = client.authState;
+    if (memory === null) return false;
+    if (memory.own !== null && isSubjectOf(memory.own, subject)) return true;
     if (memory.states !== null) {
-      for (const state of memory.states.values()) if (isSubject(state)) states.add(state);
+      for (const state of memory.states.values()) if (isSubjectOf(state, subject)) return true;
     }
+    if (memory.feeds !== null) {
+      for (const entry of memory.feeds.values()) if (entry.principal?.id === subject) return true;
+    }
+    return false;
+  }
+
+  // The states of this connection that are `subject`'s.
+  #statesOf(memory, subject) {
+    const states = new Set();
+    if (memory.own !== null && isSubjectOf(memory.own, subject)) states.add(memory.own);
+    if (memory.states !== null) {
+      for (const state of memory.states.values()) if (isSubjectOf(state, subject)) states.add(state);
+    }
+    return states;
+  }
+
+  async #recheckNow(client, memory, subject, states) {
     const reads = [];
     for (const state of states) {
+      // Only a row is read again: a JWT's functions are asked at its look.
+      if (this.#sessions === null || typeof state.session?.end !== 'function') continue;
       state.wanted++;
-      if (this.#sessions !== null && typeof state.session?.end === 'function') reads.push(this.#fresh(client, state));
+      reads.push(this.#fresh(client, state));
     }
     await Promise.all(reads);
+    if (memory.feeds === null) return;
     // A feed admitted under a policy of its own may run as somebody its
     // state does not name.
     let due = false;
-    if (memory.feeds !== null) {
-      for (const entry of memory.feeds.values()) {
-        if (!states.has(entry.state) && entry.principal?.id !== subject) continue;
-        entry.dueAt = 0;
-        due = true;
-      }
+    for (const entry of memory.feeds.values()) {
+      if (!states.has(entry.state) && entry.principal?.id !== subject) continue;
+      entry.dueAt = 0;
+      if (entry.owed === 0) entry.owed = RECHECK_ATTEMPTS;
+      due = true;
     }
     if (due) await this.#sweep(client, memory);
-    return states.size;
   }
 
   // A row read after now: one on its way began before, and is waited for.

@@ -11,6 +11,7 @@ const { defineRouter, procedure } = require('../../index.js');
 const { MemoryBackplane } = require('../../src/scaling/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { recorder } = require('../helpers/recorder.js');
 const { RemoteStore } = require('../helpers/store.js');
 
 const ticking = async function* () {
@@ -25,6 +26,7 @@ const router = (seen) =>
     p: {
       feed: procedure({ handler: ticking }),
       role: procedure({ handler: async (context) => context.principal.role }),
+      join: procedure({ handler: async (context) => context.join('r') }),
       watch: procedure({
         handler: async (context) => {
           const { signal } = context.watch((principal) => seen.admitted.push(principal.role));
@@ -131,6 +133,89 @@ describe('RpcServer#recheck', () => {
     const booted = await boot(t);
     await assert.rejects(booted.server.rpc.recheck({}), { name: 'ArgumentError' });
     await assert.rejects(booted.server.rpc.recheck({ subject: '' }), { name: 'ArgumentError' });
+  });
+});
+
+describe('RpcServer#recheck: a look that says nothing', () => {
+  // An authorize that answers as the row says, or throws or hangs as told.
+  const policy = () => {
+    const told = { mode: 'answer', calls: 0, inFlight: new Map(), most: 0 };
+    const ask = async (context, principal) => {
+      told.calls++;
+      if (told.mode === 'throw') throw new Error('the policy store is down');
+      if (told.mode === 'hang') return new Promise(() => {});
+      const flying = (told.inFlight.get(context.method) ?? 0) + 1;
+      told.inFlight.set(context.method, flying);
+      told.most = Math.max(told.most, flying);
+      await timers.setTimeout(told.mode === 'slow' ? 40 : 0);
+      told.inFlight.set(context.method, flying - 1);
+      return principal.role !== 'guest';
+    };
+    return { told, ask };
+  };
+
+  it('should ask again a look whose authorize threw, and end what the next look refuses', async (t) => {
+    const { told, ask } = policy();
+    const log = recorder();
+    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask }, options: { logger: log.writer } });
+    const { feed } = await running(t, booted.url);
+    booted.store.rows.set('t', { id: 'u1', role: 'guest' });
+    told.mode = 'throw';
+    await booted.server.rpc.recheck({ subject: 'u1' });
+    assert.equal(feed.error, null, 'a look that threw ends nothing yet');
+    assert.equal(log.find('auth.recheck.undecided').left, 2);
+    told.mode = 'answer';
+    await waitFor(() => feed.error !== null && booted.seen.ended.length === 1, 'the next look refused both');
+    assert.deepEqual(feed.error, [403, 'forbidden']);
+    assert.deepEqual(booted.seen.ended, [[403, 'forbidden']]);
+  });
+
+  it('should end 403 what no look a recheck asked for could decide, its rooms too', async (t) => {
+    const { told, ask } = policy();
+    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask } });
+    const { client, feed } = await running(t, booted.url);
+    const left = [];
+    client.on('rooms-left', (data) => left.push(data));
+    assert.equal(await client.call('p/join'), true);
+    told.mode = 'throw';
+    await booted.server.rpc.recheck({ subject: 'u1' });
+    await waitFor(() => feed.error !== null && left.length === 1, 'the third look ended them', { timeout: 6000 });
+    assert.deepEqual(feed.error, [403, 'forbidden']);
+    assert.deepEqual(booted.seen.ended, [[403, 'forbidden']]);
+    assert.deepEqual(left, [{ rooms: ['r'], code: 403, reason: 'forbidden' }]);
+  });
+
+  it('should keep its count of the looks a store that is down could not take', async (t) => {
+    const booted = await boot(t, { auth: { revalidate: 0 } });
+    const { feed } = await running(t, booted.url);
+    booted.store.fail = true;
+    await booted.server.rpc.recheck({ subject: 'u1' });
+    await timers.setTimeout(2500);
+    assert.equal(feed.error, null, 'three looks and more, all of them on a store that is down');
+    assert.deepEqual(booted.seen.ended, []);
+  });
+
+  it('should answer by its deadline whatever hangs', async (t) => {
+    const { told, ask } = policy();
+    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask } });
+    const { client } = await running(t, booted.url);
+    await client.call('p/watch');
+    await client.call('p/watch');
+    told.mode = 'hang';
+    const at = Date.now();
+    assert.deepEqual(await booted.server.rpc.recheck({ subject: 'u1' }), { checked: 1 });
+    assert.ok(Date.now() - at < 6500, `answered in ${Date.now() - at} ms`);
+  });
+
+  it('should look once at a time at what two rechecks ask about together', async (t) => {
+    const { told, ask } = policy();
+    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask } });
+    await running(t, booted.url);
+    told.mode = 'slow';
+    booted.store.rows.set('t', { id: 'u1', role: 'editor' });
+    await Promise.all([booted.server.rpc.recheck({ subject: 'u1' }), booted.server.rpc.recheck({ subject: 'u1' })]);
+    await timers.setTimeout(150);
+    assert.equal(told.most, 1, 'no feed or watch was looked at twice at once');
   });
 });
 

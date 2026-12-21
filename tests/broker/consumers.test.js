@@ -9,6 +9,7 @@ const { defineRouter, procedure } = require('../../index.js');
 const { MemoryBroker, attachConsumers } = require('../../src/broker/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
+const { RemoteStore } = require('../helpers/store.js');
 const { quiet, waitFor } = require('./support.js');
 
 const coded = (message, code) => Object.assign(new Error(message), { code });
@@ -878,6 +879,42 @@ describe('attachConsumers: per-call auth', () => {
     await waitFor(() => dead.length === 1);
     assert.match(dead[0].headers['x-wrpc-dead-reason'], /^403/);
     assert.deepStrictEqual(seen, ['ada']);
+  });
+
+  it('should hear a recheck: the next delivery is admitted as the row says now', async (t) => {
+    const store = new RemoteStore();
+    store.rows.set('ada', { id: 'ada', role: 'admin' });
+    const seen = [];
+    const rpc = new RpcServer({
+      router: defineRouter({
+        acct: {
+          consumes: {
+            work: procedure({
+              consume: { identity: { trust: 'token' }, retry: false },
+              handler: async (ctx) => void seen.push(ctx.principal.role),
+            }),
+          },
+        },
+      }),
+      logger: quiet,
+      sse: false,
+      sessions: { store, transport: bearerTransport() },
+      auth: { revalidate: 60_000 },
+    });
+    const broker = new MemoryBroker({ logger: quiet });
+    t.after(async () => {
+      await rpc.close();
+      broker.close();
+    });
+    await attachConsumers(rpc, broker, {}, { auth: true });
+    const headers = { authorization: 'Bearer ada' };
+    await broker.queue.produce('work', '{}', { headers });
+    await waitFor(() => seen.length === 1);
+    store.rows.set('ada', { id: 'ada', role: 'guest' });
+    assert.deepStrictEqual(await rpc.recheck({ subject: 'ada' }), { checked: 1 });
+    await broker.queue.produce('work', '{}', { headers });
+    await waitFor(() => seen.length === 2);
+    assert.deepStrictEqual(seen, ['admin', 'guest']);
   });
 
   it('should check every delivery of a binding with auth: 401 and 403 are dead-lettered with their reason', async (t) => {

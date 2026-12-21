@@ -259,7 +259,11 @@ narrower promise — see
   again — not taking a read that was already on its way — and every feed and
   watch they admitted take its admission at once: a right taken away ends
   them `403`, a changed role is the principal from here on and a watch's
-  `onAdmitted` hears it. No session ends; a store that fails ends nothing.
+  `onAdmitted` hears it. No session ends; a store that fails ends nothing. A
+  look that says nothing — a function that threw or hung, a `408`, a `429`, a
+  `5xx` — is asked again a second, then two later, and after the third what
+  it asked about ends `403`; `recheck` settles within five seconds whatever
+  hangs, and reaches a broker binding's deliveries too.
   `server.cluster.recheck` is the same, settling with this instance's count.
 - **Revocation across instances: `RpcServer#revoke` and a logout that
   travels.** A logout ended its session on the connections of its own

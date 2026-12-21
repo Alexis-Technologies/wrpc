@@ -685,8 +685,10 @@ export declare class RpcServer extends Emitter {
    * every feed and watch it admitted takes its admission at once. A right
    * taken away ends them with a 403; a changed role is the principal from
    * here on and a watch's `onAdmitted` hears it. No session ends for it, and
-   * a store that fails ends nothing. `checked`: the identities this instance
-   * asked about.
+   * a store that fails ends nothing; a look that says nothing (a function
+   * that threw or hung, a 408, a 429, a 5xx) is asked again, and ends 403
+   * after the third. Settles within five seconds whatever hangs. `checked`:
+   * the identities this instance asked about. The command is said once.
    */
   recheck(spec: { subject: string }): Promise<{ checked: number }>;
   /**

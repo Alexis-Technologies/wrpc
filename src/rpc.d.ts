@@ -899,8 +899,10 @@ export interface AuthGate {
    * Keeps what an invocation admitted under watch — a feed, or a call's
    * `Context#watch` — its controller aborted with the refusal that ends it.
    * Under `policy` null nothing admitted the invocation: it follows the
-   * connection's own identity, if somebody vouched for it. Answers the
-   * entry it keeps, or null for nothing to watch.
+   * connection's own identity — judged at once where nobody had and a
+   * function can, refused at once where it is over. Answers the entry it
+   * keeps, or null for nothing to watch (the controller aborted where it was
+   * refused).
    */
   watch(
     client: Client,
@@ -914,8 +916,14 @@ export interface AuthGate {
   sessionEnded(client: Client, reason?: 'revoked' | 'expired'): void;
   /** The connection has another session (a renewed token): its feeds go on if the caller is the same. */
   sessionReplaced(client: Client): void;
-  /** Asks about `subject`'s identities on this connection now; answers how many. */
+  /**
+   * Asks about `subject`'s identities on this connection now; answers how
+   * many, by its deadline whatever hangs. A look that says nothing is asked
+   * again, and ends `403` after the last of three.
+   */
   recheck(client: Client, subject: string): Promise<number>;
+  /** Whether anything this connection holds is `subject`'s: synchronous, allocates nothing. */
+  holds(client: Client, subject: string): boolean;
   /** Ends what `names` names on this connection; answers how many holders that was. */
   revoke(
     client: Client,

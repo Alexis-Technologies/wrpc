@@ -254,7 +254,23 @@ call that was waiting for it takes the fresh one — and every feed and
 taken away ends them with `403`; a changed role is the principal from here
 on, and a watch's `onAdmitted` hears it. No session ends for it, and a store
 that fails ends nothing. A principal kept in the row is re-read; one that an
-`authenticate` function builds is as fresh as what the function reads.
+`authenticate` function builds is as fresh as what the function reads. A
+broker binding's deliveries (`attachConsumers` with `auth`) are asked about
+too.
+
+A look that `recheck` asked for and that says nothing — an `authorize` or
+`authenticate` that threw or did not answer within five seconds, a `408`, a
+`429`, a `5xx` — is asked again a second later, then two, and after the third
+the feed, the watch and the rooms it holds end `403` `forbidden`: a right
+nobody could confirm after it was changed is not kept (`auth.recheck.undecided`
+says each one). A store that could not be asked counts no attempt. `recheck`
+settles within those five seconds whatever hangs; what was late is asked
+again as above.
+
+The command travels once, like any cluster command: an instance that was not
+on the backplane when it was said does not hear it, and notices at its next
+`revalidate` — under `revalidate: 0` never, so send it again once that
+instance is back if that matters.
 
 ### Surfaces
 

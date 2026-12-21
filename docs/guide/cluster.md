@@ -213,7 +213,7 @@ if (client) client.sendEvent('system/notice', { text: 'hi' });
 server.cluster.join(clientId, 'ops');           // addressed: ONE node hears it
 server.cluster.leave({ room: 'chat' }, 'x');    // selector: applied on every node
 server.cluster.disconnect({ room: 'banned' });
-await server.cluster.recheck({ subject: user.id }); // every node asks about that user now (see auth)
+await server.cluster.recheck({ subject: user.id }); // every node asks about that user now — said once (see auth)
 ```
 
 Because `client.id` is instance-prefixed, an id-addressed command travels as

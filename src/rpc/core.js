@@ -91,6 +91,9 @@ const ONCONNECT_STALL_MS = 5_000;
 // by the calls that come, a growing wait apart.
 const RECOVERY_BASE = 1_000;
 const RECOVERY_MAX = 30_000;
+// How many connections of one subject a recheck reads the rows of at once:
+// a service account behind a thousand sockets is a thousand reads.
+const RECHECK_CONCURRENCY = 32;
 
 // What a connection whose session restore FAILED holds (`Client#recovery`)
 // until the store answers: a session procedure is refused 503 meanwhile. It
@@ -1172,20 +1175,34 @@ class RpcServer extends Emitter {
     return { checked };
   }
 
-  // The identities of a subject this instance holds, asked about now.
+  // The identities of a subject this instance holds, asked about now. Every
+  // client with a gate, as a revocation reaches them — a broker binding's
+  // too, whose clients are not persistent and were left out — found by a
+  // synchronous look that allocates nothing, so a subject no connection here
+  // is costs a walk; and no more than RECHECK_CONCURRENCY of its connections
+  // read their rows at once.
   async #recheckHere({ subject }) {
-    const asked = [];
+    const held = [];
     for (const client of this.#clients) {
       // The client's own gate: a broker binding's stands in for the server's.
-      if (client.gate && client.persistent) asked.push(client.gate.recheck(client, subject));
+      if (client.gate && client.gate.holds(client, subject)) held.push(client);
     }
-    const settled = await Promise.allSettled(asked);
     let checked = 0;
-    for (let i = 0; i < settled.length; i++) {
-      const outcome = settled[i];
-      if (outcome.status === 'fulfilled') checked += outcome.value;
-      else this.#log.error({ event: 'session.recheck', err: outcome.reason });
-    }
+    let next = 0;
+    const work = async () => {
+      while (next < held.length) {
+        const client = held[next++];
+        try {
+          checked += await client.gate.recheck(client, subject);
+        } catch (error) {
+          this.#log.error({ event: 'session.recheck', err: error });
+        }
+      }
+    };
+    const workers = [];
+    const count = Math.min(RECHECK_CONCURRENCY, held.length);
+    for (let i = 0; i < count; i++) workers.push(work());
+    await Promise.all(workers);
     this.#otel.recordSession('recheck', 'ok');
     this.#log.info({ event: 'session.rechecked', subject, checked });
     return checked;
