@@ -28,6 +28,7 @@ const router = () =>
   defineRouter({
     p: {
       join: procedure({ handler: async (context, { room }) => context.join(room) }),
+      open: procedure({ access: 'public', handler: async (context, { room }) => context.join(room) }),
       forGood: procedure({ handler: async (context, { room }) => context.client.join(room) }),
       whoami: procedure({ handler: async (context) => context.principal?.id }),
       renew: procedure({
@@ -153,6 +154,63 @@ describe('Context#join: a room the identity of its call holds', () => {
     b.server.rpc.to('r').emit('x/said', 'after');
     await timers.setTimeout(60);
     assert.deepEqual(socket.said(), ['before']);
+  });
+});
+
+describe('Context#join: an identity no call was admitted as', () => {
+  it('should leave a room a public call joined at the expiresAt of the JWT the connection came with', async (t) => {
+    const booted = await boot(t, { auth: { authenticate }, rows: {} });
+    const socket = await peer(t, booted.url, { authorization: `Bearer ${jwt('u1', 400)}` });
+    assert.equal((await socket.call('p/open', { room: 'r' })).result, true);
+    const left = await silenced(booted, socket, async () => {});
+    assert.deepEqual(left, { rooms: ['r'], code: 401, reason: 'expired' });
+  });
+
+  it('should leave a room an onConnect hook joined on a JWT once it expires', async (t) => {
+    const hooks = {
+      onConnect: async (client) => {
+        await client.sessionReady;
+        client.createContext().join('r');
+      },
+    };
+    const units = {
+      p: {
+        renew: procedure({
+          access: 'public',
+          handler: async (context, { token, id }) => context.client.startSession(token, { id }),
+        }),
+      },
+    };
+    const { server, url } = await bootServer(t, {
+      router: defineRouter(units, { hooks }),
+      sessions: { store: new RemoteStore(), transport: bearerTransport() },
+      auth: { authenticate },
+    });
+    const socket = await peer(t, url, { authorization: `Bearer ${jwt('u1', 400)}` });
+    await waitFor(() => server.rpc.rooms.count('r') === 1, 'the hook joined once the token was judged');
+    const left = await silenced({ server }, socket, async () => {});
+    assert.deepEqual(left, { rooms: ['r'], code: 401, reason: 'expired' });
+  });
+
+  it('should enter no room for a token the functions do not admit', async (t) => {
+    const booted = await boot(t, { auth: { authenticate }, rows: {} });
+    const socket = await peer(t, booted.url, { authorization: 'Bearer bogus' });
+    assert.equal((await socket.call('p/open', { room: 'r' })).result, true);
+    await timers.setTimeout(30);
+    assert.equal(booted.server.rpc.rooms.count('r'), 0);
+    booted.server.rpc.to('r').emit('x/said', 'never');
+    await timers.setTimeout(30);
+    assert.deepEqual(socket.said(), []);
+    assert.deepEqual(socket.left(), [], 'it was never in the room');
+  });
+
+  it('should refuse a public join on a connection whose session was revoked', async (t) => {
+    const booted = await boot(t);
+    const socket = await peer(t, booted.url, { authorization: 'Bearer t' });
+    assert.equal((await socket.call('p/whoami')).result, 'u1');
+    await booted.server.rpc.revoke({ token: 't' });
+    assert.equal((await socket.call('p/open', { room: 'r' })).result, false);
+    assert.equal(booted.server.rpc.rooms.count('r'), 0);
   });
 });
 

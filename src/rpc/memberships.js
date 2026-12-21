@@ -46,7 +46,7 @@ class Memberships {
    * Joins `room` under `watch` — `{ signal, release, entry }` of the call's
    * identity, which this takes over: kept for a new hold, let go of for one
    * that the same identity already has. Answers whether the membership is
-   * new.
+   * new — true for one that waits for its identity's first word.
    */
   join(watch, room) {
     if (watch.signal.aborted) return false;
@@ -61,8 +61,16 @@ class Memberships {
     }
     if (hold !== null) watch.release();
     else hold = this.#hold(watch);
+    const kept = this.holds(room);
     hold.rooms.add(room);
-    return this.#enter(room);
+    // An identity nobody had judged yet (a JWT whose first call was public):
+    // the room is entered once a function vouched for it, never before.
+    const { judged } = hold.watch.entry;
+    if (judged === null || kept) return this.#enter(room);
+    judged.then((admitted) => {
+      if (admitted && this.holds(room)) this.#enter(room);
+    });
+    return true;
   }
 
   /** `room` is not any hold's any more: left, or joined for good. */

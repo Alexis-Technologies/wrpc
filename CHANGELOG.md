@@ -231,7 +231,10 @@ narrower promise — see
   `ClosedError` when the connection goes. A credential renewed for the same
   `id` does not abort it; `onAdmitted(principal)` hears every look that
   passed. A call the gate did not admit (a public `signIn`, a hook's
-  `client.createContext()`) follows the connection's session. A connection
+  `client.createContext()`) follows the connection's session; a JWT the
+  connection came with that no function judged yet is judged at once by the
+  host's `authenticate` — a refusal aborts the watch — and the watch of a
+  connection whose identity is over comes back aborted. A connection
   holds `maxSubscriptions` of them (`429` past it). The gate's feeds and
   watches share one timer per connection; `bench/auth-gate.js` moved within
   its spread.
@@ -244,8 +247,10 @@ narrower promise — see
   told with an event, `system/rooms-left` `{ rooms, code, reason }`, which a
   client emits as `'rooms-left'` (an older one as an `unhandled-event`). One
   hold per identity and procedure, whatever the number of joins: the gate
-  asks once per interval. `client.join` is unchanged; on a host without
-  `auth`, and for a call nobody is behind, `context.join` is `client.join`.
+  asks once per interval. A room joined under a JWT nobody judged yet is
+  entered once it passed, and a connection whose identity is over joins
+  nothing (`false`). `client.join` is unchanged; on a host without `auth`,
+  and on a connection that is nobody, `context.join` is `client.join`.
 - **`RpcServer#recheck({ subject })`: a changed right noticed now.** A role
   removed or granted without a logout was noticed at the next `revalidate` of
   each connection — never, under `revalidate: 0`. `recheck` makes every

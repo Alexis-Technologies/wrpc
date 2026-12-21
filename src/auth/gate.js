@@ -79,6 +79,9 @@ const createState = (session, credential, checkedAt, own = false) => ({
   // What the gate last admitted for it — a function's principal, where one
   // runs: what a revocation by subject matches beside the session's own.
   admitted: null,
+  // The `authenticate` functions that last said who it is: what a watch of
+  // an invocation no level admitted asks again where the host has none.
+  vouched: null,
   // Why it is nobody's any more on this connection, for good: 'revoked', or
   // 'expired' for a token that was renewed; null while nothing said so.
   lost: null,
@@ -199,8 +202,10 @@ class AuthGate {
   // without a store (a peer host), where there is nothing to re-read.
   #sessions = null;
   // The policy a watch of an invocation no level admitted lives by
-  // (`#identityPolicy`), made on the first one.
+  // (`#identityPolicy`), made on the first one — and, by the functions that
+  // vouched for a state where the host has none, the ones it borrows.
   #identity = null;
+  #borrowed = new WeakMap();
 
   // `parent`: the gate of the server a host level stands under (a broker
   // binding): its level goes on top of this one, and its server fields hold.
@@ -405,6 +410,7 @@ class AuthGate {
     // Revoked, or ended, while a function was asked.
     const over = isExpired(principal, Date.now()) ? 'expired' : overOf(state, Date.now());
     if (over !== null) return refusal(401, over);
+    if (functions.length > 0) state.vouched = functions;
     return this.#named(client, context, policy, state, principal);
   }
 
@@ -577,27 +583,63 @@ class AuthGate {
    * takes the admission a call takes, which a right taken away ends with a
    * 403. One timer per connection. Under `policy` null nothing admitted the
    * invocation (a public procedure, a hook): it follows the connection's own
-   * identity, if somebody vouched for it, under the host's levels and no
-   * right. `onAdmitted(principal)` is told every look that passed. Answers
-   * the entry it keeps, or null for nothing to watch. `unwatch` when it is
-   * over.
+   * identity under the host's levels and no right — judged at once where
+   * nobody had yet and a function can (`judged`, the promise of that word),
+   * refused at once where it is over, and left to the close where the
+   * connection is nobody. `onAdmitted(principal)` is told every look that
+   * passed. Answers the entry it keeps, or null for nothing to watch — the
+   * controller aborted where it was refused. `unwatch` when it is over.
    */
   watch(client, controller, policy, context, onAdmitted = null) {
     let state = policy === null ? null : (context.admission ?? null);
     let rule = policy;
+    let verdict = null;
     if (state === null) {
-      state = this.#vouched(client);
+      state = this.#ownNow(client);
       if (state === null) return null;
-      rule = this.#identityPolicy();
+      // The connection's identity is over already — revoked, expired: what
+      // would follow it is refused at once, never kept for good.
+      const over = overOf(state, Date.now());
+      if (over !== null) return this.#refused(controller, refusal(401, over));
+      rule = this.#identityPolicy(state);
+      // The token the connection came with, that no function has judged yet
+      // — a JWT whose first call was public, an `onConnect` hook's context:
+      // judged now where a function can, rather than taken for nobody and
+      // kept until the close.
+      if (state.session === null && state.admitted === null) {
+        if (!hasFunctions(rule)) return null;
+        verdict = this.#admit(client, context, rule, state);
+        if (verdict !== null && !isThenable(verdict)) return this.#refused(controller, verdict);
+      }
     }
     const memory = client.authState;
     const principal = context.principal ?? state.admitted ?? state.principal;
-    const entry = { controller, policy: rule, context, principal, state, dueAt: 0, subject: undefined, onAdmitted };
-    const interval = intervalOf(rule);
-    entry.dueAt = interval > 0 ? state.checkedAt + this.#spread(interval) : Infinity;
+    const entry = {
+      controller,
+      policy: rule,
+      context,
+      principal,
+      state,
+      dueAt: Infinity,
+      subject: undefined,
+      onAdmitted,
+      // The first word on a token nobody had judged, while it is on its way:
+      // what `Memberships` enters a room on.
+      judged: null,
+    };
     state.feeds++;
     memory.feeds ??= new Map();
     memory.feeds.set(controller, entry);
+    if (verdict !== null) {
+      entry.judged = this.#judge(client, memory, entry, verdict);
+      return entry;
+    }
+    const interval = intervalOf(rule);
+    // A row is as fresh as its read. A state without one (a JWT, a packet
+    // credential a function judged) was judged by its functions in the very
+    // admission that gave this invocation, and is not asked again at once.
+    const from = policy !== null && state.session === null ? Date.now() : state.checkedAt;
+    entry.dueAt = interval > 0 ? from + this.#spread(interval) : Infinity;
     // The connection signed somebody in while the invocation was awaiting:
     // whose that session is, is asked now.
     const current = state.own ? this.#connectionState(client) : state;
@@ -613,19 +655,63 @@ class AuthGate {
     return entry;
   }
 
-  // The connection's own identity, when somebody vouched for it: a session
-  // that lives, or the token it came with that a function admitted. A
-  // connection that is nobody's is watched by nothing but its close.
-  #vouched(client) {
+  // The connection's own state while the connection holds it — its session,
+  // or the token it came with — and null for one that is nobody now: nothing
+  // was presented, or a logout dropped its session. Such a connection is
+  // watched by nothing but its close.
+  #ownNow(client) {
     const state = this.#connectionState(client);
-    if (state === null || overOf(state, Date.now()) !== null) return null;
-    return state.session !== null || state.admitted !== null ? state : null;
+    const holds = Boolean(client.session) || (client.unknownToken !== null && client.unknownToken !== undefined);
+    return holds ? state : null;
+  }
+
+  #refused(controller, refused) {
+    controller.abort(refused);
+    return null;
   }
 
   // Who the caller is, by the host's levels, and no right: nothing asked one.
-  #identityPolicy() {
+  // Where the host has no function and one of a router's or a unit's vouched
+  // for the state (a JWT), those say it again: the host's levels alone would
+  // have no principal to give, and the watch ended `401 invalid` at its look.
+  #identityPolicy(state) {
     this.#identity ??= Object.freeze({ ...resolveAuth(this.#levels), enabled: true, authorize: EMPTY_LEVELS });
-    return this.#identity;
+    const functions = state.vouched;
+    if (functions === null || hasFunctions(this.#identity)) return this.#identity;
+    let policy = this.#borrowed.get(functions);
+    if (policy === undefined) {
+      policy = Object.freeze({ ...this.#identity, identity: 'call', authenticate: functions });
+      this.#borrowed.set(functions, policy);
+    }
+    return policy;
+  }
+
+  // The first word on a token nobody had judged: it starts the watch's
+  // looks, or ends it — on any refusal, as a call would be refused, and on a
+  // function that threw. Answers whether it was admitted.
+  async #judge(client, memory, entry, pending) {
+    let refused = null;
+    try {
+      refused = await pending;
+    } catch (error) {
+      client.log.error({ event: 'auth.watch', err: error, method: entry.context.method });
+      refused = new WrpcError('Authentication failed', { code: 500, cause: error });
+    }
+    entry.judged = null;
+    // Gone meanwhile, or on its way to a session somebody started: that one
+    // is asked about by the sweep.
+    if (!memory.feeds.has(entry.controller) || entry.subject !== undefined) return false;
+    if (refused !== null) {
+      this.#end(memory, entry, refused);
+      return false;
+    }
+    entry.principal = entry.state.admitted;
+    const interval = intervalOf(entry.policy);
+    entry.dueAt = interval > 0 ? Date.now() + this.#spread(interval) : Infinity;
+    this.#arm(client, memory);
+    // The code that took the watch had no principal to read: this is the first.
+    if (entry.onAdmitted !== null) this.#tell(client, entry);
+    return true;
   }
 
   unwatch(client, controller) {

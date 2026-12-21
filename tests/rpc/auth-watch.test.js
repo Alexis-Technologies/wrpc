@@ -32,7 +32,10 @@ const boot = async (t, { auth = {}, rows = { t: { id: 'u1' } }, hooks, units = {
   const seen = { ended: [], admitted: [], clients: [] };
   const watchOf = (context) => {
     const watch = context.watch((principal) => seen.admitted.push(principal));
-    watch.signal.addEventListener('abort', () => seen.ended.push(reasonOf(watch.signal.reason)));
+    // A watch of an identity that is over comes back aborted: no event follows.
+    const end = () => seen.ended.push(reasonOf(watch.signal.reason));
+    if (watch.signal.aborted) end();
+    else watch.signal.addEventListener('abort', end);
     seen.clients.push(context.client);
     return watch;
   };
@@ -221,6 +224,22 @@ describe('Context#watch: what does not end it', () => {
     });
   }
 
+  it('should not ask the functions again at once for a watch on a JWT connection older than revalidate', async (t) => {
+    let runs = 0;
+    const counted = (...args) => {
+      runs++;
+      return authenticate(...args);
+    };
+    const booted = await boot(t, { auth: { authenticate: counted, revalidate: 100 }, rows: {} });
+    const client = await connectClient(t, booted.url, bearer(jwt('u1', 60_000)));
+    assert.equal(await client.call('p/whoami'), 'u1');
+    await timers.setTimeout(250);
+    runs = 0;
+    await client.call('p/watch');
+    await timers.setTimeout(40);
+    assert.equal(runs, 1, "the call's own admission, and no second look on top of it");
+  });
+
   it('should tell onAdmitted the principal of every look that passed', async (t) => {
     const booted = await boot(t, { auth: { revalidate: 40 }, rows: { t: { id: 'u1', role: 'admin' } } });
     await watching(t, booted);
@@ -228,6 +247,33 @@ describe('Context#watch: what does not end it', () => {
     await waitFor(() => booted.seen.admitted.some((principal) => principal.role === 'editor'), 'the new role is told');
     assert.deepEqual(booted.seen.ended, []);
   });
+});
+
+describe('Context#watch: a JWT a function of the router or a unit judges', () => {
+  for (const level of ['router', 'unit']) {
+    it(`should keep a public watch through its looks under the ${level}'s authenticate`, async (t) => {
+      const ended = [];
+      const open = async (context) => {
+        const { signal } = context.watch();
+        signal.addEventListener('abort', () => ended.push(reasonOf(signal.reason)));
+      };
+      const unit = {
+        ping: procedure({ handler: async () => 'pong' }),
+        open: procedure({ access: 'public', handler: open }),
+      };
+      if (level === 'unit') unit.auth = { authenticate };
+      const router = defineRouter({ p: unit }, level === 'router' ? { auth: { authenticate } } : {});
+      const sessions = { store: new RemoteStore(), transport: bearerTransport() };
+      const { url } = await bootServer(t, { router, sessions, auth: { revalidate: 40 }, logger: false });
+      const client = await connectClient(t, url, bearer(jwt('u1', 600)));
+      assert.equal(await client.call('p/ping'), 'pong');
+      await client.call('p/open');
+      await timers.setTimeout(200);
+      assert.deepEqual(ended, [], 'three looks and more, none of them `invalid`');
+      await waitFor(() => ended.length === 1);
+      assert.deepEqual(ended, [[401, 'expired']]);
+    });
+  }
 });
 
 describe('Context#watch: its bounds', () => {
@@ -291,6 +337,31 @@ describe('Context#watch: an invocation the gate did not admit', () => {
     await waitFor(() => booted.seen.clients.length === 1);
     await booted.server.rpc.revoke({ subject: 'u1' });
     await waitFor(() => booted.seen.ended.length === 1);
+    assert.deepEqual(booted.seen.ended, [[401, 'revoked']]);
+  });
+
+  it('should judge at once a JWT whose first call was public, and abort at its expiresAt', async (t) => {
+    const booted = await boot(t, { auth: { authenticate }, rows: {} });
+    await watching(t, booted, bearer(jwt('u1', 300)), 'p/open');
+    await waitFor(() => booted.seen.admitted.length === 1, 'onAdmitted heard the first word');
+    assert.equal(booted.seen.admitted[0].id, 'u1');
+    await waitFor(() => booted.seen.ended.length === 1);
+    assert.deepEqual(booted.seen.ended, [[401, 'expired']]);
+  });
+
+  it('should abort at once on a token the functions do not admit', async (t) => {
+    const booted = await boot(t, { auth: { authenticate }, rows: {} });
+    await watching(t, booted, bearer('bogus'), 'p/open');
+    await waitFor(() => booted.seen.ended.length === 1);
+    assert.deepEqual(booted.seen.ended, [[401, 'invalid']]);
+  });
+
+  it('should abort at once on a connection whose session was revoked', async (t) => {
+    const booted = await boot(t);
+    const client = await connectClient(t, booted.url, bearer('t'));
+    assert.equal(await client.call('p/whoami'), 'u1');
+    await booted.server.rpc.revoke({ token: 't' });
+    await client.call('p/open');
     assert.deepEqual(booted.seen.ended, [[401, 'revoked']]);
   });
 

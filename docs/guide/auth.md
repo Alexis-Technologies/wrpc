@@ -311,7 +311,10 @@ const hello = procedure({
   handler: async (context, args) => {
     const state = startSync(context.client, args);
     const { signal, release } = context.watch((principal) => state.refresh(principal));
-    signal.addEventListener('abort', () => state.stop(signal.reason)); // 401 or 403, or a ClosedError
+    const stop = () => state.stop(signal.reason); // 401 or 403, or a ClosedError
+    // Aborted already when the identity is over (or the connection gone): no event follows.
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
     state.onStop = release;
     return state.answer();
   },
@@ -331,8 +334,16 @@ going; that ends every watch, with or without `auth`.
 A call the gate did not admit — `access: 'public'`, `auth: false`, a hook —
 has no identity of its own, and its watch follows the connection's: the
 session a public `signIn` just started, or the one `onConnect` restored
-(`client.createContext().watch()` after `await client.sessionReady`). A
-connection that is nobody's, and a host without `auth`, end it only at the
+(`client.createContext().watch()` after `await client.sessionReady`). A token
+the connection came with that no function has judged yet — a JWT whose first
+call is public, or an `onConnect` hook's — is judged at once by the host's
+`authenticate` functions: a refusal aborts the watch, and a room
+`context.join` asked for is entered only once the token passed. Where the
+host has no function and a router's or a unit's admitted the token, that
+function is the one asked at the watch's looks. A connection whose identity is
+over — its session revoked or expired — gets a watch that is aborted already,
+and `context.join` answers `false`. A connection that is nobody's (nothing
+presented, or signed out), and a host without `auth`, end it only at the
 close. Inside such a watch `authorize` is not asked: no right was.
 
 Release what you no longer need: a connection holds `maxSubscriptions` watches
