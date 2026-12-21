@@ -27,7 +27,7 @@ const { clip } = require('./errors.js');
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
 const { packetText } = require('./server-transport.js');
 const { types, dataPayload } = require('./payloads.js');
-const { Memberships } = require('./memberships.js');
+const { Memberships, tooManyWatches } = require('./memberships.js');
 const { TYPED_IN, ROOMS_LEFT } = require('../wire.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
@@ -926,7 +926,7 @@ class Client extends Emitter {
       return { signal, release: noop, entry: null };
     }
     const watches = (this.#watches ??= new Set());
-    if (capped && watches.size >= this.maxSubscriptions) throw new WrpcError('Too many watches', { code: 429 });
+    if (capped && watches.size >= this.maxSubscriptions) throw tooManyWatches();
     watches.add(controller);
     const release = () => {
       if (watches.delete(controller)) this.gate?.unwatch(this, controller);

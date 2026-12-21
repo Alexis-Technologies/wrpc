@@ -16,6 +16,10 @@
 
 const { WrpcError } = require('../errors.js');
 
+// Past `maxSubscriptions` watches, or holds, on one connection: a forgotten
+// `release()` shows as a refusal, not as memory.
+const tooManyWatches = () => new WrpcError('Too many watches', { code: 429 });
+
 // The hold `watch` would join with: the same identity and policy. One that
 // came to it since (a renewed credential moved it) is folded into the first.
 const sameHold = (a, b) => a.state === b.state && a.policy === b.policy;
@@ -85,7 +89,7 @@ class Memberships {
   #hold(watch) {
     if (this.#holds.size >= this.#max) {
       watch.release();
-      throw new WrpcError('Too many watches', { code: 429 });
+      throw tooManyWatches();
     }
     const hold = { watch, rooms: new Set() };
     this.#holds.add(hold);
@@ -113,4 +117,4 @@ class Memberships {
   }
 }
 
-module.exports = { Memberships };
+module.exports = { tooManyWatches, Memberships };

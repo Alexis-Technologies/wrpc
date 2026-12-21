@@ -11,13 +11,14 @@ const assert = require('node:assert/strict');
 
 const { defineRouter, procedure, RpcServer, WrpcClient, WrpcClientProxy } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
-const { MemoryBroker, attachBrokerRpc } = require('../../src/broker/index.js');
+const { MemoryBroker, attachBrokerRpc, attachConsumers } = require('../../src/broker/index.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 // Registers the client transport.
 require('../../src/sse/index.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { keepAlive } = require('../helpers/wait.js');
+const { RemoteStore } = require('../helpers/store.js');
 
 // The broker's close and idle timers are unref'd, over a fake: see keepAlive.
 keepAlive();
@@ -133,5 +134,50 @@ describe('per-call auth over the other carriers', () => {
     await assert.rejects(pages[0].call('p/whoami'), { code: 401, details: { reason: 'revoked' } });
     assert.deepEqual([pages[0].signedOut, pages[1].signedOut], [true, false]);
     assert.equal(await pages[1].call('p/whoami'), 'u2');
+  });
+});
+
+describe('per-call auth: the policy a watch is looked at under', () => {
+  it('should be the one its call was admitted under, on a socket and on a broker binding', async (t) => {
+    // What every authorize was asked with: the call's admission first, then the watch's looks.
+    const asked = new Map();
+    const authorize = (context, principal, authz) => {
+      const list = asked.get(context.method) ?? [];
+      list.push(authz);
+      asked.set(context.method, list);
+      return true;
+    };
+    const watch = async (context) => void context.watch();
+    const units = defineRouter({
+      acct: {
+        auth: { authz: { resource: 'acct' } },
+        watch: procedure({ auth: { authz: { action: 'watch' } }, handler: watch }),
+        consumes: {
+          work: procedure({
+            auth: { authz: { action: 'work' } },
+            consume: { identity: { trust: 'token' }, retry: false },
+            handler: watch,
+          }),
+        },
+      },
+    });
+    const store = new RemoteStore();
+    store.rows.set('t', { id: 'u1' });
+    const { server, url } = await bootServer(t, {
+      router: units,
+      sessions: { store, transport: bearerTransport() },
+      auth: { authorize, revalidate: 30 },
+    });
+    const broker = new MemoryBroker({ logger: false });
+    t.after(() => broker.close());
+    await attachConsumers(server.rpc, broker, {}, { auth: true, logger: false });
+    const client = await connectClient(t, url, { headers: { authorization: 'Bearer t' } });
+    await client.call('acct/watch');
+    await broker.queue.produce('work', '{}', { headers: { authorization: 'Bearer t' } });
+    await waitFor(() => asked.size === 2 && [...asked.values()].every((list) => list.length >= 3), 'looks were taken');
+    for (const [method, list] of asked) {
+      for (const authz of list) assert.deepEqual(authz, list[0], `${method}: a look under another policy`);
+    }
+    assert.deepEqual([...asked.values()].map((list) => list[0].action).sort(), ['watch', 'work']);
   });
 });

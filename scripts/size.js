@@ -312,8 +312,14 @@ const ENTRIES = [
   // (`Context#watch`) and the state it was admitted as, a credential renewed
   // before the one it replaces ran out handing its feeds over (`#finish`),
   // and `recheck` with its read that must begin after it. Measured 6,210 B
-  // against 6,144.
-  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 7 },
+  // against 6,144. 7 -> 8 for review 9: a JWT no function had judged is
+  // judged at once, a recheck owes an answer and ends 403 after three that
+  // said nothing, and settles in time (6,848 B), and the gate's 1,135 lines
+  // were cut in three — the states and refusals (src/auth/states.js), what
+  // outlives an admission (src/auth/watches.js), the admission itself — for
+  // two module wrappers and the host between them: measured 7,298 B against
+  // 7,168.
+  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 8 },
   // The pure-JS DEFLATE codec: inflate (stored, fixed, dynamic) and a
   // fixed-Huffman encoder against a preset dictionary — browser-reachable
   // by design, and deliberately OUTSIDE every other entry so only a page

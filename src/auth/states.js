@@ -1,0 +1,156 @@
+'use strict';
+
+// What the per-call gate knows of an identity, and the words it refuses with:
+// the records the gate (`src/auth/gate.js`) admits by and the watches
+// (`src/auth/watches.js`) keep things under, and the helpers both read them
+// with. Browser-safe and require-light, like the gate.
+
+const { DEFAULT_REVALIDATE } = require('./policy.js');
+const { WrpcError } = require('../errors.js');
+
+// A store that failed is asked again after a growing wait, not on the next
+// call: a store that is down is not hammered by every connection at once.
+const RETRY_BASE = 1_000;
+// The longest delay a timer holds.
+const MAX_TIMER = 2 ** 31 - 1;
+
+const refusal = (code, reason, cause = undefined) => {
+  const message = code === 401 ? 'Unauthenticated' : 'Forbidden';
+  const options = { code, details: { reason }, expose: true };
+  if (cause !== undefined) options.cause = cause;
+  return new WrpcError(message, options);
+};
+
+// The store could not be asked: retryable, and the server's doing, not the
+// caller's — never a 401 that would make a client refresh or sign out.
+// Known by the refusal itself, not its text: a store that could not be asked
+// counts no attempt of a recheck's (`#owe` in src/auth/watches.js).
+const STORE_DOWN = new WeakSet();
+const unavailable = () => {
+  const error = new WrpcError('Session store unavailable', { code: 503, expose: true });
+  STORE_DOWN.add(error);
+  return error;
+};
+
+const isThenable = (value) => value !== null && typeof value === 'object' && typeof value.then === 'function';
+
+const isExpired = (principal, now) => {
+  const expiresAt = principal?.expiresAt;
+  return typeof expiresAt === 'number' && expiresAt <= now;
+};
+
+// Whose identity an invocation runs under, and what the gate knows of it.
+// One per connection session (replaced with the session object: a sign-in, a
+// renewal) and one per credential a connection presented.
+const createState = (session, credential, checkedAt, own = false) => ({
+  // The token itself where no session of the connection says who it is: a
+  // packet's credential, or a connection token the store does not know.
+  credential,
+  session,
+  // Whether it is the connection's own — its session's, or the token it came
+  // with — rather than a packet's: what a sign-in on the connection replaces.
+  own,
+  // Who it stands for: the session's state — the live object, so a fresher
+  // row is a fresher principal — or null until a function says.
+  principal: session?.state ?? null,
+  // What the gate last admitted for it — a function's principal, where one
+  // runs: what a revocation by subject matches beside the session's own.
+  admitted: null,
+  // The `authenticate` functions that last said who it is: what a watch of
+  // an invocation no level admitted asks again where the host has none.
+  vouched: null,
+  // Why it is nobody's any more on this connection, for good: 'revoked', or
+  // 'expired' for a token that was renewed; null while nothing said so.
+  lost: null,
+  // When the store last vouched for it; 0 when it was never asked.
+  checkedAt,
+  // How many times its row was asked for NOW (a recheck), and of which of
+  // those times the last read that came back began after: a read already
+  // on its way when the row changed says nothing of the change.
+  wanted: 0,
+  known: 0,
+  // The last store read failed, how many did in a row, and when the next is.
+  failed: false,
+  failures: 0,
+  retryAt: 0,
+  // The read in flight, shared by every call that needs it.
+  pending: null,
+  // The feeds and watches that run on it: it is not forgotten while there
+  // are any.
+  feeds: 0,
+  // Its token's hash, once a revocation asked (`tokenHashOf`).
+  tokenHash: null,
+});
+
+// What the gate remembers of one connection, on the connection itself
+// (`Client#authState`): a revocation walks every one an instance has, and a
+// call reads it every time (bench/revocation.js, bench/auth-gate.js).
+const createMemory = () => ({
+  // The state of the connection's own session, or of the token it came with.
+  own: null,
+  // The packet credentials it presented, freshest last (the map is the LRU),
+  // and the one presented last.
+  states: null,
+  latest: null,
+  // The credentials that were nobody's in this window, and the ones being
+  // asked about now.
+  refused: 0,
+  since: 0,
+  lookups: null,
+  // The feeds the gate admitted, and the watches of what outlives a call
+  // (`Context#watch`), by the controller each runs under — never by id: a
+  // feed opened again under the id of one that is still ending is another
+  // feed — and the timer of their next look.
+  feeds: null,
+  timer: null,
+});
+
+// Why an identity may not go on, whatever the policy: it was revoked, its
+// session ended (its own word says how), or it expired.
+const overOf = (state, now) => {
+  if (state.lost !== null) return state.lost;
+  if (state.session?.ended === true) return state.session.endReason ?? 'revoked';
+  return isExpired(state.principal, now) ? 'expired' : null;
+};
+
+// What of `revalidate` a feed lives by: a value is not a call, so `'call'`
+// is the default interval there.
+const intervalOf = (policy) => {
+  if (policy.identity !== 'call') return 0;
+  return policy.revalidate === 'call' ? DEFAULT_REVALIDATE : policy.revalidate;
+};
+
+// Whether a second look at a running feed settled it. Only a definite answer
+// ends one — the client does not open it again after a 403 — so a function
+// that threw (a 403 with its cause), a 408, a 429 and a 5xx leave it running
+// for the next look.
+const isFinal = ({ code, cause }) => cause === undefined && code >= 400 && code < 500 && code !== 408 && code !== 429;
+
+const LATE = Symbol('late');
+
+// Settles with `promise`, or with LATE once `ms` passed.
+const within = (promise, ms) => {
+  let timer = null;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms, LATE);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
+
+module.exports = {
+  RETRY_BASE,
+  MAX_TIMER,
+  refusal,
+  STORE_DOWN,
+  unavailable,
+  isThenable,
+  isExpired,
+  createState,
+  createMemory,
+  overOf,
+  intervalOf,
+  isFinal,
+  LATE,
+  within,
+};

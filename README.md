@@ -150,7 +150,7 @@ then gzipped):
 | `@alexify/wrpc/sse` — node | 211.4 KB | 71.9 KB | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.6 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` (token strategies) | 6.0 KB | **2.6 KB** | 3.0 KB |
-| `@alexify/wrpc/auth/gate` (the per-call auth gate, for a PeerHost) | 16.6 KB | **6.1 KB** | 7.0 KB |
+| `@alexify/wrpc/auth/gate` (the per-call auth gate, for a PeerHost) | 19.8 KB | **7.1 KB** | 8.0 KB |
 | `@alexify/wrpc/deflate` (pure-JS DEFLATE codec) | 12.1 KB | **4.8 KB** | 5.0 KB |
 | `@alexify/wrpc/protoarray` (the protoarray packet codec) | 83.1 KB | **20.1 KB** | 21.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 34.2 KB | **12.4 KB** | 13.0 KB |
