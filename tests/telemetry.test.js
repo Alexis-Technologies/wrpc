@@ -304,6 +304,28 @@ describe('createServerTelemetry', () => {
       }
     });
 
+    it('should record the live watches by kind, and what ended with its identity', async (t) => {
+      const { meter, collect, provider } = createMetrics();
+      t.after(() => provider.shutdown());
+      const otel = createServerTelemetry({ meter });
+      otel.recordWatch(1, 'watch');
+      otel.recordWatch(1, 'room');
+      otel.recordWatch(-1, 'room');
+      otel.recordIdentityEnd('feed', 'expired');
+      const metrics = await collect();
+      const watches = metrics.find((metric) => metric.descriptor.name === 'wrpc.server.watches');
+      const kinds = Object.fromEntries(
+        watches.dataPoints.map((entry) => [entry.attributes['wrpc.watch.kind'], entry.value]),
+      );
+      assert.deepStrictEqual(kinds, { watch: 1, room: 0 });
+      const ends = metrics.find((metric) => metric.descriptor.name === 'wrpc.server.identity.ends');
+      assert.deepStrictEqual(ends.dataPoints[0].attributes, {
+        'wrpc.watch.kind': 'feed',
+        'wrpc.auth.reason': 'expired',
+      });
+      assert.strictEqual(ends.dataPoints[0].value, 1);
+    });
+
     it('should not record a zero count', async (t) => {
       const { meter, collect, provider } = createMetrics();
       t.after(() => provider.shutdown());
@@ -393,6 +415,8 @@ describe('createServerTelemetry', () => {
       assert.doesNotThrow(() => otel.recordQueue(1));
       assert.doesNotThrow(() => otel.recordQueue(-1, 12));
       assert.doesNotThrow(() => otel.recordRooms(1));
+      assert.doesNotThrow(() => otel.recordWatch(1, 'watch'));
+      assert.doesNotThrow(() => otel.recordIdentityEnd('feed', 'expired'));
       assert.doesNotThrow(() => otel.recordClusterVerification('badsig'));
       assert.doesNotThrow(() => otel.recordRtcAssertion('ok'));
     });

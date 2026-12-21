@@ -213,6 +213,8 @@ const DISABLED = Object.freeze({
   recordBrokerAttempts: noop,
   recordQueue: noop,
   recordRooms: noop,
+  recordWatch: noop,
+  recordIdentityEnd: noop,
   recordClusterVerification: noop,
   recordRtcAssertion: noop,
   recordEncryption: noop,

@@ -131,6 +131,8 @@ credential, not an identity, and the two do not share a switch.
 | `wrpc.server.queue.depth` | UpDownCounter | `{call}` |
 | `wrpc.server.queue.wait` | Histogram | `ms` |
 | `wrpc.server.rooms` | UpDownCounter | `{room}` |
+| `wrpc.server.watches` | UpDownCounter | `{watch}` — live [watches](./auth#what-outlives-the-call) by `wrpc.watch.kind`: `watch` (`context.watch()`), `room` (a hold of the rooms `context.join` joined). A `watch` series that only grows is a `release()` forgotten; `maxSubscriptions` is its end, a `429` |
+| `wrpc.server.identity.ends` | Counter | `{end}` — what ended with the identity it was admitted as, by `wrpc.watch.kind` (`feed`, `watch`, `room`) and `wrpc.auth.reason` (`expired`, `revoked`, `invalid`, `forbidden`). A connection that closed is not counted: a rise of `invalid` or `forbidden` is the gate's doing, not the users' |
 | `wrpc.cluster.verifications` | Counter | `{envelope}` — cluster envelopes refused under `cluster.secret`, by `wrpc.cluster.outcome`: `unsigned`, `badsig`, `error`, and `replay` (signed, but a repeat, on another channel, outside the clock window or uncounted) — and `unsequenced`, an envelope with no counter **accepted** under `replay: 'accept'`: a 1.x node still in the cluster. When that series stays flat, the option can go |
 | `wrpc.compression.failures` | Counter | `{message}` — messages a compression codec threw on, by `wrpc.compression.carrier` (`ws`, `http`, `sse`, `wt`, `rooms`, `cluster`, `broker`) and `wrpc.compression.direction` (`encode`: sent plain; `decode`: refused). Recorded on the failure path only |
 | `wrpc.rtc.assertions` | Counter | `{assertion}` — trust assertions verified, by `wrpc.rtc.outcome`: `ok`; `missing`, `signature`, `fingerprint`, `subject` are **substitution signals** (a peer presenting no token, another key's, a replayed one, or someone else's); `expired`, `kid`, `issuer`, `malformed` are operational (clock, rotation, configuration) |
@@ -242,6 +244,8 @@ nothing is `<unknown>`).
 | `wrpc.cluster.type` | `wrpc.cluster.messages` | the envelope's type — `hello`, `state`, `digest`, `sync`, `delta`, `bye` (presence), `e`, `q`, `a`, `cmd` (events, asks, answers, commands) — or `<unknown>` for anything else published to the channel |
 | `wrpc.cluster.op`, `wrpc.cluster.complete` | `wrpc.cluster.requests` | `fetch`, `emit`, `bask`; `false` when a node did not answer in time |
 | `wrpc.cluster.outcome` | `wrpc.cluster.verifications` | `unsigned`, `badsig`, `error`, `replay`, `unsequenced` |
+| `wrpc.watch.kind` | `wrpc.server.watches`, `wrpc.server.identity.ends` | `watch`, `room`; and `feed` on the ends |
+| `wrpc.auth.reason` | `wrpc.server.identity.ends` | `expired`, `revoked`, `invalid`, `forbidden` |
 | `wrpc.rtc.role`, `wrpc.rtc.outcome`, `wrpc.rtc.reason`, `wrpc.rtc.side` | the `wrpc.rtc.*` instruments | above |
 | `messaging.system` | the `wrpc.broker.*` instruments | the broker's `name` |
 | `wrpc.broker.outcome` | `wrpc.broker.deliveries`, `wrpc.broker.published` | `ack`, `retry`, `release`, `dead`; `ok`, `error` |

@@ -928,10 +928,21 @@ class Client extends Emitter {
     const watches = (this.#watches ??= new Set());
     if (capped && watches.size >= this.maxSubscriptions) throw tooManyWatches();
     watches.add(controller);
+    const kind = capped ? 'watch' : 'room';
+    this.#otel.recordWatch(1, kind);
     const release = () => {
-      if (watches.delete(controller)) this.gate?.unwatch(this, controller);
+      if (!watches.delete(controller)) return;
+      this.#otel.recordWatch(-1, kind);
+      this.gate?.unwatch(this, controller);
     };
-    signal.addEventListener('abort', release, { once: true });
+    const ended = () => {
+      // The identity's end — a refusal with a wire status; a ClosedError is
+      // the connection's.
+      const { reason } = signal;
+      if (typeof reason?.code === 'number') this.#otel.recordIdentityEnd(kind, reason.details?.reason ?? 'error');
+      release();
+    };
+    signal.addEventListener('abort', ended, { once: true });
     const { gate } = this;
     const policy = gate === null ? null : this.#policyOf(gate, context.procedure);
     const entry = gate === null ? null : gate.watch(this, controller, policy, context, onAdmitted);

@@ -525,7 +525,15 @@ const ENTRIES = [
   // that make one offer, what an offer came to said in the host's log, and
   // the client's typed payloads in a module of their own — 80,907 B
   // against 80,896.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 80 },
+  // 80 -> 81 for review 9 on the host's half: a session restored on a
+  // connection ends what another user's admitted, a client that is gone
+  // joins no room through the registry either, a room under a JWT nobody
+  // judged yet waits for its first word (81,880 B, 40 B left), and the two
+  // instruments that make what outlives a call visible —
+  // `wrpc.server.watches` and `wrpc.server.identity.ends` in
+  // src/telemetry/server.js, which a peer host bundles. Measured 82,171 B
+  // against 81,920.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 81 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

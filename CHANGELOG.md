@@ -263,7 +263,9 @@ narrower promise — see
   look that says nothing — a function that threw or hung, a `408`, a `429`, a
   `5xx` — is asked again a second, then two later, and after the third what
   it asked about ends `403`; `recheck` settles within five seconds whatever
-  hangs, and reaches a broker binding's deliveries too.
+  hangs, and reaches a broker binding's deliveries too. `wrpc.server.watches`
+  counts the live watches and holds by kind, `wrpc.server.identity.ends`
+  what ended with its identity — a feed, a watch, a room — by reason.
   `server.cluster.recheck` is the same, settling with this instance's count.
 - **Revocation across instances: `RpcServer#revoke` and a logout that
   travels.** A logout ended its session on the connections of its own

@@ -155,7 +155,7 @@ then gzipped):
 | `@alexify/wrpc/protoarray` (the protoarray packet codec) | 83.1 KB | **20.1 KB** | 21.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 34.2 KB | **12.4 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 48.8 KB | 17.7 KB | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 242.9 KB | **79.9 KB** | 80.0 KB |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 243.7 KB | **80.2 KB** | 81.0 KB |
 | `@alexify/wrpc/webrtc` — node | 257.0 KB | 84.7 KB | — |
 | `@alexify/wrpc/wt` (WebTransport server half) | 71.3 KB | 25.4 KB | — |
 

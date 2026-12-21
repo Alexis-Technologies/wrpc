@@ -12,6 +12,7 @@ const { defineRouter, procedure } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 require('../../src/sse/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { createMetrics, point } = require('../helpers/metrics.js');
 const { RemoteStore } = require('../helpers/store.js');
 
 // What a signal aborted with: the refusal's code and reason, or `closed`.
@@ -274,6 +275,31 @@ describe('Context#watch: a JWT a function of the router or a unit judges', () =>
       assert.deepEqual(ended, [[401, 'expired']]);
     });
   }
+});
+
+describe('Context#watch: what it is counted as', () => {
+  it('should count the live watches and holds, and what ended with its identity', async (t) => {
+    const metrics = createMetrics();
+    t.after(() => metrics.provider.shutdown());
+    const units = { join: procedure({ handler: async (context) => context.join('r') }) };
+    const booted = await boot(t, { units, options: { telemetry: { meter: metrics.meter } } });
+    const client = await watching(t, booted);
+    assert.equal(await client.call('p/join'), true);
+    const of = async (name, match) => point(await metrics.collect(), name, match)?.value ?? 0;
+    const live = (kind) => of('wrpc.server.watches', (attributes) => attributes['wrpc.watch.kind'] === kind);
+    const ended = (kind) =>
+      of(
+        'wrpc.server.identity.ends',
+        (attributes) => attributes['wrpc.watch.kind'] === kind && attributes['wrpc.auth.reason'] === 'revoked',
+      );
+    assert.deepEqual([await live('watch'), await live('room')], [1, 1]);
+    await booted.server.rpc.revoke({ subject: 'u1' });
+    await waitFor(() => booted.seen.ended.length === 1);
+    assert.deepEqual(
+      [await live('watch'), await live('room'), await ended('watch'), await ended('room')],
+      [0, 0, 1, 1],
+    );
+  });
 });
 
 describe('Context#watch: its bounds', () => {

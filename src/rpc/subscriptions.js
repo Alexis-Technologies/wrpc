@@ -130,7 +130,10 @@ const runSubscription = async (
   // An abort that carries a wire status — the gate's 401 — is the peer's
   // answer: the `end` says it, where an unsubscribe's stays clean.
   const reason = signal.aborted ? signal.reason : null;
-  if (typeof reason?.code === 'number') terminal = { type: 'end', id, error: wireError(reason.code, reason) };
+  if (typeof reason?.code === 'number') {
+    terminal = { type: 'end', id, error: wireError(reason.code, reason) };
+    client.otel.recordIdentityEnd('feed', reason.details?.reason ?? 'error');
+  }
   // Close the generator so its `finally` runs — that is where a handler
   // releases the listener or connection it opened. NOT awaited: a handler
   // that ignores its abort signal would otherwise hold the terminal packet

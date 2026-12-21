@@ -98,6 +98,8 @@ const createServerTelemetry = (telemetry) => {
   let compressionFailures = null;
   let rooms = null;
   let queueDepth = null;
+  let watches = null;
+  let identityEnds = null;
 
   // Checked separately from the others: a meter with counters and histograms
   // but no up/down counter would otherwise disable every instrument here.
@@ -144,6 +146,10 @@ const createServerTelemetry = (telemetry) => {
       sessions = meter.createCounter('wrpc.server.sessions', {
         unit: '{operation}',
         description: 'Session operations, by kind and result',
+      });
+      identityEnds = meter.createCounter('wrpc.server.identity.ends', {
+        unit: '{end}',
+        description: 'Feeds, watches and rooms that ended with the identity they were admitted as, by kind and reason',
       });
       clusterMessages = meter.createCounter('wrpc.cluster.messages', {
         unit: '{message}',
@@ -249,6 +255,7 @@ const createServerTelemetry = (telemetry) => {
       rtcAssertions = null;
       encryption = null;
       compressionFailures = null;
+      identityEnds = null;
     }
   }
   if (canGauge) {
@@ -284,6 +291,10 @@ const createServerTelemetry = (telemetry) => {
         unit: '{call}',
         description: 'Calls waiting for a concurrency slot',
       });
+      watches = meter.createUpDownCounter('wrpc.server.watches', {
+        unit: '{watch}',
+        description: 'Live watches of what outlives a call, and holds of the rooms calls joined, by kind',
+      });
     } catch {
       connections = null;
       subscriptions = null;
@@ -292,6 +303,7 @@ const createServerTelemetry = (telemetry) => {
       rtcLinks = null;
       rooms = null;
       queueDepth = null;
+      watches = null;
     }
   }
 
@@ -574,6 +586,26 @@ const createServerTelemetry = (telemetry) => {
     recordRooms(delta) {
       try {
         rooms?.add(delta);
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // `kind`: `watch` (Context#watch) or `room` (a hold of Context#join).
+    recordWatch(delta, kind) {
+      try {
+        watches?.add(delta, { 'wrpc.watch.kind': kind });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // What ended with its identity — `feed`, `watch`, `room` — and why: the
+    // refusal's reason (`expired`, `revoked`, `invalid`, `forbidden`). A
+    // closed connection is not counted.
+    recordIdentityEnd(kind, reason) {
+      try {
+        identityEnds?.add(1, { 'wrpc.watch.kind': kind, 'wrpc.auth.reason': reason });
       } catch {
         // An SDK that throws must not break the call it measures.
       }

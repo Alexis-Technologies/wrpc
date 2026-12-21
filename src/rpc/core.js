@@ -1188,6 +1188,7 @@ class RpcServer extends Emitter {
       if (client.gate && client.gate.holds(client, subject)) held.push(client);
     }
     let checked = 0;
+    let failed = 0;
     let next = 0;
     const work = async () => {
       while (next < held.length) {
@@ -1195,6 +1196,7 @@ class RpcServer extends Emitter {
         try {
           checked += await client.gate.recheck(client, subject);
         } catch (error) {
+          failed++;
           this.#log.error({ event: 'session.recheck', err: error });
         }
       }
@@ -1203,8 +1205,10 @@ class RpcServer extends Emitter {
     const count = Math.min(RECHECK_CONCURRENCY, held.length);
     for (let i = 0; i < count; i++) workers.push(work());
     await Promise.all(workers);
-    this.#otel.recordSession('recheck', 'ok');
-    this.#log.info({ event: 'session.rechecked', subject, checked });
+    this.#otel.recordSession('recheck', failed === 0 ? 'ok' : 'error');
+    // Every instance says it of every recheck: aloud only where it found
+    // somebody. The subject may have come over the backplane.
+    this.#log[checked > 0 ? 'info' : 'debug']({ event: 'session.rechecked', subject: clip(subject), checked });
     return checked;
   }
 
