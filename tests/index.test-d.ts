@@ -1098,6 +1098,10 @@ expectAssignable<object | null | undefined>(clientWs.encryption);
   const client = {} as WrpcClient;
   expectType<1 | 2>(client.revision);
   expectType<boolean>(client.pacing);
+  client.on('rooms-left', (left) => {
+    expectType<wrpc.RoomsLeft>(left);
+    expectType<Array<string>>(left.rooms);
+  });
   const rpc = {} as RpcServer;
   expectType<1 | 2>(rpc.revision);
   const peer = {} as Client;

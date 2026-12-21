@@ -768,6 +768,13 @@ declare class ClientWtTransport extends ClientTransport {
 export type { ClientWtTransport };
 
 export class WrpcClient<Api = UntypedApi> extends Emitter {
+  /**
+   * `'rooms-left'`: the server took the connection out of rooms a call joined
+   * for an identity that is over (see {@link RoomsLeft}). Without a listener
+   * the event is an `'unhandled-event'`, as an older client sees it.
+   */
+  on(eventName: 'rooms-left', listener: (left: RoomsLeft) => void): void;
+  on(eventName: PropertyKey, listener: (value: any) => void): void;
   static connections: Set<WrpcClient>;
   static isOnline: boolean;
   static online(): void;
@@ -918,6 +925,19 @@ export interface RefreshOptions {
   cooldown?: number;
   /** What a run that failed for now ends in: `'wait'` (default) or `'signOut'`. */
   onExhausted?: 'wait' | 'signOut';
+}
+
+/**
+ * What `'rooms-left'` hands its listener (the `system/rooms-left` event): the
+ * rooms the server took this connection out of — rooms a call joined for an
+ * identity that is over (`context.join`) — and the refusal that ended it.
+ * Starts no refresh and no sign-out: joining again is the application's.
+ */
+export interface RoomsLeft {
+  rooms: Array<string>;
+  /** `401` — `reason` `revoked`, `expired` or `invalid` — or `403` `forbidden`. */
+  code: number;
+  reason?: string;
 }
 
 /** Why a client signed out. */

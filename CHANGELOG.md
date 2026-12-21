@@ -13,7 +13,7 @@ narrower promise — see
 
 ### Changed (breaking)
 
-## [4.0.0] - 2026-12-20
+## [4.0.0] - 2026-12-21
 
 ### Added
 
@@ -245,7 +245,8 @@ narrower promise — see
   once the identity its call was admitted as is over — unless another
   identity's call on the connection still holds it — and the connection is
   told with an event, `system/rooms-left` `{ rooms, code, reason }`, which a
-  client emits as `'rooms-left'` (an older one as an `unhandled-event`). One
+  client emits as `'rooms-left'` (typed `RoomsLeft`; an older client sees an
+  `unhandled-event`). One
   hold per identity and procedure, whatever the number of joins: the gate
   asks once per interval. A room joined under a JWT nobody judged yet is
   entered once it passed, and a connection whose identity is over joins
