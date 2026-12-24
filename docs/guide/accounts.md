@@ -90,12 +90,15 @@ An organization is a right and a set of rooms, not a connection:
 ```js
 const router = defineRouter({
   org: {
-    auth: { authz: { resource: 'org' } },
+    auth: {
+      authz: { resource: 'org' },
+      // Asked for the call, and again for as long as the room lasts.
+      authorize: (context, principal, authz, { orgId }) => members.has(principal.id, orgId, authz.action),
+    },
     enter: procedure({
       auth: { authz: { action: 'read' } },
       handler: async (context, { orgId }) => {
-        await members.require(context.principal.id, orgId); // or an authorize of the policy
-        context.join(`org:${orgId}`); // left when this user's identity is over
+        context.join(`org:${orgId}`);
         return { ok: true };
       },
     }),
@@ -105,7 +108,8 @@ const router = defineRouter({
 
 `context.join` (not `client.join`) makes the room end with the user who
 entered it: a sign-out, a `revoke()`, an expiry, a right a look at
-`revalidate` or a [`recheck`](./auth#revocation) found taken away, and the
+`revalidate` or a [`recheck`](./auth#revocation) found taken away — of that
+organization, and of no other the user is in — and the
 client is told with [`'rooms-left'`](./rooms#joining-and-leaving). A tenant
 that lives on another server — another region, another deployment — is
 another backend, and gets a client of its own

@@ -67,7 +67,7 @@ Everything [`RpcServer`](../server#rpc-options) takes, plus:
 | `ws` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, … `ws.path` is the one address that takes a WebSocket; without it, `basePath`. |
 | `wt` | `{ path }`: the route whose hooks a [WebTransport](../wt) session passes; without it, the WebSocket's. |
 | `handshake` | fastify hooks and `config` of the [handshake route](#handshakes), or a function `(transport) => ({ … })` where `'ws'` and `'wt'` have a route each. |
-| `rest` | [REST without wRPC](#rest-without-wrpc): `{ lifecycle, hooks, context, unguarded }`. |
+| `rest` | [REST without wRPC](#rest-without-wrpc): `{ lifecycle, hooks, context, unguarded, authorize }`. |
 | `restErrors` | `'app'`: errors of declared routes in your application's own format. |
 | `maxBodySize` | A per-route `bodyLimit` for the RPC routes. |
 | `routeCompilers` | Whose compilers a [declared REST route](#declarative-rest-routes) runs: `'wrpc'` (default) or `'fastify'`, or `{ validator, serializer }` for each. |
@@ -356,24 +356,25 @@ await fastify.register(wrpcFastify, {
     // Asked for every request, before any hook; a string says it for good.
     lifecycle: (route, raw) => (flags.restBypass ? 'fastify' : 'wrpc'),
     // The guards of that mode.
-    hooks: (route) => ({ preValidation: fastify.authenticate, preHandler: authorize(route.procedure) }),
-    // What a handler finds in its context there.
-    context: (request, reply) => ({ session: { state: { user: request.user } } }),
+    hooks: { preValidation: fastify.authenticate },
+    // What a handler finds in its context there; `principal` is whose rights are asked.
+    context: (request, reply) => ({ principal: request.user }),
   },
   acceptRpc: () => !flags.rpcOff,
 });
 ```
 
 ```
-app.onRequest → … → app.preHandler → rest.hooks → procedure.handler
-  → app.preSerialization → app.onSend → app.onResponse
+app.onRequest → … → app.preHandler → rest.hooks → rest.context
+  → preAuthorize → authorize → procedure.handler → app.preSerialization → app.onSend → app.onResponse
 ```
 
 ::: danger What a procedure declared to wRPC does not hold there
 | | `'wrpc'` | `'fastify'` |
 | --- | --- | --- |
 | `http`, `schema` | holds | holds: fastify validates and serializes |
-| **`access`, `auth`**, the session | holds | **does not** |
+| **`access`**, `auth.authenticate`, the session | holds | **does not** |
+| `auth.preAuthorize`, `auth.authorize` | holds | holds, for the `principal` of `rest.context` |
 | `input`, `output`, `queue`, `timeout`, hooks, telemetry | holds | does not |
 | the shape of errors, a numeric `code` as the status | the same | the same |
 :::
@@ -385,6 +386,15 @@ is registered**, not in the hour the switch is thrown: a procedure that is not
 global hooks guard it — they can tell the mode by
 `request.routeOptions.config.wrpc.lifecycle` — says `unguarded: true`, and gets a
 warning line instead. A `rest.bypass` line lists what else will not run.
+
+The [rights](../auth#rights) of a policy are functions of your own, so they are
+asked in this mode too, with no gate on the way: behind `rest.hooks`, once fastify
+has validated the args, with the `principal` that `rest.context` answers. A caller
+without one is a `403`, and a procedure that asks a right is a `ConfigError` at
+registration where there is no `rest.context`. Their `context` is the one below:
+a function that reads `context.client` or `context.session` throws there, and
+refuses. Where `rest.hooks` asks the rights already, `rest.authorize: false` says
+so, and a `rest.unauthorized` line names the procedures.
 
 A switch that throws, or answers neither mode, is `'wrpc'`: a broken flag does
 not take the guards away. Every change of its answer is a `rest.lifecycle` line.

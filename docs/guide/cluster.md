@@ -281,7 +281,7 @@ const { answers, errors } = await context.server.cluster.ask('reports/export', {
 // the answering node
 server.cluster.respond(
   'reports/export',
-  async (data, from, { principal }) => exportFor(principal.id, data.month),
+  async (data, from, { principal, state }) => exportFor(principal.id, state.report, data.month),
   { auth: { identity: 'principal', authz: { resource: 'report', action: 'export' } } },
 );
 ```
@@ -291,7 +291,10 @@ object of at most 4096 characters). Under `identity: 'principal'` — on the
 responder, or for every responder with `cluster: { identity: 'principal' }`
 — the answering node checks it with its own [auth gate](./auth#per-call-checks):
 an `expiresAt` that passed, the `authenticate` functions, then the
-`authorize` ones with the responder's `authz`; a refusal comes back in
+[rights](./auth#rights) with the responder's `authz` — `preAuthorize`, which reads
+the data by `extra.args`, and `authorize`, which is handed it. Their `context` is
+`{ method, cluster: true, from, principal, state }`, with no connection behind it;
+`state` is made anew for every ask, and the handler gets it back. A refusal comes back in
 `errors` as `'401 missing'`, `'401 expired'`, `'401 invalid'` or
 `'403 forbidden'` — the code and the reason, never the text of an error one of
 those functions threw: that stays in the answering node's log
@@ -299,6 +302,38 @@ those functions threw: that stays in the answering node's log
 keeps it on the asking node's word. It needs `cluster.secret` — an unsigned principal is
 anyone's to claim — and it moves no trust boundary: a principal is what a
 node of the fleet **says** about its caller, not a proof the caller made.
+
+### The schema of an ask {#the-schema-of-an-ask}
+
+A responder may say what it takes and what it answers:
+
+```js
+server.cluster.respond('reports/export', exportReport, {
+  schema: {
+    data: { type: 'object', required: ['month'], properties: { month: { type: 'integer' } } },
+    returns: { type: 'object', required: ['url'] },
+  },
+  auth: { identity: 'principal' },
+});
+```
+
+```
+preAuthorize → schema.data → authorize → the handler → schema.returns
+```
+
+| | In `errors` of the asking node |
+| --- | --- |
+| data that does not hold | `'400 Invalid data: …'`; neither `authorize` nor the handler runs |
+| an answer that does not | `'500 Invalid answer'`; what is wrong with it is in this node's log (`cluster.ask.invalid`) |
+
+Each part is a JSON Schema for the server's own `validatorCompiler`, or a
+validator — a function or a [Standard Schema](./router#validators). What it
+answers in the value's place is what `authorize`, the handler or the asking node
+gets. A schema nobody can compile is a `ConfigError` in `respond`. The schema
+holds under `identity: 'node'` too, where no right is asked, and the server's
+`validation` switches do not turn it off, as they do the `schema.returns` of an
+[`emits` entry](./rooms#answers): it was declared for this responder alone. Hooks
+do not run around an ask between nodes.
 
 ## Acks: asking clients
 

@@ -81,10 +81,10 @@ deliberate: forgetting to declare access should close a procedure, not open it.
 ### Access
 
 The dispatcher's rule is exactly one line: a client with no session may call
-`access: 'public'` and nothing else. Any other string — `'admin'`,
-`'internal'` — behaves like `'session'` at that gate and is carried through
-introspection for your own layer to interpret. Fine-grained authorization is
-not wRPC's job; do it in the handler, or with a policy engine.
+`access: 'public'` and nothing else. There is no third value: `access: 'admin'` is
+a `ConfigError`, because a level that looks enforced and is not would be a hole.
+What a session may do is the [`auth` policy](./auth#rights)'s to ask —
+`preAuthorize` and `authorize`, with a policy engine of yours behind them.
 
 ### Validators
 
@@ -256,7 +256,8 @@ the server, for every procedure that does not say:
 | `before` | Who waits in it | What a waiting call holds |
 | --- | --- | --- |
 | `'preValidation'` | every call, invalid ones too | nothing |
-| `'preHandler'` (default) | valid calls | nothing |
+| `'authorize'` | valid calls, with the right to run or not: the queue bounds what [`authorize`](./auth#rights) asks as well | nothing |
+| `'preHandler'` (default) | valid calls with the right to run | nothing; [`afterQueue`](./auth#after-queue) says whether that right is asked again |
 | `'handler'` | valid calls, after their `preHandler` hooks | whatever those hooks took |
 
 ```js
@@ -264,7 +265,7 @@ procedure({ queue: { concurrency: 5, before: 'handler' }, handler });
 new Server({ router, queueBefore: 'preValidation' }); // where it stood before 4.0
 ```
 
-`timeout` counts from `preValidation` in all three, the wait included. A slot is
+`timeout` counts from `preValidation` in all four, the wait included. A slot is
 given back the moment a call fails before its handler ran.
 
 ::: warning `'handler'` waits with its hands full

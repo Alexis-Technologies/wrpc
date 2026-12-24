@@ -96,14 +96,21 @@ role an administrator removed or a logout made through another instance goes
 unnoticed until the client reconnects.
 
 The `auth` option turns that into a check on **every** call, subscribe and
-inbound event: identity first (`401`), then rights (`403`).
+inbound event: identity first (`401`), then [rights](#rights) (`403`).
 
 ```js
 const server = new Server({
   router,
   sessions: { transport: bearerTransport() },
   auth: {
-    authorize: (context, principal, authz) => kerberos.isAllowed({ principal, ...authz }),
+    // May this user do this kind of thing at all? Before the payload is parsed.
+    preAuthorize: (context, principal, authz) => kerberos.isAllowed({ principal, ...useOf(authz) }),
+    // May they do it to this very record? With the validated args.
+    authorize: async (context, principal, authz, args) => {
+      const record = await records.findById(args.id);
+      context.state.record = record; // the handler need not read it again
+      return kerberos.isAllowed({ principal, resource: toResource(record), action: authz.action });
+    },
     revalidate: 30_000, // re-read the session row every 30 s per connection
     challenge: 'Bearer', // the WWW-Authenticate of an HTTP 401
   },
@@ -124,9 +131,11 @@ flowchart TB
   K --> I{"identity holds?"}
   S --> I
   I -->|"missing, invalid, expired, revoked"| U["401 with the reason"]
-  I -->|yes| A{"authorize allows?"}
-  A -->|no| F["403 forbidden"]
-  A -->|yes| H
+  I -->|yes| PA{"preAuthorize allows?"}
+  PA -->|no| F["403 forbidden"]
+  PA -->|"yes: the payload is<br>parsed and validated"| A{"authorize allows?"}
+  A -->|no| F
+  A -->|"yes: queue, preHandler"| H
 ```
 
 ### Codes and reasons
@@ -137,7 +146,7 @@ flowchart TB
 | `401` | `invalid` | a token the store does not know, and no `authenticate` function vouches for, or one that returned `null` |
 | `401` | `expired` | the principal's `expiresAt` passed, the store no longer has the row, or the token was renewed elsewhere |
 | `401` | `revoked` | the session was ended — a logout of the same token, on any connection |
-| `403` | `forbidden` | an `authorize` function said anything but `true`, or threw |
+| `403` | `forbidden` | a `preAuthorize` or an `authorize` function said anything but `true`, or threw |
 | `429` | — | this connection presented 32 credentials that were nobody's within ten seconds; the store is not asked until they passed |
 | `503` | — | the store could not be asked; retryable, and never a reason to sign out |
 
@@ -191,6 +200,79 @@ them short-lived, or check a list of revoked ones there.
 A procedure under `authenticate: 'connection'` runs no function, so it takes a
 session and nothing else: a JWT alone is `401` `invalid` there.
 
+### Rights {#rights}
+
+A policy asks two questions of a caller it knows, each where it can be answered:
+
+| | `preAuthorize` | `authorize` |
+| --- | --- | --- |
+| Asked | before the payload is parsed | once the args are validated, before the [queue](./router#timeouts-and-queues) and `preHandler` |
+| The question | may they do this **kind** of thing: roles, plans, claims | may they do it to **this record**: ownership, membership, state |
+| Is handed | `(context, principal, authz, extra)` | `(context, principal, authz, args, extra)` |
+| The args | `extra.args`: parsed when they are first read, **unchecked** | `args`: as the schema left them |
+| Good for | what needs no database; the same function in a [browser](./client#checking-a-right-before-calling) | what reads one |
+
+Either may be left out, and both follow the same rules:
+
+- **`true` allows, and nothing else does** — a function that forgot to return has
+  not allowed.
+- An error without a numeric `code` is a bug or an outage: it refuses with
+  `403` `forbidden`, and `auth.authorize.failed` says which `stage` threw. One
+  with a `code` is the function's own answer — a `404` for a record whose
+  existence is nobody's business. Inside fastify a `statusCode` counts too.
+- What `authorize` loads it can leave on `context.state` for the handler.
+- They are asked of a call, a feed and an inbound event, on every carrier, and of
+  a [cluster ask](./cluster#on-behalf-of-a-caller) that insists on its caller.
+- A `403` `forbidden` is never refreshed for, and is said once as a warning in ten
+  seconds, the rest at debug. A check in a `preHandler` hook has none of this: a
+  hook that answers `false` lets the call run, a `403` it throws without
+  `details.reason` starts a `bearerAuth` client's refresh, and it runs once —
+  see [below](#what-lasts).
+
+::: warning `extra.args` is the caller's word
+It has passed no schema. An `id` that goes into a database query belongs in
+`authorize`: `{ id: { $ne: null } }` is JSON as well. Args that do not parse make
+the read throw a `400`, which ends the call — and so does a payload that only a
+`preParsing` hook can open: a router with [sealed payloads](./hooks#recipe-sealed-payload)
+asks about args in `authorize` alone. Without a schema `authorize` gets the args
+parsed and no more.
+:::
+
+A list is no question of yes or no: `authorize` says whether the caller may list
+at all, and the filter — `planResources` of a policy engine — belongs in the query.
+So does the guard of a write against a record that changed since it was read.
+
+#### What lasts is asked again {#what-lasts}
+
+A feed, a `context.watch()` and a room of `context.join()` outlive the check that
+let them in. At every `revalidate`, and at once after a `recheck`, both functions
+are asked again **with the args of that call**: a member taken out of `o1` loses
+the feed of `o1`, and the room of `o1`, and keeps those of `o2`.
+
+- The price is a question per feed and interval: 10,000 feeds under the default 60
+  seconds are about 185 queries a second. `revalidate: 0` with a `recheck({ subject })`
+  where membership changes asks only then.
+- Up to eight questions of one connection are out at once, past any queue.
+- A room is held by the call that joined it. A call that joins many rooms is asked
+  about once and leaves them together; joining a room again puts the last call in
+  the place of the one before. `maxSubscriptions` (256) bounds the calls of a
+  connection that hold rooms, and the next `join` is a `429`.
+
+#### Behind a queue {#after-queue}
+
+A call may wait in its procedure's queue after it was let in. `afterQueue` says
+what it is asked again when its turn comes:
+
+| `afterQueue` | |
+| --- | --- |
+| `{ recheck: true }` (default) | a session that ended meanwhile is a `401`; a `recheck` that came asks the rights again. Otherwise nothing is read |
+| `{ maxAge: 5000 }` | the same, and rights given more than 5 seconds ago are asked again; `'revalidate'` takes that interval of the policy |
+| `{ recheck: false, maxAge: 5000 }` | by age alone |
+| `false` | nothing: a user who was revoked while the call waited still has it run |
+
+Each field is a level's own to set. To have the queue bound the queries of
+`authorize` as well, stand it in front: [`queue.before: 'authorize'`](./router#timeouts-and-queues).
+
 ### Levels
 
 The policy has one shape at every level — server, router
@@ -205,7 +287,7 @@ const router = defineRouter({
   patient: {
     auth: { authz: { resource: 'patient' } },
     update: procedure({ auth: { authz: { action: 'update' } }, handler }), // authz { resource, action }
-    stats: procedure({ auth: { authenticate: 'connection', authorize: false }, handler }), // no I/O
+    stats: procedure({ auth: { authenticate: 'connection', authorize: false }, handler }), // no I/O; preAuthorize stays
     ping: procedure({ auth: false, handler }), // the 3.1 session check
   },
 });
@@ -213,11 +295,12 @@ const router = defineRouter({
 
 A function a level brings **replaces** the inherited one by default;
 `merge: 'compose'` chains it instead — an `authenticate` receives the
-principal of the one above, and every `authorize` must allow. `merge` is
-inherited too, so `merge: 'compose'` on the server keeps its `authorize` in
-force everywhere until a level says `'replace'`. `enabled: false` on the server
+principal of the one above, and every `preAuthorize` and every `authorize` must
+allow. The two are lists of their own: `false` takes back one and leaves the
+other. `merge` is inherited too, so `merge: 'compose'` on the server keeps its
+functions in force everywhere until a level says `'replace'`. `enabled: false` on the server
 describes a policy without applying it: only the levels that say `auth: true`
-run it. A procedure whose own `authorize` or `authz` nothing runs for that
+run it. A procedure whose own `authorize`, `preAuthorize` or `authz` nothing runs for that
 reason is named once when the server is built (`auth.inactive` in the
 [log](./logging)). A unit can no longer have a method named `auth` (since 4.0).
 
@@ -259,7 +342,7 @@ Every instance (under `revocation: 'broadcast'`) reads the rows of that
 subject's sessions again — a read already on its way does not count, and a
 call that was waiting for it takes the fresh one — and every feed and
 [watch](#what-outlives-the-call) they admitted takes its admission at once,
-`authenticate` and `authorize` included, also under `revalidate: 0`. A right
+`authenticate`, `preAuthorize` and `authorize` included, also under `revalidate: 0`. A right
 taken away ends them with `403`; a changed role is the principal from here
 on, and a watch's `onAdmitted` hears it. No session ends for it, and a store
 that fails ends nothing. A principal kept in the row is re-read; one that an
@@ -267,8 +350,8 @@ that fails ends nothing. A principal kept in the row is re-read; one that an
 broker binding's deliveries (`attachConsumers` with `auth`) are asked about
 too.
 
-A look that `recheck` asked for and that says nothing — an `authorize` or
-`authenticate` that threw or did not answer within five seconds, a `408`, a
+A look that `recheck` asked for and that says nothing — one of those functions
+that threw or did not answer within five seconds, a `408`, a
 `429`, a `5xx` — is asked again a second later, then two, and after the third
 the feed, the watch and the rooms it holds end `403` `forbidden`: a right
 nobody could confirm after it was changed is not kept (`auth.recheck.undecided`
@@ -304,8 +387,8 @@ value — with an `end` of
 - `401` `revoked`, once its session is ended;
 - `403` `forbidden`, or the `401` of an `authenticate` that says `null`, at the
   next `revalidate`: the feed takes the admission a call takes again, functions
-  and all. So `authorize` also runs on a timer — once per feed and interval,
-  a little spread out — and an authorizer that counts or audits sees those runs.
+  and args and all. So both rights also run on a timer — once per feed and interval,
+  a little spread out — and a function that counts or audits sees those runs.
   Only a definite answer ends a feed: one that threw, a `408`, a `429` or a
   `5xx` leaves it running for the next look. Under `revalidate: 0` and
   `authenticate: 'connection'` nothing is asked again.
@@ -369,7 +452,7 @@ function is the one asked at the watch's looks. A connection whose identity is
 over — its session revoked or expired — gets a watch that is aborted already,
 and `context.join` answers `false`. A connection that is nobody's (nothing
 presented, or signed out), and a host without `auth`, end it only at the
-close. Inside such a watch `authorize` is not asked: no right was.
+close. Inside such a watch no right is asked: none was.
 
 Release what you no longer need: a connection holds `maxSubscriptions` watches
 at most, and the next is refused with a `429`.

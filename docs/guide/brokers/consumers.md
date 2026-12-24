@@ -259,12 +259,12 @@ await attachConsumers(server, broker, {}, { auth: { revalidate: 'call' } });
 ```
 
 Every delivery then runs the gate: a `401` (the token is missing, unknown,
-expired or revoked) or a `403` (`authorize` said no) is dead-lettered with
+expired or revoked) or a `403` ([`preAuthorize` or `authorize`](../auth#rights) said no) is dead-lettered with
 its code in `x-wrpc-dead-reason` — neither is in `retryOn` — and a `503` (the
 store could not be asked) is retried. `revalidate` decides how often a cached
 token client's session is read again, in place of `tokenTtl`'s fixed window.
 
-A consumer that declares an `authorize` of its own runs **unchecked** in a
+A consumer that declares a `preAuthorize` or an `authorize` of its own runs **unchecked** in a
 binding without `auth`: the binding says so once, with the names
 (`auth.inactive` in the [log](../logging)).
 

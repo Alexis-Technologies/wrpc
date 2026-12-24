@@ -34,10 +34,10 @@ phases, in the same order, with the same arguments. So does what a
 ```mermaid
 flowchart TD
   P["routing, session"] --> R{{"onRequest"}}
-  R -->|access| SUB{{"onSubscribe<br>a feed only"}}
+  R -->|"access: identity, preAuthorize"| SUB{{"onSubscribe<br>a feed only"}}
   SUB --> PP{{"preParsing"}}
   PP -->|parsing| V1{{"preValidation"}}
-  V1 -->|input validation, queue| V2{{"preHandler"}}
+  V1 -->|input validation, authorize, queue| V2{{"preHandler"}}
   V2 -->|handler| V3{{"preSerialization"}}
   V3 -->|output validation, serialization| SND{{"onSend"}}
   SND -->|write| RSP{{"onResponse"}}
@@ -48,6 +48,11 @@ flowchart TD
 ```
 
 Hexagons are phases; the labels between them are what wRPC itself does there.
+*Who may do what* is no hook: it is [`auth`](./auth#rights), whose `preAuthorize`
+and `authorize` stand at two of those labels. They refuse unless they answer
+`true`, and are asked again while a feed or a room of the call lasts; a hook
+refuses only by throwing, and runs once.
+
 **Every `onRequest` ends in exactly one `onResponse` or `onRequestAbort`** —
 whatever happened in between, a refusal and a 404 included — so what
 `onRequest` takes, those two give back.
@@ -59,8 +64,8 @@ whatever happened in between, a refusal and a 404 included — so what
 | `onRequest` | the session is restored; nothing is checked or parsed | `(context, head, extra)` | refuse: rate limits, blocks |
 | `onSubscribe` | access passed, a feed is about to start | `(context, head, extra)` | refuse: quotas |
 | `preParsing` | access passed, the payload is still raw | `(context, raw, extra)` | return another `raw`: decrypt, decompress, measure |
-| `preValidation` | the payload is parsed | `(context, args, extra)` | refuse, or change fields of `args`: roles, tenant |
-| `preHandler` | the args are valid | `(context, args, extra)` | refuse, load, open a transaction |
+| `preValidation` | the payload is parsed | `(context, args, extra)` | refuse, or change fields of `args`: a tenant, a default |
+| `preHandler` | the args are valid, and the caller has the right to them | `(context, args, extra)` | refuse, load, open a transaction |
 | `preSerialization` | the handler answered | `(context, result, extra)` | return another result: redact, wrap |
 | `onSend` | the answer is written as text | `(context, head, payload, extra)` | return another payload: sign, stamp |
 | `onResponse` | the answer is sent | `(context, head, extra)` | observe: audit, metrics |
@@ -292,15 +297,15 @@ two parts to play, and `context.role` says which one a hook is called for:
 | | `'caller'`: what it calls, subscribes to, sends | `'handler'`: an ask it answers, an event it hears |
 | --- | --- | --- |
 | `onRequest` | an attempt begins | the message arrived |
-| *access* | the local [`authorize`](./client#checking-a-right-before-calling) | — |
-| `preValidation`, `preHandler` | around the local check of `validatorCompiler`, before anything is sent | before the responder or the listeners |
+| *access* | the local [`preAuthorize`](./client#checking-a-right-before-calling) | — |
+| `preValidation`, `preHandler` | around the local check of `validatorCompiler` and the local [`authorize`](./client#checking-a-right-before-calling), before anything is sent | before the responder or the listeners |
 | `preSerialization`, `onSend` | the args, then their text | the responder's result, then its text; an error's text |
 | `preParsing` | the answer as it arrived: `extra.part` is `'result'`, `'data'` or `'error'` | the data as it arrived |
 | `onResponse` | the attempt is over; `extra.result` holds the result | the answer is written, the listeners are done |
 | `onRequestAbort` | its `signal` was aborted, or the connection closed | the connection closed before the answer |
 
-So one function can serve both ends — `context.method`, `context.callMeta`,
-`context.state`, `context.signal` and `context.log` are there on either:
+So one function can serve both ends — `context.method`, `context.principal`,
+`context.callMeta`, `context.state`, `context.signal` and `context.log` are there on either:
 
 ```js
 const audit = async (context, head) =>

@@ -228,13 +228,15 @@ import { createAuthGate } from '@alexify/wrpc/auth/gate';
 const host = new PeerHost({
   router,
   trust: 'assertion',
-  auth: createAuthGate({ authorize: (context, principal, authz) => principal.claims?.role === 'editor' }, { level: 'host' }),
+  auth: createAuthGate({ preAuthorize: (context, principal) => principal.claims?.role === 'editor' }, { level: 'host' }),
 });
 ```
 
 The principal is the link's facts (`peer`, `room`, `claims`). A router that
 declares `auth` is refused without a gate, rather than looking enforced and
-not being. See [per-call checks](./auth#per-call-checks).
+not being. See [per-call checks](./auth#per-call-checks). The `authorize` of the
+[signaling unit](#the-built-in-unit) is another function: it guards a room of the
+signaling server, and refuses only by `false`.
 
 ## Signaling
 

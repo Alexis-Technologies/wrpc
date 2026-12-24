@@ -172,8 +172,8 @@ narrower promise — see
 - **Two counters for hooks**: `wrpc.server.hooks.failures`, by phase and reason
   (`error`, `stalled`), and `wrpc.server.events.dropped`.
 - **`queue.before`** — and `queueBefore` on a router or a server: whether a
-  procedure's queue stands before `'preValidation'`, `'preHandler'` (default) or
-  `'handler'`.
+  procedure's queue stands before `'preValidation'`, `'authorize'`,
+  `'preHandler'` (default) or `'handler'`.
 - **Hooks on the client.** `connect(url, { hooks })` and
   `client.addHook(phase, fn)`: the phases of a server's call, with the same
   arguments, for what a client calls, subscribes to and sends, and for the asks
@@ -195,11 +195,13 @@ narrower promise — see
   (below). `attachChannel`, `attachPort`, `attach` and `attachSocket` take a
   `hostRequest` for the carriers that have none; it is `null` elsewhere.
 - **fastify: declared REST routes without wRPC, and `acceptRpc`.**
-  `rest: { lifecycle, hooks, context, unguarded }` — `lifecycle: 'fastify'`, or a
+  `rest: { lifecycle, hooks, context, unguarded, authorize }` — `lifecycle: 'fastify'`, or a
   function asked for every request — has fastify run a declared route alone and
   call the procedure's handler: the way out when the lifecycle is what broke. Its
   guards are `rest.hooks`; a procedure that is not public and has none there is
-  refused when the plugin is registered. `acceptRpc: false` (or a function, on
+  refused when the plugin is registered. The rights of its policy are asked there as
+  well, of the `principal` that `rest.context` answers — required where any is asked,
+  unless `rest.authorize: false` says that the hooks ask them. `acceptRpc: false` (or a function, on
   every host) switches RPC off: packets, `/unit/method` calls and new connections
   answer `503`, a live connection is answered once more and closed (`1013`), and a
   client with `transport: ['ws', 'http']` moves to the endpoints.
@@ -222,9 +224,8 @@ narrower promise — see
   (`defineRouter(units, { auth })`), on a unit (its `auth` key) or on a
   procedure (`procedure({ auth })`), every call, subscribe and inbound event
   is checked: identity first — `401` with `details.reason` `missing`,
-  `invalid`, `expired` or `revoked` — then rights, a `403` with `reason:
-  'forbidden'` when an `authorize(context, principal, authz)` says anything
-  but `true` (or throws: it fails closed, said as `auth.authorize.failed`).
+  `invalid`, `expired` or `revoked` — then rights, below, a `403` with `reason:
+  'forbidden'`.
   The principal — the session's state, or what an
   `authenticate(context, { session, credential, principal })` function
   returned — is `context.principal`; an `expiresAt` on it expires it without
@@ -250,6 +251,25 @@ narrower promise — see
   `introspection: { authz: true }` carries each method's effective `authz`.
   Without `auth` anywhere, nothing changes: the `403` / `503` of 3.1, on the
   same path (`bench/auth-gate.js`).
+- **Two rights, each asked where it can be answered: `auth.preAuthorize` and
+  `auth.authorize`.** `preAuthorize(context, principal, authz, extra)` decides
+  before the payload is parsed — a role, a plan — and may read `extra.args`,
+  parsed when they are first read, whole on every carrier.
+  `authorize(context, principal, authz, args, extra)` decides once the args are
+  validated and before `preHandler`: the right to the very record a call names,
+  for which it may ask a database, and leave what it read on `context.state`.
+  Anything but `true` refuses, a function that threw has not allowed
+  (`auth.authorize.failed`, with its `stage`), an error with a `code` — a
+  `statusCode` inside fastify — is the function's own answer. Both are asked
+  again, with the args of their call, for as long as a feed, a watch or a room of
+  it lasts: a member taken out of one organization loses the feed and the room of
+  that one, and of no other. A room is held by the call that joined it where a
+  policy asks a right, at most `maxSubscriptions` such calls a connection. Eight
+  questions of a connection are out at once.
+- **`auth.afterQueue`**: what a call that waited in a `queue` is asked again once
+  it has its slot. By default a session that ended meanwhile is a `401`, and a
+  `recheck` that came asks the rights again; `{ maxAge }` asks by age too,
+  `{ recheck: false, maxAge }` by age alone, `false` nothing.
 - **A credential per packet: `auth` on `call`, `subscribe` and `event`.**
   The client's `credential` option — a function read on every open, after
   `authenticate`, and again inside every refresh — puts its answer on every
@@ -271,7 +291,7 @@ narrower promise — see
   hears it at once, refreshes and opens it again (its existing
   refresh-and-reopen). At each `revalidate` (the default interval under
   `'call'`: a value is not a call) it takes the admission a call takes,
-  `authenticate` and `authorize` included: a right taken away ends it with a
+  `authenticate` and both rights included: a right taken away ends it with a
   `403`, while a function that threw leaves it for the next look. A token
   renewed on the live connection (`startSession`) carries its feeds to the new
   session when the state's `id` is the same, and whoever else holds the old
@@ -369,10 +389,13 @@ narrower promise — see
   for public methods, `'close'` closes it; `reauthenticate()` — or a
   reconnect whose `authenticate` succeeds — signs back in. A feed whose
   refresh failed for now opens again once one succeeds.
-- **`authorize` on the client**: the advisory pre-check of a method's
-  introspected `authz` — refused locally with a `403` `{ reason:
-  'forbidden', local: true }`, nothing on the wire; a feed by a synchronous
-  answer only. The server checks regardless.
+- **`preAuthorize`, `authorize` and `principal` on the client**: the functions of
+  a server's policy, at the same stages and with the same arguments, for a method
+  whose `authz` introspection carries — one module serves both ends. Refused
+  locally with a `403` `{ reason: 'forbidden', local: true }`, nothing on the wire;
+  `undefined` leaves a call to the server, which may know the record this end does
+  not. `principal`, a value or a function, says who the user is, there and as
+  `context.principal` of a client's hooks. The server asks its own regardless.
 - **Per-call auth on the other surfaces, each opted into on its own** — none
   of them changes until it asks. A broker binding:
   `attachConsumers(server, broker, table, { auth })`, its level between the
@@ -381,14 +404,21 @@ narrower promise — see
   `cluster.ask(name, data, { as })` carries the caller's principal (or a
   Context's), and a responder with `identity: 'principal'`
   (`respond(name, handler, { auth })`, or `cluster: { identity }`) has its
-  node's gate check it — `expiresAt`, `authenticate`, `authorize` with the
-  responder's `authz` — and is handed it; a refusal is an `errors` entry
-  (`'403 forbidden'`). It needs `cluster.secret`. A WebRTC peer host:
+  node's gate check it — `expiresAt`, `authenticate`, `preAuthorize` and
+  `authorize` with the responder's `authz` — and is handed it, with the `state`
+  those two left; a refusal is an `errors` entry (`'403 forbidden'`). It needs
+  `cluster.secret`. A WebRTC peer host:
   `PeerHost({ auth })` takes a gate built by `createAuthGate` of the new
-  subpath **`@alexify/wrpc/auth/gate`** (6 KB budget), so a page that checks
+  subpath **`@alexify/wrpc/auth/gate`** (9 KB budget), so a page that checks
   nothing does not carry it; its principal is the link's facts, now also its
   pseudo-session's `state`, and a router that declares `auth` without a gate
   is refused.
+- **A schema for a cluster ask**: `respond(name, handler, { schema: { data,
+  returns } })` — a JSON Schema for the server's `validatorCompiler`, or a
+  validator. Data that does not hold is `'400 …'` in `errors`, before `authorize`
+  and the handler; an answer that does not is `'500 Invalid answer'`, its issues in
+  the answering node's log alone (`cluster.ask.invalid`). A schema nobody can
+  compile is a `ConfigError` in `respond`.
 
 ### Changed (breaking)
 
@@ -631,8 +661,11 @@ narrower promise — see
   `onSubscribe`.** The args are `extra.args` there; the head has none, and a
   condition over `undefined` may pass. For a check of the data `preValidation` or
   `preHandler` is the better place: only callers who were let in reach them, and
-  reading `extra.args` in `onRequest` parses a body for anybody. An `auth.authorize`
-  function was never handed args, and needs nothing.
+  reading `extra.args` in `onRequest` parses a body for anybody.
+- A check of who may do what that lives in a `preValidation` or `preHandler` hook
+  goes on working. In [`auth.authorize`](./docs/guide/auth.md#rights) it refuses
+  unless it says `true`, is a `403` that no client refreshes for, and is asked again
+  while a feed or a room lasts — a hook runs once.
 - `packet.result` in `onResponse` is `extra.result`, `packet.error` is
   `extra.error` (its code on `head.error`).
 - An `onSend` hook sees errors and the values of feeds: look at `head.error` and

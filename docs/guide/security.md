@@ -246,6 +246,10 @@ of access logs the way you would `Authorization`.
   `extra.args` in `onRequest` parses a body before the access check: see
   [the warning](./hooks#extra). And `false` at a procedure takes an inherited guard
   off it — the `hooks.disabled` line at startup lists where.
+- **It does not know what a caller may do.** An `access: 'session'` procedure runs
+  for every session there is. The [rights](./auth#rights) — `preAuthorize` for a kind of
+  thing, `authorize` for one record — are functions of yours; asked there rather than
+  in a hook, they refuse unless they say yes and are asked again while a feed or a room lasts.
 - **It does not encrypt by default.** Run `protocol: 'https'`, or terminate TLS
   at a proxy and run `'http'` behind it — that comes first, always. Where TLS
   ends before the data does (a Redis backplane, a broker's log, a shared
