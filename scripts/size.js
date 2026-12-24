@@ -328,7 +328,10 @@ const ENTRIES = [
   // outlives an admission (src/auth/watches.js), the admission itself — for
   // two module wrappers and the host between them: measured 7,298 B against
   // 7,168.
-  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 8 },
+  // 8 -> 9: the second right (`authorize`), asked again with the args of its
+  // call, what a call that waited in a queue is asked (`afterQueue`), and a
+  // connection's looks taken eight at a time — 8,264 B, over by 72.
+  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 9 },
   // The pure-JS DEFLATE codec: inflate (stored, fixed, dynamic) and a
   // fixed-Huffman encoder against a preset dictionary — browser-reachable
   // by design, and deliberately OUTSIDE every other entry so only a page

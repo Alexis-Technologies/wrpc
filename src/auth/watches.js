@@ -3,7 +3,8 @@
 // What outlives an admission under the per-call gate — a feed, a call's
 // `Context#watch` — kept for as long as the identity it was admitted as
 // lasts on its connection: looked at again once per `revalidate` with the
-// admission a call takes (the gate's, through its host), moved to a renewed
+// admission a call takes (the gate's, through its host) and the rights it had
+// passed, asked with the args it had passed them with; moved to a renewed
 // credential of the same caller, ended with the refusal that ends it. One
 // timer per connection. The gate owns the admission and hands this a small
 // host, as the client hands `Renewal` one. Browser-safe, like the gate.
@@ -31,6 +32,10 @@ const RECHECK_DEADLINE = 5_000;
 // or hung, a 408, a 429, a 5xx — before what they ask about ends 403: the
 // owner's word, a right nobody could confirm after a recheck is not kept.
 const RECHECK_ATTEMPTS = 3;
+// How many looks of one connection are taken at once: each is a read of the
+// application's database, most likely, and one that hangs holds up its own
+// RECHECK_DEADLINE and nobody else's.
+const LOOKS_AT_ONCE = 8;
 // The first line of a kind in this long is a warning, the rest debug.
 const LOUD_INTERVAL = 10_000;
 
@@ -92,6 +97,12 @@ class Watches {
     // admission that gave this invocation, and is not asked again at once.
     const from = fresh ? Date.now() : state.checkedAt;
     entry.dueAt = interval > 0 ? from + spread(interval) : Infinity;
+    // A recheck came since the rights were asked about, and heard nothing of
+    // what was not here yet: they are asked again, at once.
+    if (grant !== null && grant.rechecks !== memory.rechecks) {
+      entry.dueAt = 0;
+      entry.owed = RECHECK_ATTEMPTS;
+    }
     // The connection signed somebody in while the invocation was awaiting:
     // whose that session is, is asked now.
     const current = state.own ? this.#host.connectionState(client) : state;
@@ -291,18 +302,23 @@ class Watches {
       }
     }
     this.#arm(client, memory);
-    // One at a time: a connection's feeds share its store read, and an
-    // application's functions are asked as one caller would ask them.
-    for (let i = 0; i < due.length; i++) {
-      const entry = due[i];
-      if (!memory.feeds.has(entry.controller) || entry.looking) continue;
-      entry.looking = true;
-      try {
-        await this.#look(client, memory, entry);
-      } finally {
-        entry.looking = false;
+    // A few at a time; a connection's feeds share its store read all the same.
+    let next = 0;
+    const looks = async () => {
+      while (next < due.length) {
+        const entry = due[next++];
+        if (!memory.feeds.has(entry.controller) || entry.looking) continue;
+        entry.looking = true;
+        try {
+          await this.#look(client, memory, entry);
+        } finally {
+          entry.looking = false;
+        }
       }
-    }
+    };
+    const running = [];
+    for (let i = 0; i < due.length && i < LOOKS_AT_ONCE; i++) running.push(looks());
+    await Promise.all(running);
     // What a look set while it was being taken — a retry, a recheck that came
     // meanwhile — is armed once the looks are over.
     if (due.length > 0) this.#arm(client, memory);
@@ -314,6 +330,9 @@ class Watches {
     const { context, policy, state, grant, subject } = entry;
     const before = context.principal;
     const look = { ...policy, revalidate: intervalOf(policy) / 2 };
+    // A feed that is still being set up has not been asked for its last right
+    // yet: this look will not ask it, and settles nothing of it.
+    const isWhole = policy.authorize.length === 0 || grant.isAuthorized;
     let refused = LATE;
     try {
       const verdict = Promise.resolve(this.#host.admit(client, context, look, state, grant));
@@ -350,8 +369,9 @@ class Watches {
     if (moved) return void this.#end(memory, entry, refusal(401, 'expired'));
     // Passed on the row a recheck asked for: what it owed is said. Passed on
     // the row in hand, the store having been resting: asked once more.
+    // So is one that could not ask every right.
     if (entry.owed > 0) {
-      if (state.known === state.wanted) entry.owed = 0;
+      if (state.known === state.wanted && isWhole) entry.owed = 0;
       else entry.dueAt = Date.now() + RETRY_BASE;
     }
     this.#arm(client, memory);

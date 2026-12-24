@@ -8,9 +8,11 @@
 //
 // One HOLD per identity and policy — the state the gate admitted the call
 // as, and the effective policy of its procedure — with the rooms joined
-// under it: a peer that calls `join` a thousand times holds one, which the
-// gate looks at once per interval, where one per call asked `authorize` the
-// same question a thousand times. A room is left once no hold keeps it.
+// under it, and, where that policy asks a right, one per call: the right is
+// to what the call named, and one hold for two organizations left both when
+// one was lost, or neither. A call that joins many rooms holds one, asked
+// about once; a room joined again is the last call's. A room is left once no
+// hold keeps it.
 //
 // Browser-safe, like the client it serves: a PeerHost runs it.
 
@@ -20,9 +22,12 @@ const { WrpcError } = require('../errors.js');
 // `release()` shows as a refusal, not as memory.
 const tooManyWatches = () => new WrpcError('Too many watches', { code: 429 });
 
-// The hold `watch` would join with: the same identity and policy. One that
-// came to it since (a renewed credential moved it) is folded into the first.
-const sameHold = (a, b) => a.state === b.state && a.policy === b.policy;
+// Two entries of one identity under one policy. An identity that came to it
+// since — a renewed credential moved it — is that one.
+const sameAsker = (a, b) => a.state === b.state && a.policy === b.policy;
+// The hold `watch` would join with; one that came to be the same is folded
+// into the first.
+const sameHold = (a, b) => sameAsker(a, b) && (a.context === b.context || a.policy?.asksRights !== true);
 
 class Memberships {
   #holds = new Set();
@@ -55,18 +60,27 @@ class Memberships {
   join(watch, room) {
     if (watch.signal.aborted) return false;
     let hold = null;
+    // The holds of the same asker's other calls that have this room: the
+    // word of this one stands for it from here on.
+    const earlier = [];
+    let freed = 0;
     // A copy: folding takes holds out of the set being walked.
     const holds = Array.from(this.#holds);
     for (let i = 0; i < holds.length; i++) {
       const other = holds[i];
-      if (!sameHold(other.watch.entry, watch.entry)) continue;
-      if (hold === null) hold = other;
-      else this.#fold(other, hold);
+      if (sameHold(other.watch.entry, watch.entry)) {
+        if (hold === null) hold = other;
+        else this.#fold(other, hold);
+      } else if (sameAsker(other.watch.entry, watch.entry) && other.rooms.has(room)) {
+        earlier.push(other);
+        if (other.rooms.size === 1) freed++;
+      }
     }
     if (hold !== null) watch.release();
-    else hold = this.#hold(watch);
+    else hold = this.#hold(watch, freed);
     const kept = this.holds(room);
     hold.rooms.add(room);
+    for (let i = 0; i < earlier.length; i++) this.#take(earlier[i], room);
     // An identity nobody had judged yet (a JWT whose first call was public):
     // the room is entered once a function vouched for it, never before.
     const { judged } = hold.watch.entry;
@@ -79,15 +93,19 @@ class Memberships {
 
   /** `room` is not any hold's any more: left, or joined for good. */
   forget(room) {
-    for (const hold of Array.from(this.#holds)) {
-      if (!hold.rooms.delete(room) || hold.rooms.size > 0) continue;
-      this.#holds.delete(hold);
-      hold.watch.release();
-    }
+    for (const hold of Array.from(this.#holds)) this.#take(hold, room);
   }
 
-  #hold(watch) {
-    if (this.#holds.size >= this.#max) {
+  // `room` out of one hold, which is over with its last one.
+  #take(hold, room) {
+    if (!hold.rooms.delete(room) || hold.rooms.size > 0) return;
+    this.#holds.delete(hold);
+    hold.watch.release();
+  }
+
+  // `freed`: the holds that are about to go for this one.
+  #hold(watch, freed) {
+    if (this.#holds.size - freed >= this.#max) {
       watch.release();
       throw tooManyWatches();
     }
