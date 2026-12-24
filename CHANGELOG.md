@@ -635,6 +635,10 @@ narrower promise — see
 - **`args.query` of a REST call through the client**: `['a', 'b']` left as
   `a,b`, and `undefined` as the word. A list is its key repeated, and what is
   undefined is left out.
+- **A cluster responder that threw left no trace on its node**: the asking one
+  heard the message, and the span of the ask said `ok`. It is `cluster.ask.failed`
+  in the log of the node that failed, and an error on the span — as is an ask that
+  was refused. In every release that has `cluster.respond`.
 - **A slot of a `queue` was lost to a hook that never settled.** Its caller had its
   `408`, or had cancelled or left, and the slot stayed taken: with `concurrency: 1`
   every later call was a `408` until a restart. While no handler has started, the

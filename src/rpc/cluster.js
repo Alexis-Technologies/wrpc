@@ -1130,7 +1130,7 @@ class Cluster extends Emitter {
       // them — and is not walked; an answer is the application's.
       this.#post(instanceChannel(from), { t: 'a', a: requestId, fin, payload }, op === 'fetch' ? undefined : payload);
     };
-    const run = () => {
+    const run = (handle) => {
       if (op === 'fetch') {
         const list = this.#local.descriptors(args.sel ?? {});
         // A truncated reply says so — silent truncation is the one thing
@@ -1143,7 +1143,7 @@ class Cluster extends Emitter {
         }
         return { list };
       }
-      if (op === 'emit') return this.#respondTo(args, from);
+      if (op === 'emit') return this.#respondTo(args, from, handle);
       if (op === 'bask') {
         const { rooms, name, data, timeout } = args;
         return this.#local.ask(rooms ?? null, name, data, timeout, (count) => reply({ count }, false));
@@ -1157,10 +1157,12 @@ class Cluster extends Emitter {
     const stub = { transportKind: 'backplane', persistent: true };
     this.#otel.withSpan({ client: stub, packet: envelope, target: `cluster/${op}`, kind: SPAN_KIND_CONSUMER }, (h) =>
       Promise.resolve()
-        .then(run)
+        .then(() => run(h))
         .then(
           (payload) => {
-            this.#otel.endSpan(h, { 'wrpc.status': 'ok' });
+            // An ask that was refused, or whose responder threw, is answered
+            // with an error: its span used to say 'ok'.
+            this.#otel.endSpan(h, { 'wrpc.status': payload?.error === undefined ? 'ok' : 'error' });
             reply(payload, true);
           },
           (error) => {
@@ -1173,7 +1175,7 @@ class Cluster extends Emitter {
     );
   }
 
-  async #respondTo(args, from) {
+  async #respondTo(args, from, handle) {
     const responder = this.#responders.get(args.name);
     if (!responder) return { error: `No responder for '${args.name}'` };
     const { name } = args;
@@ -1213,6 +1215,11 @@ class Cluster extends Emitter {
         return { error: '500 Invalid answer' };
       }
     } catch (error) {
+      // This node's to look into: the asking one hears the message alone, and
+      // said nothing of it either. Once in a while: an ask comes in a loop.
+      const level = this.#loud(`failed\0${name}`) === 'warn' ? 'error' : 'debug';
+      this.#log[level]({ event: 'cluster.ask.failed', name: clip(name), from: clip(from), err: error });
+      this.#otel.recordError(handle, error);
       return { error: error?.message ?? 'Responder failed' };
     }
   }

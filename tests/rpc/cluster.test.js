@@ -1378,6 +1378,38 @@ describe('cluster: asks on behalf of a caller', () => {
     assert.deepStrictEqual(seen, ['u1']);
   });
 
+  it('should say on its own node that a responder threw, once in a while, and mark the span of the ask', async (t) => {
+    const { recorder } = require('../helpers/recorder.js');
+    const { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-base');
+    const exporter = new InMemorySpanExporter();
+    const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    const log = recorder();
+    const { a, b } = await pair(t, { b: { logger: log.writer, telemetry: { tracer: provider.getTracer('t') } } });
+    b.cluster.respond('broken', async () => {
+      throw new TypeError("Cannot read properties of undefined (reading 'id')");
+    });
+    b.cluster.respond('well', async () => 'ok');
+    const { errors } = await a.cluster.ask('broken', {}, { timeout: 2_000 });
+    assert.deepStrictEqual(errors, ["Cannot read properties of undefined (reading 'id')"]);
+    await a.cluster.ask('broken', {}, { timeout: 2_000 });
+    await a.cluster.ask('well', {}, { timeout: 2_000 });
+    const said = log.all('cluster.ask.failed');
+    assert.deepStrictEqual(
+      said.map(({ level, name, from, err }) => [level, name, from, err.name]),
+      [
+        ['error', 'broken', 'a', 'TypeError'],
+        ['debug', 'broken', 'a', 'TypeError'],
+      ],
+    );
+    const spans = exporter.getFinishedSpans().filter((span) => span.name.includes('cluster/emit'));
+    const ends = spans.map(({ attributes, status }) => [attributes['wrpc.status'], status.code]);
+    assert.deepStrictEqual(ends, [
+      ['error', 2],
+      ['error', 2],
+      ['ok', 0],
+    ]);
+  });
+
   it("should take the principal of a call's context as `as`", async (t) => {
     const { a, b } = await pair(t, { b: { cluster: { secret: 's3cr3t', identity: 'principal' } } });
     b.cluster.respond('whoami', async (data, from, { principal }) => principal.id);
