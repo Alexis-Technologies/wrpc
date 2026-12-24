@@ -965,14 +965,26 @@ export type AuthenticateFunction = (
 ) => Principal | null | Promise<Principal | null>;
 
 /**
+ * What of its context a right written once finds wherever it is asked — of a
+ * call, of a cluster ask, and by a client of its own calls.
+ */
+export interface RightsContext {
+  readonly method: string | null;
+  principal: Principal | null;
+  /** What a right leaves here, the handler reads. */
+  state: Record<string, any>;
+}
+
+/**
  * Decides a right before the payload is parsed, per call; anything but `true`
  * refuses with 403 `forbidden`. `extra.args` parses the args when they are
- * first read — unchecked: what they say is the caller's word.
+ * first read — unchecked: what they say is the caller's word. One typed
+ * `PreAuthorizeFunction<RightsContext>` serves a client as well.
  */
-export type PreAuthorizeFunction = (
-  context: Context,
+export type PreAuthorizeFunction<RequestContext = Context> = (
+  context: RequestContext,
   principal: Principal,
-  authz: unknown,
+  authz: any,
   extra: HookExtra,
 ) => boolean | Promise<boolean>;
 
@@ -982,10 +994,10 @@ export type PreAuthorizeFunction = (
  * again, with the same args, while a feed, a watch or a room of the call
  * lasts. What it loads can wait on `context.state` for the handler.
  */
-export type AuthorizeFunction = (
-  context: Context,
+export type AuthorizeFunction<RequestContext = Context> = (
+  context: RequestContext,
   principal: Principal,
-  authz: unknown,
+  authz: any,
   args: any,
   extra: HookExtra,
 ) => boolean | Promise<boolean>;

@@ -248,38 +248,3 @@ describe('client: what a refresh that failed means', () => {
     await waitFor(() => values.length === 2, 'the feed opened again');
   });
 });
-
-describe('client: the advisory authorize pre-check', () => {
-  it('should refuse locally what introspected authz forbids, with nothing on the wire', async (t) => {
-    const seen = [];
-    const { server, url } = await boot(t, { seen, server: { introspection: { authz: true } } });
-    await signIn(server, 'reader', { id: 'r', role: 'reader' });
-    const checked = [];
-    const client = await connectClient(t, url, {
-      credential: () => 'reader',
-      authorize: (authz, { method, kind }) => {
-        checked.push([method, kind]);
-        return authz.action === 'read';
-      },
-    });
-    await client.load('profile');
-    seen.length = 0;
-    assert.equal(await client.api.profile.whoami(), 'r');
-    const error = await refusal(client.api.profile.edit());
-    assert.deepEqual([error.code, error.details], [403, { reason: 'forbidden', local: true }]);
-    assert.deepEqual(seen, ['profile/whoami'], 'the refused call never reached the server');
-    assert.deepEqual(checked, [
-      ['profile/whoami', 'call'],
-      ['profile/edit', 'call'],
-    ]);
-  });
-
-  it('should refuse a feed locally on a synchronous false', async (t) => {
-    const { server, url } = await boot(t, { server: { introspection: { authz: true } } });
-    await signIn(server, 'reader', { id: 'r' });
-    const client = await connectClient(t, url, { credential: () => 'reader', authorize: () => false });
-    await client.load('profile');
-    const error = await new Promise((resolve) => client.api.profile.ticks.subscribe({}, { onError: resolve }));
-    assert.deepEqual(error.details, { reason: 'forbidden', local: true });
-  });
-});

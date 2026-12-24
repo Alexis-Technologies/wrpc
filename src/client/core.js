@@ -261,14 +261,24 @@ const wireOf = (error) => {
   return wire;
 };
 
-// What the client's own `authorize` answers for a method the introspected
-// `authz` says it may not call: the server's refusal, said locally — nothing
+// What the client's own rights answer for a method the introspected `authz`
+// says it may not call: the server's refusal, said locally — nothing
 // went on the wire, and no refresh helps it.
 const LOCAL_FORBIDDEN = Object.freeze({
   message: 'Forbidden',
   code: 403,
   details: { reason: 'forbidden', local: true },
 });
+
+const RIGHTS = ['preAuthorize', 'authorize'];
+const rightsOf = (options) => {
+  const rights = { preAuthorize: options.preAuthorize ?? null, authorize: options.authorize ?? null };
+  for (const name of RIGHTS) {
+    if (rights[name] === null || typeof rights[name] === 'function') continue;
+    throw new ConfigError(`WrpcClient: options.${name} must be a function`);
+  }
+  return rights.preAuthorize === null && rights.authorize === null ? null : rights;
+};
 
 // A compiled validator's issues, in either of fastify's spellings: ajv's
 // (a boolean, the issues on `.errors`) or { error } — null when it holds.
@@ -697,9 +707,10 @@ class WrpcClient extends Emitter {
   // What keeps the credential good (renewal.js): the refresh hook and its
   // schedule, the per-packet credential, the sign-out.
   #renewal;
-  // The advisory pre-check of a method's introspected `authz` (`authorize`):
-  // the server checks regardless.
-  #authorizeLocal = null;
+  // The advisory rights (`preAuthorize`, `authorize`), asked of a method that
+  // introspection brought an `authz` of, or null for a client that has none:
+  // the server asks its own regardless.
+  #rights = null;
   // Opt-in per-call retry policy (attempts, coded triggers, backoff).
   #retry = null;
   // The hooks of this client (hooks.js): asked `isOn` before anything of an
@@ -785,11 +796,7 @@ class WrpcClient extends Emitter {
     // are re-opened and the units re-loaded — the window an 'open' listener
     // structurally cannot reach (see #afterOpen).
     if (typeof authenticate === 'function') this.#authenticate = authenticate;
-    const { authorize = null } = options;
-    if (authorize !== null && typeof authorize !== 'function') {
-      throw new ConfigError('WrpcClient: options.authorize must be a function');
-    }
-    this.#authorizeLocal = authorize;
+    this.#rights = rightsOf(options);
     const { retry } = options;
     // Opt-in, and NEVER buffering: a call that failed with a listed code is
     // re-issued (fresh packet id) after a jittered backoff, up to
@@ -2148,15 +2155,29 @@ class WrpcClient extends Emitter {
     record.stream?.push(data);
   }
 
-  // The advisory pre-check of a call: settles when the client's `authorize`
-  // answered true for the method's introspected `authz`, rejects with the
-  // local 403 otherwise.
-  #permit(authz, method, kind = 'call') {
-    return Promise.resolve()
-      .then(() => this.#authorizeLocal(authz, { method, kind }))
-      .then((allowed) => {
-        if (allowed !== true) throw toWrpcError(LOCAL_FORBIDDEN);
-      });
+  // What asks the client's rights of one method, by its introspected `authz`,
+  // where an attempt has come to a stage of them — or null for a method that
+  // has nothing to ask by. Anything but `true` refuses, as on a server, but
+  // for `undefined`: this end may not know the record a call names, and the
+  // server does.
+  #permitOf(authz) {
+    const rights = this.#rights;
+    if (rights === null || authz === undefined) return null;
+    return async (stage, context, extra, args) => {
+      const ask = rights[stage];
+      if (ask === null) return;
+      const { principal } = context;
+      const isLast = stage === 'authorize';
+      const word = isLast ? ask(context, principal, authz, args, extra) : ask(context, principal, authz, extra);
+      const allowed = await word;
+      if (allowed !== true && allowed !== undefined) throw toWrpcError(LOCAL_FORBIDDEN);
+    };
+  }
+
+  // Whether what is sent goes through the phases of an attempt (hooks.js):
+  // for the hooks of this client, or for the rights of its method.
+  #isAttempted(permit) {
+    return this.#hooks.isOn || permit !== null;
   }
 
   // Terminal error delivery for one subscription — the `end`-with-error
@@ -2302,9 +2323,9 @@ class WrpcClient extends Emitter {
     const attempt = this.#hooks.open({ ...packet, lastEventId, attempt: ++record.attempts, isHeld: true });
     record.attempt = attempt;
     attempt.isWanted = () => record.attempt === attempt && this.#subscriptions.get(id) === record;
-    const { authz } = record;
-    const authorize = authz === undefined ? null : () => this.#permit(authz, target, 'subscription');
-    this.#prepared(attempt, packet, 'args', 'a', target, { authorize })
+    record.isSent = false;
+    const { permit } = record;
+    this.#prepared(attempt, packet, 'args', 'a', target, { permit })
       .then(() => {
         if (attempt.isOver || !attempt.isWanted()) return;
         this.#sendSubscribe(record, packet);
@@ -2319,7 +2340,8 @@ class WrpcClient extends Emitter {
   #failHooked(record, attempt, error) {
     if (this.#subscriptions.get(record.id) !== record) return;
     this.#subscriptions.delete(record.id);
-    if (this.active) this.send({ type: 'unsubscribe', id: record.id });
+    // The server never heard of one refused before it was sent.
+    if (this.active && record.isSent) this.send({ type: 'unsubscribe', id: record.id });
     const told = () => this.#failSubscription(record, error);
     attempt.failed(error).then(told, told);
   }
@@ -2896,8 +2918,8 @@ class WrpcClient extends Emitter {
     const id = this.#generateId();
     const { signal } = options;
     const packet = { type: 'call', id, method: target, args };
-    const { isOn } = this.#hooks;
-    if (!isOn) {
+    const isAttempted = this.#isAttempted(plan?.permit ?? null);
+    if (!isAttempted) {
       this.#payloads.typed(packet, 'a', target, args);
       const { credential } = this.#renewal;
       if (credential !== null) packet.auth = credential;
@@ -2911,7 +2933,7 @@ class WrpcClient extends Emitter {
     const timeout = options.timeout ? timeoutOf('timeout', options.timeout) : 0;
     if (timeout > 0) packet.timeout = timeout;
     const issue = () => {
-      if (!isOn) return this.#dispatchCall(target, packet, id, signal, timeout);
+      if (!isAttempted) return this.#dispatchCall(target, packet, id, signal, timeout);
       const attempt = this.#hooks.open({ ...packet, args: ownArgs(args), attempt: number, signal });
       return this.#callHooked(attempt, target, packet, { signal, timeout, plan });
     };
@@ -2944,7 +2966,7 @@ class WrpcClient extends Emitter {
   // the server maps them back onto its synthetic packet (copyTraceHeaders).
   #restCall(http, args, options, target, plan, number) {
     const issue = (trace) => {
-      if (!this.#hooks.isOn) {
+      if (!this.#isAttempted(plan.permit)) {
         const deadline = this.#deadlineOf(options);
         return deadline.race(this.#restCallOnce(http, args, options, trace, target, deadline.signal));
       }
@@ -3324,27 +3346,18 @@ class WrpcClient extends Emitter {
       renewedAt: 0,
       generation: 0,
       refusal: null,
-      // What a client with hooks keeps of it: the attempt that is open, how
-      // many there were, the order of its values, what `authorize` reads.
+      // What is kept of one that goes through attempts: the one that is open,
+      // how many there were, the order of its values, what asks its rights —
+      // of every attempt — and whether the server has heard of it.
       attempt: null,
       attempts: 0,
       values: null,
-      authz: this.#authorizeLocal === null ? undefined : authz,
+      permit: this.#permitOf(authz),
+      isSent: false,
     };
-    // The pre-check of a feed is synchronous: its handle is answered now. An
-    // authorize that answers a promise leaves the feed to the server. Asked
-    // before the feed is anybody's: one that throws leaves nothing behind for
-    // a reconnect to open.
-    // Behind hooks it is asked among the phases of every attempt.
-    const asked = record.authz !== undefined && !this.#hooks.isOn;
-    const verdict = asked ? this.#authorizeLocal(authz, { method: target, kind: 'subscription' }) : true;
     const live = this.#subscriptions;
-    if (verdict === true || typeof verdict?.then === 'function') {
-      live.set(id, record);
-      this.#openSubscription(record);
-    } else {
-      queueMicrotask(() => this.#failSubscription(record, LOCAL_FORBIDDEN));
-    }
+    live.set(id, record);
+    this.#openSubscription(record);
     return {
       id,
       unsubscribe: () => this.#unsubscribe(id),
@@ -3358,7 +3371,7 @@ class WrpcClient extends Emitter {
   }
 
   #openSubscription(record) {
-    if (this.#hooks.isOn) return void this.#openHooked(record);
+    if (this.#isAttempted(record.permit)) return void this.#openHooked(record);
     const subscribe = { type: 'subscribe', id: record.id, method: record.target, args: record.args };
     const packet = this.#payloads.typed(subscribe, 'a', record.target, record.args);
     const { credential } = this.#renewal;
@@ -3367,6 +3380,7 @@ class WrpcClient extends Emitter {
   }
 
   #sendSubscribe(record, packet) {
+    record.isSent = true;
     record.generation = this.#renewal.generation;
     if (record.lastEventId !== undefined && record.lastEventId !== null) {
       packet.lastEventId = record.lastEventId;
@@ -3414,12 +3428,12 @@ class WrpcClient extends Emitter {
         // send — one endpoint, two audiences. Every other transport speaks
         // packets as always. Asked per call: a client that fell back to
         // 'http' holds the methods it learnt over its socket.
-        const { authz } = info;
-        const isAsked = this.#authorizeLocal !== null && authz !== undefined;
-        // Behind hooks both checks are phases of every attempt.
-        const plan = { validate: prevalidate, authorize: isAsked ? () => this.#permit(authz, target) : null };
-        let fn = (args = {}, options = {}) => {
-          const refused = this.#hooks.isOn ? null : guard(args);
+        // The rights are the client's own word on a method introspection says
+        // something of: refused here, before anything goes on the wire. In an
+        // attempt the check of the args stands between the two of them.
+        const plan = { validate: prevalidate, permit: this.#permitOf(info.authz) };
+        const fn = (args = {}, options = {}) => {
+          const refused = this.#isAttempted(plan.permit) ? null : guard(args);
           if (refused) return refused;
           if (!info.http || this.#transport.rest !== true) return this.#call(target, args, options, plan);
           let attempts = 0;
@@ -3427,13 +3441,6 @@ class WrpcClient extends Emitter {
           const issue = this.#renewing(once, options);
           return this.#retry ? this.#withRetry(issue, options.signal) : issue();
         };
-        // The advisory pre-check: a method introspection says the caller may
-        // not call is refused here, before anything goes on the wire.
-        if (isAsked) {
-          const call = fn;
-          fn = (args = {}, options = {}) =>
-            this.#hooks.isOn ? call(args, options) : this.#permit(authz, target).then(() => call(args, options));
-        }
         // Per-call metadata, bound once: api.unit.m.withMeta({ idem })(args).
         // Works on both legs — the packet path carries it as the packet's
         // `meta` field, the mapped REST leg as request headers.

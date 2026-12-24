@@ -141,7 +141,8 @@ await WrpcClient.connect(url, {
 | `hooks` | — | The [lifecycle hooks](./hooks.md#client-hooks) of this client: what it calls, what it answers, `onConnect`/`onDisconnect`. `client.addHook(phase, fn)` adds one later. |
 | `observerTimeout` | `1000` | Milliseconds the [observers of a failure](./hooks#observer-timeout) — `onTimeout` and `onError`, together — may keep the caller from hearing of it. `0` waits for none, `Infinity` for as long as they take. |
 | `eventOrder` | `'all'` | How events wait for the hooks of the ones before them, each way: `'all'`, `'event'`, `'none'`, a function, or `{ in, out, limit, bytes, drop }` — see [Event order](./hooks.md#event-order). |
-| `authorize` | — | Refuses a call the introspected `authz` says the caller may not make, before it is sent — see [Checking a right before calling](#checking-a-right-before-calling). |
+| `preAuthorize`, `authorize` | — | Refuse a call the introspected `authz` says the user may not make, before it is sent: the functions of a server's policy, at the same stages — see [Checking a right before calling](#checking-a-right-before-calling). |
+| `principal` | — | Who the user is, for those two and for `context.principal` of every hook: a value, or a function (async too) asked for every attempt. |
 | `headers` | — | Connection-phase headers, re-evaluated per open; validated by `schema.headers` — see [Metadata](./metadata). |
 | `meta` | — | Connection-phase metadata (unvalidated); per-call twin via `{ meta }` / `withMeta()` — see [Metadata](./metadata). |
 | `carrier` | `'auto'` | ws only — how `headers`/`meta` leave on the handshake: real headers from Node, subprotocol tokens from a browser; `'protocol'` / `'query'` force one — see [Choosing the ws carrier](./metadata#choosing-the-ws-carrier-carrier). |
@@ -458,12 +459,46 @@ A reconnect whose `authenticate` succeeds signs back in too.
 ### Checking a right before calling
 
 With the server's `introspection: { authz: true }`, each method carries its
-`authz`, and the client's `authorize(authz, { method, kind })` can refuse a
-call before it is sent — anything but `true` is a `403` with `details: {
-reason: 'forbidden', local: true }`. A feed is checked by a synchronous answer
-only: one that answers a promise is left to the server. It is advice for the
-interface — hide a button, skip a doomed round trip — and the server checks
-regardless.
+`authz`, and the client can refuse a call before it is sent. It takes the two
+functions of the server's [policy](./auth#rights), with the same arguments, so
+one module serves both ends:
+
+```js
+// shared/access.js
+export const preAuthorize = (context, principal, authz, extra) =>
+  kerberos.isAllowed({ principal, resource: resourceOf(authz, extra.args), action: authz.action });
+
+// the page
+const client = await connect(url, {
+  preAuthorize,
+  // What only a page knows: the record it has loaded already.
+  authorize: (context, principal, authz, args) => {
+    const patient = cache.get(args.id);
+    if (patient === undefined) return undefined; // the server knows
+    return kerberos.isAllowed({ principal, resource: toResource(patient), action: authz.action });
+  },
+  principal: () => session.user,
+});
+```
+
+| | When | Is handed |
+| --- | --- | --- |
+| `preAuthorize` | behind `onRequest`, before the args are checked | `(context, principal, authz, extra)`; `extra.args` are the caller's |
+| `authorize` | behind `validatorCompiler`, before `preHandler` | `(context, principal, authz, args, extra)`: the args that leave, as `preValidation` hooks left them |
+
+`true` lets the call go. So does `undefined`, which on a server refuses: this
+end may not know the record a call names, and the server does. Anything else is
+a `403` with `details: { reason: 'forbidden', local: true }`, and nothing goes on
+the wire. What a function throws rejects the call as it is, and is neither
+retried nor refreshed for.
+
+A [feed](./subscriptions) is asked the same way, by a function that answers a
+promise too, and again every time it is opened again. `context.role` is
+`'caller'` here and `'handler'` on a server.
+
+It is advice for the interface — hide a button, skip a doomed round trip: the
+server asks its own functions regardless. A call by name (`client.call`) and a
+method without an `authz` are asked nothing.
 
 ## Transport fallback
 

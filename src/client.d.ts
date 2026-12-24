@@ -6,7 +6,7 @@
 
 import type { Encryption, EncryptionInfo } from './encryption/browser.js';
 import type { WrpcError } from './errors.js';
-import type { EventOrderLimits, EventOrderMode, HookExtra, RequestHead } from './rpc.js';
+import type { EventOrderLimits, EventOrderMode, HookExtra, Principal, RequestHead } from './rpc.js';
 
 /**
  * Structural view of a node Writable — what finalize()/pipe() need. Typed
@@ -1408,6 +1408,8 @@ export interface ClientHookContext {
   readonly signal: AbortSignal | null;
   /** The attempt's own: what one phase leaves for the next. */
   state: Record<string, any>;
+  /** Who the `principal` option says the user is; null without one. */
+  principal: Principal | null;
   readonly log: Record<'debug' | 'info' | 'warn' | 'error', (entry: object, message?: string) => void>;
   /** A server's, inside a host framework. */
   readonly request: null;
@@ -1644,13 +1646,35 @@ export interface WrpcClientOptions {
    */
   onSignOut?: (client: WrpcClient<any>, info: SignOutInfo) => unknown;
   /**
-   * The advisory pre-check of a method's `authz` (in introspection under the
-   * server's `introspection: { authz: true }`): anything but `true` refuses
-   * the call locally — a 403 with `details: { reason: 'forbidden', local:
-   * true }`, nothing on the wire. A feed is checked only by a synchronous
-   * answer. The server checks regardless.
+   * The advisory rights of a method, by the `authz` introspection carries of
+   * it (under the server's `introspection: { authz: true }`): the functions
+   * of a server's policy, at the same stages — `preAuthorize` before the
+   * args are checked and `authorize` behind it, with the args that leave —
+   * and with the same arguments. Anything but `true` refuses locally — a 403
+   * with `details: { reason: 'forbidden', local: true }`, nothing on the
+   * wire — but for `undefined`: this end does not know, and the server,
+   * which asks its own in any case, says. The principal is what the
+   * `principal` option says, null without one.
    */
-  authorize?: (authz: unknown, info: { method: string; kind: 'call' | 'subscription' }) => boolean | Promise<boolean>;
+  preAuthorize?: (
+    context: ClientHookContext,
+    principal: any,
+    authz: any,
+    extra: HookExtra,
+  ) => boolean | undefined | Promise<boolean | undefined>;
+  /** See `preAuthorize`. */
+  authorize?: (
+    context: ClientHookContext,
+    principal: any,
+    authz: any,
+    args: any,
+    extra: HookExtra,
+  ) => boolean | undefined | Promise<boolean | undefined>;
+  /**
+   * Who the user is, for the rights above and for `context.principal` of
+   * every hook: a value, or a function asked for every attempt.
+   */
+  principal?: Principal | null | (() => Principal | null | Promise<Principal | null>);
   /**
    * Connection-phase headers, re-evaluated on every open (function form
    * included) so a reconnect presents fresh values. They ride as REAL

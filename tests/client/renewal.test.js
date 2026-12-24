@@ -515,55 +515,6 @@ describe('bearerAuth: nobody is signed in', () => {
   });
 });
 
-describe('client: the advisory pre-check of a feed', () => {
-  const guarded = async (t, authorize) => {
-    let started = 0;
-    const feed = procedure({
-      auth: { authz: { action: 'watch' } },
-      handler: async function* () {
-        started++;
-        yield 1;
-        await new Promise(() => {});
-      },
-    });
-    const { server, url } = await bootServer(t, {
-      router: defineRouter({ p: { feed } }),
-      introspection: { authz: true },
-      auth: { authenticate: () => ({ id: 'u1' }) },
-    });
-    const client = await WrpcClient.connect(url, {
-      heartbeat: false,
-      logger: false,
-      reconnect: { minDelay: 5, maxDelay: 10 },
-      credential: () => 'token',
-      authorize,
-    });
-    t.after(() => void client.close());
-    await client.load('p');
-    return { server, client, count: () => started };
-  };
-
-  it('should leave nothing behind when it throws', async (t) => {
-    const { server, client, count } = await guarded(t, () => {
-      throw new Error('boom');
-    });
-    assert.throws(() => client.api.p.feed.subscribe({}, {}), /boom/);
-    const back = new Promise((resolve) => client.once('reconnect', resolve));
-    for (const peer of server.rpc.clients) peer.close();
-    assert.equal((await back).subscriptions, 0);
-    assert.equal(count(), 0);
-  });
-
-  it('should refuse anything but true, and leave a promise to the server', async (t) => {
-    const refused = await guarded(t, () => undefined);
-    const error = await new Promise((resolve) => refused.client.api.p.feed.subscribe({}, { onError: resolve }));
-    assert.deepEqual([error.code, error.details.local], [403, true]);
-    const asked = await guarded(t, async () => false);
-    await new Promise((resolve) => asked.client.api.p.feed.subscribe({}, { onData: resolve }));
-    assert.equal(asked.count(), 1);
-  });
-});
-
 describe('client: the options of a renewal', () => {
   const refuses = (options, message) =>
     assert.rejects(WrpcClient.connect('ws://127.0.0.1:1', { logger: false, ...options }), (error) => {
@@ -577,7 +528,8 @@ describe('client: the options of a renewal', () => {
     ['a signOut that is no mode', { signOut: 'logout' }, /signOut must be 'anonymous' or 'close'/],
     ['an onSignOut that is no function', { onSignOut: true }, /onSignOut must be a function/],
     ['a credential that is no function', { credential: 'token' }, /credential must be a function/],
-    ['an authorize that is no function', { authorize: {} }, /authorize must be a function/],
+    ['a preAuthorize that is no function', { preAuthorize: true }, /options\.preAuthorize must be a function/],
+    ['an authorize that is no function', { authorize: {} }, /options\.authorize must be a function/],
     ['a refresh without a handler', { refresh: { on: [401] } }, /refresh must be a function or/],
     ['fatal codes that are no list', { refresh: { handler, fatal: 401 } }, /refresh\.fatal must be an array/],
     ['no attempts', { refresh: { handler, retry: { attempts: 0 } } }, /retry\.attempts must be a positive integer/],

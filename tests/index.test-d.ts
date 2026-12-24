@@ -1246,9 +1246,24 @@ expectAssignable<ErrorCode>(configError.code);
     },
     signOut: 'close',
     onSignOut: async (client: WrpcClient, info: wrpc.SignOutInfo) => void info.reason,
-    authorize: (authz: unknown, info: { method: string; kind: 'call' | 'subscription' }) =>
-      info.kind === 'call' && authz !== null,
+    preAuthorize: (context, principal, authz, extra) => context.role === 'caller' && extra.args.id === principal?.id,
+    authorize: async (context, principal, authz, args) => (args.known ? true : undefined),
+    principal: async () => ({ id: 'u1' }),
   });
+  // One function for both ends, and for a cluster ask.
+  const preAuthorize: wrpc.PreAuthorizeFunction<wrpc.RightsContext> = (context, principal, authz, extra) =>
+    extra.args.id === principal.id;
+  const authorize: wrpc.AuthorizeFunction<wrpc.RightsContext> = async (context, principal, authz, args) => {
+    context.state.record = args.id;
+    return context.method !== null && principal.id === args.id;
+  };
+  expectAssignable<wrpc.ServerAuth>({ preAuthorize, authorize });
+  expectAssignable<wrpc.WrpcClientOptions>({ preAuthorize, authorize, principal: { id: 'u1' } });
+  expectAssignable<wrpc.WrpcClientOptions>({ principal: () => null });
+  expectError<wrpc.WrpcClientOptions>({ authorize: true });
+  expectError<wrpc.WrpcClientOptions>({ principal: 'u1' });
+  expectAssignable<wrpc.RightsContext>({} as wrpc.Context);
+  expectAssignable<wrpc.RightsContext>({} as wrpc.ClientHookContext);
   expectAssignable<wrpc.WrpcClientOptions>({ refresh: { handler: async () => {}, retry: false } });
   expectError<wrpc.WrpcClientOptions>({ signOut: 'logout' });
   expectType<boolean>(({} as WrpcClient).signedOut);

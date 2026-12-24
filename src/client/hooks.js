@@ -5,9 +5,9 @@
 // an event it hears, at the end that handles. One function may serve both:
 // `context.role` says which it is called for.
 //
-//   caller:   onRequest → [authorize] → (onSubscribe) → preValidation →
-//             [validation] → preHandler → preSerialization → onSend →
-//             [write … answer] → preParsing → [parsing] → onResponse
+//   caller:   onRequest → [preAuthorize] → (onSubscribe) → preValidation →
+//             [validation] → [authorize] → preHandler → preSerialization →
+//             onSend → [write … answer] → preParsing → [parsing] → onResponse
 //   handler:  onRequest → preParsing → [parsing] → preValidation →
 //             preHandler → [responder, listeners] → preSerialization →
 //             onSend → [write] → onResponse
@@ -56,6 +56,8 @@ class ClientContext {
   state = {};
   // A server's, where it stands inside a host framework.
   request = null;
+  // Who the client's `principal` option says the user is.
+  principal = null;
 
   constructor(client, log, { role = 'caller', attempt = 1, method, meta, signal = null }) {
     this.client = client;
@@ -110,16 +112,28 @@ class Attempt {
     }
   }
 
+  // The client's own word on a right of this attempt, where its method has
+  // one to ask about: `permit` rejects where it is refused.
+  async #ask(permit, stage, args = undefined) {
+    if (permit === null) return;
+    await permit(stage, this.context, this.call.extra, args);
+    this.#check();
+  }
+
+  async #identify() {
+    if (!this.#hooks.hasPrincipal) return;
+    await this.#hooks.identify(this.context);
+    this.#check();
+  }
+
   /** The caller's phases before the write; answers the args to be written. */
-  prepare({ authorize = null, validate = null } = {}) {
+  prepare({ permit = null, validate = null } = {}) {
     const { call } = this;
     call.begun = true;
     return this.#own(async () => {
+      await this.#identify();
       await this.#run('onRequest', call.head);
-      if (authorize !== null) {
-        await authorize();
-        this.#check();
-      }
+      await this.#ask(permit, 'preAuthorize');
       if (call.head.type === 'subscribe') {
         await this.#run('onSubscribe', call.head);
         this.#subscribed = true;
@@ -127,6 +141,7 @@ class Attempt {
       const args = call.parse();
       await this.#run('preValidation', args);
       validate?.(args);
+      await this.#ask(permit, 'authorize', args);
       await this.#run('preHandler', args);
       return this.#shape(args);
     });
@@ -137,6 +152,7 @@ class Attempt {
     const { call } = this;
     call.begun = true;
     return this.#own(async () => {
+      await this.#identify();
       await this.#run('onRequest', call.head);
       if (refusal !== null) throw refusal;
       if (this.#lists.preParsing.length > 0) {
@@ -317,6 +333,8 @@ class ClientHooks {
   #out = null;
   #dropped = 0;
   #observerTimeout;
+  // Who the user is: a value, or a function asked for every attempt.
+  #principal;
   // What a closed connection ends: feeds, events, asks. A call is settled by
   // the client, with everything else that waits for an answer.
   #live = new Set();
@@ -325,7 +343,8 @@ class ClientHooks {
   /** Whether any phase of an invocation has a hook: a client asks before it makes an attempt. */
   isOn = false;
 
-  constructor({ hooks, eventOrder, observerTimeout = OBSERVER_TIMEOUT }, host) {
+  constructor({ hooks, eventOrder, observerTimeout = OBSERVER_TIMEOUT, principal = null }, host) {
+    this.#principal = principal;
     this.#lists = normalizeHooks(hooks, HOOK_PHASES, 'WrpcClient');
     this.#order = normalizeEventOrder(eventOrder, 'WrpcClient');
     this.#observerTimeout = checkLimit('WrpcClient', 'observerTimeout', observerTimeout);
@@ -336,6 +355,15 @@ class ClientHooks {
   /** When the observers of what happens now stop being waited for. */
   until() {
     return observersUntil(this.#observerTimeout);
+  }
+
+  get hasPrincipal() {
+    return this.#principal !== null;
+  }
+
+  async identify(context) {
+    const principal = this.#principal;
+    context.principal = (typeof principal === 'function' ? await principal() : principal) ?? null;
   }
 
   hookFailed(phase, error) {

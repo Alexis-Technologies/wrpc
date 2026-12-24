@@ -299,8 +299,9 @@ const ENTRIES = [
   // carrier of the base entry and on SSE's query and ready frame: 41,274 B
   // against 40,960. 41 -> 42: the client's half of typed payloads, as the
   // main entry's — 42,020 B against 41,984. 42 -> 51: the client's hooks,
-  // as the main entry's — 50,990 B.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 51 },
+  // as the main entry's — 50,990 B. 51 -> 52: the client's `authorize` and
+  // its `principal`, over by 41 (the main entry stands at 49.5 KB of 50).
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 52 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

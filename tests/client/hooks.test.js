@@ -305,28 +305,31 @@ describe('a call and its hooks', () => {
     assert.deepEqual([phases, seen.length], [['preValidation', 'validation'], 1]);
   });
 
-  it('should ask authorize behind onRequest, and refuse locally', async (t) => {
+  it('should ask each right at its stage, and refuse locally', async (t) => {
     const phases = [];
     const { url } = await bootServer(t, { router: itemsRouter() });
-    let allowed = true;
-    const authorize = () => {
-      phases.push('authorize');
-      return allowed;
+    let refused = null;
+    const right = (name) => () => {
+      phases.push(name);
+      return name !== refused;
     };
     const hooks = {};
-    for (const phase of ['onRequest', 'preValidation', 'onError', 'onResponse']) {
+    for (const phase of ['onRequest', 'preValidation', 'preHandler', 'onError', 'onResponse']) {
       hooks[phase] = async () => void phases.push(phase);
     }
-    const client = await connectClient(t, url, { authorize, hooks });
+    const rights = { preAuthorize: right('preAuthorize'), authorize: right('authorize') };
+    const client = await connectClient(t, url, { ...rights, hooks });
     client.use({ items: { save: { authz: { action: 'save' } } } });
     await client.api.items.save({ body: { n: 1 } });
     await timers.setTimeout(5);
-    assert.deepEqual(phases, ['onRequest', 'authorize', 'preValidation', 'onResponse']);
-    allowed = false;
-    phases.length = 0;
-    const refused = { code: 403, details: { reason: 'forbidden', local: true } };
-    await assert.rejects(client.api.items.save({ body: { n: 1 } }), refused);
-    assert.deepEqual(phases, ['onRequest', 'authorize', 'onError', 'onResponse']);
+    const passed = ['onRequest', 'preAuthorize', 'preValidation', 'authorize', 'preHandler'];
+    assert.deepEqual(phases, [...passed, 'onResponse']);
+    for (refused of ['preAuthorize', 'authorize']) {
+      phases.length = 0;
+      const error = { code: 403, details: { reason: 'forbidden', local: true } };
+      await assert.rejects(client.api.items.save({ body: { n: 1 } }), error);
+      assert.deepEqual(phases, [...passed.slice(0, passed.indexOf(refused) + 1), 'onError', 'onResponse']);
+    }
   });
 });
 
