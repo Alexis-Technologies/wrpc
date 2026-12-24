@@ -8,6 +8,7 @@ const { EventEmitter } = require('node:events');
 const { WrpcClient, defineRouter, procedure } = require('../../index.js');
 const { createWrpc } = require('../../src/adapters/express.js');
 const { createUwsEngine } = require('../../src/adapters/uws.js');
+const { waitFor } = require('../helpers/wait.js');
 const { optional, requireUws } = require('./boots.js');
 
 const express = optional('express');
@@ -183,11 +184,15 @@ describe('express adapter', () => {
     'should let a call in flight finish before the sockets are closed with close({ drain })',
     { skip: noExpress },
     async (t) => {
+      let isRunning = false;
       const slow = defineRouter({
         probe: {
           slow: procedure({
             access: 'public',
-            handler: () => new Promise((resolve) => setTimeout(() => resolve('done'), 80)),
+            handler: () => {
+              isRunning = true;
+              return new Promise((resolve) => setTimeout(() => resolve('done'), 80));
+            },
           }),
         },
       });
@@ -195,7 +200,7 @@ describe('express adapter', () => {
       const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/`, { heartbeat: false, reconnect: false });
       t.after(() => void client.close());
       const answer = client.call('probe/slow', {});
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await waitFor(() => isRunning);
       // The middleware's close took no drain: a deploy cut every call in flight,
       // where the Server shell's close({ drain }) lets it finish.
       await wrpc.close({ drain: 1000 });

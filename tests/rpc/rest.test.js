@@ -6,6 +6,7 @@
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
 
 const { defineRouter, procedure, effectiveSchema } = require('../../index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
@@ -187,47 +188,6 @@ describe('effectiveSchema: default wrpc error responses with user override', () 
     const { response } = effectiveSchema(proc);
     assert.strictEqual(response[500], mine);
     assert.strictEqual('503' in response, false);
-  });
-});
-
-describe('invokeBare keeps queue/timeout semantics without hooks or validators', () => {
-  it('should answer 408 on timeout', async () => {
-    const proc = procedure({
-      access: 'public',
-      timeout: 20,
-      handler: () => new Promise(() => {}),
-    });
-    await assert.rejects(proc.invokeBare({ signal: null }, {}), (error) => error.code === 408);
-  });
-
-  it('should answer 503 on queue overflow and hold the slot until the handler settles', async () => {
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const proc = procedure({
-      access: 'public',
-      queue: { concurrency: 1, size: 0 },
-      handler: () => gate,
-    });
-    const first = proc.invokeBare({ signal: null }, {});
-    await assert.rejects(proc.invokeBare({ signal: null }, {}), (error) => error.code === 503);
-    release(42);
-    assert.strictEqual(await first, 42);
-  });
-
-  it('should skip input validators and hooks by contract', async () => {
-    const proc = procedure({
-      access: 'public',
-      input: () => {
-        throw new Error('input validator must not run');
-      },
-      preHandler: () => {
-        throw new Error('hook must not run');
-      },
-      handler: async (_ctx, args) => args,
-    });
-    assert.deepStrictEqual(await proc.invokeBare({ signal: null }, { ok: 1 }), { ok: 1 });
   });
 });
 
@@ -1053,5 +1013,117 @@ describe('http.headers and http.cache', () => {
     const missing = await fetch(`${base}/mine`);
     assert.strictEqual(missing.status, 403);
     assert.strictEqual(missing.headers.get('cache-control'), null);
+  });
+});
+
+describe('what an endpoint reads', () => {
+  const boot = async (t, options = {}) => {
+    const runs = [];
+    const router = defineRouter({
+      items: {
+        create: procedure({
+          access: 'public',
+          http: { method: 'POST', path: '/items' },
+          handler: async (_context, { query, body }) => {
+            runs.push(body);
+            return { query, body: body === undefined ? 'none' : body };
+          },
+        }),
+      },
+    });
+    const { origin } = await bootServer(t, { router, ...options });
+    const post = async (path, body) => {
+      const res = await fetch(`${origin}/api${path}`, { method: 'POST', body });
+      return { status: res.status, body: await res.json() };
+    };
+    return { post, runs };
+  };
+
+  it('should answer 400 to a body that is not JSON, declared or conventional, and run nothing', async (t) => {
+    const { post, runs } = await boot(t);
+    const wire = { message: 'Bad Request', code: 400 };
+    assert.deepStrictEqual(await post('/items', '{"n":'), { status: 400, body: wire });
+    const conventional = await post('/items/create', 'plain text');
+    assert.strictEqual(conventional.status, 400);
+    assert.deepStrictEqual(conventional.body.error, wire);
+    assert.deepStrictEqual(runs, [], 'a handler ran on a body nobody could read');
+  });
+
+  it('should take no body, an empty one and the literal null for nothing said', async (t) => {
+    const { post } = await boot(t);
+    for (const body of [undefined, '', 'null']) {
+      assert.deepStrictEqual(await post('/items', body), { status: 200, body: { query: {}, body: 'none' } });
+    }
+  });
+
+  it('should read a query name that comes twice as a list, and no prototype out of one', async (t) => {
+    const { post } = await boot(t);
+    const { body } = await post('/items?tag=a&one=1&tag=b&tag=c', '{}');
+    assert.deepStrictEqual(body.query, { tag: ['a', 'b', 'c'], one: '1' });
+    const hostile = await post('/items?__proto__=x&__proto__=y', '{}');
+    assert.ok(Object.hasOwn(hostile.body.query, '__proto__'));
+    assert.strictEqual({}.x, undefined);
+  });
+});
+
+describe('what an endpoint answers that is no JSON', () => {
+  const PUBLIC = Object.freeze({ access: 'public' });
+  const endpoint = (path, handler, headers = undefined) =>
+    procedure({ ...PUBLIC, http: { method: 'GET', path, ...(headers ? { headers } : {}) }, handler });
+  const router = (hooks = {}) =>
+    defineRouter(
+      {
+        files: {
+          csv: endpoint('/csv', async () => 'a,b', { 'content-type': 'text/csv' }),
+          font: endpoint('/font', async () => Uint8Array.of(0, 1, 0, 0), { 'Content-Type': 'font/ttf' }),
+          bare: endpoint('/bare', async () => Uint8Array.of(1)),
+          stream: endpoint('/stream', async () => Readable.from(['x']), { 'content-type': 'text/plain' }),
+          text: endpoint('/text', async () => 'plain'),
+          failed: endpoint(
+            '/failed',
+            async () => {
+              throw Object.assign(new Error('No rows'), { code: 404 });
+            },
+            { 'content-type': 'text/csv' },
+          ),
+        },
+      },
+      { hooks },
+    );
+  const answer = async (origin, path) => {
+    const res = await fetch(`${origin}/api/${path}`);
+    return [res.status, res.headers.get('content-type'), Buffer.from(await res.arrayBuffer()).toString('latin1')];
+  };
+
+  it('should leave as the handler made it under a type of its own, and be refused where it could only break', async (t) => {
+    const { origin } = await bootServer(t, { router: router() });
+    assert.deepEqual(await answer(origin, 'csv'), [200, 'text/csv', 'a,b']);
+    // A font begins as an attachments frame does, and is none.
+    assert.deepEqual(await answer(origin, 'font'), [200, 'font/ttf', '\u0000\u0001\u0000\u0000']);
+    assert.deepEqual(await answer(origin, 'text'), [200, 'application/json', '"plain"']);
+    const [status, type, body] = await answer(origin, 'failed');
+    assert.deepEqual([status, type, JSON.parse(body).message], [404, 'application/json; charset=utf-8', 'No rows']);
+    // Bytes nobody named, a stream no host of the core's sends: said, where a stream used to be the JSON of its fields.
+    for (const path of ['bare', 'stream']) assert.equal((await answer(origin, path))[0], 501, path);
+  });
+
+  it('should be handed to onSend as it leaves, and read by the client as the same result', async (t) => {
+    const seen = [];
+    const onSend = async (_context, head, payload, extra) => {
+      if (head.error) return undefined;
+      seen.push([typeof payload === 'string' ? payload : payload?.length, extra.format]);
+      return payload === 'a,b' ? 'a,b,c' : undefined;
+    };
+    const { origin } = await bootServer(t, { router: router({ onSend }) });
+    const client = await connectClient(t, `${origin}/api`);
+    client.use({
+      files: { csv: { http: { method: 'GET', path: '/csv' } }, font: { http: { method: 'GET', path: '/font' } } },
+    });
+    assert.equal(await client.api.files.csv(), 'a,b,c');
+    assert.deepEqual(await client.api.files.font(), Uint8Array.of(0, 1, 0, 0));
+    assert.deepEqual(seen, [
+      ['a,b', 'raw'],
+      [4, 'raw'],
+    ]);
   });
 });

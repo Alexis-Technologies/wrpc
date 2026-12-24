@@ -417,6 +417,8 @@ describe('createServerTelemetry', () => {
       assert.doesNotThrow(() => otel.recordRooms(1));
       assert.doesNotThrow(() => otel.recordWatch(1, 'watch'));
       assert.doesNotThrow(() => otel.recordIdentityEnd('feed', 'expired'));
+      assert.doesNotThrow(() => otel.recordHookFailure('onError', 'stalled'));
+      assert.doesNotThrow(() => otel.recordEventDropped());
       assert.doesNotThrow(() => otel.recordClusterVerification('badsig'));
       assert.doesNotThrow(() => otel.recordRtcAssertion('ok'));
     });

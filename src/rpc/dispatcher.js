@@ -1,16 +1,30 @@
 'use strict';
 
-const { jsonParse } = require('../utils.js');
+const { FIELD_OF, readMessage } = require('../raw.js');
 const { WrpcReadable, overCap, shown, paceReader, ledgerOf } = require('../streams.js');
 const { chunkDecode } = require('../chunks.js');
 const { negotiate } = require('../compression/index.js');
-const { hasBytes, encodeAttachments, isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
-const { FRAME_MARK, FRAME_PROTOARRAY, TYPED_IN } = require('../wire.js');
+const { isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
+const { FRAME_MARK, FRAME_PROTOARRAY, TYPED_IN, RAW_IN } = require('../wire.js');
+const { EventOrder, normalizeEventOrder } = require('../event-order.js');
 const { runSubscription } = require('./subscriptions.js');
-const { written, answerHead } = require('./server-transport.js');
-const { types, typedData } = require('./payloads.js');
-const { runHooks, runShaping, runHooksSafe } = require('./router.js');
-const { publicErrorMessage, publicErrorDetails, wireError, clip, levelFor } = require('./errors.js');
+const { written } = require('./server-transport.js');
+const { types, typedData, framedPayload } = require('./payloads.js');
+const {
+  Input,
+  Invocation,
+  arrivedAs,
+  formOf,
+  runHooks,
+  runParsing,
+  runSending,
+  observersUntil,
+  runHooksSafe,
+  answerHead,
+} = require('../lifecycle.js');
+const { EMPTY_HOOKS, timeoutRace } = require('./router.js');
+const { streamOf, discard } = require('./rest.js');
+const { wireError, errorText, codeOf, clip, levelFor } = require('./errors.js');
 const { SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { WrpcError, ClosedError } = require('../errors.js');
 
@@ -115,8 +129,6 @@ const sanitizeMeta = (value, limit) => {
   return Object.freeze(value);
 };
 
-const isError = (value) => value?.constructor?.name?.includes('Error') || false;
-
 // Monotonic where available; Date.now is the fallback for a host without it.
 const now = () => (typeof performance === 'object' ? performance.now() : Date.now());
 
@@ -129,7 +141,23 @@ const split = (text, separator) => {
 // No query string is the common REST call, and URLSearchParams + fromEntries
 // cost it ~58 ns to parse nothing, against ~6 (bench/http-call.js); the
 // answer is the same empty object either way.
-const parseParams = (params) => (params ? Object.fromEntries(new URLSearchParams(params)) : {});
+//
+// A name that comes twice is a list of its values, in their order, as in
+// fastify and in what a client's own REST call writes of an array — the
+// last one used to be all that was left of `?tag=a&tag=b`. Through a Map:
+// fromEntries creates the own `__proto__` an assignment would not.
+const parseParams = (params) => {
+  if (!params) return {};
+  const values = new Map();
+  for (const pair of new URLSearchParams(params)) {
+    const name = pair[0];
+    const seen = values.get(name);
+    if (seen === undefined) values.set(name, pair[1]);
+    else if (Array.isArray(seen)) seen.push(pair[1]);
+    else values.set(name, [seen, pair[1]]);
+  }
+  return Object.fromEntries(values);
+};
 
 // 'unit/name', 'unit.vN/name' -> { unit, version, name }.
 // Split on the FIRST dot only: 'unit.v1.2/m' must look up version 'v1.2'
@@ -203,9 +231,7 @@ const takeCredential = (packet) => {
 const admitCall = (client, router, proc, context, credential = null) => {
   const policy = client.gate.policyFor(router, proc);
   if (policy !== null) return client.gate.check(client, context, policy, credential);
-  if (hasSession(client)) return null;
-  const code = refusedFor(client);
-  return new WrpcError(code === 503 ? 'Session store unavailable' : 'Forbidden', { code });
+  return hasSession(client) ? null : noSession(refusedFor(client));
 };
 
 const isPending = (value) => value !== null && typeof value.then === 'function';
@@ -220,13 +246,30 @@ const refusalLevel = (client, code, kind) => {
   return levelFor(client, `${kind}.refused`);
 };
 
-const refuseCall = (client, id, code, method, event) => {
+// The 3.1 refusal of a call without a session, as an error.
+const noSession = (code, expose = false) =>
+  new WrpcError(code === 503 ? 'Session store unavailable' : 'Forbidden', expose ? { code, expose } : { code });
+
+// The level of a failure's own line. A deadline the CALLER set, shorter than
+// the procedure's own, is its to choose and to miss: not an error-level line
+// with a stack for each. A procedure that outran its own timeout still is.
+// Nor is a 429: what a handler answers a caller that asked for more than it
+// may have — one download too many (`maxOutboundStreams`), a rate limit of
+// the application's own — is that caller's to drive in a loop, each one a
+// line with a stack.
+const failureLevel = (client, proc, code, budget) => {
+  const callers = code === 408 && budget > 0 && (proc.timeout === 0 || budget < proc.timeout);
+  if (callers) return levelFor(client, 'call.deadline');
+  return code === 429 ? levelFor(client, 'call.limited') : 'error';
+};
+
+const refuseCall = (client, id, code, method, target, event) => {
   let level = 'warn';
   if (code === 429) level = 'debug';
   else if (code === 503) level = 'info';
   const clipped = clip(method);
   client.log[level]({ event, code, id: clip(id), method: clipped }, `${client.source}\tCALL\t${clipped}\t${code}`);
-  client.otel.recordCall(method, 'error', code);
+  client.otel.recordCall(target, 'error', code);
   client.error(code, { id, level: 'debug' });
 };
 
@@ -263,73 +306,158 @@ const release = (client, id, controller) => {
 // ~4% (bench/http-call.js) — and the walk above is not made twice.
 const UNWRITTEN = Object.freeze({ field: 'result', payload: undefined, projected: false });
 
-const serializeAnswer = (client, serialize, callback, hooked, method = null) => {
+const serializeAnswer = (client, serialize, callback, hooks, method, stream) => {
   const { result } = callback;
   if (result === undefined) return UNWRITTEN;
+  // An endpoint may answer what is no JSON: a file, a page, a CSV.
+  if (client.http) {
+    const own = client.ownBody(result);
+    if (own !== null) return own;
+  }
+  if (stream !== null) {
+    const message = 'A stream cannot be the result here: only an endpoint of a host framework sends one';
+    throw new WrpcError(message, { code: 501, expose: true });
+  }
+  const hooked = hooks.onSend.length > 0;
   // A result its connection types (protocol.md#typed-payloads): written by
   // the schema both ends agreed on, in place of the serializer — whose
-  // projection a schema already is. A hook is handed the JSON.
-  const { codec } = client;
+  // projection a schema already is.
   // The key is built only on a connection that agreed on any: a JSON one
   // pays one read here, never a string per call. A result that does not
   // fit its schema comes back null, and is written as any other below.
   if (method !== null && types(client)) {
-    const typed = typedData(client, `r:${method}`, result, 'result');
-    if (typed !== null) {
-      if (hooked) typed.payload = JSON.stringify(result);
-      return typed;
-    }
+    const typed = typedData(client, `r:${method}`, result, 'result', hooked, hooks.preSerialization.length > 0);
+    if (typed !== null) return typed;
   }
-  if (client.attachments && (codec === null || codec.negotiated === true) && hasBytes(result)) {
-    if (serialize !== null) {
-      throw new WrpcError('A result that holds bytes cannot go through a serializer: set serializer: false on it', {
-        code: 500,
-        expose: true,
-      });
-    }
-    // The frame of the connection: a negotiated codec writes its header.
-    const frame = codec === null ? encodeAttachments(callback) : codec.encode(callback, null, true);
-    return { field: 'result', payload: frame, projected: false };
+  const framed = framedPayload(client, callback, 'result');
+  if (framed !== null) {
+    if (serialize === null) return framed;
+    throw new WrpcError('A result that holds bytes cannot go through a serializer: set serializer: false on it', {
+      code: 500,
+      expose: true,
+    });
   }
   if (serialize !== null) {
     return { field: 'result', payload: written(serialize, result, method ?? 'a result'), projected: true };
   }
-  if (!hooked) return UNWRITTEN;
-  return { field: 'result', payload: JSON.stringify(result), projected: false };
+  return hooked ? { field: 'result', payload: JSON.stringify(result), projected: false } : UNWRITTEN;
 };
 
-// onSend: each hook is handed the payload the Serialization stage wrote —
-// a JSON string, or the attachments frame of an answer that holds bytes —
-// and one that answers a value replaces it, in the same form. The packet
-// it reads says which answer this is and holds no result (answerHead);
-// `replaced` tells a path that would write the result by a schema of its
-// own (a typed REST body) that the hook's word is the answer.
-const runSendHooks = async (hooks, context, packet, serialized) => {
-  const head = answerHead(packet.id);
-  let payload = serialized.payload;
-  let replaced = false;
-  for (let i = 0; i < hooks.length; i++) {
-    const hook = hooks[i];
-    const next = await hook(context, head, payload);
-    if (next === undefined) continue;
-    payload = next;
-    replaced = true;
-  }
-  if (!replaced) return serialized;
-  if (typeof payload !== 'string' && !(payload instanceof Uint8Array && isAttachmentsFrame(payload))) {
-    throw new WrpcError('onSend must answer the payload as a string or an attachments frame', { code: 500 });
-  }
-  return { field: serialized.field, payload, projected: true, replaced: true };
+// The code of what an invocation failed with, asked while it still says who
+// was at work: a hook, or the handler (codeOf).
+const statusOf = (client, error, call) =>
+  codeOf(error, (client.hostRequest ?? null) !== null, call !== null && call.handling);
+
+const PART_OF = { __proto__: null, call: 'args', subscribe: 'args', event: 'data' };
+
+// A payload that arrived unparsed: written by a schema (`letter`: its part
+// in the connection's table — protocol.md#typed-payloads) or left raw for a
+// preParsing hook, or because it alone does not parse. null for one that
+// came parsed with its packet, the ordinary case: nothing is made for it.
+const inputOf = (client, packet, router, letter) => {
+  // Said here too: the ordinary packet pays two reads, and no closure.
+  if (packet[RAW_IN] === undefined && packet[TYPED_IN] !== true) return null;
+  const keyOf = () => `${letter}:${packet.type === 'event' ? packet.name : packet.method}`;
+  const payload = packet[FIELD_OF[packet.type]];
+  return arrivedAs(packet, PART_OF[packet.type], payload, client.codec?.payloads, keyOf, router.parsesRaw === true);
 };
 
-// `parse`: the Parsing stage of a payload that arrived unparsed — a REST
-// body — run after access and preParsing; one that throws answers 400. A
-// packet's args were parsed with its frame, and have none.
-const handleRpc = async (client, packet, router, parse = null) => {
+// The packet as it arrived (`extra.source`), without its credential; its
+// payload is parsed when it is read.
+const sourceOf = (packet, field, input) => {
+  const source = {};
+  for (const key in packet) {
+    if (key === field || key === 'auth' || key === PROTO_KEY || packet[key] === undefined) continue;
+    source[key] = packet[key];
+  }
+  if (field !== null) Object.defineProperty(source, field, { enumerable: true, get: () => input.value });
+  return Object.freeze(source);
+};
+
+// What the hooks of one invocation share. `input`: how its payload arrived,
+// null for one parsed with its packet; a REST call's packet holds its body
+// raw, and is the source as it is.
+const invocationOf = (client, packet, context, given, via) => {
+  const { type, id = null } = packet;
+  const field = FIELD_OF[type];
+  const input = given ?? Input.parsed(PART_OF[type], (value) => formOf(client.codec, value), packet[field]);
+  const head = { type, id, method: context.method, meta: context.callMeta };
+  if (type === 'subscribe') head.lastEventId = packet.lastEventId ?? null;
+  const source = input.source ?? (() => sourceOf(packet, via === 'rest' ? null : field, input));
+  return new Invocation({ transport: client.transportKind, via, head, input, source });
+};
+
+// The host framework's request an invocation comes with, as it is when its
+// packet is dispatched: an event may wait behind others, and a channel's
+// next POST is another request.
+const originOf = (client, credential) =>
+  client.hostRequest === null ? null : { request: client.hostRequest, shared: client.hostShared, credential };
+
+// Made for an invocation with hooks, and for one whose host has a request
+// to show: `context.request` reads its args from it.
+const invocationFor = (client, packet, context, hooks, input, via, origin) => {
+  if (hooks === EMPTY_HOOKS && origin === null) return null;
+  const call = invocationOf(client, packet, context, input, via);
+  if (origin !== null) context.carries(origin.request, origin.shared, origin.credential, call);
+  return call;
+};
+
+// The end of an invocation: onResponse once the answer is written, or — the
+// peer took it back, or left — onRequestAbort in its place. Whichever comes
+// first is the only one. A call and an event wait for neither: the span and
+// the metrics of one whose hook never settles used never to end. A feed
+// does, `until` observers have had their time: what its onUnsubscribe gives
+// back comes after.
+const responded = async (client, context, hooks, call, head, until = null) => {
+  if (!call.end() || hooks.onResponse.length === 0) return;
+  await runHooksSafe(hooks.onResponse, context, head, client, 'onResponse', call.extra, until);
+};
+const givenUp = (client, context, hooks, call, type, reason) => {
+  if (!call.end() || hooks.onRequestAbort.length === 0) return;
+  call.error = reason;
+  const head = answerHead(type, call.head.id, CANCELLED);
+  void runHooksSafe(hooks.onRequestAbort, context, head, client, 'onRequestAbort', call.extra);
+};
+
+// A failure on its way to the peer: who observes it — for `observerTimeout`
+// at most, all of them together: the peer waits behind them — and, like any
+// answer, the onSend hooks. `code` is statusOf's. `sent`: they ran for this
+// invocation already, and one of them is what failed. One that throws on the
+// error itself leaves a bare 500: the error it was handed may be what it
+// refused to let out.
+const failedWith = async (client, context, hooks, call, type, error, code, sent) => {
+  const failure = { error, code, serialized: null };
+  if (call === null || !call.begun) return failure;
+  call.error = error;
+  call.writes('error');
+  const isTimeout = failure.code === 408 && hooks.onTimeout.length > 0;
+  if (isTimeout || hooks.onError.length > 0) {
+    const until = observersUntil(client.observerTimeout);
+    if (isTimeout) await runHooksSafe(hooks.onTimeout, context, error, client, 'onTimeout', call.extra, until);
+    await runHooksSafe(hooks.onError, context, error, client, 'onError', call.extra, until);
+  }
+  if (sent || hooks.onSend.length === 0 || client.ownsErrors) return failure;
+  const wire = { field: 'error', payload: errorText(code, error), projected: false };
+  try {
+    failure.serialized = await runSending(hooks.onSend, context, answerHead(type, call.head.id, code), wire, call);
+  } catch (thrown) {
+    client.hookFailed('onSend', thrown);
+    failure.error = null;
+    failure.code = 500;
+  }
+  return failure;
+};
+
+// `input`: how a payload arrived that was not parsed with its packet — a
+// REST body, a broker's message, a typed or raw one (`inputOf`) — read in
+// the Parsing stage, after access and preParsing; one that does not parse
+// answers 400. `via`: 'rest' for a call that came as an endpoint's request.
+const handleRpc = async (client, packet, router, input = null, via = 'packet') => {
   const credential = takeCredential(packet);
-  const { id, method, args } = packet;
+  const { id, method } = packet;
   const { unit, version, name: methodName } = parseTarget(method);
   const proc = router.getProcedure(unit, version, methodName);
+  const hooks = proc ? router.hooksFor(proc) : (router.rootHooks ?? EMPTY_HOOKS);
   if (!proc) {
     // The target is UNKNOWN on the metric (an unbounded method string would
     // be a cardinality bomb) but present in the log, where it is the whole
@@ -339,27 +467,32 @@ const handleRpc = async (client, packet, router, parse = null) => {
       { event: 'call.unknown', code: 404, id: clip(id), method: clipped },
       `${client.source}\tCALL\t${clipped}\t404`,
     );
-    client.otel.recordCall(UNKNOWN_TARGET, 'error', 404);
-    return void client.error(404, { id, level: 'debug' });
+    // A host's own hooks see it like any other call: what counts requests
+    // counts a scanner's too.
+    if (hooks === EMPTY_HOOKS) {
+      client.otel.recordCall(UNKNOWN_TARGET, 'error', 404);
+      return void client.error(404, { id, level: 'debug' });
+    }
   }
+  const target = proc ? method : UNKNOWN_TARGET;
   if (client.calls.has(id)) {
     // Two calls with one id: a generateId that repeats, or a client that
     // retried without minting a fresh one. Either is a bug worth seeing.
     const error = new WrpcError(`Call ${clip(id)} is already in flight`, { code: 400 });
     client.log.warn({ event: 'call.duplicate', code: 400, id: clip(id), method: clip(method), err: error });
-    client.otel.recordCall(method, 'error', 400);
+    client.otel.recordCall(target, 'error', 400);
     return void client.error(400, { id, error, level: 'debug' });
   }
   // Subscriptions are capped, and calls have to be too: each in-flight call
   // holds a controller, a context and (with a queue) a semaphore slot, so an
   // unbounded burst from one connection is memory the app never agreed to.
   if (client.calls.size >= client.maxCalls) {
-    return void refuseCall(client, id, 429, method, 'call.capacity');
+    return void refuseCall(client, id, 429, method, target, 'call.capacity');
   }
   // A draining server finishes what it started and takes nothing new: the
   // 503 tells a well-behaved client to reconnect elsewhere.
   if (client.server?.draining) {
-    return void refuseCall(client, id, 503, method, 'call.draining');
+    return void refuseCall(client, id, 503, method, target, 'call.draining');
   }
   // The controller is what `{type:'cancel'}` and a disconnect reach: the
   // handler sees it as ctx.signal, and once it is aborted the call has
@@ -369,6 +502,7 @@ const handleRpc = async (client, packet, router, parse = null) => {
   // the same frame is dispatched in the same turn, and would otherwise find
   // nothing to cancel.
   const controller = new AbortController();
+  const { signal } = controller;
   client.calls.set(id, controller);
   // From here the call holds a slot of `maxCalls`, and whatever throws before
   // `run` has a try of its own around it gives the slot back and answers:
@@ -382,15 +516,25 @@ const handleRpc = async (client, packet, router, parse = null) => {
     // off, the guards below skip the allocations, not just the calls.
     const enabled = client.otel.enabled;
     const started = enabled ? now() : 0;
-    const hooks = router.hooksFor(proc);
-    const compiled = router.compiledFor(proc);
+    const compiled = proc ? router.compiledFor(proc) : null;
     // Created before the first phase so onRequest can already enrich
     // ctx.state — the context is what ties the phases of one call together.
-    const context = client.createContext(controller.signal, {
+    const context = client.createContext(signal, {
       method,
       procedure: proc,
       callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
     });
+    // What its hooks share; nothing is made for a call that has none.
+    const origin = originOf(client, credential);
+    const call = invocationFor(client, packet, context, hooks, input, via, origin);
+    if (hooks.onRequestAbort.length > 0) {
+      // Said at once where the handler is what runs — it may never settle —
+      // and behind a hook that is still at work everywhere else.
+      const onAbort = () => {
+        if (call.handling) givenUp(client, context, hooks, call, 'callback', signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     // The span covers the whole invocation including session wait, access
     // check, validation and the timeout race — an argument error deserves an
     // error span and a duration sample exactly as much as a slow handler does.
@@ -398,32 +542,52 @@ const handleRpc = async (client, packet, router, parse = null) => {
       let status = 'ok';
       let code = undefined;
       let budget = 0;
+      // The level of the line a refusal is said at; null for a failure of
+      // this side's, which is an error and marks the span.
+      let level = null;
+      // A refusal its status says whole: the line and the answer are the
+      // status', without the stack of an error made for the hooks.
+      let bare = false;
+      let sent = false;
+      let released = false;
+      // A stream the handler answered, until it is handed over: whatever
+      // becomes of the call instead, it is closed (discard in rest.js).
+      let stream = null;
       try {
-        if (hooks.onRequest.length > 0) await runHooks(hooks.onRequest, context, packet);
         // One microtask hop per call skipped once the connection is ready —
         // which is every call after the first (bench/bench.js).
         if (!client.isReady) await client.ready;
-        if (controller.signal.aborted) return void (status = 'cancelled');
+        if (signal.aborted) return void (status = 'cancelled');
+        if (call !== null) {
+          call.begun = true;
+          if (hooks.onRequest.length > 0) {
+            await runHooks(hooks.onRequest, context, call.head, call.extra);
+            if (signal.aborted) return void (status = 'cancelled');
+          }
+        }
+        if (!proc) {
+          level = 'debug';
+          bare = true;
+          throw new WrpcError('Not Found', { code: 404 });
+        }
         // The 3.1 check stays the first thing a host without `auth` runs,
         // one read in front of it (bench/auth-gate.js); the gate's verdict
         // is awaited only when it is a promise.
         if (client.gate && proc.access !== 'public') {
           let refused = admitCall(client, router, proc, context, credential);
           if (isPending(refused)) refused = await refused;
-          if (controller.signal.aborted) return void (status = 'cancelled');
+          if (signal.aborted) return void (status = 'cancelled');
           if (refused !== null) {
-            status = 'error';
-            code = refused.code;
-            release(client, id, controller);
-            return void client.error(code, { id, error: refused, level: refusalLevel(client, code, 'call') });
+            level = refusalLevel(client, refused.code, 'call');
+            throw refused;
           }
         } else if (!hasSession(client) && proc.access !== 'public') {
-          status = 'error';
-          code = refusedFor(client);
-          release(client, id, controller);
           // A call without the session it needs is the peer's doing; a store
           // that could not be asked (503) is this side's, and stays an error.
-          return void client.error(code, { id, level: code === 403 ? levelFor(client, 'call.forbidden') : 'error' });
+          const refusedCode = refusedFor(client);
+          level = refusedCode === 403 ? levelFor(client, 'call.forbidden') : 'error';
+          bare = true;
+          throw noSession(refusedCode);
         }
         // The caller's per-call deadline — an additive packet field, absent on
         // every packet that never set CallOptions.timeout — and a number a
@@ -435,88 +599,81 @@ const handleRpc = async (client, packet, router, parse = null) => {
         budget = typeof asked === 'number' && asked > 0 && asked < MAX_TIMEOUT ? asked : 0;
         // preParsing: after access, the payload as it arrived; a hook that
         // returns something replaces it for the stages after it.
-        let input = args;
         if (hooks.preParsing.length > 0) {
-          input = await runShaping(hooks.preParsing, context, input);
-          if (controller.signal.aborted) return void (status = 'cancelled');
+          await runParsing(hooks.preParsing, context, call.input, call.extra);
+          if (signal.aborted) return void (status = 'cancelled');
         }
-        if (parse !== null) {
-          try {
-            input = parse(input);
-          } catch {
-            status = 'error';
-            code = 400;
-            release(client, id, controller);
-            const error = new WrpcError('Bad Request', { code: 400 });
-            return void client.error(400, { id, error, level: levelFor(client, 'call.unparsed') });
-          }
-        }
-        const result = await proc.invoke(context, input, hooks, compiled, budget);
-        if (controller.signal.aborted) return void (status = 'cancelled');
-        if (isError(result)) {
-          status = 'error';
-          code = result.code;
-          client.otel.recordError(handle, result, code);
-          if (hooks.onError.length > 0) await runHooksSafe(hooks.onError, context, result, client.log, 'onError');
-          release(client, id, controller);
-          return void client.error(code, { id, error: result });
-        }
+        let args = undefined;
+        if (call !== null) args = call.parse();
+        else args = input === null ? packet.args : input.value;
+        // The deadline of the call is that of its answer too: an onSend hook
+        // has what the rest of it left.
+        const limit = hooks.onSend.length > 0 ? proc.limitOf(budget) : 0;
+        const deadline = limit > 0 ? Date.now() + limit : 0;
+        const result = await proc.invoke(context, args, hooks, compiled, budget, call);
+        if (proc.http !== null) stream = streamOf(result);
+        if (signal.aborted) return void (status = 'cancelled');
         const callback = { type: 'callback', id, result };
         // Serialization, then onSend, as in fastify: what the hooks are
         // handed is the payload that will be written, and what they answer
         // replaces it — beside the head of the packet, not the packet.
-        let serialized = serializeAnswer(
-          client,
-          compiled?.serialize ?? null,
-          callback,
-          hooks.onSend.length > 0,
-          method,
-        );
-        if (hooks.onSend.length > 0) serialized = await runSendHooks(hooks.onSend, context, callback, serialized);
+        let serialized = serializeAnswer(client, compiled?.serialize ?? null, callback, hooks, method, stream);
+        if (hooks.onSend.length > 0) {
+          sent = true;
+          const sending = runSending(hooks.onSend, context, answerHead('callback', id), serialized, call);
+          serialized = await (limit > 0 ? timeoutRace(sending, Math.max(1, deadline - Date.now())) : sending);
+          // Taken back while a hook was at work: answered 499 already.
+          if (signal.aborted) return void (status = 'cancelled');
+        }
+        released = true;
         release(client, id, controller);
         client.send(callback, { method, serialized });
-        if (hooks.onResponse.length > 0) {
-          await runHooksSafe(hooks.onResponse, context, callback, client.log, 'onResponse');
+        if (serialized.stream !== undefined) stream = null;
+        if (call !== null) {
+          call.result = result;
+          void responded(client, context, hooks, call, answerHead('callback', id));
         }
       } catch (error) {
-        if (controller.signal.aborted) return void (status = 'cancelled');
-        code = error.code === 'ETIMEOUT' ? 408 : 500;
-        if (typeof error.code === 'number') code = error.code;
+        if (signal.aborted) return void (status = 'cancelled');
+        code = statusOf(client, error, call);
         status = code === 408 ? 'timeout' : 'error';
+        // The deadline's abort below is no caller's: the phases of a failure
+        // are what ends this call.
+        if (call !== null) call.handling = false;
         // A deadline that passed answers the caller, but the handler is still
         // running: its ctx.signal is what tells it to stop. Released below,
         // the call is out of client.calls, so no later disconnect could.
         if (code === 408) controller.abort(error);
-        client.otel.recordError(handle, error, code);
-        if (code === 408 && hooks.onTimeout.length > 0) {
-          await runHooksSafe(hooks.onTimeout, context, error, client.log, 'onTimeout');
+        const unparsed = (call === null ? input : call.input)?.failure;
+        if (unparsed === error) level = levelFor(client, 'call.unparsed');
+        if (level === null) {
+          client.otel.recordError(handle, error, code);
+          level = failureLevel(client, proc, code, budget);
         }
-        if (hooks.onError.length > 0) await runHooksSafe(hooks.onError, context, error, client.log, 'onError');
+        const failure = await failedWith(client, context, hooks, call, 'callback', error, code, sent);
+        // Cancelled while a hook was at work, and answered by that.
+        if (!released && client.calls.get(id) !== controller) return void (status = 'cancelled');
         release(client, id, controller);
-        // A deadline the CALLER set, shorter than the procedure's own, is its
-        // to choose and to miss: not an error-level line with a stack for
-        // each. A procedure that outran its own timeout still is.
-        const callers = code === 408 && budget > 0 && (proc.timeout === 0 || budget < proc.timeout);
-        // Nor is a 429: what a handler answers a caller that asked for more
-        // than it may have — one download too many (`maxOutboundStreams`), a
-        // rate limit of the application's own — is that caller's to drive in
-        // a loop, each one a line with a stack.
-        let level = 'error';
-        if (callers) level = levelFor(client, 'call.deadline');
-        else if (code === 429) level = levelFor(client, 'call.limited');
-        return void client.error(code, { id, error, level });
+        code = failure.code;
+        client.error(code, { id, error: bare ? null : failure.error, level, serialized: failure.serialized });
+        if (call !== null) void responded(client, context, hooks, call, answerHead('callback', id, code));
       } finally {
+        discard(stream);
         release(client, id, controller);
+        if (status === 'cancelled') {
+          code = undefined;
+          if (call !== null) givenUp(client, context, hooks, call, 'callback', signal.reason);
+        }
         if (enabled) {
           client.otel.endSpan(handle, { 'rpc.wrpc.status_code': code, 'wrpc.status': status });
-          client.otel.recordCall(method, status, code, now() - started);
+          client.otel.recordCall(target, status, code, now() - started);
         }
       }
     };
     // With telemetry off the span options object and the writer's own wrapper
     // are skipped, not just the no-op recorders — the client side guards its
-    // span the same way.
-    if (!enabled) return run(null);
+    // span the same way. Nor is there a span for a method nobody has.
+    if (!enabled || !proc) return run(null);
     return client.otel.withSpan({ client, packet, target: method }, run);
   } catch (error) {
     release(client, id, controller);
@@ -548,14 +705,26 @@ const refusedKind = (code) => {
   return code === 403 ? 'forbidden' : 'refused';
 };
 
+// The last word of a feed, which always leaves, as a call's error does
+// (Client#error): without the details its wire has no spelling for.
+const sendEnd = (client, packet, serialized) => {
+  try {
+    client.send(packet, { serialized });
+  } catch (thrown) {
+    const { id, error } = packet;
+    const { code, message } = error ?? { code: 500 };
+    client.log[levelFor(client, 'answer.unwritable')]({ event: 'answer.unwritable', code, id: clip(id), err: thrown });
+    client.send({ type: 'end', id, error: serialized === null && message ? { message, code } : wireError(code, null) });
+  }
+};
+
 // A subscription's terminal packet is `end`, refusals included: answering
 // with a `callback` would make the client look for a call it never made.
 // A 401 and a 403 are what a token that ran out looks like on every feed of
 // every connection: one warning in ten seconds, the rest at debug.
-const refuse = (client, id, code, message, target, details) => {
-  const error = { message, code };
-  if (details !== undefined) error.details = details;
-  client.send({ type: 'end', id, error });
+const refuse = (client, id, error, target, serialized = null) => {
+  const { code, message, details } = error;
+  sendEnd(client, { type: 'end', id, error }, serialized);
   // The id is the peer's: bounded to 255 by the packet rule, bounded again
   // for a log line, as every peer-supplied text in one is.
   const clipped = clip(id);
@@ -577,19 +746,26 @@ const isReplaced = (client, id, controller) => {
 // The feed's slot and its watch, given back on a way out before the pump.
 const abandon = (client, id, controller) => {
   if (client.subscriptions.get(id) === controller) client.subscriptions.delete(id);
+  client.calls.delete(controller);
   client.gate?.unwatch(client, controller);
 };
 
-// `parse`: the Parsing stage of args that arrived typed, as handleRpc's.
-const handleSubscribe = async (client, packet, router, parse = null) => {
-  const credential = takeCredential(packet);
-  const { id, method, args, lastEventId } = packet;
-  const { unit, version, name: methodName } = parseTarget(method);
-  const proc = router.getProcedure(unit, version, methodName);
-  // The method is the peer's text and the message is a log line too (refuse).
-  if (!proc) return void refuse(client, id, 404, `${clip(method)} not found`, UNKNOWN_TARGET);
-  if (!proc.subscription) {
-    return void refuse(client, id, 400, `${clip(method)} is not a subscription`, method);
+// What a subscribe asks for that is no feed: no such method, or a method
+// that answers once. null for a feed. The method is the peer's text and the
+// message is a log line too (refuse).
+const noFeed = (proc, method) => {
+  if (!proc) return new WrpcError(`${clip(method)} not found`, { code: 404 });
+  return proc.subscription ? null : new WrpcError(`${clip(method)} is not a subscription`, { code: 400 });
+};
+
+// The slot of one subscribe: a feed's under its id, or — where there is no
+// feed to open, and hooks that hear of it — one of the connection's calls,
+// under a key no peer can name. Answers the refusal of one that has none.
+const takeFeed = (client, id, controller, wrong) => {
+  if (wrong !== null) {
+    if (client.calls.size >= client.maxCalls) return new WrpcError('Too many calls', { code: 429 });
+    client.calls.set(controller, controller);
+    return null;
   }
   // Re-subscribing an id this client already holds is a RESUME, not a
   // collision: an SSE channel outlives its stream, so a reconnecting peer
@@ -601,103 +777,143 @@ const handleSubscribe = async (client, packet, router, parse = null) => {
     previous.abort(new ClosedError('Replaced by a re-subscribe', { code: 'ALX_ERR_ABORTED' }));
   }
   if (client.subscriptions.size >= client.maxSubscriptions) {
-    return void refuse(client, id, 429, 'Too many subscriptions', method);
+    return new WrpcError('Too many subscriptions', { code: 429 });
   }
+  client.subscriptions.set(id, controller);
+  return null;
+};
+
+// `input`: how args arrived that were not parsed with the packet, as
+// handleRpc's.
+const handleSubscribe = async (client, packet, router, input = null) => {
+  const credential = takeCredential(packet);
+  const { id, method, lastEventId } = packet;
+  const { unit, version, name: methodName } = parseTarget(method);
+  const proc = router.getProcedure(unit, version, methodName);
+  const hooks = proc ? router.hooksFor(proc) : (router.rootHooks ?? EMPTY_HOOKS);
+  const target = proc ? method : UNKNOWN_TARGET;
+  const wrong = noFeed(proc, method);
+  const origin = originOf(client, credential);
+  if (wrong !== null && hooks === EMPTY_HOOKS) return void refuse(client, id, wireError(wrong.code, wrong), target);
   // Registered before the first await, so an unsubscribe dispatched in the
   // same turn has something to find.
   const controller = new AbortController();
-  client.subscriptions.set(id, controller);
-  // The subscription holds a slot of `maxSubscriptions` from here: whatever
-  // fails before the pump takes over — the connection's own gate, the
-  // context, an onSubscribe hook — gives it back and ends the subscription
-  // for the peer, instead of leaving a slot nothing frees and a subscriber
-  // nobody answers.
-  let hooks = null;
+  const { signal } = controller;
+  const full = takeFeed(client, id, controller, wrong);
+  if (full !== null) return void refuse(client, id, wireError(full.code, full), target);
+  // The subscription holds a slot from here: whatever fails before the pump
+  // takes over — the connection's own gate, the context, an onSubscribe hook
+  // — gives it back and ends the subscription for the peer, instead of
+  // leaving a slot nothing frees and a subscriber nobody answers.
   let compiled = null;
   let context = null;
+  let call = null;
+  let args = undefined;
+  // Past onSubscribe: what a hook took there comes back in onUnsubscribe,
+  // whatever happens next.
+  let subscribed = false;
   // The gate's policy for this feed, when one admitted it: it keeps the feed
   // under watch for as long as it runs — from the verdict on, so a logout
   // that lands while an onSubscribe hook is awaited ends it too.
   let policy = null;
-  let input = args;
+  // The end of the feed for its hooks: a peer that left gave it up; one
+  // that unsubscribed, or opened it again, was answered.
+  const over = async (head) => {
+    if (call === null) return;
+    if (client.gone) givenUp(client, context, hooks, call, 'end', signal.reason);
+    else await responded(client, context, hooks, call, head, observersUntil(client.observerTimeout));
+  };
+  const unsubscribed = async (terminal) => {
+    if (!subscribed || hooks.onUnsubscribe.length === 0) return;
+    const until = observersUntil(client.observerTimeout);
+    await runHooksSafe(hooks.onUnsubscribe, context, terminal, client, 'onUnsubscribe', call.extra, until);
+  };
+  // Ended by its peer before it was a feed: nobody waits for an answer.
+  const left = async () => {
+    abandon(client, id, controller);
+    await over(answerHead('end', id));
+  };
   try {
-    if (!client.isReady) await client.ready;
-    if (controller.signal.aborted) return void abandon(client, id, controller);
-    policy = proc.access === 'public' ? null : policyOf(client, router, proc);
-    if (policy === null && !hasSession(client) && proc.access !== 'public') {
-      abandon(client, id, controller);
-      const code = refusedFor(client);
-      return void refuse(client, id, code, code === 503 ? 'Session store unavailable' : 'Forbidden', method);
-    }
-    hooks = router.hooksFor(proc);
-    compiled = router.compiledFor(proc);
-    context = client.createContext(controller.signal, {
+    context = client.createContext(signal, {
       method,
       procedure: proc,
       callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
     });
+    call = invocationFor(client, packet, context, hooks, input, 'packet', origin);
+    if (!client.isReady) await client.ready;
+    if (signal.aborted) return void (await left());
+    if (call !== null) {
+      call.begun = true;
+      if (hooks.onRequest.length > 0) await runHooks(hooks.onRequest, context, call.head, call.extra);
+      if (signal.aborted) return void (await left());
+    }
+    if (wrong !== null) throw wrong;
+    policy = proc.access === 'public' ? null : policyOf(client, router, proc);
+    if (policy === null && !hasSession(client) && proc.access !== 'public') throw noSession(refusedFor(client), true);
+    compiled = router.compiledFor(proc);
     // The gate takes the context: its functions read the call, and the
     // principal it admits rides on it into the handler.
     if (policy !== null) {
       let refused = client.gate.check(client, context, policy, credential);
       if (isPending(refused)) refused = await refused;
-      if (controller.signal.aborted) return void abandon(client, id, controller);
-      if (refused !== null) {
-        abandon(client, id, controller);
-        const code = refused.code;
-        return void refuse(
-          client,
-          id,
-          code,
-          publicErrorMessage(code, refused),
-          method,
-          publicErrorDetails(code, refused),
-        );
-      }
+      if (signal.aborted) return void (await left());
+      if (refused !== null) throw refused;
       client.gate.watch(client, controller, policy, context);
     }
-    if (hooks.onSubscribe.length > 0) await runHooks(hooks.onSubscribe, context, packet);
-    if (hooks.preParsing.length > 0) input = await runShaping(hooks.preParsing, context, input);
-    if (parse !== null) input = readTyped(parse, input);
+    if (hooks.onSubscribe.length > 0) await runHooks(hooks.onSubscribe, context, call.head, call.extra);
+    subscribed = true;
+    if (hooks.preParsing.length > 0) await runParsing(hooks.preParsing, context, call.input, call.extra);
+    if (call !== null) args = call.parse();
+    else args = input === null ? packet.args : input.value;
   } catch (error) {
+    const failure = await failedWith(client, context, hooks, call, 'end', error, statusOf(client, error, call), false);
+    const wire = wireError(failure.code, failure.error);
+    // The id is another feed's: an `end` under it would be taken for its.
     const replaced = isReplaced(client, id, controller);
     abandon(client, id, controller);
-    // The id is another feed's: an `end` under it would be taken for its.
-    if (replaced) return;
-    const code = typeof error.code === 'number' ? error.code : 500;
-    return void refuse(client, id, code, publicErrorMessage(code, error), method, publicErrorDetails(code, error));
+    if (!replaced) refuse(client, id, wire, target, failure.serialized);
+    await over(answerHead('end', id, failure.code));
+    await unsubscribed({ type: 'end', id, error: wire });
+    return;
+  }
+  if (hooks.onRequestAbort.length > 0) {
+    // A generator that waits for its next value may never hear of the
+    // disconnect: said at once, as a call's is.
+    const onAbort = () => {
+      if (call.handling && client.gone) givenUp(client, context, hooks, call, 'end', signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
   }
   const gated = policy !== null;
-  const options = {
-    id,
-    method,
-    procedure: proc,
-    context,
-    args: input,
-    lastEventId,
-    signal: controller.signal,
-    hooks,
-    compiled,
-    gated,
-  };
+  const options = { id, method, procedure: proc, context, args, lastEventId, signal, hooks, compiled, gated, call };
   // The span covers the subscription's whole life, not just its setup: the
   // interesting number is how long a feed ran and how much it yielded.
   const started = now();
   client.otel.recordSubscription(1, method);
   return client.otel.withSpan({ client, packet, target: method, suffix: ' subscribe' }, async (handle) => {
     let terminal = { type: 'end', id };
-    // A mutable counter rather than a changed return shape: runSubscription's
-    // contract is "the terminal packet", and it should stay that.
-    const stats = { values: 0 };
+    // A mutable record rather than a changed return shape: runSubscription's
+    // contract is "the terminal packet", and it should stay that. `error`:
+    // the one behind the terminal packet's, for the hooks.
+    const stats = { values: 0, error: null };
+    let serialized = null;
     try {
       terminal = await runSubscription(client, { ...options, stats });
     } catch (error) {
-      const code = typeof error.code === 'number' ? error.code : 500;
-      terminal = { type: 'end', id, error: wireError(code, error) };
-      client.otel.recordError(handle, error, code);
-    } finally {
-      abandon(client, id, controller);
+      terminal = { type: 'end', id, error: wireError(statusOf(client, error, call), error) };
+      stats.error = error;
+      client.otel.recordError(handle, error, terminal.error.code);
     }
+    if (terminal.error && call !== null) {
+      const failure = await failedWith(client, context, hooks, call, 'end', stats.error, terminal.error.code, false);
+      serialized = failure.serialized;
+      if (failure.error === null) terminal = { type: 'end', id, error: wireError(failure.code, null) };
+    }
+    // One `end` per feed, under an id that is still this feed's: a resume
+    // opened another under it, and the peer took this `end` for that one's —
+    // an SSE client dropped every feed it had just resumed.
+    const replaced = isReplaced(client, id, controller);
+    abandon(client, id, controller);
     // The peer is told, but nobody was: a subscription that dies server-side
     // used to leave no trace at all on this side of the wire.
     const clipped = clip(id);
@@ -712,12 +928,12 @@ const handleSubscribe = async (client, packet, router, parse = null) => {
     else client.log.debug(entry);
     let outcome = 'complete';
     if (terminal.error) outcome = 'error';
-    else if (controller.signal.aborted) outcome = 'unsubscribed';
+    else if (signal.aborted) outcome = 'unsubscribed';
+    if (!replaced) sendEnd(client, terminal, serialized);
+    await over(answerHead('end', id, code));
     // Fires on EVERY end — completion, error, unsubscribe, disconnect — so
     // a quota taken in onSubscribe always comes back.
-    if (hooks.onUnsubscribe.length > 0) {
-      await runHooksSafe(hooks.onUnsubscribe, context, terminal, client.log, 'onUnsubscribe');
-    }
+    await unsubscribed(terminal);
     client.otel.recordSubscription(-1, method);
     client.otel.recordSubscriptionValues(stats.values, method);
     client.otel.endSpan(handle, {
@@ -727,10 +943,6 @@ const handleSubscribe = async (client, packet, router, parse = null) => {
       'rpc.wrpc.status_code': terminal.error?.code,
     });
     client.otel.recordCall(method, outcome === 'error' ? 'error' : 'ok', terminal.error?.code, now() - started);
-    // One `end` per feed, under an id that is still this feed's: a resume
-    // opened another under it, and the peer took this `end` for that one's —
-    // an SSE client dropped every feed it had just resumed.
-    if (!isReplaced(client, id, controller)) client.send(terminal);
   });
 };
 
@@ -968,12 +1180,13 @@ const handleBinary = async (client, data, router = null, options = EMPTY_OPTIONS
 // rejected or failing event is therefore reported to the server log — the
 // wire stays silent, which is what makes an event an event.
 //
-// The handler is resolved BEFORE any span opens: an unresolved name is
-// peer-controlled text, and a span per random string is a cardinality bomb.
 // The log line keeps the raw target — logs are not aggregated by name.
-const handleEvent = async (client, packet, router, parse = null) => {
+//
+// One that passes hooks waits for its turn (src/event-order.js): the hooks
+// of the event before it are awaited, and it would overtake them.
+const handleEvent = async (client, packet, router, input = null, options = EMPTY_OPTIONS, size = 0) => {
   const credential = takeCredential(packet);
-  const { name: target, data } = packet;
+  const { name: target } = packet;
   // Request/response transports cannot carry events. Without this the
   // handler would run and the HTTP request would never be answered — the
   // response is only written when something calls send/error — pinning the
@@ -984,61 +1197,112 @@ const handleEvent = async (client, packet, router, parse = null) => {
   }
   const { unit, version, name } = parseTarget(target);
   const handler = router.getEventHandler(unit, version, name);
-  if (!handler) return void said(client, 'event.unknown', `EVENT\t${clip(target)}\tno handler`);
-  if (!client.isReady) await client.ready;
-  const policy = handler.access === 'public' ? null : policyOf(client, router, handler);
-  if (policy === null && !hasSession(client) && handler.access !== 'public') {
-    return void said(client, 'event.forbidden', `EVENT\t${clip(target)}\tsession required`);
+  const hooks = handler ? router.hooksFor(handler) : (router.rootHooks ?? EMPTY_HOOKS);
+  const event = { handler, hooks, input, credential, origin: originOf(client, credential) };
+  if (hooks === EMPTY_HOOKS) {
+    if (!handler) return void said(client, 'event.unknown', `EVENT\t${clip(target)}\tno handler`);
+    return runEvent(client, packet, router, event, null);
   }
-  // Events run the invocation phases (preValidation/preHandler/onError);
-  // onRequest/onSend do not apply — there is no packet to answer with.
-  const hooks = router.hooksFor(handler);
-  const compiled = router.compiledFor(handler);
-  const context = client.createContext(null, {
-    method: target,
-    procedure: handler,
-    callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
-  });
-  // An event carries no id to answer on: a refusal is a line, as the 3.1 one was.
-  if (policy !== null) {
-    let refused = null;
-    try {
-      refused = client.gate.check(client, context, policy, credential);
-      if (isPending(refused)) refused = await refused;
-    } catch (error) {
-      return void client.warn(`EVENT\t${clip(target)}\t${error.stack ?? error.message}`);
-    }
-    if (refused !== null) {
-      return void said(
-        client,
-        `event.${refusedKind(refused.code)}`,
-        `EVENT\t${clip(target)}\t${refused.code}\t${refused.details?.reason ?? ''}`,
-      );
-    }
-  }
-  const run = async (handle) => {
-    try {
-      let input = hooks.preParsing.length > 0 ? await runShaping(hooks.preParsing, context, data) : data;
-      if (parse !== null) input = parse(input);
-      await handler.invoke(context, input, hooks, compiled);
-    } catch (error) {
-      client.otel.recordError(handle, error);
-      if (hooks.onError.length > 0) await runHooksSafe(hooks.onError, context, error, client.log, 'onError');
-      client.warn(`EVENT\t${clip(target)}\t${error.stack ?? error.message}`);
-    }
+  client.eventQueue ??= orderEvents(client, options.eventOrder ?? DEFAULT_ORDER);
+  const run = (started) => {
+    runEvent(client, packet, router, event, started).catch(contain(client, 'EVENT')).finally(started);
   };
-  // Telemetry off: no span closure, no options object — just the work.
-  if (!client.otel.enabled) return run({ span: null, error: false });
-  return client.otel.withSpan(
-    { client, packet, target, kind: SPAN_KIND_CONSUMER, suffix: ' event' },
-    async (handle) => {
-      try {
-        return await run(handle);
-      } finally {
-        client.otel.endSpan(handle);
-      }
+  client.eventQueue.push(target, run, size);
+};
+
+const DEFAULT_ORDER = normalizeEventOrder(undefined, 'eventOrder', { out: false });
+
+const orderEvents = (client, order) =>
+  new EventOrder(order.in, {
+    limit: order.limit,
+    bytes: order.bytes,
+    drop: order.drop,
+    dropped: (name) => {
+      client.eventsDropped++;
+      client.otel.recordEventDropped();
+      const { limit, bytes } = order;
+      const entry = { event: 'events.dropped', name: clip(name), dropped: client.eventsDropped, limit, bytes };
+      client.log[levelFor(client, 'events.dropped')](entry);
     },
-  );
+    failed: (name, error) => {
+      const entry = { event: 'events.order', name: clip(name) };
+      if (error !== null) entry.err = error;
+      client.log[levelFor(client, 'events.order')](entry);
+    },
+  });
+
+// One event, through its phases. `started`: called once its handler runs,
+// null where nothing waits for it. An event carries no id to answer on: a
+// refusal is a line, as a failure is.
+const runEvent = async (client, packet, router, event, started) => {
+  const { name: target } = packet;
+  const { handler, hooks, input, credential, origin } = event;
+  let context = null;
+  let call = null;
+  // The line of a refusal, which is the peer's doing; a failure is a warning.
+  let refusal = null;
+  const work = async () => {
+    if (hooks.preParsing.length > 0) await runParsing(hooks.preParsing, context, call.input, call.extra);
+    let data = undefined;
+    if (call !== null) data = call.parse();
+    else data = input === null ? packet.data : input.value;
+    await handler.invoke(context, data, hooks, router.compiledFor(handler), 0, call);
+  };
+  try {
+    if (!client.isReady) await client.ready;
+    context = client.createContext(null, {
+      method: target,
+      procedure: handler,
+      callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
+    });
+    call = invocationFor(client, packet, context, hooks, input, 'packet', origin);
+    if (call !== null) {
+      call.onHandler = started;
+      call.begun = true;
+      if (hooks.onRequest.length > 0) await runHooks(hooks.onRequest, context, call.head, call.extra);
+    }
+    if (!handler) {
+      refusal = ['event.unknown', 'no handler'];
+      throw new WrpcError('Not Found', { code: 404 });
+    }
+    const policy = handler.access === 'public' ? null : policyOf(client, router, handler);
+    if (policy === null && !hasSession(client) && handler.access !== 'public') {
+      refusal = ['event.forbidden', 'session required'];
+      throw noSession(refusedFor(client));
+    }
+    if (policy !== null) {
+      let refused = client.gate.check(client, context, policy, credential);
+      if (isPending(refused)) refused = await refused;
+      if (refused !== null) {
+        refusal = [`event.${refusedKind(refused.code)}`, `${refused.code}\t${refused.details?.reason ?? ''}`];
+        throw refused;
+      }
+    }
+    // The span opens once the name is known to be one of the router's: a
+    // span per random string is a cardinality bomb. Telemetry off: no span
+    // closure, no options object — just the work.
+    if (client.otel.enabled) {
+      const span = { client, packet, target, kind: SPAN_KIND_CONSUMER, suffix: ' event' };
+      await client.otel.withSpan(span, async (handle) => {
+        try {
+          await work();
+        } catch (error) {
+          client.otel.recordError(handle, error);
+          throw error;
+        } finally {
+          client.otel.endSpan(handle);
+        }
+      });
+    } else await work();
+    if (call !== null) void responded(client, context, hooks, call, answerHead('event', null));
+  } catch (error) {
+    // Nothing is sent, so nothing passes onSend (`sent`).
+    const code = statusOf(client, error, call);
+    await failedWith(client, context, hooks, call, 'event', error, code, true);
+    if (refusal !== null) said(client, refusal[0], `EVENT\t${clip(target)}\t${refusal[1]}`);
+    else client.warn(`EVENT\t${clip(target)}\t${error?.stack ?? error?.message ?? error}`);
+    if (call !== null) void responded(client, context, hooks, call, answerHead('event', null, code));
+  }
 };
 
 // Every dispatch below is fire-and-forget, so a rejection has nobody to
@@ -1077,43 +1341,26 @@ const negotiatePing = (client, enc, options) => {
   client.compression = active;
   client.send(active === null ? { type: 'pong' } : { type: 'pong', enc: active.id });
 };
-// The Parsing stage of a payload that arrived typed (protocol.md#typed-payloads):
-// read by the schema of `part` of the packet's target — after the checks
-// the call goes through, a reading that fails a 400 — or null for JSON.
-const typedParse = (client, packet, part, target) => {
-  if (packet[TYPED_IN] !== true) return null;
-  const key = `${part}:${target}`;
-  return (raw) => client.codec.payloads.read(key, raw);
-};
-
-// A subscription's typed args read: a reading that fails is the peer's 400.
-const readTyped = (parse, input) => {
-  try {
-    return parse(input);
-  } catch (error) {
-    throw new WrpcError('Bad Request', { code: 400, cause: error });
-  }
-};
 
 const isPacketId = (id) =>
   typeof id === 'string' ? id.length !== 0 && id.length <= MAX_PACKET_ID : typeof id === 'number' && id !== 0;
 
-const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
+// `size`: what the packet took of its message, for whatever keeps it waiting.
+const handlePacket = (client, packet, router, options = EMPTY_OPTIONS, size = 0) => {
   const { id, type, method, name } = packet;
   const hasId = isPacketId(id);
   // The target is type-checked, not just truthiness-checked: a non-string
   // `method`/`name` would throw inside parseTarget, and these calls are not
   // awaited. A malformed packet has to fall through to the error below.
   if (type === 'call' && hasId && typeof method === 'string') {
-    return void handleRpc(client, packet, router, typedParse(client, packet, 'a', method)).catch(
-      contain(client, 'CALL'),
-    );
+    return void handleRpc(client, packet, router, inputOf(client, packet, router, 'a')).catch(contain(client, 'CALL'));
   } else if (type === 'subscribe' && hasId && typeof method === 'string') {
     if (!client.persistent) {
-      return void refuse(client, id, 400, 'Subscriptions require a persistent connection', UNKNOWN_TARGET);
+      const error = { message: 'Subscriptions require a persistent connection', code: 400 };
+      return void refuse(client, id, error, UNKNOWN_TARGET);
     }
-    const parse = typedParse(client, packet, 'a', method);
-    return void handleSubscribe(client, packet, router, parse).catch(contain(client, 'SUBSCRIBE'));
+    const input = inputOf(client, packet, router, 'a');
+    return void handleSubscribe(client, packet, router, input).catch(contain(client, 'SUBSCRIBE'));
   } else if (type === 'unsubscribe' && hasId) {
     if (needsConnection(client, id, 'Subscriptions')) return;
     return void handleUnsubscribe(client, packet);
@@ -1123,9 +1370,8 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
   } else if (type === 'stream' && hasId) {
     return void handleStream(client, packet).catch(contain(client, 'STREAM'));
   } else if (type === 'event' && typeof name === 'string' && name) {
-    return void handleEvent(client, packet, router, typedParse(client, packet, 'o', name)).catch(
-      contain(client, 'EVENT'),
-    );
+    const input = inputOf(client, packet, router, 'o');
+    return void handleEvent(client, packet, router, input, options, size).catch(contain(client, 'EVENT'));
   } else if (type === 'callback' && hasId && typeof id === 'string') {
     // Asks only travel on persistent transports, so a callback on HTTP can
     // never match one — and it MUST still be answered, or the request (and
@@ -1187,7 +1433,7 @@ const handlePacket = (client, packet, router, options = EMPTY_OPTIONS) => {
   const error = new WrpcError('Packet structure error', { code: 500 });
   const level = levelFor(client, 'packet.unknown');
   client.log[level]({ event: 'packet.unknown', code: 500, type: typeof type === 'string' ? clip(type) : null });
-  client.error(500, { id: hasId && typeof id === 'string' ? id : '', error, level: 'debug' });
+  client.error(500, { id: hasId ? id : '', error, level: 'debug' });
 };
 
 // A JSON array is a batch frame: several packets in one message, each
@@ -1211,8 +1457,8 @@ const handleMessage = (client, data, router, options = {}) => {
   let parsed = null;
   if (typeof data !== 'string' && isAttachmentsFrame(data) && client.codec?.negotiated !== true) {
     parsed = parseFrame(data, options);
-  } else if (client.decodePacket) parsed = client.decodePacket(data);
-  else parsed = jsonParse(data);
+  } else if (client.decodePacket) parsed = client.decodePacket(data, router.parsesRaw === true);
+  else parsed = readMessage(`${data}`, router.parsesRaw === true);
   handleParsed(client, parsed, data, router, options);
 };
 
@@ -1220,7 +1466,7 @@ const handleMessage = (client, data, router, options = {}) => {
 // message — the HTTP packet path reads a batch's ids before the client
 // exists, and parsing the body a second time here held packet mode at 214k
 // requests/s against 245k parsed once (bench/http-call.js). `data` is the
-// raw message, for the log line.
+// raw message, for the log line and for its length.
 const handleParsed = (client, parsed, data, router, options = {}) => {
   // jsonParse answers null for both "malformed" and "the literal null", and
   // the `|| {}` below hides the difference. This is the single funnel every
@@ -1233,7 +1479,8 @@ const handleParsed = (client, parsed, data, router, options = {}) => {
     return void client.error(500, { error: new WrpcError('Packet structure error', { code: 500 }), level: 'debug' });
   }
   const packet = parsed || {};
-  if (!Array.isArray(packet)) return void handlePacket(client, packet, router, options);
+  const size = data?.length ?? 0;
+  if (!Array.isArray(packet)) return void handlePacket(client, packet, router, options, size);
   const { maxBatch = DEFAULT_MAX_BATCH } = options;
   if (packet.length === 0 || packet.length > maxBatch) {
     const error = new WrpcError(`Batch size must be between 1 and ${maxBatch}`, { code: 400 });
@@ -1243,10 +1490,14 @@ const handleParsed = (client, parsed, data, router, options = {}) => {
     client.log.debug({ event: 'batch.refused', code: 400, size: packet.length, max: maxBatch });
     return void client.error(400, { error, level: 'debug' });
   }
+  // Several calls with one request: each has its own view of it.
+  const { hostShared } = client;
+  client.hostShared = true;
   for (let i = 0; i < packet.length; i++) {
     const item = packet[i];
-    handlePacket(client, item && typeof item === 'object' ? item : {}, router, options);
+    handlePacket(client, item && typeof item === 'object' ? item : {}, router, options, size / packet.length);
   }
+  client.hostShared = hostShared;
 };
 
 // The two entry points for a transport that announces its traffic as
@@ -1270,7 +1521,6 @@ module.exports = {
   DEFAULT_MAX_BATCH,
   UNKNOWN_TARGET,
   sanitizeMeta,
-  isError,
   split,
   parseParams,
   parseTarget,
@@ -1282,6 +1532,7 @@ module.exports = {
   handleStream,
   handleBinary,
   handleEvent,
+  isPacketId,
   handlePacket,
   handleMessage,
   handleParsed,

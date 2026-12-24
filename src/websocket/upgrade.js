@@ -12,10 +12,13 @@ const getPathname = (url) => (url ? url.split('?')[0] : '/');
 // What a `verifyClient` gate answered, read fail-closed: `true` admits and
 // nothing else does. A promise is truthy, so an `async` gate used to admit
 // every peer whatever it resolved to; it is refused as 'async' — the engine
-// says so once — and its rejection is kept from going unhandled.
+// says so once — and its rejection is kept from going unhandled. A number is
+// a refusal with a status of its own, where 403 is not what it is: a host
+// that takes no connection now answers 503, and a client tries again.
 const gateVerdict = (verifyClient, info) => {
   const verdict = verifyClient(info);
   if (verdict === true) return 'admit';
+  if (Number.isInteger(verdict) && verdict >= 400 && verdict <= 599) return verdict;
   const isPending = verdict !== null && typeof verdict === 'object' && typeof verdict.then === 'function';
   if (!isPending) return 'refuse';
   verdict.then(undefined, () => {});

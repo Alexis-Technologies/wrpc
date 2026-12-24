@@ -5,7 +5,9 @@
 // they reach the RpcServer only through the options bag #addClient builds,
 // so the dependency is one-way: core requires this file, never the reverse.
 
-const { Emitter, jsonParse, remember } = require('../utils.js');
+const { Emitter, remember } = require('../utils.js');
+const { readMessage, payloadOf } = require('../raw.js');
+const { OBSERVER_TIMEOUT } = require('../lifecycle.js');
 const { STATUS_CODES } = require('../status.js');
 const { generateUUID } = require('../runtime/node.js');
 const {
@@ -20,7 +22,7 @@ const {
 const { RoomRegistry, checkRoom } = require('./rooms.js');
 const { DEFAULT_META_MAX } = require('./meta.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
-const { clip } = require('./errors.js');
+const { clip, levelFor, withoutDetails } = require('./errors.js');
 // The disabled shape only: a Client without an injected writer (a peer
 // host, a standalone Client) must not pull the whole server facade into a
 // browser bundle for it.
@@ -80,6 +82,21 @@ const EMPTY_META = Object.freeze({
 // from 256k to 305k requests/s (bench/http-call.js). Null-prototyped and
 // frozen either way.
 
+// A message a negotiated codec wrote; null for one it did not. A payload
+// that alone is broken is left raw, and refused under its packet's id.
+const decodeWith = (codec, data, raw = false) => {
+  try {
+    return codec.decode(data, raw);
+  } catch {
+    if (raw) return null;
+  }
+  try {
+    return codec.decode(data, true);
+  } catch {
+    return null;
+  }
+};
+
 const buildMeta = ({ headers, url, remoteAddress, protocol, data, declared } = {}) =>
   Object.freeze({
     data: data ?? FROZEN_EMPTY,
@@ -93,6 +110,10 @@ const buildMeta = ({ headers, url, remoteAddress, protocol, data, declared } = {
 class Context {
   #log = null;
   #uuid = null;
+  // What `request` is made of, and what it was made: only where the host
+  // has requests of its own (`carries`).
+  #carried = null;
+  #request = null;
 
   constructor(client, signal = null, target = null) {
     this.client = client;
@@ -119,6 +140,11 @@ class Context {
     this.admission = null;
   }
 
+  /** Which side of the call this is: a server's invocation is always the one that answers. */
+  get role() {
+    return 'handler';
+  }
+
   /**
    * What tells the code of this invocation, past its end, that the identity
    * it was admitted as is over (`{ signal, release }`): see
@@ -134,6 +160,31 @@ class Context {
    */
   join(room) {
     return this.client.joinAs(this, room);
+  }
+
+  /**
+   * The request of the host framework this invocation came with — the
+   * FastifyRequest inside fastify, of the handshake for a call on a
+   * connection — and null where there is none. A call among others on one
+   * request has an object of its own over it: what is written there is this
+   * call's.
+   */
+  get request() {
+    if (this.#request === null && this.#carried !== null) {
+      const { hostRequest, shared, credential, call } = this.#carried;
+      const view = this.client.server?.viewRequest;
+      if (typeof view !== 'function') this.#request = hostRequest;
+      else {
+        const mapped = Boolean(this.procedure?.http);
+        this.#request = view(hostRequest, { shared, credential, args: () => call.known, mapped });
+      }
+    }
+    return this.#request;
+  }
+
+  /** The dispatcher's: the host's request of this invocation, and what is the invocation's own of it. */
+  carries(hostRequest, shared, credential, call) {
+    this.#carried = { hostRequest, shared, credential, call };
   }
 
   get session() {
@@ -241,6 +292,7 @@ class Client extends Emitter {
       maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
       streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
       streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
+      observerTimeout = OBSERVER_TIMEOUT,
       generateId,
       codec = null,
       meta = null,
@@ -287,6 +339,8 @@ class Client extends Emitter {
     // How long a stream this end sends may stand at one limit of its
     // receiver's before the same sweep stops it (sweepWritables).
     this.streamHoldTimeout = streamHoldTimeout;
+    // How long the observers of a failure may hold its answer up.
+    this.observerTimeout = observerTimeout;
     // Whether this client's carrier can hold the peer back while a stream's
     // reader is behind (a socket with pause()): set by whoever attaches the
     // transport. Where it cannot, what a reader is behind by counts against
@@ -336,6 +390,32 @@ class Client extends Emitter {
     // That token, when the store knows no session by it: for an
     // `authenticate` function of the gate's policy to judge (a JWT).
     this.unknownToken = null;
+    // The events that wait for their turn behind hooks (src/event-order.js):
+    // made by the dispatcher with the first one, and how many found no room.
+    this.eventQueue = null;
+    this.eventsDropped = 0;
+    // The request of the host framework the invocations of this client come
+    // with (Context.request), and whether several come with the same one: a
+    // connection's, a batch's.
+    this.hostRequest = null;
+    this.hostShared = true;
+  }
+
+  // A hook that only observes threw: said, and nothing more — a line at the
+  // level a peer-driven one gets, because hooks see every call, the ones of
+  // a scanner too.
+  hookFailed(phase, error) {
+    this.#otel.recordHookFailure(phase, 'error');
+    const entry = { event: 'hook.error', phase, err: error };
+    this.#log[levelFor(this, `hook.error ${phase}`)](entry, `HOOK\t${phase}\t${error?.stack ?? error}`);
+  }
+
+  // One did not settle in the time observers have (`observerTimeout`): what
+  // it held up went on without it.
+  hookStalled(phase) {
+    this.#otel.recordHookFailure(phase, 'stalled');
+    const entry = { event: 'hook.stalled', phase, timeout: this.observerTimeout };
+    this.#log[levelFor(this, `hook.stalled ${phase}`)](entry);
   }
 
   // `level` is the line's: `error` by default — a handler that threw, a
@@ -344,11 +424,23 @@ class Client extends Emitter {
   // chose (a 429 the dispatcher logs at debug used to come with an
   // error-level twin here, which made the choice moot). The id is the
   // peer's text, clipped for the line; the answer carries it whole.
-  error(code, { id = '', error = null, level = 'error' } = {}) {
+  // `serialized`: the error as the onSend hooks left it.
+  //
+  // It always leaves: an error nobody can write — `details` its wire has no
+  // spelling for, a hook's word that is none — goes without them, and
+  // without its message where a hook had its say on it. Thrown from here,
+  // it left the caller waiting, and over HTTP took the process down.
+  error(code, { id = '', error = null, level = 'error', serialized = null } = {}) {
     const httpCode = code <= 599 ? code : 500;
     const status = STATUS_CODES[httpCode];
     const info = error ? error.stack : status || 'Unknown error';
-    this.#transport.error(code, { id, error });
+    try {
+      this.#transport.error(code, { id, error, serialized });
+    } catch (thrown) {
+      const entry = { event: 'answer.unwritable', code, id: clip(id), err: thrown };
+      this.#log[levelFor(this, 'answer.unwritable')](entry);
+      this.#transport.error(code, { id, error: serialized === null ? withoutDetails(error) : null });
+    }
     this.#log[level]({ event: 'rpc.error', code, id: clip(id), err: error }, `${this.source}\t${code}\t${info}`);
   }
 
@@ -392,6 +484,20 @@ class Client extends Emitter {
   /** The server's telemetry writer; disabled-shaped when unconfigured. */
   get otel() {
     return this.#otel;
+  }
+
+  /** An endpoint's result that leaves as the handler made it, or null (ServerHttpTransport#ownBody). */
+  ownBody(result) {
+    return this.#transport.ownBody?.(result) ?? null;
+  }
+
+  /**
+   * True where the host answers errors itself — a fastify route under
+   * `restErrors: 'app'` — in a format of its own, which no onSend hook is
+   * handed.
+   */
+  get ownsErrors() {
+    return this.#transport.ownsErrors === true;
   }
 
   /** 'ws' | 'http' | 'sse' | 'event' — a metric attribute and a log field. */
@@ -479,18 +585,14 @@ class Client extends Emitter {
 
   // The inbound half of the wire codec: what handleMessage parses frames
   // with. Malformed input answers null, same contract as jsonParse.
-  decodePacket(text) {
+  // `raw`: each payload is left as it arrived (src/raw.js), for a router
+  // with a preParsing hook; a static codec reads its message whole.
+  decodePacket(text, raw = false) {
     // A negotiated codec is the connection's own (src/protoarray/forms.js):
     // it reads text and its frames alike.
     const own = this.#transport.codec;
-    if (own !== null && own !== undefined && own.negotiated === true) {
-      try {
-        return own.decode(text);
-      } catch {
-        return null;
-      }
-    }
-    if (!this.#codec) return jsonParse(text);
+    if (own !== null && own !== undefined && own.negotiated === true) return decodeWith(own, text, raw);
+    if (!this.#codec) return readMessage(typeof text === 'string' ? text : `${text}`, raw);
     try {
       return this.#codec.decode(typeof text === 'string' ? text : `${text}`);
     } catch {
@@ -692,8 +794,11 @@ class Client extends Emitter {
       pending.reject(new WrpcError(error.message ?? 'Ask failed', { code: error.code ?? 500, details: error.details }));
       return true;
     }
-    let { result } = packet;
+    let result = undefined;
     try {
+      // Left as text where the host reads its messages raw: an answer is no
+      // invocation of this end's, and passes no hook.
+      result = payloadOf(packet, 'result');
       // An answer written by its `returns` schema (protocol.md#typed-payloads).
       if (packet[TYPED_IN] === true) {
         result = this.codec.payloads.read(`q:${pending.name}`, result);
@@ -1138,6 +1243,7 @@ module.exports = {
   DEFAULT_MAX_CALLS,
   FROZEN_EMPTY,
   EMPTY_META,
+  decodeWith,
   buildMeta,
   Context,
   Client,

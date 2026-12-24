@@ -473,6 +473,18 @@ class SseChannels {
       if (held <= 1) this.#byAddress.delete(address);
       else this.#byAddress.set(address, held - 1);
       this.#otel?.recordSseChannel(-1);
+      if (channel.timer) clearTimeout(channel.timer);
+      // End the response too, whoever closed the client: a stream left open
+      // tells its client nothing, and holds the socket — a host waiting on
+      // `server.close()` would wait forever.
+      const { writer } = channel;
+      channel.writer = null;
+      transport.detach();
+      try {
+        writer?.end();
+      } catch (error) {
+        this.#log.error({ err: error, event: 'sse.close', channel: channelId });
+      }
     });
     return channel;
   }
@@ -514,14 +526,8 @@ class SseChannels {
   /** Ends every channel; used when the server itself closes. */
   close() {
     for (const channel of Array.from(this.#channels.values())) {
-      if (channel.timer) clearTimeout(channel.timer);
       this.#channels.delete(channel.id);
       try {
-        // End the response too: a stream left open holds the socket, and a
-        // host waiting on `server.close()` would wait forever.
-        channel.writer?.end();
-        channel.writer = null;
-        channel.transport.detach();
         channel.transport.close();
       } catch (error) {
         this.#log.error({ err: error, event: 'sse.close', channel: channel.id });

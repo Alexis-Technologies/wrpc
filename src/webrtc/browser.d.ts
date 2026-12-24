@@ -26,6 +26,7 @@ import {
   Router,
   RouterHooks,
   SettingsLevel,
+  QueueLevel,
 } from '../rpc.js';
 
 // A browser peer defines its router with these, which the main browser
@@ -372,7 +373,7 @@ export declare class RtcPeerTransport extends Emitter {
 // ---------------------------------------------------------------------------
 // PeerHost: the server half of a peer, browser-safe.
 
-export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'> {
+export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLevel {
   router: Router;
   /** The host's hooks: in front of every router's, unit's and procedure's. */
   hooks?: RouterHooks;
@@ -408,6 +409,10 @@ export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'> {
   streamIdleTimeout?: number;
   /** Milliseconds a stream this host sends may stand at one limit of its receiver's before it is stopped with 408. Default 300000. */
   streamHoldTimeout?: number;
+  /** Milliseconds the observers of a failure may hold its answer up (RpcServerOptions.observerTimeout). Default 1000. */
+  observerTimeout?: number;
+  /** How the events of one link wait for the hooks of the ones before them (RpcServerOptions.eventOrder). */
+  eventOrder?: import('../rpc.js').InboundEventOrder;
   metaMaxBytes?: number;
   /**
    * 'link' (default): every attached Client gets a frozen pseudo-session

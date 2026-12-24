@@ -97,12 +97,14 @@ follow:
   pass bodies through as Buffers untouched. Express 4 with a global
   `express.json()` would consume JSON-typed bodies before wRPC reads them;
   a binary `contentType` is unaffected.
-- **The fastify adapter refuses `codec.rest` next to delegated REST
-  routes** (procedures with `http` mappings): delegation exists *for*
-  fastify's serialization, schemas and swagger, and a codec-framed body
-  would silently bypass them. Serve binary REST from a core host, or drop
-  the mappings under the plugin. `codec.rest` without mappings registers
-  normally.
+- **So does the fastify adapter**, whose [declared
+  routes](./adapters/fastify#declarative-rest-routes) hand the body on as it
+  arrived. The plugin registers a buffer parser for the codec's `contentType`,
+  unless the application has one, which must then keep the `Buffer`.
+- **Hooks see your framing.** `preParsing` is handed `codec.encode(args)`, and a
+  REST body as `codec.rest` wrote it, both with `extra.format` `'codec'`. The codec
+  reads a packet whole, so this is the one carrier where the args were parsed
+  before the hook ran.
 - Like the packet codec, `codec.rest` is an opt-in framing **outside** the
   protocol's interop promise.
 

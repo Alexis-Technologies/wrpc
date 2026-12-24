@@ -29,7 +29,9 @@ const { agreePayloads } = require('../rpc/payloads.js');
 const { Emitter, isCodec, isNegotiatedCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
-const { defineRouter, procedure, runHooksSafe } = require('../rpc/router.js');
+const { defineRouter, procedure } = require('../rpc/router.js');
+const { OBSERVER_TIMEOUT, runHooksSafe } = require('../lifecycle.js');
+const { normalizeEventOrder } = require('../event-order.js');
 const { settingsOf } = require('../rpc/settings.js');
 const { RoomRegistry, Broadcast } = require('../rpc/rooms.js');
 const {
@@ -92,6 +94,7 @@ class PeerHost extends Emitter {
     maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
     streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
     streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
+    observerTimeout = OBSERVER_TIMEOUT,
     metaMaxBytes = DEFAULT_META_MAX,
     trust = 'link',
     instanceId = null,
@@ -103,6 +106,8 @@ class PeerHost extends Emitter {
     serializerCompiler,
     validation,
     serializer,
+    queueBefore,
+    eventOrder,
   } = {}) {
     // `logger` is false unless given, so a host's listener warning is too.
     super({ warn: emitterWarning(logger) });
@@ -140,7 +145,9 @@ class PeerHost extends Emitter {
       maxStreamBuffer: checkLimit('PeerHost', 'maxStreamBuffer', maxStreamBuffer),
       streamIdleTimeout: checkLimit('PeerHost', 'streamIdleTimeout', streamIdleTimeout),
       streamHoldTimeout: checkLimit('PeerHost', 'streamHoldTimeout', streamHoldTimeout),
+      observerTimeout: checkLimit('PeerHost', 'observerTimeout', observerTimeout),
       attachments: this.#attachments,
+      eventOrder: normalizeEventOrder(eventOrder, 'PeerHost: options', { out: false }),
     };
     this.#trust = trust;
     // The prefix of every client id here; a uuid has no '.', so the id
@@ -157,7 +164,7 @@ class PeerHost extends Emitter {
     // The host's level of the validator and serializer settings and of the
     // hooks, under every router, unit and procedure (src/rpc/settings.js).
     const settings = settingsOf(
-      { validatorCompiler, serializerCompiler, validation, serializer },
+      { validatorCompiler, serializerCompiler, validation, serializer, queueBefore },
       'PeerHost: options',
       { codec: false },
     );
@@ -165,6 +172,8 @@ class PeerHost extends Emitter {
       { settings, hooks },
       'PeerHost: options.hooks',
     );
+    const disabled = this.#router.disabledHooks();
+    if (disabled.length > 0) this.#log.info({ event: 'hooks.disabled', procedures: disabled });
     // The per-call auth gate: injected, never built here. A router that
     // declares `auth` with none would be checked as 3.1 did — refused
     // instead, rather than looking enforced and not being.
@@ -262,6 +271,7 @@ class PeerHost extends Emitter {
       maxStreamBuffer: this.#limits.maxStreamBuffer,
       streamIdleTimeout: this.#limits.streamIdleTimeout,
       streamHoldTimeout: this.#limits.streamHoldTimeout,
+      observerTimeout: this.#limits.observerTimeout,
       generateId: this.#generateId,
       meta: buildMeta({ data: about, remoteAddress: peer }),
       metaMax: this.#metaMax,
@@ -277,7 +287,7 @@ class PeerHost extends Emitter {
     // RpcServer does it: client.ready gates the access check.
     const { onConnect, onDisconnect } = this.#router.connectionHooks;
     if (onConnect.length > 0) {
-      const hooks = runHooksSafe(onConnect, client, null, this.#log, 'onConnect');
+      const hooks = runHooksSafe(onConnect, client, null, client, 'onConnect');
       client.ready = client.sessionReady.then(() => hooks);
       const stall = setTimeout(() => {
         this.#log.warn({ event: 'onConnect.stalled', peer, ms: ONCONNECT_STALL_MS });
@@ -296,7 +306,7 @@ class PeerHost extends Emitter {
       this.#clients.delete(client);
       this.#byId.delete(client.id);
       this.#otel.recordConnection(-1, transport.kind, transport.revision);
-      if (onDisconnect.length > 0) void runHooksSafe(onDisconnect, client, payload, this.#log, 'onDisconnect');
+      if (onDisconnect.length > 0) void runHooksSafe(onDisconnect, client, payload, client, 'onDisconnect');
       void this.emit('detach', client).catch((error) => this.#log.error({ err: error, event: 'listener.detach' }));
     });
     void this.emit('attach', client).catch((error) => this.#log.error({ err: error, event: 'listener.attach' }));

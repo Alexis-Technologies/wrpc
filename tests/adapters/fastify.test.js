@@ -92,12 +92,14 @@ const fakeFastify = (server = {}) => {
     route: (definition) => void instance.routes.push(definition),
     decorate: (name, value) => void instance.decorations.set(name, value),
     addHook: (name, handler) => void instance.hooks.set(name, handler),
+    decorateRequest: () => {},
+    hasDecorator: () => false,
   };
   return instance;
 };
 
 const fakeEngine = (overrides = {}) => {
-  const source = new EventEmitter();
+  const source = Object.assign(new EventEmitter(), { handleUpgrade: () => {} });
   const engine = {
     name: 'fake',
     source,
@@ -229,7 +231,7 @@ describe('wrpcFastify backend detection', () => {
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual((await res.json()).result, { a: 1 });
 
-    const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/`);
+    const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/api`);
     t.after(() => void client.close());
     await client.load('probe');
     assert.deepStrictEqual(await client.api.probe.echo({ b: 2 }), { b: 2 });
@@ -252,7 +254,7 @@ describe('wrpcFastify backend detection', () => {
     assert.strictEqual(res.status, 200);
     assert.deepStrictEqual((await res.json()).result, { a: 1 });
 
-    const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/`);
+    const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/api`);
     t.after(() => void client.close());
     await client.load('probe');
     assert.deepStrictEqual(await client.api.probe.echo({ b: 2 }), { b: 2 });
@@ -281,16 +283,18 @@ describe('wrpcFastify', () => {
   it('should short-circuit detection with options.engine and let preClose own teardown', async () => {
     const engine = fakeEngine();
     // A server nothing can detect: without the explicit engine this throws.
-    const instance = fakeFastify({ notDetectable: true });
+    const instance = fakeFastify(Object.assign(new EventEmitter(), { notDetectable: true }));
     await wrpcFastify(instance, { router: createRouter(), logger: false, engine });
 
     assert.ok(engine.attached, 'the injected engine was attached');
-    assert.strictEqual(engine.attached.server, instance.server, 'a hosted engine gets the fastify server');
+    assert.strictEqual(engine.attached.server, undefined, 'its upgrades come through the router of fastify');
+    assert.strictEqual(engine.attached.path, '/api');
+    assert.strictEqual(instance.server.listenerCount('upgrade'), 1);
     assert.ok(instance.decorations.get('wrpc') instanceof RpcServer);
     assert.deepStrictEqual(
       instance.routes.map((route) => route.url),
-      ['/api', '/api/events', '/api/encryption-key', '/api/:unit/:method'],
-      'packet route + SSE stream + key discovery + REST route',
+      ['/api', '/api', '/api/events', '/api/encryption-key', '/api/:unit/:method'],
+      'the handshake (GET) + packet route + SSE stream + key discovery + REST route',
     );
     assert.ok(instance.hooks.has('preClose'));
 
@@ -358,7 +362,7 @@ describe('wrpcFastify', () => {
 
   it('should tear the core down in preClose and leave no sockets', { skip: noFastify }, async (t) => {
     const { app, port } = await boot(t, { router: createRouter() });
-    const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/`);
+    const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/api`);
     t.after(() => void client.close());
     await client.load('probe');
     assert.deepStrictEqual(await client.api.probe.echo({ ok: true }), { ok: true });
@@ -451,7 +455,7 @@ describe('wrpcFastify', () => {
   });
 
   it('should accept a partial fastify logger rather than reject it', { skip: noFastify }, async (t) => {
-    const app = fakeFastify({});
+    const app = fakeFastify(new EventEmitter());
     app.log = { warn: () => {} }; // neither a full console nor a pino
     const engine = fakeEngine();
     await wrpcFastify(app, { router: createRouter(), engine });
@@ -461,7 +465,7 @@ describe('wrpcFastify', () => {
 
   it('should take a fastify pino in as a structured logger', { skip: noFastify }, async (t) => {
     const entries = [];
-    const app = fakeFastify({});
+    const app = fakeFastify(new EventEmitter());
     // The shape fastify's default logger actually has: `child`/`level` and no
     // `log`, which used to need an adapter in between.
     const pinoLike = {
@@ -524,46 +528,6 @@ describe('wrpcFastify', () => {
         body: oversized(4096),
       });
       assert.strictEqual(res.status, 413);
-    });
-  });
-
-  describe('codec.rest and delegated REST routes refuse each other loudly', () => {
-    const restCodec = {
-      rest: { encode: (value) => JSON.stringify(value), decode: (body) => JSON.parse(String(body)) },
-    };
-    const mapped = () =>
-      defineRouter({
-        projects: {
-          find: procedure({ access: 'public', http: { method: 'GET', path: '/projects/:id' }, handler: async () => 1 }),
-        },
-      });
-
-    it('should throw at ready on codec.rest + http mappings', { skip: noFastify }, async (t) => {
-      const app = fastify({ logger: false });
-      t.after(() => app.close().catch(() => {}));
-      app.register(wrpcFastify, { router: mapped(), logger: false, codec: restCodec });
-      await assert.rejects(() => app.ready(), /codec\.rest and delegated REST routes .* are mutually exclusive/);
-    });
-
-    it('should cover the options.rpc path by the same check', { skip: noFastify }, async (t) => {
-      const app = fastify({ logger: false });
-      t.after(() => app.close().catch(() => {}));
-      const rpc = new RpcServer({ router: mapped(), logger: false, codec: restCodec });
-      app.register(wrpcFastify, { rpc, logger: false });
-      await assert.rejects(() => app.ready(), /mutually exclusive/);
-    });
-
-    it('should register codec.rest without http mappings normally', { skip: noFastify }, async (t) => {
-      const app = fastify({ logger: false });
-      t.after(() => app.close());
-      await app.register(wrpcFastify, { router: createRouter(), logger: false, codec: restCodec });
-      await app.ready();
-      const injected = await app.inject({
-        method: 'POST',
-        url: '/api',
-        payload: { type: 'call', id: '1', method: 'probe/echo', args: { a: 1 } },
-      });
-      assert.strictEqual(injected.statusCode, 200);
     });
   });
 
@@ -663,25 +627,20 @@ describe('delegated REST', () => {
       assert.strictEqual(trace.includes('handler'), false);
     });
 
-    it(
-      'should keep the timeout in invokeBare: 408 through the wire error handler and onError',
-      { skip: noFastify },
-      async () => {
-        trace.length = 0;
-        const res = await app.inject({ method: 'GET', url: '/api/projects/1/slow' });
-        assert.strictEqual(res.statusCode, 408);
-        assert.strictEqual(res.json().code, 408);
-        assert.ok(trace.includes('router:onError:408'));
-      },
-    );
+    it('should keep the timeout of a procedure: 408 in the wire shape, and onError', { skip: noFastify }, async () => {
+      trace.length = 0;
+      const res = await app.inject({ method: 'GET', url: '/api/projects/1/slow' });
+      assert.strictEqual(res.statusCode, 408);
+      assert.strictEqual(res.json().code, 408);
+      assert.ok(trace.includes('router:onError:408'));
+    });
 
     it(
       'should pass schema.headers verbatim, and fastify validates it on the delegated route',
       { skip: noFastify },
       async () => {
-        // The carve-out is structural — invokeBare runs no wrpc validators — so
-        // the ONLY headers check on this path is fastify's, with the
-        // procedure's compiler.
+        // The headers part is checked by the procedure's compiler, against
+        // what the connection carried.
         const missing = await app.inject({ method: 'GET', url: '/api/projects-stamped' });
         assert.strictEqual(missing.statusCode, 400);
         assert.match(missing.json().message, /x-app-version/);

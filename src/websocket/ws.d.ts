@@ -134,7 +134,7 @@ export interface WebsocketServerOptions {
   maxBackpressure?: number;
   fragmentThreshold?: number;
   path?: string;
-  verifyClient?: (info: VerifyClientInfo) => boolean;
+  verifyClient?: (info: VerifyClientInfo) => boolean | number;
   protocols?: Array<string>;
   /**
    * Selects a subprotocol from the offer, `''` for none, `false` to reject

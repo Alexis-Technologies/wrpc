@@ -100,6 +100,8 @@ const createServerTelemetry = (telemetry) => {
   let queueDepth = null;
   let watches = null;
   let identityEnds = null;
+  let hookFailures = null;
+  let eventsDropped = null;
 
   // Checked separately from the others: a meter with counters and histograms
   // but no up/down counter would otherwise disable every instrument here.
@@ -150,6 +152,14 @@ const createServerTelemetry = (telemetry) => {
       identityEnds = meter.createCounter('wrpc.server.identity.ends', {
         unit: '{end}',
         description: 'Feeds, watches and rooms that ended with the identity they were admitted as, by kind and reason',
+      });
+      hookFailures = meter.createCounter('wrpc.server.hooks.failures', {
+        unit: '{failure}',
+        description: 'Observing hooks that threw, or did not settle within observerTimeout, by phase and reason',
+      });
+      eventsDropped = meter.createCounter('wrpc.server.events.dropped', {
+        unit: '{event}',
+        description: 'Inbound events that found no room behind the hooks of the ones before them',
       });
       clusterMessages = meter.createCounter('wrpc.cluster.messages', {
         unit: '{message}',
@@ -256,6 +266,8 @@ const createServerTelemetry = (telemetry) => {
       encryption = null;
       compressionFailures = null;
       identityEnds = null;
+      hookFailures = null;
+      eventsDropped = null;
     }
   }
   if (canGauge) {
@@ -606,6 +618,23 @@ const createServerTelemetry = (telemetry) => {
     recordIdentityEnd(kind, reason) {
       try {
         identityEnds?.add(1, { 'wrpc.watch.kind': kind, 'wrpc.auth.reason': reason });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // `reason`: `error`, or `stalled` — past `observerTimeout`.
+    recordHookFailure(phase, reason) {
+      try {
+        hookFailures?.add(1, { 'wrpc.hook.phase': phase, 'wrpc.hook.reason': reason });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    recordEventDropped() {
+      try {
+        eventsDropped?.add(1);
       } catch {
         // An SDK that throws must not break the call it measures.
       }

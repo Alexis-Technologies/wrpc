@@ -6,6 +6,7 @@
 
 import type { Encryption, EncryptionInfo } from './encryption/browser.js';
 import type { WrpcError } from './errors.js';
+import type { EventOrderLimits, EventOrderMode, HookExtra, RequestHead } from './rpc.js';
 
 /**
  * Structural view of a node Writable — what finalize()/pipe() need. Typed
@@ -857,6 +858,11 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
   constructor(url: string, transport: ClientTransport, options?: WrpcClientOptions);
   /** Reconnect attempts made since the last successful open. */
   readonly attempt: number;
+  /** Adds a hook, for what starts from here on. */
+  addHook<Phase extends keyof ClientHooks>(
+    phase: Phase,
+    hook: Exclude<ClientHooks[Phase], ReadonlyArray<any> | undefined>,
+  ): this;
 
   open(): Promise<void>;
   close(): void;
@@ -1383,7 +1389,117 @@ export type InferResult<T> =
  */
 export declare function connect<Api = UntypedApi>(url: string, options?: WrpcClientOptions): Promise<WrpcClient<Api>>;
 
+/**
+ * What the hooks of one attempt share — a call, a feed, an event or an ask,
+ * tried once: a retry, a call after a refresh and a feed opened again are
+ * each another. The client's half of a server's `Context`: a function that
+ * serves both ends reads `role`, `method`, `callMeta`, `signal`, `state`,
+ * `log` on either.
+ */
+export interface ClientHookContext {
+  readonly client: WrpcClient<any>;
+  /** `'caller'` for what this client calls and sends, `'handler'` for an ask it answers and an event it hears. */
+  readonly role: 'caller' | 'handler';
+  /** 1 for the first try. */
+  readonly attempt: number;
+  readonly method: string;
+  readonly callMeta: Readonly<Record<string, unknown>>;
+  /** The call's own `signal`, where its caller gave one. */
+  readonly signal: AbortSignal | null;
+  /** The attempt's own: what one phase leaves for the next. */
+  state: Record<string, any>;
+  readonly log: Record<'debug' | 'info' | 'warn' | 'error', (entry: object, message?: string) => void>;
+  /** A server's, inside a host framework. */
+  readonly request: null;
+}
+
+/** Which packet this is: what is sent, in `onSend`; what an attempt came to, in the last phases. */
+export interface ClientAnswerHead {
+  readonly type: 'call' | 'subscribe' | 'event' | 'callback' | 'end';
+  readonly id: string | null;
+  readonly error?: { readonly code: number };
+}
+
+/** One phase of a client's lifecycle: `Payload` in, and what it may answer in its place. */
+export type ClientHook<Payload, Answer = unknown> = (
+  context: ClientHookContext,
+  payload: Payload,
+  extra: HookExtra,
+) => Answer | undefined | void | Promise<Answer | undefined | void>;
+
+/** The phases of a client's invocations, with the arguments a server's have. */
+export interface ClientInvocationHooks {
+  /** An attempt begins, or a message arrived. */
+  onRequest?: ClientHook<RequestHead> | Array<ClientHook<RequestHead>>;
+  /** A feed is opened; `onUnsubscribe` follows it, whatever ended the attempt. */
+  onSubscribe?: ClientHook<RequestHead> | Array<ClientHook<RequestHead>>;
+  onUnsubscribe?:
+    | ClientHook<{ type: 'end'; id: string; error?: { message: string; code: number } }>
+    | Array<ClientHook<{ type: 'end'; id: string; error?: { message: string; code: number } }>>;
+  /** What came in, before it is parsed: a result, a value, an error; for a handler, the data. */
+  preParsing?:
+    | ClientHook<string | Uint8Array | null, string | Uint8Array | null>
+    | Array<ClientHook<string | Uint8Array | null, string | Uint8Array | null>>;
+  /** Before the args are checked by `validatorCompiler`; a caller's args are a copy of its own. */
+  preValidation?: ClientHook<any> | Array<ClientHook<any>>;
+  /** Before the request is written, or the responder or the listeners run. */
+  preHandler?: ClientHook<any> | Array<ClientHook<any>>;
+  /** The args, or a responder's result; returning a value replaces it. */
+  preSerialization?: ClientHook<any> | Array<ClientHook<any>>;
+  /** The text that leaves — a frame where it holds bytes; returning another replaces it. */
+  onSend?: SendingHook | Array<SendingHook>;
+  onResponse?: ClientHook<ClientAnswerHead> | Array<ClientHook<ClientAnswerHead>>;
+  /** In its place, where the caller took the call back or the connection closed. */
+  onRequestAbort?: ClientHook<ClientAnswerHead> | Array<ClientHook<ClientAnswerHead>>;
+  /** Any failure, before its caller hears of it. */
+  onError?: ClientHook<any> | Array<ClientHook<any>>;
+  /** This client's own deadline (a local 408), before `onError`. */
+  onTimeout?: ClientHook<any> | Array<ClientHook<any>>;
+}
+
+export type SendingHook = (
+  context: ClientHookContext,
+  head: ClientAnswerHead,
+  payload: string | Uint8Array | null | undefined,
+  extra: HookExtra,
+) => string | Uint8Array | null | undefined | void | Promise<string | Uint8Array | null | undefined | void>;
+
+/**
+ * The connection is there: awaited by `connect()`, and by the feeds and
+ * units a reconnect restores. Bounded by `connectTimeout`; one that fails is
+ * a `hook.error` line, and the connection stays.
+ */
+export type ClientConnectHook = (
+  client: WrpcClient<any>,
+  info: { reconnected: boolean; attempts: number },
+) => unknown | Promise<unknown>;
+
+/** The connection is gone; `reconnecting`: the client goes on trying. Observational. */
+export type ClientDisconnectHook = (
+  client: WrpcClient<any>,
+  info: { reconnecting: boolean },
+) => unknown | Promise<unknown>;
+
+export interface ClientHooks extends ClientInvocationHooks {
+  onConnect?: ClientConnectHook | Array<ClientConnectHook>;
+  onDisconnect?: ClientDisconnectHook | Array<ClientDisconnectHook>;
+}
+
 export interface WrpcClientOptions {
+  /**
+   * Lifecycle hooks: the phases a server's invocations have, for what this
+   * client calls and what it answers. An error one of them throws fails the
+   * call it was run for, and is neither retried nor refreshed for.
+   */
+  hooks?: ClientHooks;
+  /**
+   * How events wait for the hooks of the ones before them, where there are
+   * hooks: `'all'` (default) one queue a direction, `'event'` one per event
+   * name, `'none'`, or a function answering the queue's key (null: none).
+   * `in`/`out` set the directions apart; `limit` (1024) bounds what waits,
+   * and `drop` says which event goes past it.
+   */
+  eventOrder?: EventOrderMode | ({ in?: EventOrderMode; out?: EventOrderMode } & EventOrderLimits);
   /**
    * Milliseconds a call may await its answer before rejecting with a coded
    * 408 `WrpcError` ('Request timeout'); default 7000.
@@ -1407,6 +1523,13 @@ export interface WrpcClientOptions {
    * Default 300000; `Infinity` turns it off.
    */
   streamHoldTimeout?: number;
+  /**
+   * Milliseconds the observers of a failure — its `onTimeout` and `onError`
+   * hooks, all of them together — may keep whoever called from hearing of
+   * it; the call is rejected then, and the hook works on. Default 1000; 0
+   * waits for none, `Infinity` for as long as they take.
+   */
+  observerTimeout?: number;
   /**
    * Streams the server may have open on this client at once — announced and
    * not yet ended. Past it an announcement is refused: answered `429` on the

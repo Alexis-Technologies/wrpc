@@ -40,6 +40,7 @@ const attachChannel = (server, channel, options = {}) => {
     // the channel vouches for itself; `false` is for a channel the
     // application knows to be relayed in the clear.
     encrypted = true,
+    hostRequest,
   } = options;
   let client = null;
   const transport = new RtcPeerTransport(channel, {
@@ -53,7 +54,7 @@ const attachChannel = (server, channel, options = {}) => {
     onError: (error) => client?.log.warn({ event: 'rtc.channel.error', peer: transport.source, err: error }),
   });
   const observed = headers || data || remoteAddress ? buildMeta({ headers, data, remoteAddress }) : null;
-  client = server.attach(transport, { meta: observed, encrypted: encrypted === true });
+  client = server.attach(transport, { meta: observed, encrypted: encrypted === true, hostRequest });
   return client;
 };
 

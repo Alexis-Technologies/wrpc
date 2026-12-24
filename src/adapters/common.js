@@ -39,11 +39,27 @@ const nodeStream =
     };
   };
 
+// When a response is over: written, or left by its peer. fastify over
+// uWebSockets.js announces a peer that left as 'aborted' and nothing more —
+// a call it had made ran on, its client kept, until its own answer.
+const onResponseOver = (raw, listener) => {
+  if (typeof raw?.on !== 'function') return;
+  raw.on('close', listener);
+  raw.on('aborted', listener);
+};
+
 // The one upgrade gate every host shares. With an explicit ws.path the
 // engine already gates the pathname, and the default RPC-path gate would
 // 403 every upgrade to a custom path — keep only the origin check then.
 // A ws.verifyClient supplied by the app replaces the gate entirely.
-const createUpgradeGate = ({ rpc, cors = null, ws = {} }) => {
+// Before either: a host whose RPC is switched off (`acceptRpc`) takes no
+// connection, and says so in a status a client tries again after.
+const createUpgradeGate = (options) => {
+  const gate = gateOf(options);
+  return (info) => (options.rpc.acceptsRpc === false ? 503 : gate(info));
+};
+
+const gateOf = ({ rpc, cors = null, ws = {} }) => {
   if (ws.verifyClient) return ws.verifyClient;
   const checkPath = ws.path === undefined;
   return ({ req }) => {
@@ -193,6 +209,7 @@ module.exports = {
   getPathname,
   MAX_BODY_SIZE,
   nodeStream,
+  onResponseOver,
   createUpgradeGate,
   shutdown,
   respondBodyError,

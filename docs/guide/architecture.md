@@ -58,16 +58,17 @@ sequenceDiagram
   WC->>W: { type: "call", id, method: "chat/send", args }
   W->>CL: text frame → socket "message"
   CL->>D: handleMessage → handleRpc
-  Note over D: onRequest hooks · await client.ready<br>(session restored) · access check
-  Note over D: procedure.invoke: queue slot ·<br>input · handler · output
+  Note over D: await client.ready (session restored) ·<br>onRequest hooks · access check
+  Note over D: parsing · input · queue slot ·<br>handler · serialization · onSend
   D->>CL: client.send({ type: "callback", id, result })
   CL-->>W: ServerTransport.write → text frame
   W-->>WC: "message"
   WC-->>App: the pending promise for id resolves
 ```
 
-The hook phases at steps 5 and 6 are on [Hooks](./hooks#the-pipeline),
-and the deadline and the queue slot on
+Steps 5 and 6 are one lifecycle on every carrier, and its hook phases are on
+[Hooks](./hooks#the-pipeline). A client with [hooks of its own](./hooks#client-hooks) runs
+the same phases around steps 1 and 9. The deadline and the queue slot are on
 [Router › Timeouts and queues](./router#timeouts-and-queues). What a timeout
 or a `cancel` does to a call in flight is in the
 [protocol reference](../reference/protocol#packets).

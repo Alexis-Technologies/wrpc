@@ -104,6 +104,7 @@ The first table is the request path and the engines; the ones after it are
 
 | `event` | Level | Means |
 | ------- | ----- | ----- |
+| `answer.unwritable` | warn, then debug | An answer could not be written as it was (`id`, `code`, `err`): an error whose `details` hold what JSON has no spelling for — a BigInt, a cycle — or a result of a batch that does. The error left without its details, the result as a `500`; the caller is answered either way |
 | `rpc.error` | error/debug | An error answer went out. `error` when nothing else said why — a handler that threw (`err` carries the stack), a stream or chunk that could not be taken; `debug` under every refusal that has its own line above, so one refusal is one alert |
 | `call.unknown` | warn, then debug | A call for a method this router does not have — a stale client, or a typo. [The first is a warning](#what-a-peer-can-do-in-a-loop), the ones behind it debug |
 | `call.duplicate` | warn | Two in-flight calls with one id: a `generateId` that repeats, or a retry that reused one |
@@ -315,7 +316,17 @@ one — and bound to the remote `peer`.
 | ------- | ----- | ----- |
 | `listen`, `listen.retry` | info / warn | The server is listening (`port`); the address was in use and the bind is tried again |
 | `close` | error | The HTTP server's `close()` reported an error. (The client logs `close` at info: the connection ended) |
-| `hook.error` | warn | An observational router hook — `onResponse`, `onError`, `onDisconnect` and the like — threw (`phase`, `err`): reported and contained, what it observed is unaffected |
+| `hook.error` | warn, then debug | An observational hook — `onResponse`, `onError`, `onDisconnect` and the like — threw (`phase`, `err`): reported and contained, what it observed is unaffected. For `onSend` it is one that threw on an ERROR it was handed: the peer is answered a bare 500 |
+| `hook.stalled` | warn, then debug | An `onTimeout` or `onError` hook — `onResponse` on a feed — did not settle within [`observerTimeout`](./hooks#observer-timeout) (`phase`, `timeout`): the answer it held up left without it. The hook works on; what it throws later is a `hook.error` |
+| `fastify.handshake` | error / warn | A handshake could not be run through fastify's hooks (`transport`, `err`) and was refused 503 — an application that is closing. At `warn`, when the plugin is registered: the injected `engine` upgrades on its own, so the application's hooks do not run on its handshakes and `context.request` is `null` on its connections |
+| `rest.failed` | error / debug | fastify, a route under `rest.lifecycle: 'fastify'`: its handler threw (`method`, `code`, `err`) — at `error` for a `5xx`. No dispatcher is there to say it, and fastify says nothing for a route with an error handler of its own |
+| `rest.lifecycle` | warn | fastify, `rest.lifecycle` is a function: its answer changed (`mode`), or it threw or answered neither mode (`method`, `answered`, `err`) and the lifecycle of wRPC ran. The first of a kind at warn, then debug for ten seconds |
+| `rest.unguarded` | warn | fastify, once: the procedures that are not public and have no guard of their own under `rest.lifecycle: 'fastify'` — said instead of refusing them, because `rest.unguarded` is `true` |
+| `rest.bypass` | info | fastify, once: what each procedure declares that does not run under `rest.lifecycle: 'fastify'` (`input`, `output`, `queue`, `timeout`, `hooks`) |
+| `rpc.off` | warn | `acceptRpc` answered false: a packet, a request or a connection was refused with `503` (`transport`, `peer`). With an `err`, the switch itself threw, and RPC stays on. The first of a kind at warn, then debug for ten seconds |
+| `hooks.disabled` | info | Said once, when the host is built: the procedures that took `onRequest`, `preValidation` or `preHandler` back with `false` where a level above has one (`procedures`, `unit/method: phases` each) — a guard that does not run there |
+| `events.dropped` | warn | An inbound event found no room behind the hooks of the ones before it (`name`, `dropped` — how many on this connection so far — `limit`, `bytes`): a hook is slower than its peer sends. At `debug` for ten seconds after each warning; see [Event order](./hooks.md#event-order) |
+| `events.order` | warn | An `eventOrder` function threw (`err`) or answered no string and no null for `name`: the event took the shared queue. Rate-limited likewise |
 | `onConnect.stalled` | warn | An `onConnect` hook has not settled within the stall window (`peer`, `ms`): the client's calls are waiting on it |
 | `listener.close`, `listener.draining`, `listener.attach`, `listener.detach` | error | An application listener of a client's `close`, of the server's `close`/`draining`, or of a peer host's `attach`/`detach`, threw. The server's `close()` still resolves — it awaits its `close` listeners, and one that fails is this line |
 | `emitter.listeners` | warn | `MaxListenersExceededWarning`: one event of a server, a client, a connection or a peer has more listeners than its `maxListeners` — usually a leak, never a throw. Without a `logger` option it goes to `console.warn`; a peer host and a peer, whose `logger` is `false` unless given, stay silent |
@@ -368,6 +379,7 @@ An error the client has no caller to hand to is **escalated**: logged at
 | `subscription.listener` | A subscription's own `onEnd`/release callback threw |
 | `listener.error`, `listener.open`, `listener.close`, `listener.drain`, `listener.reconnecting`, `listener.reconnect-failed`, `listener.heartbeat-timeout`, `listener.authenticate-failed`, `listener.refresh-failed`, `listener.refresh-stalled`, `listener.signed-out`, `listener.restore-failed`, `listener.transport-fallback` | A listener of yours for that client event threw |
 | `signout.hook` | Your `onSignOut` hook threw |
+| `event.send` | A [hook of the client](./hooks.md#client-hooks) refused an event it was sending: nothing left |
 | `client.error` | An escalated error with no more specific origin |
 
 ### Why some refusals are `debug`
@@ -398,6 +410,7 @@ to write at the speed a peer can send packets. The first of a kind on a server
 is a `warn`; for ten seconds after it the same kind is said at `debug`. That
 covers `call.unknown`, `packet.malformed`, `packet.unknown`, `frame.refused`,
 `codec.refused`, `payloads.stale`, `payloads.uncompiled`, `payload.untyped`,
+`answer.unwritable`, `hook.error`, `hook.stalled`,
 the `rpc.warn` of an event that was dropped, and the `rpc.error` of a `403`,
 of a `408` the caller's own `timeout` produced and of a `429` a handler
 answered — one download too many (`maxOutboundStreams`), or a rate limit of

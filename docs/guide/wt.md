@@ -204,7 +204,9 @@ Two consequences:
 
 `verify` in `attachSession` is the `verifyClient` of this path: it sees the
 request (`headers`, `url`, `remoteAddress`) and the session, and a `false`
-closes it with 403.
+closes it with 403. Under the [fastify plugin](./adapters/fastify#handshakes) the
+handshake then passes fastify's own hooks, and `context.request` is there for every
+call of the session.
 
 ## Local development: certificates
 

@@ -35,7 +35,8 @@ const hasTransportShape = (transport) =>
 const isInboundTransport = (transport) => hasTransportShape(transport) && Boolean(transport.connection);
 
 // What the Serialization stage made of a packet's payload — the `result`
-// of a call's answer, the `data` of a feed's value or of an event:
+// of a call's answer, the `data` of a feed's value or of an event, the
+// `error` of either where an onSend hook was handed it:
 // `{ field, payload, projected }`. `payload` is that field's JSON text, or
 // the attachments frame of the WHOLE packet when the payload holds bytes —
 // or undefined, left for the packet to be written whole (JSON.stringify,
@@ -78,13 +79,6 @@ const reshaped = (packet, serialized) => {
 // static codec owns the bytes.
 const framesBytes = (codec) => codec === null || codec.negotiated === true;
 
-// What an onSend hook reads of the answer it is handed the payload of:
-// which answer it is, frozen — and not its result. The payload IS the
-// result, already written, so a hook that changed `packet.result` changed
-// nothing that leaves; without the field, a 3.x hook that redacts in place
-// throws instead of going quiet while the secret is sent.
-const answerHead = (id) => Object.freeze({ type: 'callback', id });
-
 // A serializer's word is the payload's text. Anything else — nothing at
 // all, an object, a promise — is refused: left unwritten the packet was
 // stringified whole, the projection skipped with it, and an object handed
@@ -118,7 +112,12 @@ const packetText = (transport, packet, serialized = null) => {
   const { codec } = transport;
   if (codec) {
     // A negotiated codec splices the payload itself, and frames bytes.
-    if (codec.negotiated === true) return codec.encode(packet, serialized, transport.attachments !== false);
+    if (codec.negotiated === true) {
+      // It has a slot for a payload, and an error is a field of its envelope.
+      const isError = serialized !== null && serialized.field === 'error';
+      if (isError) return codec.encode({ ...packet, error: JSON.parse(serialized.payload) }, null, false);
+      return codec.encode(packet, serialized, transport.attachments !== false);
+    }
     return codec.encode(reshaped(packet, serialized));
   }
   if (serialized !== null) return frameOf(packet, serialized);
@@ -162,9 +161,10 @@ class ServerTransport extends Emitter {
     if (from !== revision) this.emit('revision', from);
   }
 
-  error(code = 500, { id = '', error = null } = {}) {
+  // `serialized`: the error as an onSend hook left it, or null.
+  error(code = 500, { id = '', error = null, serialized = null } = {}) {
     const packet = { type: 'callback', id, error: wireError(code, error) };
-    return this.send(packet, code);
+    return this.send(packet, code, serialized);
   }
 
   // Returns the transport's backpressure signal (false = above the
@@ -186,7 +186,6 @@ module.exports = {
   frameOf,
   reshaped,
   framesBytes,
-  answerHead,
   written,
   serializedData,
   packetText,

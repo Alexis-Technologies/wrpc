@@ -126,6 +126,7 @@ describe('settings: the levels', () => {
     const near = settingsOf({ validation: { input: false } }, 'near');
     const { codec, ...defaults } = resolveSettings([]);
     assert.deepStrictEqual(defaults, {
+      queueBefore: 'preHandler',
       validatorCompiler: null,
       serializerCompiler: null,
       input: true,

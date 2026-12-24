@@ -161,6 +161,28 @@ class Payloads {
     return packet;
   }
 
+  /**
+   * A typed packet's payload as the far end will read it, the schema's
+   * projection — or `value`, the packet typed no more: untyped to begin
+   * with, or given a shape by a hook that its schema writes and cannot read.
+   */
+  projected(packet, part, target, value) {
+    if (packet[TYPED_OUT] === undefined) return value;
+    const key = `${part}:${target}`;
+    try {
+      return this.#host.table().read(key, packet[TYPED_OUT]);
+    } catch (error) {
+      this.#host.debug({ event: 'payload.untyped', key, err: error });
+      packet[TYPED_OUT] = undefined;
+      return value;
+    }
+  }
+
+  /** The connection's table of typed payloads, or null. */
+  get table() {
+    return this.#host.table();
+  }
+
   /** An inbound payload, read by its schema where it arrived typed. */
   untyped(packet, part, target, value) {
     if (packet[TYPED_IN] !== true) return value;

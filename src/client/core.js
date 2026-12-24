@@ -39,6 +39,9 @@ const {
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { pause, Renewal } = require('./renewal.js');
 const { typedRest, Payloads } = require('./payloads.js');
+const { ClientHooks, OVER } = require('./hooks.js');
+const { JSON_FORM, Input, arrivedAs, formOf } = require('../lifecycle.js');
+const { readMessage, payloadOf } = require('../raw.js');
 const { createClientTelemetry } = require('../telemetry/client.js');
 const {
   META_HEADER,
@@ -51,6 +54,7 @@ const {
   FRAME_ATTACHMENTS,
   FRAME_PROTOARRAY,
   TYPED_IN,
+  TYPED_OUT,
   CODEC_TYPE,
   ROOMS_LEFT,
 } = require('../wire.js');
@@ -200,6 +204,17 @@ const decodeRest = (rest, body) => {
   }
 };
 
+// An endpoint's query as the server reads it back (parseParams): a list is
+// its key repeated, and what is undefined was not given.
+const searchOf = (query) => {
+  const search = new URLSearchParams();
+  for (const key of Object.keys(query)) {
+    const values = Array.isArray(query[key]) ? query[key] : [query[key]];
+    for (const value of values) if (value !== undefined) search.append(key, value);
+  }
+  return `${search}`;
+};
+
 // A message's bytes as a view, or null for what is not bytes (the proxy's
 // ports read them the same way).
 const viewOf = (data) => {
@@ -219,6 +234,32 @@ const toByteView = async (input) => {
 // with: the server's answer, or one of the client's own refusals above.
 // `details` is the optional wire field, absent on most errors.
 const toWrpcError = (wire) => new WrpcError(wire.message, { code: wire.code, details: wire.details });
+
+// The args of one attempt: a copy, so that a field a hook puts there is not
+// in the caller's own object — nor there twice after a retry.
+const ownArgs = (args) => {
+  const isPlain = typeof args === 'object' && args !== null && Object.getPrototypeOf(args) === Object.prototype;
+  return isPlain ? { ...args } : args;
+};
+
+// How an endpoint's answer is read by the attempt that waits for it.
+const formOfRest = (format, parse) => ({ format, encode: null, parse });
+
+const noResponder = (name) => ({ message: `No responder for '${name}'`, code: 501 });
+
+// What a responder failed with, as it is said to whoever asked. Same
+// exposure rule the server applies, to the message as to the details: a 4xx
+// is part of the conversation, a 5xx's internals stay here unless the error
+// opts in. The message used to travel whatever the code — `Cannot read
+// properties of null (reading 'secretField')` to whoever asked, which over
+// a mesh is another peer.
+const wireOf = (error) => {
+  const code = typeof error?.code === 'number' ? error.code : 500;
+  const said = code < 500 || error?.expose === true;
+  const wire = { message: (said && error?.message) || 'Responder failed', code };
+  if (said && error?.details !== undefined) wire.details = error.details;
+  return wire;
+};
 
 // What the client's own `authorize` answers for a method the introspected
 // `authz` says it may not call: the server's refusal, said locally — nothing
@@ -661,6 +702,9 @@ class WrpcClient extends Emitter {
   #authorizeLocal = null;
   // Opt-in per-call retry policy (attempts, coded triggers, backoff).
   #retry = null;
+  // The hooks of this client (hooks.js): asked `isOn` before anything of an
+  // attempt is made, and out of every path where it is not.
+  #hooks;
   // Connection-phase headers and metadata: objects, or functions
   // re-evaluated on every open so a reconnect presents fresh values.
   #headers = null;
@@ -895,6 +939,8 @@ class WrpcClient extends Emitter {
       active: () => this.active,
       authenticating: () => this.#authenticating,
       within: (pending) => this.#within(pending),
+      isOwn: (error) => this.#hooks.isOwn(error),
+      redeclare: () => this.#redeclare(),
       escalate: (error, source) => this.#escalate(error, source),
       isLive: ({ id }) => this.#subscriptions.has(id),
       reopen: (record) => this.#openSubscription(record),
@@ -902,7 +948,32 @@ class WrpcClient extends Emitter {
         if (this.#subscriptions.delete(record.id)) this.#failSubscription(record, error);
       },
     });
+    this.#hooks = new ClientHooks(options, {
+      client: this,
+      log: this.#log,
+      transport: () => this.#transportKind(),
+      within: (pending) => this.#within(pending),
+    });
     this.#bindTransport();
+  }
+
+  /**
+   * Adds a hook after construction: `phase` is one of the lifecycle's, or
+   * `onConnect`/`onDisconnect`. It runs for what starts from here on.
+   */
+  addHook(phase, hook) {
+    this.#hooks.add(phase, hook);
+    return this;
+  }
+
+  // The name of the transport in use, as a server's hooks are told it.
+  #transportKind() {
+    const names = this.#transportNames;
+    if (names) return names[this.#transportIndex];
+    for (const name of Object.keys(WrpcClient.transport)) {
+      if (this.#transport instanceof WrpcClient.transport[name]) return name;
+    }
+    return this.#transport.kind ?? 'custom';
   }
 
   // A rejected open (an authenticate hook that failed, a refused socket)
@@ -1173,7 +1244,7 @@ class WrpcClient extends Emitter {
       //
       // Lifecycle emits are async (listeners may be): a throwing listener
       // must surface through #escalate, not as an unhandled rejection.
-      if (!this.#authenticate && !this.#renewal.carries) {
+      if (!this.#authenticate && !this.#renewal.carries && !this.#hooks.has('onConnect')) {
         this.emit('open').catch((error) => this.#escalate(error, 'listener.open'));
         this.#payloads.opened();
         this.#renewal.reconnected();
@@ -1202,8 +1273,10 @@ class WrpcClient extends Emitter {
       this.#failStreams();
       this.#log.info({ event: 'close', url: this.url });
       this.#otel.recordConnection(-1);
+      this.#hooks.closed(toWrpcError(CONNECTION_CLOSED_ERROR));
       this.emit('close').catch((error) => this.#escalate(error, 'listener.close'));
-      this.#scheduleReconnect();
+      const reconnecting = this.#scheduleReconnect();
+      this.#hooks.disconnected({ reconnecting });
     });
 
     bind('error', (error) => {
@@ -1268,7 +1341,10 @@ class WrpcClient extends Emitter {
       // The guard keeps a refresh from running inside the hook that would
       // itself be re-run by it (see #maybeRefresh).
       this.#authenticating = true;
-      if (this.#authenticate) await this.#within(this.#authenticate(this, { reconnected, attempts }));
+      if (this.#authenticate) {
+        await this.#within(this.#authenticate(this, { reconnected, attempts }));
+        await this.#redeclare();
+      }
       // After the hook: a sign-in it ran is what the credential reads.
       await this.#renewal.readCredential();
       // Every feed opens again below: none is owed a refresh any more. A
@@ -1303,6 +1379,11 @@ class WrpcClient extends Emitter {
 
   async #announce(reconnected, attempts) {
     if (!this.active) return;
+    if (this.#hooks.has('onConnect')) {
+      await this.#hooks.connected({ reconnected, attempts });
+      // Closed under the hooks: the reconnect that follows runs them again.
+      if (!this.active) return;
+    }
     // 'open' now means USABLE: a listener that fires a session-gated call
     // finds the credential already presented. Still not awaited — a listener
     // is an observer, and one that throws must not take the restore with it.
@@ -1339,9 +1420,13 @@ class WrpcClient extends Emitter {
         this.#escalate(listenerError, 'listener.restore-failed'),
       );
       // Signed out, a unit only a session may introspect stays as it was: no
-      // reconnect would change that.
+      // reconnect would change that. Nor would it over plain requests, which
+      // hold no connection to make again: a server whose RPC is switched off
+      // still answers the endpoints of the methods this client knows.
       const denied = this.#renewal.signedOut && (error?.code === 401 || error?.code === 403);
-      if (denied) return void (await this.emit('reconnect', { units, attempts, subscriptions: subscriptions.length }));
+      if (denied || this.#transport.persistent === false) {
+        return void (await this.emit('reconnect', { units, attempts, subscriptions: subscriptions.length }));
+      }
       // The attempt counter was reset to 0 the moment the socket opened, so
       // a restore failing afterwards used to hand #scheduleReconnect a zero:
       // retry at minDelay forever, the window never growing, `retries` never
@@ -1404,10 +1489,11 @@ class WrpcClient extends Emitter {
     return true;
   }
 
+  // Answers whether the client goes on trying.
   #scheduleReconnect() {
-    if (this.active) return;
-    if (!WrpcClient.connections.has(this)) return;
-    if (this.#reconnectTimer) return;
+    if (this.active) return true;
+    if (!WrpcClient.connections.has(this)) return false;
+    if (this.#reconnectTimer) return true;
     const { retries } = this.#reconnect;
     if (this.#attempt >= retries) {
       // Exhaustion falls through the candidate list before it is final:
@@ -1416,16 +1502,18 @@ class WrpcClient extends Emitter {
       // old transport's endpoint, not this one.
       if (this.#advanceTransport()) {
         this.#attempt = 0;
-        return void this.open().catch((error) => {
+        this.open().catch((error) => {
           this.#escalate(error, 'fallback.open');
           this.#scheduleReconnect();
         });
+        return true;
       }
       this.#log.warn({ event: 'reconnect.failed', attempts: this.#attempt, url: this.url });
       this.#otel.recordReconnect('exhausted', this.#attempt);
-      return void this.emit('reconnect-failed', { attempts: this.#attempt }).catch((error) =>
+      this.emit('reconnect-failed', { attempts: this.#attempt }).catch((error) =>
         this.#escalate(error, 'listener.reconnect-failed'),
       );
+      return false;
     }
     const delay = backoffDelay({ ...this.#reconnect, attempt: this.#attempt, random: this.#random });
     this.#attempt++;
@@ -1447,6 +1535,7 @@ class WrpcClient extends Emitter {
         this.#scheduleReconnect();
       });
     }, delay);
+    return true;
   }
 
   // Heartbeat: ping -> await pong -> ping. One timer is armed at a time, so
@@ -1561,6 +1650,19 @@ class WrpcClient extends Emitter {
     return value;
   }
 
+  async #declaredHeaders() {
+    const declared = await this.#within(this.#resolveDeclared(this.#headers));
+    return normalizeDeclared(declared, true, this.#log);
+  }
+
+  // Plain requests present the headers of their open each time, and there is
+  // no other open to come: a token that was renewed — or got by signing in —
+  // is read again here, or every request after it carries the one before.
+  async #redeclare() {
+    if (this.#transport.persistent !== false || typeof this.#headers !== 'function') return;
+    this.#transport.headers = await this.#declaredHeaders();
+  }
+
   async open() {
     WrpcClient.connections.add(this);
     // A fresh options object per open, never a mutation: #options belongs
@@ -1573,10 +1675,7 @@ class WrpcClient extends Emitter {
       // http (fetch coerces) and vanish over ws (the server keeps a flat
       // string map), so the two transports quietly disagreed. Meta keeps its
       // JSON types here — only the prefixed carrier flattens them.
-      if (this.#headers) {
-        const declared = await this.#within(this.#resolveDeclared(this.#headers));
-        options.headers = normalizeDeclared(declared, true, this.#log);
-      }
+      if (this.#headers) options.headers = await this.#declaredHeaders();
       if (this.#meta) {
         // The prefixed carrier makes every value a header value, so it
         // stringifies — on ws and the worker too, where the JSON parameter
@@ -1659,6 +1758,7 @@ class WrpcClient extends Emitter {
     // no longer arrive.
     this.#failCalls();
     this.#failStreams();
+    this.#hooks.closed(toWrpcError(CONNECTION_CLOSED_ERROR));
     this.#transport.close();
     // Last, with nothing left to tear down. Closing the client ends every
     // subscription it carried, and a subscription that ended has to say so:
@@ -1880,9 +1980,12 @@ class WrpcClient extends Emitter {
   // Inbound half of the wire codec; null for malformed, like jsonParse.
   #decodePacket(text) {
     const codec = this.#transport.codec ?? this.#codec;
-    if (!codec) return jsonParse(text);
+    // Its payload left as text for the preParsing hooks (src/raw.js); a
+    // codec of the application's own is read whole, and asked as it declared.
+    const isRaw = this.#hooks.has('preParsing');
+    if (!codec) return isRaw ? readMessage(text, true) : jsonParse(text);
     try {
-      return codec.decode(text);
+      return codec.negotiated === true ? codec.decode(text, isRaw) : codec.decode(text);
     } catch {
       return null;
     }
@@ -1925,7 +2028,7 @@ class WrpcClient extends Emitter {
       // makes about a failure inside a batch.
       for (const item of packet) {
         try {
-          await this.#dispatch(item ?? {});
+          await this.#dispatch(item ?? {}, data.length / packet.length);
         } catch (error) {
           this.#escalate(error, 'batch.dispatch');
         }
@@ -1941,22 +2044,33 @@ class WrpcClient extends Emitter {
     }
     if (type === 'ping') return void this.send({ type: 'pong' });
     if (this.#proxyPacket) return void this.#proxyPacket(data, packet);
-    await this.#dispatch(packet);
+    await this.#dispatch(packet, data.length);
   }
 
-  async #dispatch(packet) {
+  // `size`: what the packet took of its message, for whatever keeps it waiting.
+  async #dispatch(packet, size) {
     const { type, id, name } = packet;
     if (type === 'event') {
       // An event carrying an id is an ask: the server wants an answer, and
       // that is a different contract from fan-out delivery to listeners.
-      const data = this.#payloads.untyped(packet, 'e', name, packet.data);
-      if (typeof id === 'string' && id) await this.#answerAsk(name, data, id);
+      const isAsk = typeof id === 'string' && id.length > 0;
+      if (this.#hooks.isOn && name !== ROOMS_LEFT) {
+        if (isAsk) return void (await this.#answerHooked(packet));
+        const hear = (started) => {
+          this.#hearHooked(packet, started)
+            .catch((error) => this.#escalate(error, 'message'))
+            .finally(started);
+        };
+        return void this.#hooks.inbound(name, hear, size);
+      }
+      const data = this.#payloads.untyped(packet, 'e', name, payloadOf(packet, 'data'));
+      if (isAsk) await this.#answerAsk(name, data, id);
       else await this.#handleEvent(name, data);
       return;
     }
     if (!id) throw new ProtocolError('Packet structure error');
     if (type === 'callback') return void this.#settle(packet);
-    if (type === 'data' || type === 'end') return void this.#handleSubscriptionPacket(packet);
+    if (type === 'data' || type === 'end') return void this.#handleSubscriptionPacket(packet, size);
     if (type === 'stream') await this.#handleStream(packet);
   }
 
@@ -1965,10 +2079,12 @@ class WrpcClient extends Emitter {
     const call = this.#calls.get(id);
     if (!call) return void this.#unmatched(packet);
     this.#forget(call, id);
+    // Behind hooks the answer is read by the attempt that waits for it.
+    if (call.hooked) return void call.resolve({ packet, generation: call.generation });
     if (!packet.error) {
-      if (packet[TYPED_IN] !== true) return void call.resolve(packet.result);
+      if (packet[TYPED_IN] !== true) return void call.resolve(payloadOf(packet, 'result'));
       try {
-        return void call.resolve(this.#payloads.untyped(packet, 'r', call.target, packet.result));
+        return void call.resolve(this.#payloads.untyped(packet, 'r', call.target, payloadOf(packet, 'result')));
       } catch (error) {
         return void call.reject(new WrpcError('Invalid typed result', { code: 500, cause: error }));
       }
@@ -2005,10 +2121,11 @@ class WrpcClient extends Emitter {
   // `error` when the server-side generator threw. A packet for a
   // subscription this client already dropped is ignored: the unsubscribe and
   // the last values in flight cross on the wire, and that is normal.
-  #handleSubscriptionPacket(packet) {
+  #handleSubscriptionPacket(packet, size) {
     const { type, id } = packet;
     const record = this.#subscriptions.get(id);
     if (!record) return;
+    if (record.attempt !== null) return void this.#feedHooked(record, packet, size);
     if (type === 'data') {
       // Remembered for the resume after a reconnect. Untracked values leave
       // it alone: a feed with no ids simply has no resume point.
@@ -2016,9 +2133,7 @@ class WrpcClient extends Emitter {
       // A delivered value proves the credential works again: the NEXT
       // expiry, hours from now, earns its own one-shot refresh.
       record.renewedAt = 0;
-      const data = this.#payloads.untyped(packet, 'd', record.target, packet.data);
-      record.onData?.(data);
-      record.stream?.push(data);
+      this.#deliver(record, this.#payloads.untyped(packet, 'd', record.target, payloadOf(packet, 'data')));
       return;
     }
     // A credential that ran out: renewed, and the feed opened again.
@@ -2028,12 +2143,17 @@ class WrpcClient extends Emitter {
     this.#failSubscription(record, packet.error);
   }
 
+  #deliver(record, data) {
+    record.onData?.(data);
+    record.stream?.push(data);
+  }
+
   // The advisory pre-check of a call: settles when the client's `authorize`
   // answered true for the method's introspected `authz`, rejects with the
   // local 403 otherwise.
-  #permit(authz, method) {
+  #permit(authz, method, kind = 'call') {
     return Promise.resolve()
-      .then(() => this.#authorizeLocal(authz, { method, kind: 'call' }))
+      .then(() => this.#authorizeLocal(authz, { method, kind }))
       .then((allowed) => {
         if (allowed !== true) throw toWrpcError(LOCAL_FORBIDDEN);
       });
@@ -2043,7 +2163,7 @@ class WrpcClient extends Emitter {
   // shape, shared by the direct path and the failed-refresh fallback above.
   #failSubscription(record, wireError) {
     record.onRelease?.();
-    const error = toWrpcError(wireError);
+    const error = wireError instanceof Error ? wireError : toWrpcError(wireError);
     record.stream?.fail(error);
     if (record.onError) return void record.onError(error);
     // Nobody asked to hear about it, but a subscription that died must not
@@ -2082,7 +2202,7 @@ class WrpcClient extends Emitter {
   async #answerAsk(name, data, id) {
     const responder = typeof name === 'string' ? this.#responders.get(name) : undefined;
     if (!responder) {
-      this.send({ type: 'callback', id, error: { message: `No responder for '${name}'`, code: 501 } });
+      this.send({ type: 'callback', id, error: noResponder(name) });
       await this.emit('unhandled-event', { name, data, id });
       return;
     }
@@ -2090,16 +2210,265 @@ class WrpcClient extends Emitter {
       const result = this.#shapeAnswer(name, await responder(data));
       this.send(this.#payloads.typed({ type: 'callback', id, result }, 'q', name, result));
     } catch (error) {
-      const code = typeof error?.code === 'number' ? error.code : 500;
-      // Same exposure rule the server applies, to the message as to the
-      // details: a 4xx is part of the conversation, a 5xx's internals stay
-      // here unless the error opts in. The message used to travel whatever
-      // the code — `Cannot read properties of null (reading 'secretField')`
-      // to whoever asked, which over a mesh is another peer.
-      const said = code < 500 || error?.expose === true;
-      const wire = { message: (said && error?.message) || 'Responder failed', code };
-      if (said && error?.details !== undefined) wire.details = error.details;
-      this.send({ type: 'callback', id, error: wire });
+      this.send({ type: 'callback', id, error: wireOf(error) });
+    }
+  }
+
+  // Behind hooks
+  //
+  // The same calls, feeds, events and asks as attempts (hooks.js). Each of
+  // these drives one attempt from its first phase to its last; nothing here
+  // runs on a client without hooks.
+
+  // What one of the hooks' phases is to read, off a packet that came in.
+  #inputOf(packet, field, letter, name) {
+    const keyOf = () => `${letter}:${name}`;
+    const { table } = this.#payloads;
+    const arrived = arrivedAs(packet, field, packet[field], table, keyOf, this.#hooks.has('preParsing'));
+    return arrived ?? Input.parsed(field, (value) => formOf(this.#codec, value), packet[field]);
+  }
+
+  // A packet up to its write: its payload what the caller's phases made of
+  // it, its credential the one of the moment it leaves in.
+  async #prepared(attempt, packet, field, letter, name, plan) {
+    packet[field] = await attempt.prepare(plan);
+    await this.#sendingHooked(attempt, packet, field, letter, name);
+    const { credential } = this.#renewal;
+    if (credential !== null) packet.auth = credential;
+  }
+
+  async #sendingHooked(attempt, packet, field, letter, name) {
+    this.#payloads.typed(packet, letter, name, packet[field]);
+    const projected = this.#payloads.projected(packet, letter, name, packet[field]);
+    const replaced = await attempt.sending(field, packet[field], projected);
+    if (replaced === null) return;
+    packet[TYPED_OUT] = undefined;
+    packet[field] = replaced.value;
+  }
+
+  // One try of a call. What ends it before an answer — its deadline, its
+  // caller, the connection — settles the entry in #calls, as without hooks;
+  // the attempt is told here, and the caller hears of a failure behind it.
+  async #callHooked(attempt, target, packet, { signal, timeout, plan }) {
+    let answer = null;
+    const started = now();
+    // The deadline of the answer's own hooks: what the call has left.
+    let deadline = null;
+    try {
+      const before = (isWanted) => {
+        attempt.isWanted = isWanted;
+        return this.#prepared(attempt, packet, 'args', 'a', target, plan);
+      };
+      answer = await this.#dispatchCall(target, packet, packet.id, signal, timeout, before);
+      const reading = this.#answerOf(attempt, answer, target);
+      if (this.#hooks.has('preParsing')) {
+        const left = (timeout > 0 ? timeout : this.#callTimeout) - (now() - started);
+        deadline = this.#deadlineOf({ signal, timeout: Math.max(1, left) });
+      }
+      const result = await (deadline === null ? reading : deadline.race(reading));
+      if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
+      attempt.answered(result);
+      return result;
+    } catch (error) {
+      if (deadline !== null && error === deadline.expired) await attempt.failed(error, { isTimeout: true });
+      else await this.#endHooked(attempt, error, answer !== null, signal);
+      throw error;
+    }
+  }
+
+  async #answerOf(attempt, { packet, generation }, target) {
+    if (!packet.error) return attempt.receive(this.#inputOf(packet, 'result', 'r', target));
+    const wire = await attempt.receive(Input.parsed('error', JSON_FORM, packet.error));
+    const error = toWrpcError(wire ?? packet.error);
+    this.#renewal.refused(error, generation);
+    throw error;
+  }
+
+  // How a try that failed ended: `isAnswered` by the server, or before —
+  // then what is not a hook's own is this side's deadline, its caller's
+  // signal or a connection that is gone.
+  async #endHooked(attempt, error, isAnswered, signal) {
+    const isOwn = this.#hooks.isOwn(error);
+    const isTimeout = !isAnswered && !isOwn && error.code === REQUEST_TIMEOUT_ERROR.code;
+    if (signal?.aborted || (!isAnswered && !isOwn && !isTimeout)) return void attempt.aborted(error);
+    await attempt.failed(error, { isTimeout });
+  }
+
+  // A feed's try: from its subscribe to its end, or to the close of the
+  // connection it was opened on.
+  #openHooked(record) {
+    const { id, target, args, lastEventId } = record;
+    const packet = { type: 'subscribe', id, method: target, args };
+    const attempt = this.#hooks.open({ ...packet, lastEventId, attempt: ++record.attempts, isHeld: true });
+    record.attempt = attempt;
+    attempt.isWanted = () => record.attempt === attempt && this.#subscriptions.get(id) === record;
+    const { authz } = record;
+    const authorize = authz === undefined ? null : () => this.#permit(authz, target, 'subscription');
+    this.#prepared(attempt, packet, 'args', 'a', target, { authorize })
+      .then(() => {
+        if (attempt.isOver || !attempt.isWanted()) return;
+        this.#sendSubscribe(record, packet);
+      })
+      .catch((error) => {
+        if (error !== OVER && !attempt.isOver) this.#failHooked(record, attempt, error);
+      });
+  }
+
+  // A feed this side ends: a hook of its own refused it, or more of its
+  // values wait than may.
+  #failHooked(record, attempt, error) {
+    if (this.#subscriptions.get(record.id) !== record) return;
+    this.#subscriptions.delete(record.id);
+    if (this.active) this.send({ type: 'unsubscribe', id: record.id });
+    const told = () => this.#failSubscription(record, error);
+    attempt.failed(error).then(told, told);
+  }
+
+  // Each value of a feed, and its end, behind the one before it.
+  #feedHooked(record, packet, size) {
+    const { attempt } = record;
+    if (packet.type === 'data') {
+      if (packet.eventId !== undefined) record.lastEventId = packet.eventId;
+      record.renewedAt = 0;
+    }
+    record.values ??= this.#hooks.values(() => {
+      const error = new WrpcError('Too many values wait for the hooks', { code: 413 });
+      // The queue outlives a reconnect: the attempt is the one open now.
+      this.#failHooked(record, record.attempt, error);
+    });
+    const turn = (started) => {
+      this.#feedTurn(record, attempt, packet)
+        .catch((error) => this.#escalate(error, 'message'))
+        .finally(started);
+    };
+    record.values.push(record.id, turn, size);
+  }
+
+  // A feed has no deadline, and a preParsing hook that never settles held up
+  // every value behind it, on the connections to come as well: each of them
+  // has the time of a call.
+  #inTime(reading) {
+    return this.#hooks.has('preParsing') ? this.#deadlineOf({}).race(reading) : reading;
+  }
+
+  async #feedTurn(record, attempt, packet) {
+    const isLive = () => this.#subscriptions.get(record.id) === record;
+    if (!isLive()) return;
+    if (packet.type === 'data') {
+      let data = undefined;
+      try {
+        data = await this.#inTime(attempt.receive(this.#inputOf(packet, 'data', 'd', record.target)));
+      } catch (error) {
+        // The attempt that is open now, whichever connection the value is of.
+        return void this.#failHooked(record, record.attempt, error);
+      }
+      if (isLive()) this.#deliver(record, data);
+      return;
+    }
+    if (!packet.error) {
+      this.#subscriptions.delete(record.id);
+      this.#endSubscription(record);
+      return void attempt.answered();
+    }
+    let error = null;
+    try {
+      const reading = attempt.receive(Input.parsed('error', JSON_FORM, packet.error));
+      error = toWrpcError((await this.#inTime(reading)) ?? packet.error);
+    } catch (thrown) {
+      error = thrown;
+    }
+    await attempt.failed(error);
+    // Taken back, or opened again on another connection, meanwhile.
+    if (!isLive() || record.attempt !== attempt) return;
+    if (!this.#hooks.isOwn(error) && this.#renewal.feedRefused(record, error)) return;
+    this.#subscriptions.delete(record.id);
+    this.#failSubscription(record, error);
+  }
+
+  #sendEventHooked(name, data, unreliable) {
+    // As without hooks: an event for nobody is its sender's to hear of.
+    if (!this.active) throw new ClosedError('Not connected');
+    const packet = { type: 'event', name, data };
+    const event = { type: 'event', id: null, method: name, args: data, part: 'data', isHeld: true };
+    const run = async (started) => {
+      // Made in its turn: one that found no room never was.
+      const attempt = this.#hooks.open(event);
+      try {
+        await this.#prepared(attempt, packet, 'data', 'o', name, undefined);
+        this.#otel.inject(packet);
+        if (!unreliable || !this.#sendUnreliable(packet)) this.send(packet);
+        started?.();
+        attempt.answered();
+      } catch (error) {
+        if (error === OVER || attempt.isOver) return;
+        await attempt.failed(error);
+        this.#escalate(error, 'event.send');
+      }
+    };
+    // Unordered on the wire, so nothing waits for it here.
+    if (unreliable) return void run(null);
+    this.#hooks.outbound(name, (started) => void run(started).finally(started));
+  }
+
+  // An event the server sent, through the phases of a handler; its turn
+  // ends when its listeners start.
+  async #hearHooked(packet, started) {
+    const { name } = packet;
+    const attempt = this.#hooks.open({
+      type: 'event',
+      id: null,
+      method: name,
+      role: 'handler',
+      input: this.#inputOf(packet, 'data', 'e', name),
+      isHeld: true,
+    });
+    try {
+      const data = await attempt.accept();
+      const heard = this.#handleEvent(name, data);
+      started();
+      await heard;
+      attempt.answered();
+    } catch (error) {
+      if (error === OVER || attempt.isOver) return;
+      await attempt.failed(error);
+      throw error;
+    }
+  }
+
+  async #answerHooked(packet) {
+    const { id, name } = packet;
+    const responder = typeof name === 'string' ? this.#responders.get(name) : undefined;
+    const input = this.#inputOf(packet, 'data', 'e', name);
+    const attempt = this.#hooks.open({ type: 'event', id, method: name, role: 'handler', input, isHeld: true });
+    const callback = { type: 'callback', id };
+    try {
+      const data = await attempt.accept(responder ? null : toWrpcError(noResponder(name)));
+      const result = this.#shapeAnswer(name, await attempt.shape(await responder(data)));
+      callback.result = result;
+      await this.#sendingHooked(attempt, callback, 'result', 'q', name);
+      if (attempt.isOver) return;
+      this.send(callback);
+      attempt.answered(result);
+    } catch (error) {
+      if (error === OVER || attempt.isOver) return;
+      const wire = responder ? wireOf(error) : noResponder(name);
+      const refuse = (told) => {
+        let said = told ?? wire;
+        if (told === null) said = { message: 'Responder failed', code: 500 };
+        this.send({ type: 'callback', id, error: said });
+      };
+      await attempt.failed(error, { wire, refuse });
+      if (!responder) await this.emit('unhandled-event', { name, data: this.#heldBy(input), id });
+    }
+  }
+
+  // The data of an ask nobody answers, for whoever is told of it.
+  #heldBy(input) {
+    try {
+      return input.value;
+    } catch {
+      // It does not parse: there is nothing to show.
+      return undefined;
     }
   }
 
@@ -2420,6 +2789,7 @@ class WrpcClient extends Emitter {
    * where the transport has none or the packet does not fit in one.
    */
   sendEvent(name, data, options = null) {
+    if (this.#hooks.isOn) return void this.#sendEventHooked(name, data, options?.unreliable === true);
     const packet = this.#payloads.typed({ type: 'event', name, data }, 'o', name, data);
     const { credential } = this.#renewal;
     if (credential !== null) packet.auth = credential;
@@ -2476,12 +2846,16 @@ class WrpcClient extends Emitter {
         this.#authenticating = false;
       }
     }
+    await this.#redeclare();
     await this.#renewal.readCredential();
     this.#renewal.signedIn();
   }
 
-  #call(target, args, options = {}) {
-    const issue = this.#renewing(() => this.#callOnce(target, args, options), options);
+  // `plan`: what of the call is checked here, for the attempts of a client
+  // with hooks — in their places among the phases.
+  #call(target, args, options = {}, plan = undefined) {
+    let attempts = 0;
+    const issue = this.#renewing(() => this.#callOnce(target, args, options, plan, ++attempts), options);
     if (!this.#retry) return issue();
     return this.#withRetry(issue, options.signal);
   }
@@ -2507,7 +2881,7 @@ class WrpcClient extends Emitter {
         return await issue();
       } catch (error) {
         if (attempt >= this.#retry.attempts) throw error;
-        if (signal?.aborted || error?.code === 499) throw error;
+        if (signal?.aborted || error?.code === 499 || this.#hooks.isOwn(error)) throw error;
         if (!this.#retry.on.includes(error?.code)) throw error;
         if (!WrpcClient.connections.has(this)) throw error; // closed for good
         const delay = backoffDelay({ ...this.#retry, attempt, random: this.#random });
@@ -2518,12 +2892,16 @@ class WrpcClient extends Emitter {
     }
   }
 
-  #callOnce(target, args, options = {}) {
+  #callOnce(target, args, options, plan, number) {
     const id = this.#generateId();
     const { signal } = options;
-    const packet = this.#payloads.typed({ type: 'call', id, method: target, args }, 'a', target, args);
-    const { credential } = this.#renewal;
-    if (credential !== null) packet.auth = credential;
+    const packet = { type: 'call', id, method: target, args };
+    const { isOn } = this.#hooks;
+    if (!isOn) {
+      this.#payloads.typed(packet, 'a', target, args);
+      const { credential } = this.#renewal;
+      if (credential !== null) packet.auth = credential;
+    }
     if (options.meta !== undefined) packet.meta = options.meta;
     // The per-call deadline (CallOptions.timeout): the local timer below
     // uses it, and it RIDES THE PACKET so the server shortens the
@@ -2532,13 +2910,18 @@ class WrpcClient extends Emitter {
     // Checked like `callTimeout`: nothing, or a delay a timer can hold.
     const timeout = options.timeout ? timeoutOf('timeout', options.timeout) : 0;
     if (timeout > 0) packet.timeout = timeout;
-    if (!this.#otel.enabled) return this.#dispatchCall(target, packet, id, signal, timeout);
+    const issue = () => {
+      if (!isOn) return this.#dispatchCall(target, packet, id, signal, timeout);
+      const attempt = this.#hooks.open({ ...packet, args: ownArgs(args), attempt: number, signal });
+      return this.#callHooked(attempt, target, packet, { signal, timeout, plan });
+    };
+    if (!this.#otel.enabled) return issue();
     const started = now();
     return this.#otel.withSpan({ packet, target }, (handle) => {
       // Injected INSIDE the span so the traceparent names this call's span,
       // which is what the server will pick up as its parent.
       this.#otel.inject(packet);
-      return this.#dispatchCall(target, packet, id, signal, timeout).then(
+      return issue().then(
         (result) => {
           this.#otel.endSpan(handle, { 'wrpc.status': 'ok' });
           this.#otel.recordCall(target, 'ok', now() - started);
@@ -2559,15 +2942,22 @@ class WrpcClient extends Emitter {
   // because the transport spelled it as a REST request. Trace context rides
   // REAL traceparent/tracestate headers (there is no packet to carry tp/ts);
   // the server maps them back onto its synthetic packet (copyTraceHeaders).
-  #restCall(http, args = {}, options = {}, target = http.path) {
-    if (!this.#otel.enabled) return this.#restCallOnce(http, args, options, null, target);
+  #restCall(http, args, options, target, plan, number) {
+    const issue = (trace) => {
+      if (!this.#hooks.isOn) {
+        const deadline = this.#deadlineOf(options);
+        return deadline.race(this.#restCallOnce(http, args, options, trace, target, deadline.signal));
+      }
+      return this.#restHooked(http, args, options, trace, target, plan, number);
+    };
+    if (!this.#otel.enabled) return issue(null);
     const started = now();
     return this.#otel.withSpan({ packet: { type: 'call' }, target }, (handle) => {
       const trace = {};
       // Injected INSIDE the span, like #callOnce: the header names this
       // call's span, which the server picks up as its parent.
       this.#otel.injectHeaders(trace);
-      return this.#restCallOnce(http, args, options, trace, target).then(
+      return issue(trace).then(
         (result) => {
           this.#otel.endSpan(handle, { 'wrpc.status': 'ok' });
           this.#otel.recordCall(target, 'ok', now() - started);
@@ -2583,12 +2973,69 @@ class WrpcClient extends Emitter {
     });
   }
 
+  // The same call to its endpoint as an attempt. A request has no id of its
+  // own: the hooks are told one, as a server's are.
+  async #restHooked(http, args, options, trace, target, plan, number) {
+    const { signal, meta } = options;
+    const id = this.#generateId();
+    const call = { type: 'call', id, method: target, args: ownArgs(args), meta, signal };
+    const attempt = this.#hooks.open({ ...call, attempt: number, via: 'rest', part: 'body' });
+    const deadline = this.#deadlineOf(options);
+    attempt.isWanted = () => deadline.expired === null && !signal?.aborted;
+    const work = async () => {
+      const prepared = await attempt.prepare(plan);
+      return this.#restCallOnce(http, prepared, options, trace, target, deadline.signal, attempt);
+    };
+    try {
+      const result = await deadline.race(work());
+      if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
+      attempt.answered(result);
+      return result;
+    } catch (error) {
+      if (error === deadline.expired) await attempt.failed(error, { isTimeout: true });
+      else await this.#endHooked(attempt, error, true, signal);
+      throw error;
+    }
+  }
+
+  // The deadline of what has no entry in #calls — a call to an endpoint, the
+  // hooks of an answer that came: the call's `timeout`, else `callTimeout`.
+  // Its `signal` ends the request with it, and with the caller's own; either
+  // ends the wait at once, whatever a hook is still doing.
+  #deadlineOf({ signal, timeout }) {
+    const ms = timeout ? timeoutOf('timeout', timeout) : this.#callTimeout;
+    const controller = new AbortController();
+    const deadline = { signal: controller.signal, expired: null, race: null };
+    let timer = null;
+    let stop = null;
+    const over = new Promise((resolve, reject) => {
+      stop = () => {
+        reject(toWrpcError(CANCELLED_ERROR));
+        controller.abort();
+      };
+      timer = setTimeout(() => {
+        deadline.expired = toWrpcError(REQUEST_TIMEOUT_ERROR);
+        reject(deadline.expired);
+        controller.abort();
+      }, ms);
+    });
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
+    deadline.race = (work) =>
+      Promise.race([work, over]).finally(() => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', stop);
+      });
+    return deadline;
+  }
+
   // The REST leg of a mapped procedure: args arrive in the same
   // { params, query, body } shape the procedure sees on every transport;
   // here they become the path, the query string and the JSON body. The
   // response is the plain result (or the wire error object) — external
   // REST semantics, not a callback envelope.
-  async #restCallOnce(http, args = {}, options = {}, trace = null, target = null) {
+  // `stop`: ends the request — its deadline's signal, the caller's in it.
+  async #restCallOnce(http, args, options, trace, target, stop, attempt = null) {
     const { signal, meta } = options;
     if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
     const method = http.method;
@@ -2597,7 +3044,8 @@ class WrpcClient extends Emitter {
     // allowed) in both directions; without it the leg speaks JSON as ever.
     const rest = this.#codecRest;
     const encodeBody = () => (rest ? rest.encode(args.body) : JSON.stringify(args.body));
-    const body = safeMethod || args?.body === undefined ? undefined : encodeBody();
+    let body = safeMethod || args?.body === undefined ? undefined : encodeBody();
+    if (attempt !== null) body = await attempt.sendingBody(body, rest ? 'codec' : 'json', safeMethod);
     const url = this.#restUrl(http, args);
     let res = null;
     // The schema this client holds of the result, where it holds one.
@@ -2612,7 +3060,8 @@ class WrpcClient extends Emitter {
       // it, where the server's `codec.rest` is on (protocol.md#rest-bodies).
       typed = target === null ? undefined : this.#payloads.schemaOf('r', target);
       const accept = typed === undefined ? null : `${CODEC_TYPE}, application/json`;
-      res = await this.#transport.request(method, url, body, signal, { rest, meta, trace, accept });
+      const { credential } = this.#renewal;
+      res = await this.#transport.request(method, url, body, stop, { rest, meta, trace, accept, credential });
     } catch (error) {
       if (signal?.aborted) throw toWrpcError(CANCELLED_ERROR);
       throw new WrpcError(`HTTP request failed: ${error?.message ?? error}`, { code: 503, cause: error });
@@ -2620,16 +3069,37 @@ class WrpcClient extends Emitter {
     // Read past the transport's catch: a result that does not hold by its
     // schema is a 500 of the contract, never a request that failed (503) —
     // which a retry and a breaker would take for the network's.
-    if (typed !== undefined && res.status >= 200 && res.status < 300 && res.type?.startsWith(CODEC_TYPE)) {
-      return typedRest(typed, res);
+    const isDone = res.status >= 200 && res.status < 300;
+    if (typed !== undefined && isDone && res.type?.startsWith(CODEC_TYPE)) {
+      const parse = (text) => typedRest(typed, { ...res, text });
+      return attempt === null
+        ? parse(res.text)
+        : attempt.receive(Input.raw('result', formOfRest('typed', parse), res.text));
     }
-    if (res.status === 204) return undefined;
-    const parsed = rest ? decodeRest(rest, res.body) : jsonParse(res.text);
-    if (res.status >= 200 && res.status < 300) return parsed;
+    if (res.own !== undefined && res.status !== 204) {
+      const asItIs = formOfRest('raw', (own) => own);
+      return attempt === null ? res.own : attempt.receive(Input.raw('result', asItIs, res.own));
+    }
+    let parsed = undefined;
+    if (attempt === null) {
+      if (res.status === 204) return undefined;
+      parsed = rest ? decodeRest(rest, res.body) : jsonParse(res.text);
+    } else {
+      const part = isDone ? 'result' : 'error';
+      const form = rest ? formOfRest('codec', (bytes) => decodeRest(rest, bytes)) : formOfRest('json', jsonParse);
+      const raw = rest ? res.body : res.text;
+      const input = res.status === 204 ? Input.absent(part, form, undefined) : Input.raw(part, form, raw);
+      parsed = await attempt.receive(input);
+    }
+    if (isDone) return parsed;
     const wire = parsed && typeof parsed === 'object' && typeof parsed.message === 'string' ? parsed : null;
+    // An application's own error format may put its name for the error in
+    // `code`: the status is what a refresh and a retry go by, and the name
+    // stays readable beside it.
+    const named = wire !== null && wire.code !== undefined && typeof wire.code !== 'number';
     throw new WrpcError(wire?.message ?? `HTTP request failed (${res.status})`, {
-      code: wire?.code ?? res.status,
-      details: wire?.details,
+      code: named ? res.status : (wire?.code ?? res.status),
+      details: wire?.details ?? (named ? { code: wire.code } : undefined),
     });
   }
 
@@ -2656,13 +3126,15 @@ class WrpcClient extends Emitter {
     if (parts.length > 0) url += `/${parts.join('/')}`;
     const query = args?.query;
     if (query && Object.keys(query).length > 0) {
-      const text = this.#querystring ? this.#querystring.stringify(query) : `${new URLSearchParams(query)}`;
+      const text = this.#querystring ? this.#querystring.stringify(query) : searchOf(query);
       if (text) url += `?${text}`;
     }
     return url;
   }
 
-  #dispatchCall(target, packet, id, signal, callTimeout) {
+  // `before`: the phases a client with hooks runs in front of the write,
+  // inside the call's deadline; it is handed whether the call still waits.
+  #dispatchCall(target, packet, id, signal, callTimeout, before = null) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return void reject(toWrpcError(CANCELLED_ERROR));
       const bucket = this.#armCall(id, callTimeout > 0 ? callTimeout : this.#callTimeout);
@@ -2675,23 +3147,42 @@ class WrpcClient extends Emitter {
           // Still queued: drop it instead of racing a cancel ahead of the
           // call. And a request/response transport cannot carry a cancel at
           // all — sending one there only earns a 400 nobody can route.
-          if (!this.#unqueue(id)) this.#cancel(id);
+          if (call.sent && !this.#unqueue(id)) this.#cancel(id);
           reject(toWrpcError(CANCELLED_ERROR));
         };
         release = () => signal.removeEventListener('abort', onAbort);
         signal.addEventListener('abort', onAbort, { once: true });
       }
-      const call = { resolve, reject, bucket, release, generation: this.#renewal.generation, target };
+      const { generation } = this.#renewal;
+      const hooked = before !== null;
+      const call = { resolve, reject, bucket, release, generation, target, hooked, sent: !hooked };
       this.#calls.set(id, call);
-      try {
-        this.send(packet);
-      } catch (error) {
-        // A dead transport throws synchronously ('Not connected'). Reject
-        // CODED like every other dead-connection path — and clean up now,
-        // or the armed deadline would hold the entry for the full callTimeout.
-        this.#forget(call, id);
-        reject(new WrpcError(error?.message ?? 'Connection closed', { code: 503, cause: error }));
-      }
+      const write = () => {
+        try {
+          this.send(packet);
+        } catch (error) {
+          // A dead transport throws synchronously ('Not connected'). Reject
+          // CODED like every other dead-connection path — and clean up now,
+          // or the armed deadline would hold the entry for the full callTimeout.
+          this.#forget(call, id);
+          reject(new WrpcError(error?.message ?? 'Connection closed', { code: 503, cause: error }));
+        }
+      };
+      if (!hooked) return void write();
+      const isWanted = () => this.#calls.get(id) === call;
+      before(isWanted).then(
+        () => {
+          if (!isWanted()) return;
+          call.sent = true;
+          call.generation = this.#renewal.generation;
+          write();
+        },
+        (error) => {
+          if (!isWanted()) return;
+          this.#forget(call, id);
+          reject(error);
+        },
+      );
     });
   }
 
@@ -2766,7 +3257,7 @@ class WrpcClient extends Emitter {
     // It used to go on with the call, and its answer, when it came, was a
     // callback nobody waited for: an 'error' for every call that had timed
     // out (`Callback <id> not found`).
-    if (!queued) this.#cancel(id);
+    if (!queued && call.sent) this.#cancel(id);
   }
 
   // Tells the server a call has no caller any more, where the connection can
@@ -2833,12 +3324,19 @@ class WrpcClient extends Emitter {
       renewedAt: 0,
       generation: 0,
       refusal: null,
+      // What a client with hooks keeps of it: the attempt that is open, how
+      // many there were, the order of its values, what `authorize` reads.
+      attempt: null,
+      attempts: 0,
+      values: null,
+      authz: this.#authorizeLocal === null ? undefined : authz,
     };
     // The pre-check of a feed is synchronous: its handle is answered now. An
     // authorize that answers a promise leaves the feed to the server. Asked
     // before the feed is anybody's: one that throws leaves nothing behind for
     // a reconnect to open.
-    const asked = authz !== undefined && this.#authorizeLocal !== null;
+    // Behind hooks it is asked among the phases of every attempt.
+    const asked = record.authz !== undefined && !this.#hooks.isOn;
     const verdict = asked ? this.#authorizeLocal(authz, { method: target, kind: 'subscription' }) : true;
     const live = this.#subscriptions;
     if (verdict === true || typeof verdict?.then === 'function') {
@@ -2860,10 +3358,15 @@ class WrpcClient extends Emitter {
   }
 
   #openSubscription(record) {
+    if (this.#hooks.isOn) return void this.#openHooked(record);
     const subscribe = { type: 'subscribe', id: record.id, method: record.target, args: record.args };
     const packet = this.#payloads.typed(subscribe, 'a', record.target, record.args);
     const { credential } = this.#renewal;
     if (credential !== null) packet.auth = credential;
+    this.#sendSubscribe(record, packet);
+  }
+
+  #sendSubscribe(record, packet) {
     record.generation = this.#renewal.generation;
     if (record.lastEventId !== undefined && record.lastEventId !== null) {
       packet.lastEventId = record.lastEventId;
@@ -2880,6 +3383,7 @@ class WrpcClient extends Emitter {
     this.#subscriptions.delete(id);
     record.onRelease?.();
     record.stream?.end();
+    record.attempt?.answered();
     // The server answers with `end`, which lands on a record that is gone —
     // ignored on purpose, the caller already knows.
     if (this.active) this.send({ type: 'unsubscribe', id });
@@ -2908,23 +3412,27 @@ class WrpcClient extends Emitter {
         // A procedure with an `http` mapping, on a transport that can carry
         // it, goes out as the SAME REST request an external consumer would
         // send — one endpoint, two audiences. Every other transport speaks
-        // packets as always.
-        let fn = null;
-        if (info.http && this.#transport.rest === true) {
-          fn = (args = {}, options = {}) => {
-            const refused = guard(args);
-            if (refused) return refused;
-            const issue = this.#renewing(() => this.#restCall(info.http, args, options, target), options);
-            return this.#retry ? this.#withRetry(issue, options.signal) : issue();
-          };
-        } else {
-          fn = (args = {}, options = {}) => guard(args) ?? this.#call(target, args, options);
-        }
+        // packets as always. Asked per call: a client that fell back to
+        // 'http' holds the methods it learnt over its socket.
+        const { authz } = info;
+        const isAsked = this.#authorizeLocal !== null && authz !== undefined;
+        // Behind hooks both checks are phases of every attempt.
+        const plan = { validate: prevalidate, authorize: isAsked ? () => this.#permit(authz, target) : null };
+        let fn = (args = {}, options = {}) => {
+          const refused = this.#hooks.isOn ? null : guard(args);
+          if (refused) return refused;
+          if (!info.http || this.#transport.rest !== true) return this.#call(target, args, options, plan);
+          let attempts = 0;
+          const once = () => this.#restCall(info.http, args, options, target, plan, ++attempts);
+          const issue = this.#renewing(once, options);
+          return this.#retry ? this.#withRetry(issue, options.signal) : issue();
+        };
         // The advisory pre-check: a method introspection says the caller may
         // not call is refused here, before anything goes on the wire.
-        if (this.#authorizeLocal !== null && info.authz !== undefined) {
+        if (isAsked) {
           const call = fn;
-          fn = (args = {}, options = {}) => this.#permit(info.authz, target).then(() => call(args, options));
+          fn = (args = {}, options = {}) =>
+            this.#hooks.isOn ? call(args, options) : this.#permit(authz, target).then(() => call(args, options));
         }
         // Per-call metadata, bound once: api.unit.m.withMeta({ idem })(args).
         // Works on both legs — the packet path carries it as the packet's

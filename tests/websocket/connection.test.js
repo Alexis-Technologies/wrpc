@@ -139,6 +139,28 @@ describe('Connection', () => {
     conn.terminate();
   });
 
+  it('should take the close codes registered since the RFC, and no unassigned one', () => {
+    for (const [code, isTaken] of [
+      [1012, true],
+      [1013, true],
+      [1014, true],
+      [1004, false],
+      [1015, false],
+      [1016, false],
+      [2999, false],
+    ]) {
+      const socket = new MockSocket();
+      const connection = new Connection(socket, Buffer.alloc(0));
+      const errors = [];
+      connection.on('error', ({ message }) => void errors.push(message));
+      const close = Frame.close(code, 'why');
+      close.maskPayload();
+      socket.emit('data', close.toBuffer());
+      assert.deepEqual(errors, isTaken ? [] : [`Invalid close code: ${code}`]);
+      connection.terminate();
+    }
+  });
+
   it('should not act on a frame pipelined behind a peer close', () => {
     const socket = new MockSocket();
     const conn = new Connection(socket, Buffer.alloc(0), { closeTimeout: 50 });

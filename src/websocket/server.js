@@ -13,6 +13,7 @@ const permessageDeflate = require('./permessage-deflate.js');
 // can rely on. A peer that offers nothing gets no subprotocol and speaks
 // 1.0 — additive, nothing breaks. Re-exported below, as it always was.
 const { getPathname, gateVerdict, negotiateProtocol } = require('./upgrade.js');
+const { STATUS_CODES } = require('../status.js');
 const { ConfigError } = require('../errors.js');
 
 const MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -225,6 +226,9 @@ class WebsocketServer extends EventEmitter {
     if (verifyClient) {
       const verdict = gateVerdict(verifyClient, { req, socket, head });
       if (verdict === 'async') this.#sayAsyncGate();
+      if (typeof verdict === 'number') {
+        return void this.#refuse(req, socket, verdict, STATUS_CODES[verdict] ?? 'Refused');
+      }
       if (verdict !== 'admit') return void this.#refuse(req, socket, 403, 'Forbidden');
     }
     // Enforce HTTP/1.1 per RFC 6455

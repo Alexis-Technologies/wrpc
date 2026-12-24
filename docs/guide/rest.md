@@ -97,7 +97,7 @@ by the host. A `Content-Encoding` set here is honoured by
 bytes is never re-encoded.
 
 Under the [fastify adapter](./adapters/fastify#declarative-rest-routes) both
-seams map onto fastify's own `reply`.
+work the same.
 
 ## Caching {#caching}
 
@@ -203,8 +203,8 @@ validates is not an `args` slice but the **connection's**
 [`context.meta.headers`](./metadata) — the request headers on http/sse, the
 upgrade headers (merged with the client-declared ones) on a socket. Issues
 carry the `/headers` prefix in `error.details.issues`. On a
-[delegated fastify route](./adapters/fastify#declarative-rest-routes) the
-part travels verbatim and **fastify** validates it — never twice. The
+[fastify route](./adapters/fastify#declarative-rest-routes) it is checked in the same
+stage. The
 validator runs against a *copy* of the frozen headers snapshot, so an ajv
 compiled with `coerceTypes` cannot corrupt (or throw on) it.
 
@@ -229,6 +229,29 @@ Each entry is the wire error shape. Your own `schema.response[code]`
 `499` (cancel) is deliberately absent — a cancelled request gets no response
 to document.
 
+## Answers that are no JSON {#other-types}
+
+An endpoint may answer a CSV, a page or an image: give it a `Content-Type` of its
+own — in `http.headers`, or with `context.http.setHeader` — and a string or bytes
+(`Uint8Array`, `Buffer`) leave as the handler made them. Without one a string is a
+JSON string, as on every carrier, and bytes are a `501`.
+
+```js
+report: procedure({
+  http: { method: 'GET', path: '/report.csv', headers: { 'content-type': 'text/csv' } },
+  handler: async () => rows.map((row) => row.join(',')).join('\n'),
+}),
+```
+
+The same call over a WebSocket answers the same string, and the wRPC client reads
+the endpoint's answer as one too. Under the
+[fastify plugin](./adapters/fastify#declarative-rest-routes) bytes need no type of
+their own, and a stream may be the answer; every other host, and a call that did not
+come to the endpoint, is refused one with a `501`. A stream a handler returned is
+wRPC's to close: where the caller has left, the deadline has passed or a hook
+answered something else, it is destroyed. An `onSend` hook is handed the text or the
+bytes, with `extra.format` `'raw'`, and nothing for a stream.
+
 ## The client side
 
 A client on the **http transport** sends mapped calls as the same REST
@@ -238,11 +261,29 @@ and reads the plain result back. Every other transport speaks packets. The
 mapping travels through `system/introspect` (`info.http`), so nothing is
 configured on the client.
 
+Which of the two a call takes is decided when it is made. A client that
+[fell back](./client#transport-fallback) from a WebSocket to `'http'` keeps the
+methods it knows, and calls their endpoints from then on — so declared routes are
+also the way to keep clients working while RPC is down
+([switching it off](./adapters/fastify#moving-the-clients)).
+
+`callTimeout` and a call's own `timeout` and `signal` hold there as for a packet:
+a `408` or a `499`, and the request is aborted.
+
+The client's [`credential`](./client#per-packet-credential) leaves as
+`Authorization: Bearer`, unless its `headers` already declare one; a server with
+[per-call checks](./auth#per-call-checks) checks the call by it, as it does by a
+packet's. An error whose `code` is a name — an application's own error format —
+has the HTTP status as its `code` on the client, and the name in `details.code`.
+
 ## Pluggable query strings
 
 The default query parser is the prototype-safe `URLSearchParams` path —
-flat string values, last one wins. To parse (and, client-side, serialize)
-nested objects and arrays, inject your own — `qs`, for example:
+flat string values. A key that is repeated arrives as an array, and the client
+writes an array that way: `{ tag: ['a', 'b'] }` is `?tag=a&tag=b`. What is
+`undefined` is left out, and an array of one is a string on the other side: say
+so in the schema, or coerce. To parse (and, client-side, serialize)
+nested objects, inject your own — `qs`, for example:
 
 ```js
 // Server
@@ -258,8 +299,8 @@ guards against `__proto__` keys itself; a hand-rolled parser must too.
 
 ## Hosts
 
-Under the **fastify adapter** every mapped procedure becomes a native
-fastify route — fastify owns routing, validation, serialization and swagger;
-see [Fastify](./adapters/fastify#declarative-rest-routes). Under the
+Under the **fastify adapter** every mapped procedure is a fastify route —
+fastify owns its address, its body and swagger, and runs your application's hooks
+around the same call every host makes; see [Fastify](./adapters/fastify#declarative-rest-routes). Under the
 built-in `Server`, express and uws, the core serves the mapped routes
 itself, schemas compiled by the [injected validator](./router#validators).

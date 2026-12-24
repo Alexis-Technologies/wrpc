@@ -36,7 +36,7 @@ sequenceDiagram
   D->>R: getProcedure(unit, name)
   R-->>D: procedure + its flattened hook chain
   D->>P: invoke(context, args)
-  Note over P: queue slot → access → input →<br>handler → output, under a timeout
+  Note over P: access → input → queue slot →<br>handler → output, under a timeout
   P-->>D: result
   D-->>C: callback { id, result }
 ```
@@ -57,7 +57,7 @@ happens over [HTTP](./server), [SSE](./sse) and a worker port.
 | `input` | — | Validates/coerces the arguments. Failure is code `400`. |
 | `output` | — | Validates/coerces the result. Failure is code `500`. |
 | `timeout` | `0` | Milliseconds; exceeding it fails the call with code `408`. |
-| `queue` | — | `{ concurrency, size, timeout }`; overflow fails with code `503`. |
+| `queue` | — | `{ concurrency, size, timeout, before }`; overflow fails with code `503`. |
 | `meta` | `{}` | Free-form; surfaced by introspection. `meta.description` becomes a doc comment in generated types. |
 | `signature` | — | A descriptor for [codegen](./cli), not validation. |
 | `kind` | inferred | `'call'` or `'subscription'`; an async generator handler is detected. |
@@ -237,13 +237,41 @@ procedure({
 
 `timeout` rejects the **caller** with code `408`. It does not cancel the
 handler — nothing in JavaScript can — so a handler that should stop when
-nobody is listening must watch `context.signal`.
+nobody is listening must watch `context.signal`. It holds the call from
+`preValidation` to the answer's `onSend`, hooks and validators included: one that
+never settles is a `408` too, and a handler is not started for a caller that has
+its `408` already. What runs before — `onRequest`, `preParsing`, the access check —
+is not in it: a hook that waits for something there needs a deadline of its own
+(`AbortSignal.timeout`).
 
 `queue` is a semaphore: `concurrency` run at once, up to `size` wait, and a
 waiter gives up after `timeout`. Both overflow and starvation fail with code
 `503`. The slot is held until the handler settles, not until the caller is
 answered, so a timed-out call still occupies its slot — anything else would
 break the concurrency guarantee it exists to provide.
+
+**Where the queue stands** is `queue.before` — or `queueBefore` of the router or
+the server, for every procedure that does not say:
+
+| `before` | Who waits in it | What a waiting call holds |
+| --- | --- | --- |
+| `'preValidation'` | every call, invalid ones too | nothing |
+| `'preHandler'` (default) | valid calls | nothing |
+| `'handler'` | valid calls, after their `preHandler` hooks | whatever those hooks took |
+
+```js
+procedure({ queue: { concurrency: 5, before: 'handler' }, handler });
+new Server({ router, queueBefore: 'preValidation' }); // where it stood before 4.0
+```
+
+`timeout` counts from `preValidation` in all three, the wait included. A slot is
+given back the moment a call fails before its handler ran.
+
+::: warning `'handler'` waits with its hands full
+A `preHandler` hook that opened a transaction or took a connection holds it for
+as long as the call then waits in the queue — and a full queue holds as many of
+them as it is long.
+:::
 
 Neither is available on a subscription: a feed lives until it is cancelled, so
 both would have to mean something else, and quietly meaning something else is
@@ -261,6 +289,9 @@ Every handler's first argument:
 | `context.signal` | Aborted on cancel, unsubscribe or disconnect. |
 | `context.state` | A per-call scratch object. |
 | `context.uuid` | The call id. |
+| `context.request` | The host framework's request — [fastify's](./adapters/fastify#request-user) — or `null`. |
+| `context.http` | On a REST call: its `params`, `query`, `headers`, and `status()`/`setHeader()` for the answer. |
+| `context.role` | `'handler'`. A [client's hooks](./hooks#client-hooks) see `'caller'` too. |
 
 Use `context.server` rather than closing over the server you created: the
 router is usually defined before the server that serves it exists.

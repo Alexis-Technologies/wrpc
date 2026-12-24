@@ -47,12 +47,13 @@ it.
 
 ```mermaid
 flowchart TD
-  F["fastify.register(wrpcFastify, { router })"] --> RT["fastify routes under basePath<br>packet · /:unit/:method · /events · /encryption-key<br>→ rpc.handleHttpCall"]
-  F --> DR["procedures with an http mapping<br>→ native fastify routes"]
-  F --> D{"what fastify runs on"}
-  D -- "a real http.Server" --> NE["the node engine,<br>on its 'upgrade' event"]
-  D -- "a fastify-uws server factory" --> UE["the uWebSockets.js engine,<br>over the same uws app"]
-  NE & UE -- "'connection'" --> AS["rpc.attachSocket"]
+  F["fastify.register(wrpcFastify, { router })"] --> RT["fastify routes under basePath<br>packet · /:unit/:method · /events · /encryption-key"]
+  F --> DR["a fastify route for every<br>procedure with an http mapping"]
+  F --> WR["one address for connections<br>ws.path, or basePath"]
+  RT & DR & WR --> H["your hooks<br>onRequest … preHandler"]
+  H -- "requests" --> L["the lifecycle of wRPC"]
+  H -- "handshakes" --> D["the engine fastify runs on<br>node · uWebSockets.js"]
+  D -- "every message" --> L
 ```
 
 ## Options
@@ -63,9 +64,13 @@ Everything [`RpcServer`](../server#rpc-options) takes, plus:
 | --- | --- |
 | `rpc` | Reuse an existing `RpcServer` instead of building one from `router`. |
 | `engine` | Skip backend detection. |
-| `ws` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, … |
+| `ws` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, … `ws.path` is the one address that takes a WebSocket; without it, `basePath`. |
+| `wt` | `{ path }`: the route whose hooks a [WebTransport](../wt) session passes; without it, the WebSocket's. |
+| `handshake` | fastify hooks and `config` of the [handshake route](#handshakes), or a function `(transport) => ({ … })` where `'ws'` and `'wt'` have a route each. |
+| `rest` | [REST without wRPC](#rest-without-wrpc): `{ lifecycle, hooks, context, unguarded }`. |
+| `restErrors` | `'app'`: errors of declared routes in your application's own format. |
 | `maxBodySize` | A per-route `bodyLimit` for the RPC routes. |
-| `routeCompilers` | Whose compilers a [delegated REST route](#declarative-rest-routes) runs: `'wrpc'` (default) or `'fastify'`, or `{ validator, serializer }` for each. |
+| `routeCompilers` | Whose compilers a [declared REST route](#declarative-rest-routes) runs: `'wrpc'` (default) or `'fastify'`, or `{ validator, serializer }` for each. |
 
 `logger` defaults to `fastify.log`. That is a pino, which wRPC detects as a
 [structured logger](../logging) and calls natively — so your RPC entries land
@@ -80,12 +85,17 @@ limit, because a plugin silently *raising* the host's body limit would be a
 security regression the app never asked for.
 :::
 
-## Hooks run first
+## Your hooks run first {#hooks-run-first}
 
-HTTP calls arrive through fastify's own routes, so the app's `onRequest`,
-`preHandler`, authentication and error handling all run **before** wRPC sees
-the call. That is the point of registering as a plugin rather than mounting a
-second server:
+Whatever reaches wRPC here came through one of fastify's routes, so your
+application's hooks run around it — the same way for an RPC call, a REST
+endpoint and a handshake:
+
+```
+app.onRequest → app.preParsing → app.preValidation → app.preHandler
+  → [ the lifecycle of wRPC ]
+  → app.onSend → app.onResponse
+```
 
 ```js
 fastify.addHook('onRequest', async (request) => {
@@ -95,11 +105,20 @@ fastify.addHook('onRequest', async (request) => {
 await fastify.register(wrpcFastify, { router });
 ```
 
+What they leave in `request.body` is the body: a field your `preValidation`
+forces or strips stays so, on every route, whatever a `preParsing` hook of wRPC's
+reads. Such a hook is handed the body **as it arrived**, before your changes — and
+one that answers another payload answers for all of it.
+
+Inside the brackets stands the whole [lifecycle](../hooks) every other host
+runs. fastify is handed a finished text, so an application's
+`preSerialization` does not run on these routes; its `onSend` does.
+
 The routes registered are `POST {basePath}`, `{basePath}/:unit/:method`,
 `{basePath}/events` and `{basePath}/encryption-key` — the SSE endpoint and the
 [key discovery](../encryption) path are static segments on purpose, so
 find-my-way prefers them over the parametric route they would otherwise fall
-into.
+into. A path outside `basePath` gets **fastify's** 404, not wRPC's error packet.
 
 Two request bodies fastify does not parse reach those routes as raw bytes: an
 [attachments](../streams#attachments) frame (`application/octet-stream` — a call whose
@@ -109,18 +128,167 @@ arguments hold bytes, between two 2.0+ ends) and a sealed request
 before wRPC saw the call. An app that parses `application/octet-stream`
 itself keeps its parser, which must then hand the body over as a `Buffer`.
 
-A path outside `basePath` gets **fastify's** 404, not wRPC's error packet. That
-difference is the whole reason to compose as a plugin.
+### WebSocket and WebTransport handshakes {#handshakes}
+
+A connection is opened on **one address** — `ws.path`, or `basePath` without it —
+and its handshake is a request to a route like any other: your global hooks run
+on it, and one that throws refuses the connection with its status.
+
+```js
+await fastify.register(wrpcFastify, {
+  router,
+  ws: { path: '/ws' },
+  handshake: { preValidation: fastify.authenticate, config: { rateLimit: { max: 20 } } },
+});
+```
+
+- `request.headers` holds what the client declared beside what arrived. A page
+  can set no header on a WebSocket or a WebTransport session; the
+  `authorization` its [`headers`](../metadata#declared-headers-the-headers-client-option)
+  option declares is there all the same.
+- `request.wrpc.transport` says which handshake it is: `'ws'` or `'wt'`.
+- A plain `GET` to the address is answered `426`; any other address refuses an
+  upgrade.
+- A [WebTransport](../wt) session arrives on an HTTP/3 server fastify never sees.
+  `acceptSessions(fastify.wrpc, …)` runs its handshake through the route of
+  `wt.path` (without it, the WebSocket's) after `verify`, and closes the session
+  with the status a hook refused it with.
+- `@fastify/websocket` may be registered beside the plugin, before it or after:
+  each keeps its own routes.
+
+## `request.user`: who is calling {#request-user}
+
+Every hook and handler has the request its call came with as
+**`context.request`** — so the function that authenticates your routes
+authenticates every call, whichever way it came:
+
+```js
+fastify.decorateRequest('user', null);
+fastify.decorate('authenticate', async (request) => {
+  request.user = await verifyJwt(request.headers.authorization);
+});
+
+const router = defineRouter(units, {
+  hooks: {
+    preValidation: async (context) => {
+      if (context.request) await fastify.authenticate(context.request);
+    },
+  },
+});
+
+// later, in a handler:
+handler: async (context) => orders.of(context.request.user.id),
+```
+
+| The call came | `context.request` |
+| --- | --- |
+| as a request of its own: REST, one packet a `POST`, SSE's `POST` | that `FastifyRequest` itself |
+| on a connection: WebSocket, WebTransport | an object of the call's own over the handshake's request |
+| in a [batch](../client#batching) | an object of the call's own over the batch's request |
+| over a WebRTC channel, a worker's port, a broker | `null` — or what you gave as `hostRequest` to `attachChannel`, `attachPort`, `attach` |
+
+"Of the call's own" means that what a hook writes there (`request.user = …`) is
+this call's: two calls side by side on one socket do not see each other's user.
+What the call did not write is read from the handshake. On it,
+`request.headers.authorization` is the call's own
+[`credential`](../client#per-packet-credential) when the client sends one, so a
+token on a socket is as fresh as the client's; `request.body`, `params` and
+`query` are the args of the call.
+
+`request.headers.authorization` is where the token is, whatever brought it:
+
+| The call came by | The token of its `request` |
+| --- | --- |
+| WebSocket, WebTransport, a batch, one packet a `POST` | the call's own `credential`, else the header of its request — for a page, what its `headers` option declared |
+| REST | the request's header |
+| a worker's port, a WebRTC channel, a broker | what `hostRequest` holds, if you gave one |
+
+The other place for the check is [`auth.authenticate`](../auth#per-call-checks): the
+gate runs it before the payload is parsed and caches nothing you have to clear, and
+what it answers is `context.principal`. It asks the function about a caller who
+presented something — a call's `credential`, or the token its connection came with —
+and answers `401` `missing` for one who did not:
+
+```js
+await fastify.register(wrpcFastify, {
+  router,
+  // Where the gate looks for the token a connection came with; a cookie by default.
+  sessions: { transport: bearerTransport() }, // from '@alexify/wrpc/auth'
+  auth: {
+    authenticate: async (context, { credential, principal }) => {
+      if (context.request === null) return principal; // a queue, a peer
+      await fastify.authenticate(context.request);
+      return context.request.user; // { id, roles, … } — or throw a 401
+    },
+  },
+});
+```
+
+::: warning The handshake's user is as old as the connection
+A call that nobody authenticated reads the `request.user` the handshake left —
+hours old on a long-lived socket. It says who opened the connection, not what this
+call may do. Authenticate every call, in one of the two ways above; the gate also
+ends a feed whose identity expired.
+:::
+
+An error those functions throw is read the way fastify reads it: a numeric `code`
+is the call's code, and without one its `statusCode` is — so the `401` of a JWT
+plugin is a `401` on a socket too, and starts the client's
+[`refresh`](../client#refreshing-a-credential). That holds inside fastify; on other
+hosts a `statusCode` means nothing.
+
+### The `statusCode` of a handler's error {#error-status}
+
+A hook's `statusCode` is always the call's. A **handler's** counts only where it is
+meant for the caller — the error has `expose: true`, as
+[`http-errors`](https://github.com/jshttp/http-errors) and `@fastify/sensible` set it
+on a `4xx`, or a code of fastify's (`FST_…`):
+
+```js
+throw app.httpErrors.notFound('No such order');   // 404, its message travels
+throw new WrpcError('No such order', { code: 404 }); // the same on every host
+await s3.send(command);                            // its 401 or 403: a 500, no message
+```
+
+The error of an SDK or an HTTP client carries a status of **another** conversation:
+a `401` there is about your server's credentials, its text may name them, and a
+client that took it for its own would start a refresh. Such an error is a `500`
+without its message, as on every other host, and whole in your log. Catch it and
+throw what the caller should hear.
+
+`restErrors: 'app'` hands your error handler the error as it was thrown, whatever it
+is: what of it leaves is that handler's to decide.
+
+With types, name your request once:
+
+```ts
+declare module '@alexify/wrpc' {
+  interface HostRequest extends FastifyRequest {}
+}
+```
+
+### Moving a pair of checks into one {#one-authenticate}
+
+An application that authenticated its routes in one function and its sockets in
+another keeps the first:
+
+```js
+// before: two functions for one rule
+fastify.addHook('preValidation', fastify.authenticate);          // routes
+ws: { verifyClient: ({ req }) => socketAuthenticate(req) },      // sockets, once
+
+// after: the handshake is a request, and so is what a call shows
+handshake: { preValidation: fastify.authenticate },              // who may connect
+hooks: { preValidation: (context) => fastify.authenticate(context.request) }, // who is calling
+```
 
 ## Declarative REST routes {#declarative-rest-routes}
 
-A procedure with an [`http` mapping](../rest) becomes a **native fastify
-route** under this plugin — not a proxy into the wRPC dispatcher. Fastify
-owns routing, schema validation, serialization and (through
-@fastify/swagger) documentation; wRPC supplies the per-request `Context`
-(session, rooms, client lifecycle) and runs the bare handler under the
-procedure's own queue/timeout semantics. The internal API over HTTP is
-therefore the **same endpoint external consumers hit**.
+A procedure with an [`http` mapping](../rest) is a **fastify route** under this
+plugin: fastify owns its address, reads its body and shows it in swagger — and
+what runs inside is the same call an RPC client makes. The endpoint is the
+fallback for RPC, and the other way round, so the two differ only in what HTTP
+itself is.
 
 ```js
 const router = defineRouter({
@@ -134,58 +302,128 @@ const router = defineRouter({
 });
 ```
 
-`schema` is forwarded to `fastify.route.schema` verbatim (plus wRPC's
-[default error responses](../rest#default-error-responses)), so swagger
-sees everything. wRPC's lifecycle hooks map onto fastify's phases by name —
-the naming and, since 4.0, the order were fastify's to begin with — with the
-payload differences documented in the adapter source: `preParsing` is handed
-the body stream, and `onSend` the packet `{ type: 'callback', id }` and the
-body fastify serialized.
+- **Everything a procedure declares holds**: `access`, `auth`, `input`, `queue`,
+  `timeout`, its hooks, `callMeta`, `context.signal` when the caller leaves, `503`
+  while the server drains.
+- `schema` is forwarded to `fastify.route.schema` (plus wRPC's
+  [default error responses](../rest#default-error-responses)), for swagger.
+  Validation and serialization are stages of the lifecycle — after
+  `preValidation`, after `preSerialization` — and run once, by the compilers of
+  the procedure's [levels](../router#levels). `routeCompilers: 'fastify'` (or
+  `{ validator: 'fastify' }`, `{ serializer: 'fastify' }`) gives them the
+  instance's own ajv and fast-json-stringify, its formats and options included.
+- **Errors answer the wire shape** `{ message, code, details? }` with the code as
+  the status. `restErrors: 'app'` hands them to your application's error handler
+  instead — after `onError`; wRPC's `onSend` does not see those. What failed
+  validation is there a wRPC error with `code` and `statusCode` `400` and the
+  issues in `error.details.issues`, not fastify's `error.validation`.
+- A refusal of wRPC's own — `401`, `403` — comes after fastify read the body, as
+  on the RPC route; `bodyLimit` bounds that. An `onRequest` hook of the
+  application refuses before.
+- `config.wrpc` of the route is `{ lifecycle, unit, method, procedure }`: what a
+  plugin that reads `routeOptions.config` goes by.
+- `http.headers`, `http.cache` with its `ETag` and `304`, and `context.http` work
+  as on every host. Compression is `@fastify/compress`'s.
+- A string or bytes under a [`Content-Type` of its own](../rest#other-types) leaves
+  as it is, and so does a stream, which only a fastify route can answer.
 
-Three things to know:
+What is left of the difference between the two is HTTP's own:
 
-- **Validation runs once, in fastify — with the procedure's compilers.** By
-  default (`routeCompilers: 'wrpc'`) the route is handed the
-  `validatorCompiler` and `serializerCompiler` its procedure's
-  [levels](../router#levels) resolve to, so a router's ajv validates its
-  native routes as it does every other path, and a procedure without a
-  serializer answers `JSON.stringify` of its result, as everywhere else.
-  `routeCompilers: 'fastify'` (or `{ validator: 'fastify' }`,
-  `{ serializer: 'fastify' }`) gives the route the instance's own ajv and
-  fast-json-stringify instead — the 3.x behaviour, its `ajv-formats` and
-  custom options included. `validation: { input: false }` passes everything
-  and `serializer: false` writes the result whole either way.
-- **The output check is wRPC's.** Fastify checks no result; where a level
-  turned `validation: { output: true }` on, the route checks it after its
-  `preSerialization` hooks and answers 500 for one its schema refuses.
-- **Errors answer the wire shape** `{ message, code, details? }` with the
-  code as the status. Pass `restErrors: 'app'` to keep your app's own error
-  format instead (the default error responses are then not documented, so
-  your format survives serialization).
+| | RPC | The endpoint |
+| --- | --- | --- |
+| Carries | calls, feeds, events, streams | calls |
+| The answer | a callback packet with the call's id | the plain result, its error by status |
+| `query` and `params` | the values the caller sent | text, or a list of texts: coerce in the schema |
+| Per-call `meta` | the packet's `meta` | the `x-wrpc-meta` headers |
+| The credential | the packet's `auth` | `Authorization: Bearer` |
+| Cancelling | a `cancel` packet | closing the request |
+| `head.id` in a hook | the caller's | one of the server's |
 
 A collision between a mapped path and an app route under `basePath` makes
 find-my-way throw at registration — the correct failure.
 
-One combination is refused outright: [`codec.rest`](../codec#rest-bodies-codec-rest)
-together with delegated REST routes throws at registration. Delegation
-exists *for* fastify's serialization, schemas and swagger — a codec-framed
-(possibly binary) body would silently bypass `fast-json-stringify` and
-`preSerialization`, shipping msgpack from a route that documents JSON.
-Serve binary REST from a core host (the node shell, express, uws — all
-Buffer-native), or drop the `http` mappings under this plugin; `codec.rest`
-without mappings registers normally.
+## REST without wRPC {#rest-without-wrpc}
 
-### Response headers and caching on delegated routes
+The endpoints are the way out when RPC is what broke. For the day when the
+*lifecycle* is what broke — a session store that hangs, a hook that throws, a
+release that went wrong — `rest.lifecycle` takes wRPC out of a declared route
+altogether: fastify runs it alone, and calls the procedure's handler.
 
-A mapped route's static `http.headers`, the `context.http` seam
-(`setHeader`, `status`) and its `http.cache` policy apply on the delegated
-path too, onto fastify's own `reply` — with the same session rule as the
-core hosts (`private, no-store` for anything session-bearing). `ETag` and
-`304` are left to fastify: register `@fastify/etag` for them. See the
-[REST guide](../rest#caching). So is compression: a delegated route answers
-through fastify's reply, where `@fastify/compress` does that job —
-[`http.compression`](../server#compression) covers the packet endpoint and
-the conventional REST paths under the plugin, like on every other host.
+```js
+await fastify.register(wrpcFastify, {
+  router,
+  rest: {
+    // Asked for every request, before any hook; a string says it for good.
+    lifecycle: (route, raw) => (flags.restBypass ? 'fastify' : 'wrpc'),
+    // The guards of that mode.
+    hooks: (route) => ({ preValidation: fastify.authenticate, preHandler: authorize(route.procedure) }),
+    // What a handler finds in its context there.
+    context: (request, reply) => ({ session: { state: { user: request.user } } }),
+  },
+  acceptRpc: () => !flags.rpcOff,
+});
+```
+
+```
+app.onRequest → … → app.preHandler → rest.hooks → procedure.handler
+  → app.preSerialization → app.onSend → app.onResponse
+```
+
+::: danger What a procedure declared to wRPC does not hold there
+| | `'wrpc'` | `'fastify'` |
+| --- | --- | --- |
+| `http`, `schema` | holds | holds: fastify validates and serializes |
+| **`access`, `auth`**, the session | holds | **does not** |
+| `input`, `output`, `queue`, `timeout`, hooks, telemetry | holds | does not |
+| the shape of errors, a numeric `code` as the status | the same | the same |
+:::
+
+So the guards of that mode are your own, and they are checked **when the plugin
+is registered**, not in the hour the switch is thrown: a procedure that is not
+`access: 'public'` and has no `onRequest`, `preParsing`, `preValidation` or
+`preHandler` in `rest.hooks` is a `ConfigError` that names it. An application whose
+global hooks guard it — they can tell the mode by
+`request.routeOptions.config.wrpc.lifecycle` — says `unguarded: true`, and gets a
+warning line instead. A `rest.bypass` line lists what else will not run.
+
+A switch that throws, or answers neither mode, is `'wrpc'`: a broken flag does
+not take the guards away. Every change of its answer is a `rest.lifecycle` line.
+
+`context` holds `request`, `reply`, `server` (live: rooms and broadcasts work),
+`state`, `log`, `signal`, `http`, `meta`, `callMeta`, `method` and `procedure`;
+`session`, `client` and `principal` are `null`, and what `rest.context` answers is
+laid over it.
+
+### Moving the clients {#moving-the-clients}
+
+`acceptRpc: false` (an option of every host) switches RPC off: packets,
+`/unit/method` calls and new connections are answered `503`, a live connection is
+answered once more and closed. A client moves to the endpoints by itself, if it
+was built for it:
+
+```js
+const client = await connect(url, {
+  transport: ['ws', 'http'],
+  reconnect: { retries: 3 }, // endless by default — and then it never moves on
+});
+client.use(introspection);   // or load(), once, while RPC was up
+```
+
+From there `client.api.items.get({ params: { id: 7 } })` is `GET /api/items/7`,
+with the client's `credential` as its `Authorization: Bearer`; a `401` starts its
+`refresh` as before. Feeds, events and procedures without an `http` mapping have
+no endpoint, and stay down.
+
+In an incident, in this order: switch `rest.lifecycle`, check an endpoint, then
+switch `acceptRpc`. And because a path nobody takes is the one that fails, keep a
+share of the traffic on it: `lifecycle: (route, raw) =>
+(raw.headers['x-canary'] ? 'fastify' : 'wrpc')`.
+
+::: info What it does not save you from
+The mode takes the lifecycle out, not the package: the router, the plugin and the
+handler are still there. A handler that calls a database that is down fails in
+either mode.
+:::
 
 ## Mirroring existing routes {#mirroring-existing-routes}
 

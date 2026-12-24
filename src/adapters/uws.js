@@ -103,7 +103,7 @@ const createUwsEngine = (engineOptions = {}) => {
   };
 
   const behavior = (attachOptions) => {
-    const { verifyClient, protocols, handleProtocols, selectProtocol } = attachOptions;
+    const { verifyClient, protocols, handleProtocols, selectProtocol, admit = null } = attachOptions;
     return {
       idleTimeout,
       maxPayloadLength,
@@ -148,16 +148,42 @@ const createUwsEngine = (engineOptions = {}) => {
             res.end();
           });
         };
+        // The host's own answer to a handshake it refused, whole.
+        const answer = ({ status, headers: answered = {}, body }) => {
+          res.cork(() => {
+            res.writeStatus(statusLine(status));
+            eachHeader(answered, (name, value) => {
+              const lower = name.toLowerCase();
+              if (lower !== 'content-length' && lower !== 'connection') res.writeHeader(name, value);
+            });
+            res.end(body ?? '');
+          });
+        };
         if (closed) return void reject(503);
         if (verifyClient) {
           const verdict = gateVerdict(verifyClient, { req: request, socket: null, head: null });
           if (verdict === 'async') sayAsyncGate();
-          if (verdict !== 'admit') return void reject(403);
+          if (verdict !== 'admit') return void reject(typeof verdict === 'number' ? verdict : 403);
         }
         const protocol = negotiateProtocol(offeredProtocols, { protocols, handleProtocols, selectProtocol }, request);
         if (protocol === false) return void reject(400);
         if (aborted) return;
-        res.upgrade({ request, protocol, remoteAddress }, key, protocol, extensions, context);
+        const upgrade = () => res.upgrade({ request, protocol, remoteAddress }, key, protocol, extensions, context);
+        if (admit === null) return void upgrade();
+        // The host has a say of its own, and takes its time: everything of
+        // the request was read above, and uws keeps the response meanwhile.
+        admit(request).then(
+          (refused) => {
+            if (aborted) return;
+            if (closed) return void reject(503);
+            if (refused === null) return void res.cork(upgrade);
+            answer(refused);
+          },
+          (error) => {
+            log.error({ err: error, event: 'ws.upgrade' });
+            reject(503);
+          },
+        );
       },
 
       open(ws) {
@@ -286,11 +312,15 @@ const createUwsEngine = (engineOptions = {}) => {
       // No prepared-frame path: uws frames (and compresses) inside send().
       // Its topic publish() is the equivalent seam — a different design.
       prepared: false,
+      // attach({ admit }): an upgrade waits for its host's word.
+      admit: true,
     },
     app,
 
     // attachOptions: { path, verifyClient, protocols, handleProtocols,
-    //   onHttpCall } — no `server`, this engine owns the network stack.
+    //   onHttpCall, admit } — no `server`, this engine owns the network
+    //   stack. `admit(request)`: null for a handshake its host lets through,
+    //   or the `{ status, headers, body }` it is refused with.
     attach(attachOptions = {}) {
       if (attached) throw new ConfigError('createUwsEngine: this engine is already attached');
       attached = true;

@@ -79,6 +79,7 @@ const rpcOptions = (options) => ({
   querystring: options.querystring,
   maxStreamBuffer: options.maxStreamBuffer,
   codec: options.codec,
+  acceptRpc: options.acceptRpc,
   logger: false,
 });
 

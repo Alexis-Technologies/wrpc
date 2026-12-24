@@ -425,6 +425,9 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWate
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: 60_000 });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: '5m' });
 expectAssignable<wrpc.RpcServerOptions>({ router, streamHoldTimeout: Infinity });
+expectAssignable<wrpc.RpcServerOptions>({ router, observerTimeout: 0 });
+expectError<wrpc.RpcServerOptions>({ router, observerTimeout: '1s' });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ observerTimeout: Infinity });
 // How many streams one end may have open towards the other: its own to cap.
 expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: 16 });
 expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: Infinity });
@@ -696,6 +699,7 @@ expectType<boolean>(
 // The peer's word on how far a stream this end sends may go.
 expectType<void>(serverClient.paceStream({ id: 's', limit: 1 << 20 }));
 expectType<number>(serverClient.streamHoldTimeout);
+expectType<number>(serverClient.observerTimeout);
 expectType<number>(serverClient.maxOutboundStreams);
 expectType<wrpc.StreamLedger | null>(serverClient.ledger);
 
@@ -894,16 +898,45 @@ wrpc.defineRouter(
   {},
   {
     hooks: {
-      onSend: async (_context, packet, payload) => {
-        expectType<string | number>(packet.id);
-        // The result is the payload, not a field of the packet.
-        expectError(packet.result);
+      onSend: async (_context, head, payload, extra) => {
+        expectType<string | number | null>(head.id);
+        expectType<number | undefined>(head.error?.code);
+        // The result is the payload, not a field of the head.
+        expectError(head.result);
         expectType<string | Uint8Array | undefined>(payload);
+        expectType<'args' | 'body' | 'data' | 'result' | 'error'>(extra.part);
         return typeof payload === 'string' ? payload : undefined;
       },
+      onRequest: (context, head, extra) => {
+        expectType<string>(head.method);
+        expectType<'handler' | 'caller'>(context.role);
+        // The args are the carrier's and the stage's: behind `extra`.
+        expectError(head.args);
+        expectError((extra.args = 1));
+      },
+      preParsing: (_context, raw) => {
+        expectType<string | Uint8Array | null>(raw);
+        return raw;
+      },
+      onRequestAbort: (_context, head) => void head.error?.code,
     },
+    queueBefore: 'preValidation',
   },
 );
+expectError(wrpc.defineRouter({}, { hooks: { preParsing: () => ({ parsed: true }) } }));
+expectError(wrpc.defineRouter({}, { queueBefore: 'validation' }));
+// `false` takes a phase back, at a unit and a procedure only.
+expectAssignable<wrpc.UnitHooks>({ onRequest: false, preHandler: [false, hook] });
+expectAssignable<wrpc.ProcedureOptions>({ handler: async () => null, onRequest: false, onSend: async () => '1' });
+expectError<wrpc.RouterHooks>({ onRequest: false });
+wrpc.procedure({ handler: async () => 1, queue: { concurrency: 1, before: 'handler' } });
+expectAssignable<wrpc.RpcServerOptions>({ router, eventOrder: 'event', queueBefore: 'handler' });
+expectAssignable<wrpc.RpcServerOptions>({
+  router,
+  eventOrder: { in: (name) => name, limit: 10, bytes: 1_048_576, drop: 'old' },
+});
+expectError<wrpc.RpcServerOptions>({ router, eventOrder: { bytes: '1mb' } });
+expectError<wrpc.RpcServerOptions>({ router, eventOrder: { out: 'all' } });
 expectAssignable<wrpc.RpcServerOptions>({ router, introspection: { access: 'session', schemas: false } });
 expectAssignable<wrpc.RpcServerOptions>({
   router,
@@ -1193,3 +1226,31 @@ expectAssignable<ErrorCode>(configError.code);
   expectType<boolean>(({} as WrpcClient).signedOut);
   expectType<Promise<void>>(({} as WrpcClient).reauthenticate());
 }
+
+// A client's hooks: the phases of a server's, and one function for both ends
+declare const hookedClient: WrpcClient;
+expectType<WrpcClient>(
+  hookedClient.addHook('onRequest', async (context, head) => {
+    expectType<'caller' | 'handler'>(context.role);
+    expectType<number>(context.attempt);
+    expectType<'call' | 'subscribe' | 'event'>(head.type);
+  }),
+);
+hookedClient.addHook('onConnect', async (client, { reconnected }) => {
+  expectType<boolean>(reconnected);
+  await client.call('app/config');
+});
+expectError(hookedClient.addHook('onRequets', async () => {}));
+expectError(hookedClient.addHook('onSend', async () => 1));
+expectAssignable<WrpcClientOptions>({
+  hooks: {
+    onSend: [(_context, _head, payload) => (typeof payload === 'string' ? payload : undefined)],
+    preParsing: async (_context, raw) => raw,
+    onDisconnect: (_client, { reconnecting }) => reconnecting,
+  },
+  eventOrder: { in: 'event', out: (name) => (name === 'cursor/move' ? null : name), limit: 10, drop: 'old' },
+});
+expectError<WrpcClientOptions>({ eventOrder: { drop: 'newest' } });
+const bothEnds = async (context: { role: string; method: string | null }) => void [context.role, context.method];
+expectAssignable<WrpcClientOptions>({ hooks: { onRequest: bothEnds } });
+expectAssignable<wrpc.RpcServerOptions>({ router, hooks: { onRequest: bothEnds } });

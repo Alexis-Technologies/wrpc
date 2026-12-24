@@ -113,11 +113,11 @@ describe('hooks', () => {
     assert.strictEqual(await client.api.unit.who(), 'acme');
   });
 
-  it('should run preParsing after access on calls, feeds and events, its answer replacing the payload', async (t) => {
+  it('should run preParsing after access on calls, feeds and events, its answer replacing the raw payload', async (t) => {
     const seen = [];
-    const replacing = (kind) => async (_context, payload) => {
-      seen.push([kind, payload]);
-      return { ...payload, parsed: true };
+    const replacing = (kind) => async (_context, raw, extra) => {
+      seen.push([kind, raw, extra.format, extra.part]);
+      return JSON.stringify({ ...JSON.parse(raw), [kind]: true });
     };
     const router = defineRouter({
       unit: {
@@ -130,6 +130,7 @@ describe('hooks', () => {
           },
         }),
         guarded: procedure({ handler: async () => 'never' }),
+        old: procedure({ access: 'public', preParsing: async () => ({ parsed: true }), handler: async () => 'never' }),
         on: { note: { access: 'public', handler: async (_context, data) => void seen.push(['event', data]) } },
       },
     });
@@ -137,32 +138,27 @@ describe('hooks', () => {
     const client = await connect(t, url);
     await client.load('unit');
     seen.length = 0;
-    assert.deepStrictEqual(await client.api.unit.echo({ n: 1 }), { n: 1, parsed: true });
+    assert.deepStrictEqual(await client.api.unit.echo({ n: 1 }), { n: 1, unit: true, procedure: true });
     assert.deepStrictEqual(seen, [
-      ['unit', { n: 1 }],
-      ['procedure', { n: 1, parsed: true }],
+      ['unit', '{"n":1}', 'json', 'args'],
+      ['procedure', '{"n":1,"unit":true}', 'json', 'args'],
     ]);
-    const value = await new Promise((resolve, reject) => {
-      const subscription = client.api.unit.feed.subscribe(
-        { m: 2 },
-        {
-          onData: (data) => {
-            subscription.unsubscribe();
-            resolve(data);
-          },
-          onError: reject,
-        },
-      );
-    });
-    assert.deepStrictEqual(value, { m: 2, parsed: true });
+    const values = [];
+    for await (const value of client.api.unit.feed.iterate({ m: 2 })) values.push(value);
+    assert.deepStrictEqual(values, [{ m: 2, unit: true }]);
     seen.length = 0;
     client.sendEvent('unit/note', { e: 3 });
     await waitFor(() => seen.some(([kind]) => kind === 'event'));
-    assert.deepStrictEqual(seen.at(-1), ['event', { e: 3, parsed: true }]);
+    assert.deepStrictEqual(seen, [
+      ['unit', '{"e":3}', 'json', 'data'],
+      ['event', { e: 3, unit: true }],
+    ]);
     // A call refused at the access check never reaches preParsing.
     seen.length = 0;
     await assert.rejects(client.api.unit.guarded(), (error) => error.code === 403);
     assert.deepStrictEqual(seen, []);
+    // The parsed object a 3.x hook answered is refused, not parsed as text.
+    await assert.rejects(client.api.unit.old({}), (error) => error.code === 500);
   });
 
   it('should pass the phase payloads and keep their ordering around validation', async (t) => {

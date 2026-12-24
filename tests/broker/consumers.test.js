@@ -352,6 +352,73 @@ describe('attachConsumers', () => {
     ]);
   });
 
+  it('should hand preParsing the body of the message, and its parser what the hook made of it', async (t) => {
+    const seen = [];
+    const got = [];
+    const hooks = {
+      onRequest: async (_context, head, extra) => {
+        seen.push(['onRequest', 'args' in head, extra.format, head.meta.queue]);
+      },
+      preParsing: async (_context, raw, extra) => {
+        seen.push(['preParsing', raw, extra.format, extra.part]);
+        return raw.replace('sealed:', '');
+      },
+    };
+    const target = 'audit.v1/record';
+    const { broker, rpc } = boot(t, {
+      'audit.v1': {
+        record: procedure({ access: 'public', ...hooks, handler: async (_ctx, args) => void got.push(args) }),
+      },
+    });
+    const consumers = await attachConsumers(rpc, broker, {
+      plain: { target },
+      own: { target, args: (body, headers) => ({ line: body, from: headers.from }) },
+    });
+    t.after(() => consumers.stop());
+    await broker.queue.produce('plain', 'sealed:{"id":1}');
+    await waitFor(() => got.length === 1);
+    await broker.queue.produce('own', 'sealed:a line', { headers: { from: 'svc-a' } });
+    await waitFor(() => got.length === 2);
+    assert.deepEqual(got, [{ id: 1 }, { line: 'a line', from: 'svc-a' }]);
+    assert.deepEqual(seen, [
+      ['onRequest', false, 'json', 'plain'],
+      ['preParsing', 'sealed:{"id":1}', 'json', 'body'],
+      ['onRequest', false, 'codec', 'own'],
+      ['preParsing', 'sealed:a line', 'codec', 'body'],
+    ]);
+  });
+
+  it('should dead-letter a body its parser refuses at once, in the words of the parser', async (t) => {
+    const told = [];
+    let ran = 0;
+    const { broker, rpc } = boot(t, {
+      app: { call: procedure({ access: 'public', handler: async () => void ran++ }) },
+    });
+    const args = () => {
+      throw new Error('not one of ours');
+    };
+    // 400 among what is retried: a body does not get better on a retry.
+    const retry = { ...fastRetry, retryOn: [400, 500] };
+    const table = { json: { target: 'app/call', retry }, own: { target: 'app/call', retry, args } };
+    const options = { onDeadLetter: ({ code, error }) => void told.push([code, error.name, error.message]) };
+    const consumers = await attachConsumers(rpc, broker, table, options);
+    t.after(() => consumers.stop());
+    const dead = await drain(t, broker, 'own.dlq');
+    await broker.queue.produce('json', '{"id":');
+    await waitFor(() => told.length === 1);
+    await broker.queue.produce('own', '{}');
+    await waitFor(() => dead.length === 1);
+    assert.deepEqual(
+      told.map(([code, name]) => [code, name]),
+      [
+        [400, 'SyntaxError'],
+        [400, 'Error'],
+      ],
+    );
+    assert.equal(dead[0].headers['x-wrpc-dead-reason'], '400 not one of ours');
+    assert.equal(ran, 0);
+  });
+
   it('should fail the attach on a malformed table before anything runs', async (t) => {
     const { broker, rpc } = boot(t, {
       app: {

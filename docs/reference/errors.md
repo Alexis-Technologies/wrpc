@@ -217,6 +217,11 @@ status set after the response was written (`ERR_HTTP_HEADERS_SENT`, what a
 `ServerResponse` throws), and an `'error'` emitted with no listener
 (`ERR_UNHANDLED_ERROR`, what an `EventEmitter` throws).
 
+An error thrown by your own code is answered by its numeric `code`; without one it
+is a `500`, its message kept on the server. Inside the
+[fastify plugin](../guide/adapters/fastify#error-status) the `statusCode` of an error a
+hook threw counts too, and a handler's where it is meant for the caller.
+
 ## WebSocket close codes
 
 Close codes are a different vocabulary — RFC 6455's, not HTTP's — and they end
@@ -235,9 +240,10 @@ violation — as its `closeCode`.
 | `1008` | Policy violation | With reason `encryption`: the session handshake was refused by policy — plaintext where encryption is required, an unlisted protocol or key id, `authorize` said no, the handshake timed out, the server had too much to say before it finished, or the peer sent more than the handshake holds (4,096 frames, 4 MiB) while it was still running. |
 | `1009` | Message too big | An inbound message over `maxBuffer` — or, under permessage-deflate, one that inflates past `maxPayload`. |
 | `1011` | Internal error | The engine could not continue. |
+| `1013` | Try again later | RPC is switched off (`acceptRpc`): the next message of a live connection is answered `503`, and it is closed. |
 
-Codes `3000`–`4999` are yours to use; the parser accepts them and rejects
-everything else outside the table above.
+Codes `3000`–`4999` are yours to use; the parser accepts them, `1012` and `1014`,
+and rejects everything else outside the table above.
 
 A client that sees `1001` reconnects with backoff, reloads its units and
 re-opens its subscriptions. A client that sees `1009` will do the same, and

@@ -164,6 +164,15 @@ auth: {
 }
 ```
 
+A packet carries a credential of its own in `auth` (the client's
+[`credential`](./client#refreshing-a-credential) option), and a [REST](./rest)
+request says it in `Authorization: Bearer`: either is what that one call is
+checked by, before the connection's session or a cookie.
+
+Inside fastify the same `context` holds the request the call came with, so an
+`authenticate(request)` written for your routes serves here as it is — see
+[`request.user`](./adapters/fastify#request-user).
+
 A token that needs no store — a JWT — is the function's to judge. It is handed
 over as `credential` whenever no session says who the caller is: the packet's
 own, or the one the connection or the HTTP request presented and the store does

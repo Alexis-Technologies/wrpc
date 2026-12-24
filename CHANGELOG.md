@@ -13,7 +13,7 @@ narrower promise — see
 
 ### Changed (breaking)
 
-## [4.0.0] - 2026-12-21
+## [4.0.0] - 2026-12-24
 
 ### Added
 
@@ -144,12 +144,74 @@ narrower promise — see
   with its `validatorCompiler` first, a `500` to the server for one that does
   not hold. The client's `validation: { input: false }` stops checking calls
   before they are sent.
-- **Hooks on the server, and `preParsing`.** `RpcServer`, `Server`, the
-  adapters and `PeerHost` take `hooks`, which run in front of every router's,
-  unit's and procedure's — the system router's (`system/introspect`)
-  included. `preParsing` is a phase of every level, a procedure's too: after
-  access, the payload of a call, a subscribe or an inbound event as it
-  arrived; a hook that answers a value replaces it for the stages after it.
+- **Hooks on the server, `preParsing`, and `false`.** `RpcServer`, `Server`,
+  the adapters and `PeerHost` take `hooks`, which run in front of every
+  router's, unit's and procedure's — the system router's (`system/introspect`)
+  included. `preParsing` is handed the payload as it arrived — its text, its
+  bytes, `null` for none — after access and before it is parsed; a hook that
+  answers another replaces it. Every phase of a call may be named at every
+  level, a procedure's `onRequest` too, and `false` at a unit or a procedure
+  takes a phase back from every level above; the procedures that run without an
+  inherited guard are listed once at startup (`hooks.disabled`).
+- **`extra`, the last argument of every phase**: `transport`, `via`, `format`
+  and `part` of the payload in hand, `args` (parsed when a hook first reads
+  them, from `onRequest` on), `source` — what arrived, in its carrier's shape —
+  and, in the last phases, `result` and `error`.
+- **`onRequestAbort`**, in the place of `onResponse` where the caller cancelled
+  or left: every `onRequest` ends in exactly one of the two.
+- **`eventOrder`**: how the events of one connection wait for the hooks of the
+  ones before them — `'all'` (default), `'event'`, `'none'`, a function
+  answering a key — with a `limit` (1024 events), a number of `bytes` (16 MiB of
+  the messages they came in) and what goes past them (`drop`). On `RpcServer`,
+  `Server`, the adapters, `PeerHost`, and each way on a client.
+- **`observerTimeout`**: how long the observers of a failure — its `onTimeout` and
+  `onError` hooks, all of them together — may hold its answer up, on a server, a
+  `PeerHost` and a client. 1000 ms by default, `0` waits for none, `Infinity` for as
+  long as they take, as 3.1 did: a report over a network that was down voided the
+  `callTimeout` of the call that failed. A hook past it is a `hook.stalled` line.
+- **Two counters for hooks**: `wrpc.server.hooks.failures`, by phase and reason
+  (`error`, `stalled`), and `wrpc.server.events.dropped`.
+- **`queue.before`** — and `queueBefore` on a router or a server: whether a
+  procedure's queue stands before `'preValidation'`, `'preHandler'` (default) or
+  `'handler'`.
+- **Hooks on the client.** `connect(url, { hooks })` and
+  `client.addHook(phase, fn)`: the phases of a server's call, with the same
+  arguments, for what a client calls, subscribes to and sends, and for the asks
+  it answers and the events it hears — in a browser as in Node. `context.role`
+  (`'caller'`, `'handler'`) tells the two apart, so one function may serve both
+  ends. A retry, the call after a refresh and a feed opened again are attempts of
+  their own (`context.attempt`); what a hook or a validator of this side threw is
+  neither retried nor refreshed for. `onConnect` is awaited by `connect()` and by
+  what a reconnect restores, `onDisconnect` says whether the client goes on
+  trying. A client without hooks runs as before.
+- **fastify: `context.request`.** The FastifyRequest a call came with: the
+  request itself for REST and a packet a `POST`, an object of the call's own over
+  the handshake's for a call on a WebSocket or a WebTransport session, and over
+  the batch's for one of many. Its `headers.authorization` is the call's own
+  `credential` where the client sent one, its `body`, `params` and `query` the
+  args of the call — so one `fastify.authenticate(request)` serves routes, calls
+  and sockets, and an error it throws answers a call by its `statusCode` as it
+  answers a route. A handler's error does where it is meant for the caller
+  (below). `attachChannel`, `attachPort`, `attach` and `attachSocket` take a
+  `hostRequest` for the carriers that have none; it is `null` elsewhere.
+- **fastify: declared REST routes without wRPC, and `acceptRpc`.**
+  `rest: { lifecycle, hooks, context, unguarded }` — `lifecycle: 'fastify'`, or a
+  function asked for every request — has fastify run a declared route alone and
+  call the procedure's handler: the way out when the lifecycle is what broke. Its
+  guards are `rest.hooks`; a procedure that is not public and has none there is
+  refused when the plugin is registered. `acceptRpc: false` (or a function, on
+  every host) switches RPC off: packets, `/unit/method` calls and new connections
+  answer `503`, a live connection is answered once more and closed (`1013`), and a
+  client with `transport: ['ws', 'http']` moves to the endpoints.
+- **An endpoint may answer what is no JSON.** A string or bytes under a
+  `Content-Type` of its own (`http.headers`, `context.http.setHeader`) leave as the
+  handler made them, on every host — a CSV used to arrive in quotes under the
+  built-in one, an image as a `501` — and the client reads them back as the same
+  result. A stream is an answer under fastify; elsewhere it is a `501`, where it was
+  the JSON of its fields.
+- **`verifyClient` may answer a status**: a number from 400 to 599 refuses the
+  upgrade with it, on both engines. The uWebSockets.js engine takes `admit(req)`,
+  asked after it and waited for.
 - **Per-call authentication and authorization: `auth`.** A session used to
   be a fact about the connection: restored once from the handshake's token,
   and an `access: 'session'` procedure only asked whether it was still
@@ -330,6 +392,77 @@ narrower promise — see
 
 ### Changed (breaking)
 
+- **Breaking: one lifecycle for every call, on every carrier.** The same hook
+  used to be handed another thing at another moment depending on how a call came:
+  a WebSocket, a batch, a REST endpoint with a body or without, a typed payload, a
+  fastify route. Now each passes the same phases in the same order with the same
+  arguments — a call, a subscription, an inbound event, a message off a queue:
+  `onRequest` → access → `onSubscribe` → `preParsing` → parsing →
+  `preValidation` → validation → queue → `preHandler` → handler →
+  `preSerialization` → serialization → `onSend` → write → `onResponse`, and for a
+  failure anywhere `onTimeout` → `onError` → `onSend` → write → `onResponse`.
+  - `onRequest` and `onSubscribe` are handed `(context, head, extra)`: `head` is
+    `{ type, id, method, meta }`, frozen — **without `args`**, which are
+    `extra.args`. A check of the application's own that read `packet.args` there
+    finds `undefined` until it is moved.
+  - `onRequest` runs once the session is restored (`context.session` was `null`
+    on a connection's first call), and for subscriptions, events and calls to a
+    method that does not exist too.
+  - `onSend` and `onResponse` are handed `(context, head, …)`, with `head`
+    `{ type, id, error? }`: they see errors as well, `401` and `403` included, and
+    `onSend` every value of a feed. The result is `extra.result` in `onResponse`.
+  - `preSerialization` runs for every value of a feed, before its output check,
+    for a string and a `null` on a fastify route, and no longer for an inbound
+    event, where it was handed `undefined`.
+  - `preParsing` is handed raw text or bytes on every carrier, where a packet's
+    args used to be parsed already. One such hook has every message of its router
+    read with the payload left as text (`bench/raw-slice.js`).
+  - A payload that does not parse is a `400` under its call's id.
+- **Breaking: a procedure's queue stands after validation.** On a packet and a
+  REST call it stood in front of `preValidation`, on a fastify route behind
+  `preHandler`. `queueBefore: 'preValidation'` on the router or the server puts it
+  back.
+- **Breaking: events wait for the hooks of the ones before them.** With an async
+  hook, five events of one connection could reach their handlers as 2, 3, 4, 5, 1.
+  `eventOrder: 'none'` is how it was; without hooks nothing waits.
+- **Breaking: a procedure's `timeout` holds its hooks as well.** It counts from
+  `preValidation` to the answer's `onSend`; only the handler used to be held to it,
+  so a hook that never settled left the caller waiting, and one that used the time up
+  had the handler started for a caller about to hear `408`.
+- **Breaking: what `onSend` answers inside a packet is JSON**, on a server as on a
+  client: anything else is a `500` that says so, where it was a packet the caller
+  could not read, and a call that never ended. The body of an endpoint may be
+  anything.
+- **Breaking: fastify — the `statusCode` of a handler's error counts where it is
+  meant for the caller**: with `expose: true`, as `http-errors` and
+  `@fastify/sensible` set it, or a `FST_…` code. A declared route answered with any,
+  and its text: the `403` of a cloud SDK told the caller the role and the bucket. Such
+  an error is a `500` without its message, whole in the log. A numeric `code` counts
+  as ever, a hook's `statusCode` always.
+- **Breaking: fastify — a declared REST route is the shell of the same call.** It
+  used to be a native route that called the handler itself, and what fastify does
+  not know of was missing there: `input`, `callMeta`, `context.signal`, the `503`
+  of a draining server, `onTimeout`. Now fastify owns the address, the body and
+  swagger, the application's hooks run around it, and inside runs the lifecycle:
+  a refusal of wRPC comes after the application's `preHandler`, an application's
+  `preSerialization` does not run on these routes, a string is sent as JSON
+  unless its `Content-Type` is another, an object that holds bytes is a `501` as on
+  every host, and `codec.rest` works together with them. What a schema refuses is
+  told as on every other carrier — `Invalid arguments: /body/n must be number`, the
+  paths in `details.issues` from the part on — and under `restErrors: 'app'` the
+  application's handler finds the issues there, where fastify's error had
+  `validation`. `http.cache` brings its `ETag` and `304` without `@fastify/etag`. By default the procedure's levels compile
+  its schemas, where fastify's instance did; `routeCompilers: 'fastify'` keeps the
+  instance's own. `Procedure#invokeBare` and `RpcServer#delegatedContext` are
+  gone.
+- **Breaking: fastify — a handshake passes the application's hooks, on one
+  address.** A WebSocket upgrade never went through them, though the guide said
+  so, and was taken on any path. Now it is a request to `ws.path` — `basePath`
+  without it — like any other: a hook that throws refuses it with its status, and
+  `ws://host/` is refused. A WebTransport session passes the hooks of `wt.path`,
+  or the same route's. `handshake` gives the route hooks of its own.
+- **Breaking: a query key that is repeated arrives as an array**, where the last
+  value won.
 - **Breaking: a refresh that failed is told apart.** It used to give the
   caller its refusal back and be run again by the next one, and
   `bearerAuth` cleared the token pair on any throw — a `503` of a server
@@ -379,32 +512,17 @@ narrower promise — see
   path sends: one call, an HTTP batch, a REST body, the payload of a codec
   that encodes objects (handed the projected value) — where 3.x used the
   serializer on a single call only and sent the whole result everywhere else,
-  fields its schema leaves out included. `onSend(context, packet, payload)`
-  runs after it: `packet` says which answer this is — `{ type, id }`, frozen,
-  **without `result`**, on every host as on a fastify native route — and a
-  hook that returns a string (or the attachments frame of an answer holding
-  bytes) replaces the payload. A hook that writes to the packet, or reaches
-  into `packet.result` as a 3.x hook did to redact it, throws and fails the
-  call with a 500: with the result on the packet such a hook ran clean and
+  fields its schema leaves out included. `onSend(context, head, payload,
+  extra)` runs after it: `head` says which answer this is, **without
+  `result`**, and a hook that returns a string (or the attachments frame of an
+  answer holding bytes) replaces the payload. A hook that writes to the head, or
+  reaches into `result` as a 3.x hook did to redact it, throws and fails the
+  call with a 500: with the result there such a hook ran clean and
   the payload left as it had been written, secret included. A replaced
   payload is the body of a REST answer too, whoever asked for it typed. A result that holds bytes
   cannot go through a serializer (it would skip the projection): such a call
   answers 500 and says to set `serializer: false` on it. A packet codec and
   compiled serializers are no longer refused together.
-- **Breaking: a procedure's native fastify route runs the procedure's
-  levels.** By default (`routeCompilers: 'wrpc'`) the plugin hands the route
-  the compilers the procedure's levels resolve to, so a router's
-  `validatorCompiler` validates its delegated routes too, where fastify's
-  instance ajv did, and a procedure with no `serializerCompiler` answers
-  `JSON.stringify` of its result — as on every other path — where fastify's
-  fast-json-stringify trimmed it. `routeCompilers: 'fastify'` (or `{ validator,
-  serializer }`, each `'wrpc'` or `'fastify'`) keeps the instance's own, as in
-  3.x. `validation: { input: false }` and `serializer: false`
-  hold there as on every other path, `validation: { output: true }` checks
-  the result after the route's `preSerialization` hooks (a 500 like the
-  core's), `preParsing` maps onto fastify's (its payload is the body stream),
-  and `onSend` is handed `(context, packet, payload)` — the packet
-  `{ type: 'callback', id }`, the body fastify serialized.
 - **Breaking: a transport's `send(packet, code, serialized)` takes what the
   Serialization stage wrote** — `{ field, payload, projected }`, or null —
   where 3.x handed the third argument as the packet's text, and only for a
@@ -426,6 +544,52 @@ narrower promise — see
 
 ### Fixed
 
+- **An error that could not be written took the process down.** `details` with a
+  BigInt or a cycle, on an endpoint, were an unhandled rejection; on every other
+  carrier the call was never answered, and in a batch none of its calls. The error
+  leaves without its details, a result that cannot be written is a `500` of its own
+  (`answer.unwritable`). In every release.
+- **An error with a code HTTP does not have**: a handler's `204` told an endpoint's
+  caller that all went well, a `1001` under `restErrors: 'app'` ended the process.
+  The status is `500` for any code but a 4xx or a 5xx, the code kept in the body.
+- **A stream a fastify route answered past its `timeout` stayed open**, its
+  descriptor with it. What a handler returned is closed wherever it is not sent.
+- **A REST body that is no JSON ran the handler.** The core answered `200`, the
+  handler working with `body: undefined`; it is a `400`.
+- **A call cancelled while its `onSend` hook was at work was answered twice.**
+- **A result a `preSerialization` hook gave another shape broke a client on typed
+  payloads** (`500 Invalid typed result`) where a JSON client read it; such a
+  value leaves as JSON. And an `onSend` hook on a typed connection is shown what
+  the peer will read, not the fields its schema leaves out.
+- **`@fastify/websocket` and the plugin on one fastify** kept each other's
+  connections from opening.
+- **A client that fell back from a WebSocket to `'http'`** went on sending packets
+  for the procedures that have an endpoint, without its `credential`; an
+  introspection the server refused there had it reconnect for ever. REST or a
+  packet is chosen per call, the credential is the request's `Authorization:
+  Bearer` — which a server with `auth` checks the call by — and the methods it
+  knows stay.
+- **A client's call to an endpoint had no deadline.** `callTimeout` and the call's
+  own `timeout` held for packets only, so a REST call to a server that never
+  answers waited for good; it is a `408` now, and the request is aborted.
+- **The renewed token of a client on plain requests never left.** `headers` were
+  read when the transport opened, which over `'http'` is once: after a refresh
+  every call presented the token before it, and was refused. They are read again
+  after a refresh and a sign-in.
+- **`args.query` of a REST call through the client**: `['a', 'b']` left as
+  `a,b`, and `undefined` as the word. A list is its key repeated, and what is
+  undefined is left out.
+- **An error in an application's own format** (`code: 'ITEM_LOCKED'`) gave a client
+  a name for a `code`, so a `401` started no refresh: `code` is the HTTP status
+  now, the name `details.code`.
+- **An SSE client the server closed left its response open**: the page was told
+  nothing, and `server.close()` waited for good. In every release that has SSE.
+- **A signaling room joined twice at once could count as two**, so a join of
+  another room right behind it was refused `429` under `maxRooms`. In every
+  release that has the limit.
+- **The built-in engine took the close codes 1012, 1013 and 1014 for a protocol
+  error**, a peer's echo of the server's own included — an `Invalid close code`
+  line, and a second of waiting before the socket closed.
 - **A gateway's JSON error left an HTTP call waiting out its timeout.** A
   body that parsed was taken for wRPC's answer, so `{"message": "Endpoint
   request timed out"}` under a `504` settled no call; a body is wRPC's when
@@ -463,6 +627,36 @@ narrower promise — see
 
 ### Upgrading from 3.1
 
+- **First: move every check that reads `packet.args` in `onRequest` or
+  `onSubscribe`.** The args are `extra.args` there; the head has none, and a
+  condition over `undefined` may pass. For a check of the data `preValidation` or
+  `preHandler` is the better place: only callers who were let in reach them, and
+  reading `extra.args` in `onRequest` parses a body for anybody. An `auth.authorize`
+  function was never handed args, and needs nothing.
+- `packet.result` in `onResponse` is `extra.result`, `packet.error` is
+  `extra.error` (its code on `head.error`).
+- An `onSend` hook sees errors and the values of feeds: look at `head.error` and
+  `head.type` before touching the payload. `onSend: false` and `preSerialization:
+  false` on a subscription keep its values out of the hooks.
+- Under fastify, look for handlers that let the error of an SDK or an HTTP client
+  through and relied on its `statusCode`: throw what the caller should hear —
+  `new WrpcError(message, { code: 404 })`, or `app.httpErrors.notFound()`.
+- A procedure whose hooks take long needs a `timeout` that has room for them. An
+  `onError` that must have finished before its caller hears of the failure:
+  `observerTimeout: Infinity`, on either end.
+- A rate limit in `onRequest` counts subscriptions, events and unknown methods
+  from now on. If it keyed by `context.client`, it never limited HTTP, where every
+  request is a client of its own:
+  [the recipe](./docs/guide/rate-limiting.md#the-mechanism-onrequest) keys by the
+  user or the address.
+- Where a `preValidation` hook relied on running inside the queue's slot:
+  `queueBefore: 'preValidation'`. Where a slow hook on events must not hold up the
+  next one: `eventOrder: 'none'`, or a key of its own for that event.
+- Under fastify: give the plugin `ws: { path }` if clients connect anywhere but
+  `basePath`; look at which global hooks will now see handshakes (a rate limit, a
+  body check), and drop the second `authenticate` written for `verifyClient`
+  ([how](./docs/guide/adapters/fastify.md#request-user)). A hook of a procedure
+  that was handed the FastifyRequest finds it as `context.request`.
 - **The two ends upgrade in any order.** Nothing 4.0 added to the wire
   reaches a peer that did not ask for it: the codec and its typed payloads
   are negotiated per connection, per-call auth is the server's `auth`. Three
@@ -488,15 +682,15 @@ narrower promise — see
   it serves. The client's `validation: { ajv }` becomes `validatorCompiler: ajv`.
 - A result that must be checked against `schema.response` or `output` asks
   for it: `validation: { output: true }`, on the level it applies to.
-- Under the fastify plugin, `routeCompilers: 'fastify'` keeps the delegated
+- Under the fastify plugin, `routeCompilers: 'fastify'` keeps the declared
   routes on the instance's ajv and fast-json-stringify, as in 3.x — or give
   the router a `serializerCompiler`, and every path projects alike.
 - A transport built by hand for `attach` writes
   `packetText(this, packet, serialized)` in its `send(packet, code,
   serialized)`, where it wrote the third argument (or `JSON.stringify(packet)`).
 - An `onSend` hook that changed `packet.result` returns the new payload
-  instead: `onSend: (context, packet, payload) => JSON.stringify({
-  ...JSON.parse(payload), stamped: true })`. `packet.result` is gone, so a
+  instead: `onSend: (context, head, payload) => (head.error ? undefined :
+  JSON.stringify({ ...JSON.parse(payload), stamped: true }))`. `packet.result` is gone, so a
   hook that still reads or redacts it throws (a 500) until it is moved —
   to the payload, or to `preSerialization`, which is handed the result. A procedure whose result holds
   bytes and has a serializer sets `serializer: false`.
@@ -519,15 +713,26 @@ narrower promise — see
   calls for many). [Authentication](./docs/guide/auth.md#what-outlives-the-call)
   has what outlives a call, [Rooms](./docs/guide/rooms.md#joining-and-leaving)
   says that `client.join` outlives the user.
-- **The size figures** are this release's: the main browser entry is 40.2 KB
-  min+gzip under a 41 KB budget (34.8 in 3.1), SSE 41.7 under 42, WebRTC
-  79.9 under 80, the auth gate 6.1 under 7, the protoarray codec 20.1 under
-  21. The home page, the README and four guides still quoted older ones.
+- **[Hooks](./docs/guide/hooks.md)** is rewritten around the one lifecycle, with
+  the client's half and the order of events; [Fastify](./docs/guide/adapters/fastify.md)
+  has handshakes, `request.user` and REST without wRPC;
+  [Rate limiting](./docs/guide/rate-limiting.md) a recipe with levels that holds
+  on HTTP too.
+- **The size figures** are this release's: the main browser entry is 49.2 KB
+  min+gzip under a 50 KB budget (34.8 in 3.1; about 8 of it are the client's hooks),
+  SSE 50.8 under 51, WebRTC 93.0 under 94, the auth gate 7.1 under 8, the
+  protoarray codec 21.2 under 22. The home page, the README and four guides still
+  quoted older ones.
 - **SECURITY.md** supports `4.x`, and names the per-call gate and the
   protoarray codec among the surfaces where a report matters most.
 
 ### Tooling
 
+- **One contract for the lifecycle** (`tests/rpc/lifecycle-contract.js`): the same
+  trace of phases over thirteen carriers, the fastify plugin's two ways in on both
+  backends, and the client's over eleven. Beside it, over the same ones, what a call
+  comes to where a hook hangs, throws or answers garbage
+  (`tests/rpc/hostile-hooks-contract.js`).
 - **Per-call auth is run against the published 3.0.0**, both ways
   (`tests/interop/auth.test.js`): an older client meets the `401` of a server
   with `auth`, and a 4.0 client's credential an older server.

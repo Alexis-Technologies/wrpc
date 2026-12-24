@@ -76,9 +76,14 @@ const tooManyRefused = () => new WrpcError('Too many refused credentials', { cod
 
 // A thrown error with a wrpc status is the function's own answer; anything
 // else is a bug or an outage of the application's, and goes up as one.
-const codedOrThrow = (error) => {
+// Inside a host framework its function says the status in `statusCode`, as
+// `codeOf` in src/rpc/errors.js reads it.
+const codedOrThrow = (error, context) => {
   if (typeof error?.code === 'number') return error;
-  throw error;
+  const { statusCode, message, details, expose } = error ?? {};
+  const isStatus = Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599;
+  if (!isStatus || (context.request ?? null) === null) throw error;
+  return new WrpcError(message, { code: statusCode, details, expose });
 };
 
 class AuthGate {
@@ -303,7 +308,7 @@ class AuthGate {
         if (principal === null || typeof principal !== 'object') return refusal(401, 'invalid');
       }
     } catch (error) {
-      return codedOrThrow(error);
+      return codedOrThrow(error, context);
     }
     // Revoked, or ended, while a function was asked.
     const over = isExpired(principal, Date.now()) ? 'expired' : overOf(state, Date.now());

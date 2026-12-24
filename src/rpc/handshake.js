@@ -11,7 +11,7 @@
 // so what a gate saw is what the connection gets.
 
 const { jsonParse, toKebab } = require('../utils.js');
-const { HEADERS_PARAM, HEADERS_PROTOCOL, META_PROTOCOL, CARRIER_PROTOCOL } = require('../wire.js');
+const { HEADERS_PARAM, HEADERS_PROTOCOL, META_PROTOCOL, BEARER_PROTOCOL, CARRIER_PROTOCOL } = require('../wire.js');
 const { split } = require('./dispatcher.js');
 const { DEFAULT_META_MAX, declaredData } = require('./meta.js');
 
@@ -148,6 +148,30 @@ const readDeclared = (observed, url, limit, log, allow = null) => {
   return { headers, meta, declared: names };
 };
 
+// The credential of a Bearer token among the offers, or null.
+const bearerOffer = (offer) => {
+  if (typeof offer !== 'string') return null;
+  const parts = offer.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    const token = parts[i].trim();
+    if (token.startsWith(BEARER_PROTOCOL)) return token.slice(BEARER_PROTOCOL.length);
+  }
+  return null;
+};
+
+/**
+ * The headers of a handshake as a host's own hooks read them: declared ones
+ * beside the observed, and the Bearer of a page — which can set no header,
+ * and offers it as a subprotocol — as the `authorization` it stands for,
+ * where none arrived. What is oversize or malformed is said when the
+ * connection is attached.
+ */
+const hostHeaders = (observed, url, limit, allow) => {
+  const { headers } = readDeclared(observed, url, limit, NO_LOG, allow);
+  const bearer = headers.authorization === undefined ? bearerOffer(observed[PROTOCOL_HEADER]) : null;
+  return bearer === null ? { ...headers } : { ...headers, authorization: `Bearer ${bearer}` };
+};
+
 /**
  * What the peer declared on an upgrade request — for a `verifyClient` gate,
  * which runs before any `Client` exists. The same read `attachSocket` does.
@@ -183,6 +207,7 @@ module.exports = {
   sanitizeDeclared,
   carriedBags,
   readDeclared,
+  hostHeaders,
   readHandshake,
   normalizeDeclaredHeaders,
 };

@@ -33,8 +33,7 @@ Five areas are marked `@experimental` in the `.d.ts` files and may change in
 a **minor** (described in the CHANGELOG):
 
 - the **telemetry** writer shapes and metric set (the `telemetry` option,
-  and the `RpcServer#otel` getter the fastify adapter brackets delegated
-  routes with) — the signals will keep improving;
+  and the `RpcServer#otel` getter) — the signals will keep improving;
 - the **engine port** internals beyond the documented `WrpcSocket` contract
   (`capabilities` in particular);
 - **WebTransport**, whole: the `wt` client transport and its `wt` connect

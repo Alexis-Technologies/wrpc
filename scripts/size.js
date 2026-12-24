@@ -190,7 +190,15 @@ const ENTRIES = [
   // and typed payloads in a module of their own (src/client/payloads.js —
   // the class and the host it is handed are most of it): 41,151 B against
   // 40,960.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 41 },
+  // 41 -> 49 for the hooks of a client (4.0): the lifecycle both ends share
+  // (src/lifecycle.js), the order of events (src/event-order.js), messages
+  // read with their payload left as text (src/raw.js), and the attempts of
+  // the client itself (src/client/hooks.js and what drives them in core.js)
+  // — 41,472 B without them, 49,392 B with.
+  // 49 -> 50 for hooks that never settle: `observerTimeout`, and the hooks
+  // of an answer and of a feed's values held to the time of a call —
+  // 50,198 B against 50,176.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 50 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -290,8 +298,9 @@ const ENTRIES = [
   // its 38). 40 -> 41 for the seam of a negotiated packet codec, on every
   // carrier of the base entry and on SSE's query and ready frame: 41,274 B
   // against 40,960. 41 -> 42: the client's half of typed payloads, as the
-  // main entry's — 42,020 B against 41,984.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 42 },
+  // main entry's — 42,020 B against 41,984. 42 -> 51: the client's hooks,
+  // as the main entry's — 50,990 B.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 51 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -352,11 +361,13 @@ const ENTRIES = [
   // 20 -> 21: one form a token, shared by its connections, and a payload
   // table a host can seal and hand to every connection that makes the same
   // offer (58 KiB a connection became 0.15) — 20,488 B against 20,480.
+  // 21 -> 22: a packet read with its payload left as it arrived, in both
+  // forms, for a host with a preParsing hook — 21,702 B against 21,504.
   {
     label: 'protoarray codec (@alexify/wrpc/protoarray)',
     entry: 'src/protoarray/index.js',
     platform: 'browser',
-    budget: 21,
+    budget: 22,
   },
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',
@@ -533,7 +544,18 @@ const ENTRIES = [
   // `wrpc.server.watches` and `wrpc.server.identity.ends` in
   // src/telemetry/server.js, which a peer host bundles. Measured 82,171 B
   // against 81,920.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 81 },
+  // 81 -> 86 for one lifecycle on every carrier (4.0): src/lifecycle.js,
+  // src/raw.js and src/event-order.js, and the phases of a refusal, a feed
+  // and an event a peer host now runs — 87,668 B.
+  // 86 -> 87 for a client that falls back to plain requests: REST chosen per
+  // call, its credential as a Bearer, a list in a query — 86.1 KB. 87 -> 92 for its hooks, whose lifecycle
+  // the peer host brought already — 92,936 B.
+  // 92 -> 93 for a call that always ends: an error that cannot be written
+  // answered without its details, hooks and all under the procedure's
+  // timeout, a stream nobody sends closed — 94,311 B against 94,208.
+  // 93 -> 94 for `observerTimeout`, `eventOrder.bytes` and the counters of
+  // hooks that failed — 95,195 B, 37 short of 95,232: another zlib would be over.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 94 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

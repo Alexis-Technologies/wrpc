@@ -11,9 +11,19 @@ const {
   matchRestTrees,
   collectRestRoutes,
   publicHttp,
+  streamOf,
+  discard,
 } = require('./rest.js');
 const { ConfigError, WrpcError } = require('../errors.js');
-const { SETTING_KEYS, EMPTY_SETTINGS, settingsOf, overlay, resolveSettings } = require('./settings.js');
+const {
+  INVOCATION_PHASES,
+  HOOK_PHASES: ROUTER_PHASES,
+  normalizeHooks,
+  runHooks,
+  runShaping,
+} = require('../lifecycle.js');
+const { isError } = require('./errors.js');
+const { SETTING_KEYS, EMPTY_SETTINGS, settingsOf, queuePlaceOf, overlay, resolveSettings } = require('./settings.js');
 
 const DEFAULT_VERSION = '*';
 // The version token of a unit key: 'auth.v1' -> 'v1'. Closed on purpose —
@@ -36,30 +46,15 @@ const AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {}).cons
 // PeerHost), defineRouter(units, { hooks }), a unit's reserved `hooks` key,
 // and procedure({ preHandler }) — and the levels are FLATTENED ONCE per
 // procedure when the router is built or bound to its host: dispatch walks
-// a frozen array, never a chain of closures.
+// a frozen array, never a chain of closures. `false` at a unit or a
+// procedure takes a phase back from every level above it.
 
-// Phases that run around one invocation (call, subscribe, inbound event),
-// in fastify's order: onRequest, [access], preParsing, [parsing],
-// preValidation, [validation], preHandler, [handler], preSerialization,
-// [output validation, serialization], onSend, [write], onResponse.
-const INVOCATION_PHASES = [
-  'onRequest', // packet accepted, before session restore and access
-  'preParsing', // after access, before the payload is parsed; may replace the raw payload
-  'preValidation', // after parsing, before input validation
-  'preHandler', // after input validation, before the handler
-  'preSerialization', // after the handler, before output validation and serialization
-  'onSend', // after serialization, before the write; sees (and may replace) the payload
-  'onResponse', // after the write; observational
-  'onError', // any failure; observational
-  'onTimeout', // a 408 specifically; observational, fires before onError
-  'onSubscribe', // after access, before a subscription starts
-  'onUnsubscribe', // after a subscription ended, whatever ended it
-];
-// Phases that run around a connection's lifetime (host- and router-level only).
-const CONNECTION_PHASES = ['onConnect', 'onDisconnect'];
-const ROUTER_PHASES = INVOCATION_PHASES.concat(CONNECTION_PHASES);
-// The subset a single procedure can carry in its own options.
-const PROCEDURE_PHASES = ['preParsing', 'preValidation', 'preHandler', 'preSerialization', 'onError'];
+// The phases a procedure nobody holds still has: a call to a method that
+// does not exist is a request, an error and an answer.
+const ROOT_PHASES = ['onRequest', 'onError', 'onSend', 'onResponse', 'onRequestAbort'];
+// The ones that stand between a caller and a handler: a procedure that took
+// one of these back is said once, when its host is built.
+const GUARD_PHASES = ['onRequest', 'preValidation', 'preHandler'];
 
 const EMPTY_LIST = Object.freeze([]);
 const EMPTY_HOOKS = {};
@@ -194,63 +189,14 @@ const isTypable = (value) => value !== null && typeof value === 'object' && type
 const isValidator = (value) =>
   typeof value === 'function' || (typeof value === 'object' && value !== null && '~standard' in value);
 
-const toHookList = (value, phase, label) => {
-  if (value === undefined || value === null) return [];
-  const list = Array.isArray(value) ? value : [value];
-  for (let i = 0; i < list.length; i++) {
-    if (typeof list[i] !== 'function') {
-      throw new ConfigError(`${label}: hooks.${phase} must be a function or an array of functions`);
-    }
+// A procedure's own phases, out of its options.
+const ownHooks = (options) => {
+  const hooks = {};
+  for (let i = 0; i < INVOCATION_PHASES.length; i++) {
+    const phase = INVOCATION_PHASES[i];
+    if (options[phase] !== undefined) hooks[phase] = options[phase];
   }
-  return list;
-};
-
-// Unknown phase names throw: a typo'd hook that silently never runs is an
-// authorization check that silently never runs.
-const normalizeHooks = (hooks, allowed, label) => {
-  if (hooks === undefined || hooks === null) hooks = {};
-  if (typeof hooks !== 'object') throw new ConfigError(`${label}: hooks must be an object of phase handlers`);
-  const keys = Object.keys(hooks);
-  for (let i = 0; i < keys.length; i++) {
-    if (!allowed.includes(keys[i])) throw new ConfigError(`${label}: unknown hook phase '${keys[i]}'`);
-  }
-  const result = {};
-  for (let i = 0; i < allowed.length; i++) result[allowed[i]] = toHookList(hooks[allowed[i]], allowed[i], label);
-  return result;
-};
-
-/** Runs one phase in order; a throw ends the call with the error's code. */
-const runHooks = async (hooks, context, payload) => {
-  for (let i = 0; i < hooks.length; i++) {
-    const hook = hooks[i];
-    await hook(context, payload);
-  }
-};
-
-// A shaping phase (preParsing, preSerialization): a hook that returns
-// something replaces the payload for the hooks after it and for the stage
-// that follows; one that returns undefined leaves it alone.
-const runShaping = async (hooks, context, payload) => {
-  let value = payload;
-  for (let i = 0; i < hooks.length; i++) {
-    const hook = hooks[i];
-    const replaced = await hook(context, value);
-    if (replaced !== undefined) value = replaced;
-  }
-  return value;
-};
-
-// The observational phases must never break what they observe: a throwing
-// onResponse/onError/onDisconnect is reported to the log and contained.
-const runHooksSafe = async (hooks, context, payload, log, phase) => {
-  for (let i = 0; i < hooks.length; i++) {
-    const hook = hooks[i];
-    try {
-      await hook(context, payload);
-    } catch (error) {
-      log?.warn?.({ event: 'hook.error', phase, err: error }, `HOOK\t${phase}\t${error?.stack ?? error}`);
-    }
-  }
+  return normalizeHooks(hooks, INVOCATION_PHASES, 'procedure()', true);
 };
 
 // Unit and method names come from user definitions: a '__proto__' key must
@@ -284,12 +230,27 @@ const normalizeSchema = (schema, label) => {
   return normalized;
 };
 
+const noop = () => {};
+
+const expired = () => new WrpcError('Procedure timeout', { code: 408, expose: true });
+
+// Cancelled, left by its caller or past its deadline while a hook or the
+// handler was at work: answered already, so what is left of the call is not
+// run — a handler least of all.
+const isGivenUp = (context) => context.signal?.aborted === true;
+
+// The same, asked in front of what starts next. A deadline whose timer has
+// not run yet — the thread was busy — is past all the same.
+const isOver = (context, deadline) => {
+  if (isGivenUp(context)) return true;
+  if (deadline > 0 && Date.now() >= deadline) throw expired();
+  return false;
+};
+
 const timeoutRace = (promise, ms) => {
   let timer = null;
   const failure = new Promise((resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new WrpcError('Procedure timeout', { code: 408, expose: true }));
-    }, ms);
+    timer = setTimeout(() => reject(expired()), ms);
   });
   return Promise.race([promise, failure]).finally(() => clearTimeout(timer));
 };
@@ -698,11 +659,6 @@ class Procedure {
       kind = null,
       http = null,
       schema = null,
-      preParsing = null,
-      preValidation = null,
-      preHandler = null,
-      preSerialization = null,
-      onError = null,
       consume = null,
       auth = null,
     } = options;
@@ -727,14 +683,16 @@ class Procedure {
     }
     // The procedure's own slice of the pipeline; router and unit levels are
     // merged in front of these when the router is built.
-    this.hooks = normalizeHooks(
-      { preParsing, preValidation, preHandler, preSerialization, onError },
-      PROCEDURE_PHASES,
-      'procedure()',
-    );
+    this.hooks = ownHooks(options);
     // The procedure's level of the validator and serializer settings; the
     // host's, the router's and the unit's sit above it (src/rpc/settings.js).
-    this.settings = settingsOf(options, 'procedure()');
+    // Where its queue stands is said with the queue.
+    if (options.queueBefore !== undefined) {
+      throw new ConfigError('procedure() queueBefore is queue: { before } here');
+    }
+    const queueBefore = queuePlaceOf(queue?.before, 'queue.before', 'procedure()');
+    const settings = settingsOf(options, 'procedure()');
+    this.settings = queueBefore === undefined ? settings : Object.freeze({ ...settings, queueBefore });
     this.handler = handler;
     this.access = access;
     // The procedure's level of the per-call auth policy, as written; the
@@ -800,7 +758,7 @@ class Procedure {
    * guarantees a call does; `lastEventId` and `signal` reach the handler as
    * its third argument.
    */
-  async *subscribe(context, args, options = {}, hooks = EMPTY_HOOKS, compiled = null) {
+  async *subscribe(context, args, options = {}, hooks = EMPTY_HOOKS, compiled = null, call = null) {
     if (this.kind !== SUBSCRIPTION) {
       throw new WrpcError('Not a subscription', { code: 400, expose: true });
     }
@@ -809,7 +767,8 @@ class Procedure {
     // output is not, the defaults of every level.
     const inputValidator = compiled === null ? this.input : compiled.input;
     const outputValidator = compiled === null ? null : compiled.output;
-    if (hooks.preValidation.length > 0) await runHooks(hooks.preValidation, context, args);
+    const extra = call === null ? undefined : call.extra;
+    if (hooks.preValidation.length > 0) await runHooks(hooks.preValidation, context, args, extra);
     let input = args;
     if (inputValidator) {
       try {
@@ -824,40 +783,44 @@ class Procedure {
         });
       }
     }
-    if (hooks.preHandler.length > 0) await runHooks(hooks.preHandler, context, input);
+    if (call !== null) call.args = input;
+    if (hooks.preHandler.length > 0) await runHooks(hooks.preHandler, context, input, extra);
+    if (call !== null) call.start();
     const source = this.handler(context, input, options);
     if (!source || typeof source[Symbol.asyncIterator] !== 'function') {
       throw new WrpcError('Subscription handler must return an async iterable', { code: 500, expose: true });
     }
+    const shaped = hooks.preSerialization.length > 0;
     for await (const value of source) {
-      if (!outputValidator) {
+      if (!outputValidator && !shaped) {
         yield value;
         continue;
       }
-      // Validate the payload, not the tracking wrapper: an output schema
-      // describes what the client receives, not how it is labelled.
-      const payload = isTracked(value) ? value.data : value;
-      let checked = null;
-      try {
-        checked = runValidator(outputValidator, payload);
-        if (checked && typeof checked.then === 'function') checked = await checked;
-      } catch (error) {
-        throw invalidResult(error, 'subscription value');
+      // Shape and validate the payload, not the tracking wrapper: a hook and
+      // an output schema are about what the client receives, not about how it
+      // is labelled.
+      let payload = isTracked(value) ? value.data : value;
+      if (shaped) {
+        call?.writes('data');
+        payload = await runShaping(hooks.preSerialization, context, payload, extra);
       }
-      yield isTracked(value) ? tracked(value.id, checked) : checked;
+      if (outputValidator) {
+        try {
+          const checked = runValidator(outputValidator, payload);
+          payload = checked && typeof checked.then === 'function' ? await checked : checked;
+        } catch (error) {
+          throw invalidResult(error, 'subscription value');
+        }
+      }
+      yield isTracked(value) ? tracked(value.id, payload) : payload;
     }
   }
 
-  // The host-delegated entry (the fastify adapter's native routes): the
-  // semaphore and the deadline behave EXACTLY as in invoke() — the slot is
-  // held until the handler settles — but hooks, access and validators are
-  // the host's job, already run by the time this is called.
   // Queue wait, measured once and in one place. Without it the time a call
   // spends waiting for a slot is folded invisibly into `rpc.server.duration`,
   // so a saturated queue and a slow handler look identical — and they are
   // opposite problems with opposite fixes (raise the queue vs. fix the
-  // handler). Both `invoke` and `invokeBare` take this path, so the two
-  // cannot drift apart.
+  // handler).
   async #acquire(context, deadline) {
     const otel = context.client?.otel;
     // Nothing listening: no clock reads, no counter traffic.
@@ -877,67 +840,67 @@ class Procedure {
       throw new WrpcError(error.message, { code: 503, expose: true, cause: error });
     }
     if (started > 0) otel.recordQueue(-1, Date.now() - started);
-    if (!entered) throw new WrpcError('Procedure timeout', { code: 408, expose: true });
-  }
-
-  async invokeBare(context, args) {
-    if (this.kind === SUBSCRIPTION) {
-      throw new WrpcError('This procedure is a subscription: use {type:"subscribe"}', { code: 400, expose: true });
-    }
-    const deadline = this.timeout > 0 ? Date.now() + this.timeout : 0;
-    if (this.semaphore) await this.#acquire(context, deadline);
-    let handlerStarted = false;
-    try {
-      if (deadline > 0 && Date.now() >= deadline) {
-        throw new WrpcError('Procedure timeout', { code: 408, expose: true });
-      }
-      handlerStarted = true;
-      // Called directly rather than through Promise.resolve().then(): the
-      // handler starts now instead of a microtask later, and a synchronous
-      // throw becomes the rejection it would have been (bench/bench.js).
-      let invocation = null;
-      try {
-        invocation = Promise.resolve(this.handler(context, args));
-      } catch (error) {
-        invocation = Promise.reject(error);
-      }
-      if (this.semaphore) {
-        const release = () => this.semaphore.leave();
-        invocation.then(release, release);
-      }
-      return deadline > 0 ? await timeoutRace(invocation, Math.max(1, deadline - Date.now())) : await invocation;
-    } finally {
-      if (this.semaphore && !handlerStarted) this.semaphore.leave();
+    if (!entered) throw expired();
+    // A slot taken just as the deadline passed goes back.
+    if (deadline > 0 && Date.now() >= deadline) {
+      this.semaphore.leave();
+      throw expired();
     }
   }
 
-  async invoke(context, args, hooks = EMPTY_HOOKS, compiled = null, budget = 0) {
-    if (this.kind === SUBSCRIPTION) {
-      throw new WrpcError('This procedure is a subscription: use {type:"subscribe"}', { code: 400, expose: true });
-    }
-    // The procedure's deadline starts NOW, queue wait included: a caller
-    // that waited 900 ms of a 1000 ms timeout in the queue has 100 ms of
-    // handler budget left, not a fresh 1000 — overload must not do work for
-    // callers that already gave up.
-    // `budget` is the CALLER's per-call deadline (the packet's optional
-    // `timeout` field — CallOptions.timeout, the gRPC-deadline shape). It
-    // can only SHORTEN the procedure's own limit, never widen it: the
-    // procedure's timeout is the server's protection, the caller's budget
-    // is a courtesy — no point doing work whose answer nobody awaits.
+  // How many milliseconds one call has, 0 for no deadline. `budget` is the
+  // CALLER's (the packet's optional `timeout` field — CallOptions.timeout,
+  // the gRPC-deadline shape). It can only SHORTEN the procedure's own limit,
+  // never widen it: the procedure's timeout is the server's protection, the
+  // caller's budget is a courtesy — no point doing work whose answer nobody
+  // awaits.
+  limitOf(budget) {
     const cap = this.timeout > 0 ? this.timeout : 0;
-    const limit = budget > 0 && (cap === 0 || budget < cap) ? budget : cap;
-    const deadline = limit > 0 ? Date.now() + limit : 0;
-    if (this.semaphore) await this.#acquire(context, deadline);
+    return budget > 0 && (cap === 0 || budget < cap) ? budget : cap;
+  }
+
+  // The procedure's deadline starts NOW, its hooks and the wait in its queue
+  // included: a caller that waited 900 ms of a 1000 ms timeout there has 100
+  // ms left, not a fresh 1000 — overload must not do work for callers that
+  // already gave up — and a hook that never settles is a 408 like a handler
+  // that does not.
+  //
+  // `call`: what the phases of this invocation share (src/lifecycle.js), null
+  // where it has no hooks.
+  invoke(context, args, hooks = EMPTY_HOOKS, compiled = null, budget = 0, call = null) {
+    const limit = this.limitOf(budget);
+    if (limit === 0) return this.#invoke(context, args, hooks, compiled, 0, call);
+    const work = this.#invoke(context, args, hooks, compiled, Date.now() + limit, call);
+    const answer = timeoutRace(work, limit);
+    if (this.http === null) return answer;
+    // An endpoint may answer a stream, and past the deadline nobody takes it.
+    return answer.catch((error) => {
+      work.then((result) => discard(streamOf(result)), noop);
+      throw error;
+    });
+  }
+
+  async #invoke(context, args, hooks, compiled, deadline, call) {
+    if (this.kind === SUBSCRIPTION) {
+      throw new WrpcError('This procedure is a subscription: use {type:"subscribe"}', { code: 400, expose: true });
+    }
+    // Where this call waits for its slot of the queue (`queue.before`): a
+    // wait costs what the phases before it took, for as long as it lasts.
+    const queued = this.semaphore === null ? null : (compiled?.settings ?? this.settings).queueBefore;
+    const extra = call === null ? undefined : call.extra;
+    let held = false;
     let handlerStarted = false;
     try {
-      // Inside the try: a slot taken just as the deadline passed is given
-      // back by the finally below — outside it, that slot was never freed.
-      if (deadline > 0 && Date.now() >= deadline) {
-        throw new WrpcError('Procedure timeout', { code: 408, expose: true });
-      }
       const inputValidator = compiled === null ? this.input : compiled.input;
       const outputValidator = compiled === null ? null : compiled.output;
-      if (hooks.preValidation.length > 0) await runHooks(hooks.preValidation, context, args);
+      if (queued === 'preValidation') {
+        await this.#acquire(context, deadline);
+        held = true;
+      }
+      if (hooks.preValidation.length > 0) {
+        await runHooks(hooks.preValidation, context, args, extra);
+        if (isOver(context, deadline)) return undefined;
+      }
       if (inputValidator) {
         try {
           const checked = runValidator(inputValidator, args, context);
@@ -951,7 +914,23 @@ class Procedure {
           });
         }
       }
-      if (hooks.preHandler.length > 0) await runHooks(hooks.preHandler, context, args);
+      if (call !== null) call.args = args;
+      // The default, and what a procedure driven by hand resolves nothing to.
+      if (queued !== null && !held && queued !== 'handler') {
+        await this.#acquire(context, deadline);
+        held = true;
+      }
+      if (hooks.preHandler.length > 0) {
+        await runHooks(hooks.preHandler, context, args, extra);
+        if (isOver(context, deadline)) return undefined;
+      }
+      if (queued !== null && !held) {
+        await this.#acquire(context, deadline);
+        held = true;
+      }
+      // A validator may take its time as well.
+      if (isOver(context, deadline)) return undefined;
+      if (call !== null) call.start();
       handlerStarted = true;
       // Called directly rather than through Promise.resolve().then(): the
       // handler starts now instead of a microtask later, and a synchronous
@@ -969,28 +948,51 @@ class Procedure {
         const release = () => this.semaphore.leave();
         invocation.then(release, release);
       }
-      let result = deadline > 0 ? await timeoutRace(invocation, Math.max(1, deadline - Date.now())) : await invocation;
-      // A preSerialization hook that returns something replaces the result;
-      // one that returns undefined leaves it alone. Runs BEFORE the output
-      // check, so what the hook shaped is what the schema checks — and what
-      // the serializer writes, past this method, in the dispatcher.
-      if (hooks.preSerialization.length > 0) result = await runShaping(hooks.preSerialization, context, result);
-      // Off unless a level turned it on (`validation: { output: true }`): a
-      // serializer shapes a result, and checking one is a choice, as in
-      // fastify.
-      if (outputValidator) {
-        try {
-          const checked = runValidator(outputValidator, result);
-          result = checked && typeof checked.then === 'function' ? await checked : checked;
-        } catch (error) {
-          throw invalidResult(error, 'procedure result');
-        }
+      const result = await invocation;
+      // An error a handler answers rather than throws is a failure too, and
+      // no result to shape, check or serialize.
+      if (isError(result)) throw result;
+      // Nobody waits for it any more: nothing to shape or to check.
+      if (isGivenUp(context)) return void (this.http === null || discard(streamOf(result)));
+      if (call !== null) call.writes('result');
+      const isEvent = call !== null && call.head.type === 'event';
+      const isShaped = hooks.preSerialization.length > 0 && !isEvent;
+      if (!isShaped && !outputValidator) return result;
+      const stream = this.http === null ? null : streamOf(result);
+      let shaped = null;
+      try {
+        shaped = await this.#shape(context, result, isShaped ? hooks.preSerialization : null, outputValidator, extra);
+      } finally {
+        if (shaped !== stream) discard(stream);
       }
-      return result;
+      return shaped;
     } finally {
       // The handler never ran (validation failed) — free the slot here
-      if (this.semaphore && !handlerStarted) this.semaphore.leave();
+      if (held && !handlerStarted) this.semaphore.leave();
     }
+  }
+
+  // The result as its preSerialization hooks and its output check leave it.
+  async #shape(context, answer, shaping, outputValidator, extra) {
+    let result = answer;
+    // A preSerialization hook that returns something replaces the result;
+    // one that returns undefined leaves it alone. Runs BEFORE the output
+    // check, so what the hook shaped is what the schema checks — and what
+    // the serializer writes, past this method, in the dispatcher. An event
+    // answers nothing, and has nothing to serialize.
+    if (shaping !== null) result = await runShaping(shaping, context, result, extra);
+    // Off unless a level turned it on (`validation: { output: true }`): a
+    // serializer shapes a result, and checking one is a choice, as in
+    // fastify.
+    if (outputValidator) {
+      try {
+        const checked = runValidator(outputValidator, result);
+        result = checked && typeof checked.then === 'function' ? await checked : checked;
+      } catch (error) {
+        throw invalidResult(error, 'procedure result');
+      }
+    }
+    return result;
   }
 }
 
@@ -1046,6 +1048,12 @@ class Router {
   // router (the agreements of src/rpc/payloads.js) is held to.
   #epoch = 0;
   #connectionHooks = null;
+  // The host's and the router's own levels: the pipeline of a call no
+  // procedure answers.
+  #rootHooks = EMPTY_HOOKS;
+  // Whether any chain has a preParsing hook: a host then reads its packets
+  // with their payloads left raw (src/raw.js).
+  #parsesRaw = false;
   // The rest.version strategy; `#rest` is taken by the trie above.
   #restOptions = null;
   // The router's level of the auth policy, and per procedure the levels
@@ -1142,6 +1150,43 @@ class Router {
     return this.#chains.get(proc) ?? EMPTY_HOOKS;
   }
 
+  /** The pipeline of a call to a method nothing answers (404): the host's and the router's hooks. */
+  get rootHooks() {
+    return this.#rootHooks;
+  }
+
+  /** True when any procedure, feed or event has a preParsing hook: its payload is handed on as it arrived. */
+  get parsesRaw() {
+    return this.#parsesRaw;
+  }
+
+  /**
+   * What `false` took back of the phases that stand in front of a handler —
+   * `unit/method: phase, phase` each — where a level above had one: a guard
+   * that does not run is worth a line when the host starts.
+   */
+  disabledHooks() {
+    const found = [];
+    for (const { unitKey, entry } of unitVersions(this.#units)) {
+      for (const method of entry.methods) this.#disabledIn(found, entry, method[1], `${unitKey}/${method[0]}`);
+      for (const event of entry.events) this.#disabledIn(found, entry, event[1], `${unitKey}/on.${event[0]}`);
+      for (const one of entry.consumes) this.#disabledIn(found, entry, one[1], `${unitKey}/consumes.${one[0]}`);
+    }
+    return found;
+  }
+
+  #disabledIn(found, entry, proc, label) {
+    const phases = [];
+    for (let i = 0; i < GUARD_PHASES.length; i++) {
+      const levels = this.#levelHooks(entry, proc, GUARD_PHASES[i]);
+      const at = levels.lastIndexOf(false);
+      let taken = false;
+      for (let j = 0; j < at && !taken; j++) taken = levels[j] !== false;
+      if (taken) phases.push(GUARD_PHASES[i]);
+    }
+    if (phases.length > 0) found.push(`${label}: ${phases.join(', ')}`);
+  }
+
   /**
    * The plan for one procedure: `{ input, output, serialize, settings }` —
    * the checks its levels turned on, compiled, and the serializer of its
@@ -1230,6 +1275,9 @@ class Router {
         for (const proc of entry.consumes.values()) this.#chains.set(proc, this.#chainFor(entry, proc));
       }
     }
+    this.#parsesRaw = false;
+    for (const chain of this.#chains.values()) if (chain.preParsing.length > 0) this.#parsesRaw = true;
+    this.#rootHooks = this.#chainOf(null, null, ROOT_PHASES);
     this.#rebuildRest();
     this.#rebuildCompiled();
   }
@@ -1276,11 +1324,22 @@ class Router {
   }
 
   #compileInto(proc, label) {
-    this.#compiled.set(proc, this.#compileFor(proc, label));
+    this.#compiled.set(proc, this.#compileFor(proc, label, resolveSettings(this.#levelsOf(proc))));
   }
 
-  #compileFor(proc, label) {
-    const settings = resolveSettings(this.#levelsOf(proc));
+  /**
+   * The plan of one procedure under compilers of its host's own — a fastify
+   * route whose instance validates and serializes (`routeCompilers`) — its
+   * levels' switches as they are.
+   */
+  planWith(proc, label, { validatorCompiler = null, serializerCompiler = null }) {
+    const settings = { ...this.settingsFor(proc) };
+    if (validatorCompiler !== null) settings.validatorCompiler = validatorCompiler;
+    if (serializerCompiler !== null) settings.serializerCompiler = serializerCompiler;
+    return this.#compileFor(proc, label, settings);
+  }
+
+  #compileFor(proc, label, settings) {
     const schema = proc.schema;
     const plan = { input: null, output: null, serialize: null, settings };
     if (!schema) {
@@ -1353,20 +1412,33 @@ class Router {
     this.#rest = buildRestTrees(this.#units, this.#restOptions);
   }
 
+  // One phase of a procedure's levels, top first, as they were given: a
+  // `false` stays where it was said.
+  #levelHooks(entry, proc, phase) {
+    return [
+      ...(this.#host?.hooks[phase] ?? EMPTY_LIST),
+      ...this.#hooks[phase],
+      ...(entry?.hooks?.[phase] ?? EMPTY_LIST),
+      ...(proc?.hooks[phase] ?? EMPTY_LIST),
+    ];
+  }
+
   #chainFor(entry, proc) {
-    const chain = {};
-    const host = this.#host?.hooks ?? null;
-    for (let i = 0; i < INVOCATION_PHASES.length; i++) {
-      const phase = INVOCATION_PHASES[i];
-      const merged = [
-        ...(host?.[phase] ?? EMPTY_LIST),
-        ...this.#hooks[phase],
-        ...(entry.hooks?.[phase] ?? []),
-        ...(proc.hooks[phase] ?? []),
-      ];
-      chain[phase] = merged.length > 0 ? Object.freeze(merged) : EMPTY_LIST;
+    return this.#chainOf(entry, proc, INVOCATION_PHASES);
+  }
+
+  // Nothing at any level is EMPTY_HOOKS itself: what a host asks before it
+  // makes anything for hooks.
+  #chainOf(entry, proc, phases) {
+    let chain = null;
+    for (let i = 0; i < phases.length; i++) {
+      const levels = this.#levelHooks(entry, proc, phases[i]);
+      const hooks = levels.slice(levels.lastIndexOf(false) + 1);
+      if (hooks.length === 0) continue;
+      chain ??= { ...EMPTY_HOOKS };
+      chain[phases[i]] = Object.freeze(hooks);
     }
-    return Object.freeze(chain);
+    return chain === null ? EMPTY_HOOKS : Object.freeze(chain);
   }
 
   #addUnit(unitKey, definition) {
@@ -1422,7 +1494,7 @@ class Router {
         continue;
       }
       if (name === HOOKS_KEY) {
-        const unitHooks = normalizeHooks(value, INVOCATION_PHASES, `${unitKey}.hooks`);
+        const unitHooks = normalizeHooks(value, INVOCATION_PHASES, `${unitKey}.hooks`, true);
         entry.hooks = entry.hooks ? concatHooks(entry.hooks, unitHooks, INVOCATION_PHASES) : unitHooks;
         continue;
       }
@@ -1718,17 +1790,26 @@ class Router {
   }
 }
 
+/**
+ * The view of `router` a host dispatches ONE procedure through: a queue's
+ * consumer, which no packet can name, a route with a plan of its own. Its
+ * hooks, its plan and its policy are the router's.
+ */
+const viewOf = (router, proc, plan = null) => ({
+  getProcedure: () => proc,
+  hooksFor: (one) => router.hooksFor(one),
+  compiledFor: (one) => plan ?? router.compiledFor(one),
+  authFor: (one) => router.authFor(one),
+});
+
 module.exports = {
-  INVOCATION_PHASES,
-  CONNECTION_PHASES,
   EMPTY_HOOKS,
   runValidator,
-  runHooks,
-  runShaping,
-  runHooksSafe,
+  timeoutRace,
   procedure,
   effectiveSchema,
   defineRouter,
   Procedure,
   Router,
+  viewOf,
 };

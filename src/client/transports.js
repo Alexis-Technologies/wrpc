@@ -19,6 +19,8 @@ const { WebSocket } = globalThis;
 // names it, and a 1.0 server ignores the header. CORS-safelisted, so it adds
 // no preflight.
 const ACCEPT_FRAMES = 'application/octet-stream, application/json';
+// What the text of a REST answer is parsed under: JSON, and a codec's wire.
+const JSON_TYPES = /[/+]json\s*(?:;|$)|^application\/x-protoarray/i;
 
 // How far the ws transport's high-water mark may grow (`ws.maxHighWaterMark`)
 // unless an option says otherwise, and how it looks at the socket: a
@@ -573,7 +575,7 @@ class ClientHttpTransport extends ClientTransport {
   // The PACKET codec's contentType belongs to write() below, never here:
   // a JSON REST body must say JSON.
   async request(method, url, body, signal, options = {}) {
-    const { rest = null, meta = null, trace = null, accept = null } = options;
+    const { rest = null, meta = null, trace = null, accept = null, credential = null } = options;
     // Declared first, wire headers after: the protocol's own always win.
     // A call's own meta merges over the connection's bag — per-call wins a
     // key collision — and only then becomes headers. `trace` is the REST
@@ -586,12 +588,24 @@ class ClientHttpTransport extends ClientTransport {
       'Content-Type': rest?.contentType ?? 'application/json',
     };
     if (accept !== null) headers.Accept = accept;
+    // The credential a packet carries beside its call: a request has a
+    // header for it. One the application declared itself is left alone.
+    if (credential !== null && this.headers?.authorization === undefined) {
+      headers.Authorization = `Bearer ${credential}`;
+    }
     const init = body === undefined ? { method, headers, signal } : { method, headers, body, signal };
     const doFetch = this.fetch;
     const res = await doFetch(url, init);
     const type = res.headers?.get?.('content-type') ?? null;
     if (rest) return { status: res.status, body: new Uint8Array(await res.arrayBuffer()), type };
-    return { status: res.status, text: await res.text(), type };
+    // An answer that is no JSON is the endpoint's result as it is: text, or
+    // the bytes of a file.
+    const isOwn = res.ok === true && type !== null && !JSON_TYPES.test(type);
+    if (isOwn && !/^text\//i.test(type)) {
+      return { status: res.status, own: new Uint8Array(await res.arrayBuffer()), type };
+    }
+    const text = await res.text();
+    return isOwn ? { status: res.status, own: text, type } : { status: res.status, text, type };
   }
 
   // One request's meta block: the connection bag with this request's own

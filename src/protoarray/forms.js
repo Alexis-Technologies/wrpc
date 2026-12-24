@@ -32,7 +32,8 @@
 // undefined, as JSON would have left it.
 
 const { hasBytes, encodeAttachments, decodeAttachments } = require('../attachments.js');
-const { FRAME_MARK, FRAME_ATTACHMENTS, FRAME_PROTOARRAY, TYPED_IN, TYPED_OUT } = require('../wire.js');
+const { FRAME_MARK, FRAME_ATTACHMENTS, FRAME_PROTOARRAY, TYPED_IN, TYPED_OUT, RAW_IN } = require('../wire.js');
+const { skipSpace, skipValue, readRaw } = require('../raw.js');
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -61,8 +62,10 @@ const malformed = (what) => new TypeError(`protoarray: ${what}`);
 // Where each kind's payload sits in its text wire, read off the envelope's
 // own snapshot (1 + its position in the branch: the tag comes first). The
 // envelope only ever appends, so version 1 decides it for every version.
+// And by its tag — a kind's, then its typed one — where a packet is read
+// without its payload.
 const payloadIndex = (snapshot) => {
-  const index = { __proto__: null };
+  const index = { __proto__: null, tags: [] };
   const { union } = snapshot.entities[snapshot.root].type;
   for (let i = 0; i < union.length; i++) {
     const fields = Object.keys(union[i].schema);
@@ -70,6 +73,8 @@ const payloadIndex = (snapshot) => {
     for (let j = 0; j < kinds.length; j++) {
       const field = PAYLOAD_FIELD[kinds[j]];
       if (field !== undefined) index[kinds[j]] = fields.indexOf(field);
+      const kind = kinds[j].endsWith(TYPED) ? kinds[j].slice(0, -1) : kinds[j];
+      index.tags.push(PAYLOAD_FIELD[kind] === undefined ? undefined : fields.indexOf(PAYLOAD_FIELD[kind]));
     }
   }
   return index;
@@ -99,6 +104,25 @@ const settle = (packet) => {
 const typedOf = (packet, serialized) => {
   if (serialized !== null && serialized !== undefined && serialized.typed !== undefined) return serialized.typed;
   return packet[TYPED_OUT] ?? null;
+};
+
+// The elements of a JSON list as text, or null for a text that is none.
+const elementsOf = (text) => {
+  let pos = skipSpace(text, 0);
+  if (text[pos] !== '[') return null;
+  const items = [];
+  pos = skipSpace(text, pos + 1);
+  while (text[pos] !== ']') {
+    const stop = skipValue(text, pos);
+    if (stop < 0) return null;
+    items.push(text.slice(pos, stop));
+    pos = skipSpace(text, stop);
+    if (text[pos] === ',') {
+      pos = skipSpace(text, pos + 1);
+      if (text[pos] === ']') return null;
+    } else if (text[pos] !== ']') return null;
+  }
+  return items;
 };
 
 const uvarSize = (value) => {
@@ -202,6 +226,33 @@ const openForm = ({ token, form, text, binary, index }) => {
     return batch;
   };
 
+  // The same with the payload left as the text it came in, under RAW_IN
+  // (src/raw.js): what a host with a preParsing hook reads, and what is left
+  // of a message whose payload alone is broken. A slot the wire left out
+  // and a null one are the same here, so either is no payload.
+  const rawPacket = (message) => {
+    const items = elementsOf(message);
+    if (items === null) throw malformed('a packet is an array');
+    const at = index.tags[items[0]];
+    const raw = at === undefined || at >= items.length ? 'null' : items[at];
+    if (raw !== 'null') items[at] = 'null';
+    const packet = fromWire(JSON.parse(`[${items.join(',')}]`));
+    packet[RAW_IN] = raw === 'null' ? null : raw;
+    return packet;
+  };
+  const decodeRaw = (message) => {
+    const items = elementsOf(message);
+    if (items === null || items.length === 0 || items[0][0] === '{') {
+      const packet = readRaw(message);
+      if (packet === undefined) throw malformed('not JSON');
+      return packet;
+    }
+    if (items[0][0] !== '[') return rawPacket(message);
+    const batch = [];
+    for (let i = 0; i < items.length; i++) batch.push(rawPacket(items[i]));
+    return batch;
+  };
+
   // The binary message of one packet: its envelope, then its payload.
   const messageOf = (packet, serialized) => {
     const envelope = binary.toBinary(packet);
@@ -246,7 +297,7 @@ const openForm = ({ token, form, text, binary, index }) => {
     return frame;
   };
 
-  const readMessage = (bytes, reader) => {
+  const readMessage = (bytes, reader, raw) => {
     const length = readUvar(bytes, reader);
     const end = reader.pos + length;
     if (end > bytes.length) throw malformed('envelope past the end of the frame');
@@ -258,6 +309,7 @@ const openForm = ({ token, form, text, binary, index }) => {
     const field = PAYLOAD_FIELD[kind];
     if (head === 0) {
       if (field !== undefined) packet[field] = null;
+      if (raw) packet[RAW_IN] = null;
       return settle(packet);
     }
     if (field === undefined) throw malformed(`a payload on a ${kind}`);
@@ -268,6 +320,12 @@ const openForm = ({ token, form, text, binary, index }) => {
     if (kind !== type) {
       // Typed: the payload table reads its bytes once the tag is named.
       packet[field] = body;
+      if (raw) packet[RAW_IN] = body;
+      return settle(packet);
+    }
+    if (raw) {
+      packet[field] = null;
+      packet[RAW_IN] = decoder.decode(body);
       return settle(packet);
     }
     let value = null;
@@ -280,16 +338,16 @@ const openForm = ({ token, form, text, binary, index }) => {
     return settle(packet);
   };
 
-  const decodeBinary = (bytes) => {
+  const decodeBinary = (bytes, raw) => {
     const reader = { pos: 2 };
     const count = readUvar(bytes, reader);
     let value = null;
-    if (count === 0) value = readMessage(bytes, reader);
+    if (count === 0) value = readMessage(bytes, reader, raw);
     else {
       // Every message is two bytes at least: a count past that is a lie.
       if (count > bytes.length) throw malformed('batch count past the frame');
       value = [];
-      for (let i = 0; i < count; i++) value.push(readMessage(bytes, reader));
+      for (let i = 0; i < count; i++) value.push(readMessage(bytes, reader, raw));
     }
     if (reader.pos !== bytes.length) throw malformed('bytes past the last packet');
     return value;
@@ -333,15 +391,20 @@ const openForm = ({ token, form, text, binary, index }) => {
       if (frames && serialized === null && hasBytes(value)) return encodeAttachments(value, undefined, toWire);
       return form === 'text' ? encodeText(value, serialized) : encodeBinary(value, serialized);
     },
-    /** The packet or batch of a message; throws for one this codec did not write. */
-    decode(data) {
-      if (typeof data === 'string') return decodeText(data);
+    /**
+     * The packet or batch of a message; throws for one this codec did not
+     * write. `raw`: each payload is left as it arrived (RAW_IN) — the bytes
+     * an attachments frame carries aside, which are read with it.
+     */
+    decode(data, raw = false) {
+      const read = raw ? decodeRaw : decodeText;
+      if (typeof data === 'string') return read(data);
       if (data.length >= 2 && data[0] === FRAME_MARK) {
         if (data[1] === FRAME_ATTACHMENTS) return decodeAttachments(data, undefined, fromHeader);
-        if (data[1] === FRAME_PROTOARRAY && form === 'binary') return decodeBinary(data);
+        if (data[1] === FRAME_PROTOARRAY && form === 'binary') return decodeBinary(data, raw);
         throw malformed(`a framed message of kind ${data[1]}`);
       }
-      return decodeText(decoder.decode(data));
+      return read(decoder.decode(data));
     },
   });
 };

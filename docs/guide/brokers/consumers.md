@@ -76,7 +76,7 @@ missing target, a subscription target or a `prefetch` above the server's
 | `stallAfter` | `60000` | How long every slot of `prefetch` may stay taken before the binding stops answering `healthy` |
 | `identity` | `{ trust: 'none' }` | Who the procedure runs as — see below |
 | `meta` | `[]` | Message headers copied into `ctx.callMeta` |
-| `args` | `JSON.parse(body)` | `(body, headers, delivery) => args` |
+| `args` | `JSON.parse(body)` | `(body, headers, delivery) => args`: the parser of the [Parsing stage](../hooks#the-pipeline) |
 
 What is not one binding's goes into the fourth argument:
 
@@ -102,6 +102,11 @@ Every delivery is an ordinary call packet dispatched by the core:
   Under [encryption](../encryption#brokers) the headers travel inside the
   sealed message, so a party without the keys — a tracing sidecar reading
   the topic — sees no trace context.
+- It passes the whole [lifecycle](../hooks): `onRequest` with the packet's head,
+  then the access check, `preParsing` with the message's body as it arrived
+  (`extra.part` is `'body'`), then `args`, validation and the rest. A body `args`
+  throws on is dead-lettered at once with `400` and the parser's words, whatever
+  `retryOn` says.
 - The consumer's client reports `ctx.client.transportKind === 'broker'`. It is
   a request/response carrier: it runs calls, is not counted among connected
   clients, and receives no broadcasts.

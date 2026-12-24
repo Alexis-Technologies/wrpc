@@ -13,7 +13,8 @@
 // knows the schemas and the settings, the table is the connection's codec's.
 
 const { clip, levelFor } = require('./errors.js');
-const { serializedData } = require('./server-transport.js');
+const { serializedData, framesBytes } = require('./server-transport.js');
+const { hasBytes, encodeAttachments } = require('../attachments.js');
 
 // The `codec.carriers` name of a transport's kind.
 const CARRIER_OF = {
@@ -204,14 +205,37 @@ const typedPayload = (client, key, value) => {
   return writeTyped(client, table, key, value);
 };
 
+// What the peer will read of a typed payload, or null where it could not:
+// a schema writes some values it does not describe — a result a hook gave
+// another shape — into a wire its reader then refuses.
+const readBack = (client, key, wire) => {
+  try {
+    return { value: client.codec.payloads.read(key, wire) };
+  } catch (error) {
+    const level = levelFor(client, `payload.untyped ${key}`);
+    client.log?.[level]?.({ event: 'payload.untyped', key: clip(key), err: error });
+    return null;
+  }
+};
+
 /**
  * What the Serialization stage hands on for a payload its connection types
  * (server-transport.js says the shape) — the one place that shape is made —
- * or null. `payload`: the JSON an onSend hook is handed beside it.
+ * or null. `hooked`: an onSend hook is handed the JSON of what the peer
+ * will read, the schema's projection and nothing beside it. `shaped`: a
+ * hook may have replaced the value, so what was written is read back
+ * before it is trusted.
  */
-const typedData = (client, key, value, field = 'data', payload = undefined) => {
+const typedData = (client, key, value, field = 'data', hooked = false, shaped = false) => {
   const typed = typedPayload(client, key, value);
-  return typed === null ? null : { field, payload, projected: true, typed };
+  if (typed === null) return null;
+  let payload = undefined;
+  if (hooked || shaped) {
+    const read = readBack(client, key, typed);
+    if (read === null) return null;
+    if (hooked) payload = JSON.stringify(read.value);
+  }
+  return { field, payload, projected: true, typed };
 };
 
 /**
@@ -220,12 +244,44 @@ const typedData = (client, key, value, field = 'data', payload = undefined) => {
  * — or null, left for the packet to be written whole. `key` is null where
  * the caller built none (`types` said the connection types nothing).
  */
-const dataPayload = (client, key, serialize, data, what) => {
+const dataPayload = (client, key, serialize, data, what, hooked = false, shaped = false) => {
   if (key !== null) {
-    const typed = typedData(client, key, data);
+    const typed = typedData(client, key, data, 'data', hooked, shaped);
     if (typed !== null) return typed;
   }
   return serialize === null ? null : serializedData(client, serialize, data, what);
 };
 
-module.exports = { CARRIER_OF, agreePayloads, types, writeTyped, typedPayload, typedData, dataPayload };
+/**
+ * A payload that holds bytes its connection carries as such: the frame of
+ * its whole packet — a negotiated codec writes the header of its own — or
+ * null for any other. The walk is made once per answer.
+ */
+const framedPayload = (client, packet, field) => {
+  const { codec } = client;
+  if (!client.attachments || !framesBytes(codec) || !hasBytes(packet[field])) return null;
+  const frame = codec === null ? encodeAttachments(packet) : codec.encode(packet, null, true);
+  return { field, payload: frame, projected: false };
+};
+
+/**
+ * A payload nothing serialized, written for an onSend hook: a frame, its
+ * JSON — or nothing, for a payload that is not there.
+ */
+const plainPayload = (client, packet, field) => {
+  const value = packet[field];
+  if (value === undefined) return { field, payload: undefined, projected: false };
+  return framedPayload(client, packet, field) ?? { field, payload: JSON.stringify(value), projected: false };
+};
+
+module.exports = {
+  CARRIER_OF,
+  agreePayloads,
+  types,
+  writeTyped,
+  typedPayload,
+  typedData,
+  dataPayload,
+  framedPayload,
+  plainPayload,
+};

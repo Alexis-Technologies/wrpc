@@ -26,9 +26,10 @@
 // needs the same primitive to back `subscription.iterate()`, and it is no
 // more subscription-specific than Emitter is.
 const { EventStream, createEventStream } = require('../utils.js');
-const { wireError, clip } = require('./errors.js');
+const { wireError, codeOf, clip } = require('./errors.js');
 const { ConfigError } = require('../errors.js');
-const { dataPayload } = require('./payloads.js');
+const { dataPayload, plainPayload } = require('./payloads.js');
+const { runSending } = require('../lifecycle.js');
 
 const TRACKED = Symbol.for('wrpc.tracked');
 
@@ -84,11 +85,14 @@ const runSubscription = async (
     hooks,
     compiled = null,
     gated = false,
+    call = null,
   },
 ) => {
-  const iterator = procedure.subscribe(context, args, { lastEventId, signal }, hooks, compiled);
+  const iterator = procedure.subscribe(context, args, { lastEventId, signal }, hooks, compiled, call);
+  const hooked = call !== null && hooks.onSend.length > 0;
+  const shaped = call !== null && hooks.preSerialization.length > 0;
   // The serializer of the feed's values, where its levels compiled one: the
-  // projection of its schema on every value, with no hook in the loop.
+  // projection of its schema on every value.
   const serialize = compiled === null ? null : compiled.serialize;
   // Or the schema both ends agreed on for its values (protocol.md#typed-payloads).
   const key = method === null ? null : `d:${method}`;
@@ -105,7 +109,14 @@ const runSubscription = async (
       const packet = isTracked(value)
         ? { type: 'data', id, eventId: value.id, data: value.data }
         : { type: 'data', id, data: value };
-      const serialized = dataPayload(client, key, serialize, packet.data, 'A value');
+      let serialized = dataPayload(client, key, serialize, packet.data, 'A value', hooked, shaped);
+      if (hooked) {
+        const { data, ...head } = packet;
+        serialized ??= plainPayload(client, packet, 'data');
+        serialized = await runSending(hooks.onSend, context, Object.freeze(head), serialized, call);
+        if (signal.aborted) break;
+      }
+      if (call !== null) call.handling = true;
       const flushed = serialized === null ? client.send(packet) : client.send(packet, { serialized });
       if (stats) stats.values++;
       if (flushed === false) {
@@ -119,8 +130,9 @@ const runSubscription = async (
       // The one builder every wire error goes through: a feed that refused
       // with a reason (a 403 `forbidden`) used to arrive without its
       // `details`, and a client refreshed and opened it again, for good.
-      const code = typeof error.code === 'number' ? error.code : 500;
+      const code = codeOf(error, (client.hostRequest ?? null) !== null, call !== null && call.handling);
       terminal = { type: 'end', id, error: wireError(code, error) };
+      if (stats) stats.error = error;
     } else {
       // Aborted: the terminal packet stays clean because the peer asked to
       // stop, so this error reaches nobody unless it is logged here.
@@ -132,6 +144,7 @@ const runSubscription = async (
   const reason = signal.aborted ? signal.reason : null;
   if (typeof reason?.code === 'number') {
     terminal = { type: 'end', id, error: wireError(reason.code, reason) };
+    if (stats) stats.error = reason;
     client.otel.recordIdentityEnd('feed', reason.details?.reason ?? 'error');
   }
   // Close the generator so its `finally` runs — that is where a handler

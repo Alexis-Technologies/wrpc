@@ -72,11 +72,44 @@ export type ProcedureHandler = (
 /** A handler that answers with a stream of values. */
 export type SubscriptionHandler = ProcedureHandler;
 
+/**
+ * Where a procedure's queue stands: before `preValidation` whoever waits
+ * holds nothing, valid or not; before `preHandler` (the default) only valid
+ * calls wait, still holding nothing; before `handler` a waiting call holds
+ * whatever its preHandler hooks took — a transaction, a connection.
+ */
+export type QueuePlace = 'preValidation' | 'preHandler' | 'handler';
+
 export interface QueueOptions {
   concurrency: number;
   size?: number;
   timeout?: number;
+  /** Where the call waits for its slot; `queueBefore` of the router or the host where it is not said. */
+  before?: QueuePlace;
 }
+
+/**
+ * How the events of one connection wait for the hooks of the ones before
+ * them, in one direction: `'all'` (the default) one queue, `'event'` one per
+ * event name, `'none'` nobody waits, or a function that answers the queue's
+ * key — null for none. An event waits for the one before it to start, never
+ * for its handler to end, and only where hooks run at all.
+ */
+export type EventOrderMode = 'all' | 'event' | 'none' | ((name: string) => string | null);
+
+/**
+ * The bounds of what waits on a connection: `limit` events (1024) that came
+ * in `bytes` of messages (16 MiB; what a client SENDS is counted by `limit`
+ * alone), and which one goes past either — `'new'` (default) or `'old'`.
+ */
+export interface EventOrderLimits {
+  limit?: number;
+  bytes?: number;
+  drop?: 'new' | 'old';
+}
+
+/** A host's `eventOrder`: its inbound events. What a server sends passes no hooks. */
+export type InboundEventOrder = EventOrderMode | ({ in?: EventOrderMode } & EventOrderLimits);
 
 /**
  * One node of a {@link Signature}: a type name (`'string'`, `'number[]'`,
@@ -150,32 +183,138 @@ export interface SubscriptionOptions {
 }
 
 /**
+ * The packet an invocation came with, the same on every carrier: frozen, and
+ * without its payload — that is `extra.args`.
+ */
+export interface RequestHead {
+  readonly type: 'call' | 'subscribe' | 'event';
+  /** The caller's correlation id; null for an event, which is not answered. */
+  readonly id: string | number | null;
+  /** The wire target: `'unit/name'`, `'unit.vN/name'`. */
+  readonly method: string;
+  /** The caller's per-invocation metadata — `context.callMeta`. */
+  readonly meta: Readonly<Record<string, unknown>>;
+  /** On a subscribe: what a resuming client says it last saw. */
+  readonly lastEventId?: string | null;
+}
+
+/**
+ * Which answer this is: a call's `callback`, one value of a feed (`data`),
+ * the `end` of a feed, or the end of an `event`, which is not sent. `error`
+ * where it is one, by its code.
+ */
+export interface AnswerHead {
+  readonly type: 'callback' | 'data' | 'end' | 'event';
+  readonly id: string | number | null;
+  readonly eventId?: string;
+  readonly error?: { readonly code: number };
+}
+
+/** The form a payload travels in. */
+export type PayloadFormat = 'json' | 'typed' | 'frame' | 'codec' | 'parsed' | 'raw';
+
+/**
+ * The last argument of every phase: what depends on the carrier, or on the
+ * stage the invocation is at. Read-only.
+ */
+export interface HookExtra {
+  /** The transport's kind: `'ws'`, `'http'`, `'sse'`, `'event'` (a worker's port), `'wt'`, `'webrtc'`, `'broker'`. */
+  readonly transport: string;
+  /** `'rest'` for a call that came as an endpoint's request, `'packet'` for every other. */
+  readonly via: 'packet' | 'rest';
+  /**
+   * What the payload being read or written is made of: `'json'`, `'typed'`
+   * (the wire of its schema), `'frame'` (attachments: it holds bytes),
+   * `'codec'` (the application's), `'parsed'` (a host's own parser read it),
+   * `'raw'` (an endpoint's answer that is no JSON: text under a type of its
+   * own, a file — and no payload at all where it is a stream).
+   */
+  readonly format: PayloadFormat;
+  /** Which part of the message that is. */
+  readonly part: 'args' | 'body' | 'data' | 'result' | 'error';
+  /**
+   * The args. Read before the Parsing stage — in `onRequest`,
+   * `onSubscribe` — they are parsed there and then, as they arrived, and
+   * reading ones that do not parse throws a WrpcError 400. That is a body
+   * parsed for a caller nobody has checked yet: for a rule about the data,
+   * prefer `preValidation` or `preHandler`, which only admitted callers reach.
+   */
+  readonly args: any;
+  /**
+   * What arrived, in the shape its carrier gives it — the packet, an
+   * endpoint's request with its raw body — up to `preHandler`; undefined
+   * after. Never a credential.
+   */
+  readonly source: any;
+  /** The result, once it was sent: in `onResponse`. */
+  readonly result: unknown;
+  /** The whole error of an invocation that failed: from `onError` on. */
+  readonly error: any;
+}
+
+/**
  * A lifecycle hook: named phases, fastify-style, with no `next`. A hook
  * runs and either returns (the pipeline continues) or throws an error whose
  * numeric `code` becomes the wire code. "After" is a later phase, not code
- * after a next() call. The payload depends on the phase: the packet for
- * onRequest/onResponse/onSubscribe, the raw payload for preParsing and the
- * args for preValidation/preHandler, the result for preSerialization
- * (returning a value replaces the payload in both shaping phases), the
- * error for onError/onTimeout, the terminal packet for onUnsubscribe.
- * onSend is a {@link SendHook}.
+ * after a next() call. This is the shape of any phase; each has a type of
+ * its own below, which `RouterHooks` gives it.
  */
-export type Hook = (context: Context, payload: unknown) => unknown | Promise<unknown>;
+export type Hook = (context: Context, payload: unknown, extra: HookExtra) => unknown | Promise<unknown>;
+
+/** `onRequest` (the session restored, before access) and `onSubscribe` (after it). */
+export type RequestHook = (context: Context, head: RequestHead, extra: HookExtra) => unknown | Promise<unknown>;
 
 /**
- * onSend, after the Serialization stage: which answer this is — its packet
- * without the result, frozen — and the payload that will be written: the
- * result's JSON text (a serializer's projection where the procedure has
- * one), or the attachments frame of an answer that holds bytes. Returning a
- * string or such a frame replaces it. The result is not on the packet: it
- * is the payload, already written, so a hook that changed it in place (as
- * 3.x hooks did) throws — a 500 — instead of changing nothing that leaves.
+ * preParsing, after access: the payload as it arrived — its text, its bytes,
+ * null where there is none. Returning another replaces it, in the same
+ * form; anything else but undefined is a 500.
+ */
+export type ParsingHook = (
+  context: Context,
+  raw: string | Uint8Array | null,
+  extra: HookExtra,
+) => string | Uint8Array | null | undefined | void | Promise<string | Uint8Array | null | undefined | void>;
+
+/** preValidation (the args as parsed) and preHandler (as validated): their fields are the hook's to change. */
+export type ArgsHook = (context: Context, args: any, extra: HookExtra) => unknown | Promise<unknown>;
+
+/** preSerialization: a call's result, or one value of a feed. Returning anything but undefined replaces it. */
+export type ResultHook = (context: Context, result: any, extra: HookExtra) => unknown | Promise<unknown>;
+
+/**
+ * onSend, after the Serialization stage: which answer this is, and the
+ * payload that will be written — the JSON text of a result (a serializer's
+ * projection where the procedure has one), of a feed's value or of an
+ * error (`head.error`), or the attachments frame of an answer that holds
+ * bytes. Returning a string or such a frame replaces it. The result is not
+ * on the head: it is the payload, already written, so a hook that changed
+ * it in place (as 3.x hooks did) throws — a 500 — instead of changing
+ * nothing that leaves.
  */
 export type SendHook = (
   context: Context,
-  packet: Readonly<{ type: 'callback'; id: string | number }>,
+  head: AnswerHead,
   payload: string | Uint8Array | undefined,
+  extra: HookExtra,
 ) => string | Uint8Array | undefined | void | Promise<string | Uint8Array | undefined | void>;
+
+/** onResponse and onRequestAbort: exactly one of them follows every onRequest. Observational. */
+export type ResponseHook = (context: Context, head: AnswerHead, extra: HookExtra) => unknown | Promise<unknown>;
+
+/** onError and onTimeout (a 408, before onError). Observational. */
+export type ErrorHook = (context: Context, error: any, extra: HookExtra) => unknown | Promise<unknown>;
+
+/** onUnsubscribe: the feed's terminal packet, whatever ended it. Observational. */
+export type UnsubscribeHook = (
+  context: Context,
+  terminal: Readonly<{
+    type: 'end';
+    id: string | number;
+    error?: { message: string; code: number; details?: unknown };
+  }>,
+  extra: HookExtra,
+) => unknown | Promise<unknown>;
+
 /**
  * Connection lifecycle hook; observational and contained. `onConnect`
  * receives null; `onDisconnect` receives `{ rooms }` — a snapshot of the
@@ -183,28 +322,44 @@ export type SendHook = (
  */
 export type ConnectionHook = (client: Client, payload: { rooms: Set<string> } | null) => unknown | Promise<unknown>;
 
-/** The phases a host, a router (or a unit's reserved `hooks` key) may register. */
-export interface RouterHooks {
-  onRequest?: Hook | Array<Hook>;
+/** The phases of one invocation: what every level may register. */
+export interface InvocationHooks {
+  /** The session restored, before access. */
+  onRequest?: RequestHook | Array<RequestHook>;
   /** After access, before the payload is parsed: the raw payload; returning a value replaces it. */
-  preParsing?: Hook | Array<Hook>;
-  preValidation?: Hook | Array<Hook>;
-  preHandler?: Hook | Array<Hook>;
-  preSerialization?: Hook | Array<Hook>;
+  preParsing?: ParsingHook | Array<ParsingHook>;
+  preValidation?: ArgsHook | Array<ArgsHook>;
+  preHandler?: ArgsHook | Array<ArgsHook>;
+  preSerialization?: ResultHook | Array<ResultHook>;
   onSend?: SendHook | Array<SendHook>;
-  onResponse?: Hook | Array<Hook>;
-  onError?: Hook | Array<Hook>;
-  onTimeout?: Hook | Array<Hook>;
-  onSubscribe?: Hook | Array<Hook>;
-  onUnsubscribe?: Hook | Array<Hook>;
+  onResponse?: ResponseHook | Array<ResponseHook>;
+  /** In the place of onResponse, where the caller cancelled or left. */
+  onRequestAbort?: ResponseHook | Array<ResponseHook>;
+  onError?: ErrorHook | Array<ErrorHook>;
+  onTimeout?: ErrorHook | Array<ErrorHook>;
+  onSubscribe?: RequestHook | Array<RequestHook>;
+  onUnsubscribe?: UnsubscribeHook | Array<UnsubscribeHook>;
+}
+
+/** The phases a host or a router may register. */
+export interface RouterHooks extends InvocationHooks {
   /** Host- and router-level only. */
   onConnect?: ConnectionHook | Array<ConnectionHook>;
   /** Host- and router-level only. */
   onDisconnect?: ConnectionHook | Array<ConnectionHook>;
 }
 
-/** The subset a unit's reserved `hooks` key accepts (no connection phases). */
-export type UnitHooks = Omit<RouterHooks, 'onConnect' | 'onDisconnect'>;
+/** A phase, or `false`: taken back from every level above — alone, or first in a list of the level's own. */
+export type Revocable<T> = T | false | Array<T | false>;
+
+/**
+ * The phases of a unit's reserved `hooks` key, and of a procedure's own
+ * options: no connection phases, and `false` for a phase that a level above
+ * registered and this one does without.
+ */
+export type UnitHooks = {
+  [Phase in keyof InvocationHooks]?: Revocable<Exclude<InvocationHooks[Phase], ReadonlyArray<any> | undefined>>;
+};
 
 /** A declarative REST mapping: this procedure IS `method path` under basePath. */
 /** How a shared cache may treat a route's successful responses. GET/HEAD only. */
@@ -245,6 +400,10 @@ export interface HttpReply {
   readonly method: string;
   readonly url: string;
   readonly headers: Record<string, string | Array<string> | undefined>;
+  /** The params of a declared route's path, before the args are parsed; empty for `/unit/method`. */
+  readonly params: Record<string, string>;
+  /** The parsed query: a name that comes twice is a list. */
+  readonly query: Record<string, any>;
   setHeader(name: string, value: string | number): void;
   status(code: number): void;
 }
@@ -367,6 +526,12 @@ export interface SettingsLevel {
   codec?: CodecSettings;
 }
 
+/** The levels that set where every queue under them stands: a host's and a router's. */
+export interface QueueLevel {
+  /** `queue.before` of the procedures that do not say. Default 'preHandler'. */
+  queueBefore?: QueuePlace;
+}
+
 /** The `codec` settings once every level was read. */
 export interface ResolvedCodecSettings {
   args: boolean;
@@ -386,9 +551,11 @@ export interface ResolvedSettings {
   output: boolean;
   serializer: boolean;
   codec: ResolvedCodecSettings;
+  queueBefore: QueuePlace;
 }
 
-export interface ProcedureOptions extends SettingsLevel {
+/** Every phase of the invocation may be given beside the handler: the procedure's own slice of the pipeline. */
+export interface ProcedureOptions extends SettingsLevel, UnitHooks {
   handler: ProcedureHandler;
   access?: 'public' | 'session';
   /** This procedure's level of the per-call auth policy; refused on a public one. */
@@ -408,12 +575,6 @@ export interface ProcedureOptions extends SettingsLevel {
   signature?: Signature;
   /** Inferred from an async generator handler; rarely written by hand. */
   kind?: 'call' | 'subscription';
-  /** This procedure's own slice of the pipeline. */
-  preParsing?: Hook | Array<Hook>;
-  preValidation?: Hook | Array<Hook>;
-  preHandler?: Hook | Array<Hook>;
-  preSerialization?: Hook | Array<Hook>;
-  onError?: Hook | Array<Hook>;
   /**
    * The delivery policy of a queue consumer. Valid only on a procedure
    * inside a unit's `consumes` block; see `@alexify/wrpc/broker`.
@@ -485,12 +646,9 @@ export declare class Procedure {
   /** The consumer policy, frozen; null outside a `consumes` block. */
   readonly consume: Readonly<ConsumePolicy> | null;
   constructor(options: ProcedureOptions);
+  /** Milliseconds one call has: `timeout`, or the caller's own `budget` where that is shorter; 0 for no deadline. */
+  limitOf(budget: number): number;
   invoke(context: Context, args: unknown, hooks?: Readonly<Record<string, ReadonlyArray<Hook>>>): Promise<unknown>;
-  /**
-   * The host-delegated entry: queue/timeout semantics without hooks or
-   * validators — the host (a fastify route) already ran its own.
-   */
-  invokeBare(context: Context, args: unknown): Promise<unknown>;
   /** The value stream behind `{type:'subscribe'}`. */
   subscribe(
     context: Context,
@@ -607,7 +765,7 @@ export interface MethodInfo {
  * an onSend hook wrote it, so it is not the packet's own field.
  */
 export interface SerializedPayload {
-  field: 'result' | 'data';
+  field: 'result' | 'data' | 'error';
   payload: string | Uint8Array | undefined;
   projected: boolean;
 }
@@ -636,7 +794,7 @@ export interface CompiledArtifacts {
 }
 
 /** defineRouter's options: the router's level of the settings, its hooks, REST and auth. */
-export interface RouterOptions extends SettingsLevel {
+export interface RouterOptions extends SettingsLevel, QueueLevel {
   /**
    * A schema needs its validator compiler at the router's own levels (the
    * router, a unit, a procedure): refused by defineRouter, where without it
@@ -650,7 +808,7 @@ export interface RouterOptions extends SettingsLevel {
 
 /** What a host hands bindHost(): its level of the settings, and its hooks. */
 export interface HostLevel {
-  settings?: SettingsLevel;
+  settings?: SettingsLevel & QueueLevel;
   hooks?: RouterHooks | null;
 }
 
@@ -679,13 +837,31 @@ export declare class Router {
    */
   addUnit(unitKey: string, definition: UnitDefinition): this;
   /** Adds a router-level hook after construction. Returns the router. */
-  addHook(name: keyof RouterHooks, fn: Hook | SendHook | ConnectionHook): this;
+  addHook<Phase extends keyof RouterHooks>(
+    name: Phase,
+    fn: Exclude<RouterHooks[Phase], ReadonlyArray<any> | undefined>,
+  ): this;
   /** Counts up whenever the router's units change: what a cache of what it holds is checked by. */
   readonly epoch: number;
   /** The flattened pipeline for one procedure (host + router + unit + procedure). */
   hooksFor(proc: Procedure): Readonly<Record<string, ReadonlyArray<Hook>>>;
+  /** The pipeline of a call to a method nothing answers: the host's and the router's hooks. */
+  readonly rootHooks: Readonly<Record<string, ReadonlyArray<Hook>>>;
+  /** True when any preParsing hook is registered: a host then hands payloads on as they arrived. */
+  readonly parsesRaw: boolean;
+  /** The guards `false` took back where a level above had one, as `unit/method: phase, phase`. */
+  disabledHooks(): Array<string>;
   /** The plan for one procedure — null for one this router does not hold. */
   compiledFor(proc: Procedure): CompiledArtifacts | null;
+  /** The plan of one procedure under compilers of its host's own, its levels' switches as they are. */
+  planWith(
+    proc: Procedure,
+    label: string,
+    compilers: {
+      validatorCompiler?: ResolvedSettings['validatorCompiler'];
+      serializerCompiler?: ResolvedSettings['serializerCompiler'];
+    },
+  ): CompiledArtifacts;
   /** One procedure's effective settings, every level read. */
   settingsFor(proc: Procedure): ResolvedSettings;
   /**
@@ -1213,9 +1389,33 @@ export interface ClientMeta {
   readonly protocol: string;
 }
 
+/**
+ * The request of the host framework an invocation came with. Empty here:
+ * wRPC imports no framework — an application names its own once, and
+ * `context.request` is typed everywhere:
+ *
+ *   declare module '@alexify/wrpc' {
+ *     interface HostRequest extends FastifyRequest {}
+ *   }
+ */
+export interface HostRequest {}
+
 export declare class Context {
   client: Client;
+  /**
+   * The host framework's request this invocation came with — inside fastify
+   * the FastifyRequest: of the request itself, or of the handshake for a
+   * call on a connection — and null where the host has none. A call that is
+   * one of many on a request (a connection's, a batch's) has an object of
+   * its own over it: what is written there is this call's, what is not is
+   * read from the handshake. Its `headers.authorization` is the call's own
+   * credential where it brought one, and `body`, `params` and `query` are
+   * the call's args once they are parsed.
+   */
+  readonly request: HostRequest | null;
   uuid: string;
+  /** Which side of the call this is: a host's invocation is the one that answers. */
+  readonly role: 'handler' | 'caller';
   state: Record<string, unknown>;
   /**
    * Aborted when the caller cancels, unsubscribes, or disconnects. A handler
@@ -1396,6 +1596,28 @@ export class Client extends Emitter {
   streams: Map<string, WrpcReadable>;
   /** In-flight calls, by id — what `{type:'cancel'}` reaches. */
   calls: Map<string, AbortController>;
+  /** The events that wait behind the hooks of the ones before them; null until one passed hooks. */
+  eventQueue: { readonly size: number } | null;
+  /** The host framework's request the invocations of this client come with (`context.request`), or null. */
+  hostRequest: HostRequest | null;
+  /** Whether several of them come with the same one: a connection's, a batch's. */
+  hostShared: boolean;
+  /** How many events of this connection found no room there (`eventOrder.limit`). */
+  eventsDropped: number;
+  /** True where the host answers errors in a format of its own, which no onSend hook is handed. */
+  readonly ownsErrors: boolean;
+  /**
+   * An endpoint's result that leaves as the handler made it — text under a
+   * `Content-Type` of its own, bytes, a stream — as the Serialization stage
+   * hands it on; null for every other.
+   */
+  ownBody(result: unknown): {
+    field: 'result';
+    payload: string | Uint8Array | undefined;
+    projected: true;
+    isOwn: true;
+    stream?: unknown;
+  } | null;
   /** Live subscriptions, by id — what `{type:'unsubscribe'}` reaches. */
   subscriptions: Map<string, AbortController>;
   maxSubscriptions: number;
@@ -1416,6 +1638,12 @@ export class Client extends Emitter {
   streamIdleTimeout: number;
   /** Milliseconds a stream this end sends may stand at one limit of its receiver's before it is stopped with 408. */
   streamHoldTimeout: number;
+  /** Milliseconds the observers of a failure may hold its answer up (RpcServerOptions.observerTimeout). */
+  observerTimeout: number;
+  /** A hook that only observes threw: a `hook.error` line, and nothing more. */
+  hookFailed(phase: string, error: unknown): void;
+  /** One did not settle in the time observers have: a `hook.stalled` line. */
+  hookStalled(phase: string): void;
   /**
    * True when the carrier can hold the peer back while a stream's reader is
    * behind — a socket that is paused (the built-in WebSocket engine,

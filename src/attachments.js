@@ -270,6 +270,20 @@ const decodeAttachments = (bytes, maxDepth = MAX_DEPTH, fromWire = null) => {
   return packet;
 };
 
+/**
+ * A payload on its own — the args of a call, a result — as a frame, and the
+ * payload back out of one: what a preParsing hook is handed where a payload
+ * holds bytes, and what it may answer. The frame is of a list of one, since
+ * a path names a leaf INSIDE what is framed, and the payload may be bytes
+ * itself.
+ */
+const encodePayload = (value) => encodeAttachments([value]);
+const decodePayload = (bytes) => {
+  const list = decodeAttachments(bytes);
+  if (!Array.isArray(list) || list.length !== 1) throw malformed('not a payload');
+  return list[0];
+};
+
 module.exports = {
   FRAME_ATTACHMENTS,
   ENVELOPE_DEPTH,
@@ -277,4 +291,6 @@ module.exports = {
   encodeAttachments,
   isAttachmentsFrame,
   decodeAttachments,
+  encodePayload,
+  decodePayload,
 };

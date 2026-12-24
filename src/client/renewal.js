@@ -204,6 +204,8 @@ class Renewal {
     const joined = this.#running;
     const generation = this.#generation;
     return issue().catch(async (error) => {
+      // A hook of this client's said it, not the server.
+      if (this.#host.isOwn(error)) throw error;
       const revoked = isRevoked(error);
       if (!revoked && !this.#isListed(error)) throw error;
       if (this.#running !== null && this.#running === joined) throw error;
@@ -399,6 +401,7 @@ class Renewal {
   // carries the one the refresh produced.
   async #renew(cause) {
     await this.#host.within(this.#handler(this.#host.client, cause));
+    await this.#host.redeclare();
     await this.readCredential();
   }
 

@@ -161,7 +161,7 @@ truncated history: it answers with an `event: gap` frame, and the built-in
 transport reacts by dropping the channel and starting a fresh one. The
 client re-loads and re-subscribes, and every subscription then resumes
 from its own `lastEventId` (or takes a snapshot when its
-[event log](./subscriptions#resume) answers `null`).
+[event log](./subscriptions#resuming) answers `null`).
 
 ## Multiple instances need sticky routing
 

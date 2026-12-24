@@ -103,6 +103,15 @@ handler: async function* (context, args, { signal }) {
 A handler that ignores `signal` keeps running after its peer is gone, and its
 values are dropped rather than delivered.
 
+## Hooks
+
+A subscription passes the [lifecycle](./hooks#subscriptions-and-events) of a call:
+`onRequest`, access, `onSubscribe`, `preParsing`, validation, `preHandler` when it
+opens; `preSerialization` and `onSend` for **every value**; `onResponse` (or
+`onRequestAbort`) and `onUnsubscribe` once, however it ends. Where a feed is hot,
+`preSerialization: false` and `onSend: false` on its procedure keep an inherited
+hook out of the value loop.
+
 ## Bridging a callback API
 
 Most real sources push at you (`emitter.on(...)`, a Redis subscriber, a

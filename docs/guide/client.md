@@ -135,9 +135,12 @@ await WrpcClient.connect(url, {
 | `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
 | `authenticate` | — | Presents the connection's credential; awaited before the reconnect restore — see [Authenticating](#authenticating). |
 | `refresh` | — | Single-flight credential refresh with a one-shot retry — see [Refreshing a credential](#refreshing-a-credential). |
-| `credential` | — | A function whose answer rides every call, subscribe and event packet, for a server that checks it per call — see [A credential on every packet](#per-packet-credential). |
+| `credential` | — | A function whose answer rides every call, subscribe and event packet — and, on the REST leg, `Authorization: Bearer` — for a server that checks it per call — see [A credential on every packet](#per-packet-credential). |
 | `signOut` | `'anonymous'` | What a [sign-out](#signing-out) does to the connection: `'anonymous'` keeps it for public methods, `'close'` closes the client. |
 | `onSignOut` | — | Runs once per sign-out, before `'signed-out'`: where a token store is cleared — see [Signing out](#signing-out). |
+| `hooks` | — | The [lifecycle hooks](./hooks.md#client-hooks) of this client: what it calls, what it answers, `onConnect`/`onDisconnect`. `client.addHook(phase, fn)` adds one later. |
+| `observerTimeout` | `1000` | Milliseconds the [observers of a failure](./hooks#observer-timeout) — `onTimeout` and `onError`, together — may keep the caller from hearing of it. `0` waits for none, `Infinity` for as long as they take. |
+| `eventOrder` | `'all'` | How events wait for the hooks of the ones before them, each way: `'all'`, `'event'`, `'none'`, a function, or `{ in, out, limit, bytes, drop }` — see [Event order](./hooks.md#event-order). |
 | `authorize` | — | Refuses a call the introspected `authz` says the caller may not make, before it is sent — see [Checking a right before calling](#checking-a-right-before-calling). |
 | `headers` | — | Connection-phase headers, re-evaluated per open; validated by `schema.headers` — see [Metadata](./metadata). |
 | `meta` | — | Connection-phase metadata (unvalidated); per-call twin via `{ meta }` / `withMeta()` — see [Metadata](./metadata). |
@@ -372,8 +375,9 @@ It is read on every open — after `authenticate` — and again inside every
 refresh, so a packet never waits for it, and it wins over the connection's
 session for that call. `bearerAuth({ perCall: true })` from
 [`@alexify/wrpc/auth`](./auth#the-client-half-stores-and-bearerauth) wires it
-to a token store. Not on the REST leg, whose requests present `headers` each
-time. Send it only to a 4.0 server: an older one ignores the field and hands it
+to a token store. On the REST leg it is the request's `Authorization: Bearer`,
+unless `headers` declare one — and on plain requests a `headers` function is asked
+again after every refresh and sign-in. Send it only to a 4.0 server: an older one ignores the field and hands it
 to its hooks.
 
 ### When a refresh fails {#when-a-refresh-fails}
@@ -495,6 +499,10 @@ The semantics:
   candidate exhausting emits `'reconnect-failed'`. There is no wrap-around,
   and no automatic upgrade back — reconnect the client if you want `ws`
   again.
+- **Calls find their way by themselves.** On `'http'` a method whose procedure has
+  an [`http` mapping](./rest) goes to its endpoint, any other as a packet — also
+  the methods learnt over the socket, and even where the server refuses to be
+  introspected again (`'restore-failed'`; what is known stays known).
 - The URL is re-spelled per candidate (`wss:` ⇄ `https:`), so one URL
   serves the whole list.
 - **Capability loss is loud.** Falling onto a non-persistent transport
@@ -560,7 +568,11 @@ client.on('error', (error) => {});
 
 Server → client events for a **loaded** unit arrive on the unit itself
 (`client.api.chat.on('message', …)`); anything that reaches no listener
-surfaces as `unhandled-event` rather than vanishing.
+surfaces as `unhandled-event` rather than vanishing. A client with
+[hooks](./hooks#client-hooks) keeps events in the order they came, each way, by its
+[`eventOrder`](./hooks#event-order); and what must be there before the first call —
+settings, a joined room — belongs in its [`onConnect`](./hooks#client-onconnect),
+which `connect()` waits for, not in an `'open'` listener.
 
 `client.attempt` is how many reconnect attempts have been made since the last
 successful open, and `client.active` is whether the transport is up.
@@ -700,6 +712,6 @@ Vite, esbuild with `platform: 'browser'`, Rollup (with
 `@rollup/plugin-node-resolve` and `browser: true`), Parcel, Bun. It contains the client, the streams and the
 chunk helpers, and **no Node builtins** — the server half is not in it.
 
-The main entry is ~40 KB min+gzip in that build; `scripts/size.js` enforces a
+The main entry is ~48 KB min+gzip in that build; `scripts/size.js` enforces a
 budget on it in CI. See [Browser & bundling](./browser) for the full table, the
 `browser` field map, and what is deliberately missing from that entry.

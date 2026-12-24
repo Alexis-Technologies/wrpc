@@ -1,18 +1,13 @@
 'use strict';
 
-const {
-  Emitter,
-  jsonParse,
-  isCodec,
-  isNegotiatedCodec,
-  codecOfType,
-  resolveGenerateId,
-  checkLimit,
-} = require('../utils.js');
+const { Emitter, isCodec, isNegotiatedCodec, codecOfType, resolveGenerateId, checkLimit } = require('../utils.js');
 const { ServerTransport, buildHeaders, isOriginAllowed, readsFrames } = require('../transport.js');
 const { hasTransportShape, isInboundTransport } = require('./server-transport.js');
 const { SessionManager, hashToken, tokenHashOf, isRevoked } = require('./sessions.js');
-const { defineRouter, procedure, runHooksSafe } = require('./router.js');
+const { defineRouter, procedure } = require('./router.js');
+const { readRaw, readMessage, Beside } = require('../raw.js');
+const { Input, OBSERVER_TIMEOUT, runHooksSafe } = require('../lifecycle.js');
+const { normalizeEventOrder } = require('../event-order.js');
 const { settingsOf } = require('./settings.js');
 const { RoomRegistry, Broadcast, RoomsBackplane, BROADCAST_CHANNEL } = require('./rooms.js');
 const { Cluster, instanceOfClientId } = require('./cluster.js');
@@ -39,6 +34,7 @@ const {
   CODEC_PARAM,
   WRPC_V1,
   WRPC_V2,
+  RAW_IN,
 } = require('../wire.js');
 const { isAttachmentsFrame, decodeAttachments } = require('../attachments.js');
 // The channel header from the import-free constants module, NOT from
@@ -49,6 +45,7 @@ const { isBackplane } = require('../scaling/index.js');
 const {
   handleMessage,
   handleParsed,
+  isPacketId,
   handleBinary,
   dispatchMessage,
   dispatchBinary,
@@ -73,11 +70,12 @@ const {
   DEFAULT_STREAM_IDLE_TIMEOUT,
   DEFAULT_STREAM_HOLD_TIMEOUT,
   buildMeta,
+  decodeWith,
 } = require('./client.js');
 const { DEFAULT_META_MAX, declaredData } = require('./meta.js');
-const { readDeclared, normalizeDeclaredHeaders } = require('./handshake.js');
+const { readDeclared, hostHeaders, normalizeDeclaredHeaders } = require('./handshake.js');
 const { AMBIENT_HEADERS } = require('./reserved.js');
-const { clip, lineLevels, levelFor } = require('./errors.js');
+const { clip, lineLevels, levelFor, wireError } = require('./errors.js');
 const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 const { createAuthGate, gateFor } = require('../auth/gate.js');
 const { isInactive, sayInactive } = require('../auth/inactive.js');
@@ -173,6 +171,7 @@ const RPC_OPTION_KEYS = [
   'maxStreamBuffer',
   'streamIdleTimeout',
   'streamHoldTimeout',
+  'observerTimeout',
   'sse',
   'http',
   'compression',
@@ -191,6 +190,9 @@ const RPC_OPTION_KEYS = [
   'serializerCompiler',
   'validation',
   'serializer',
+  'queueBefore',
+  'eventOrder',
+  'acceptRpc',
 ];
 
 // The transport a socket attached with `meta.kind` gets: a registered
@@ -264,14 +266,145 @@ const normalizeBasePath = (basePath) => {
 };
 
 // `context.http` on a REST call: what the handler may read about the
-// request and set on the response before it is written.
-const httpReply = (call, method, transport) => ({
+// request and set on the response before it is written — the path's params
+// and the query among it, for a hook that runs before the args are parsed.
+const httpReply = (call, method, transport, params, query) => ({
   method,
   url: call.url ?? '/',
   headers: call.headers ?? {},
+  params,
+  query,
   setHeader: (name, value) => transport.setHeader(name, value),
   status: (code) => transport.setStatus(code),
 });
+
+// The credential of an endpoint's call, under the per-call auth: a request
+// says in its Authorization header what a packet says in `auth`. Null where
+// the session carrier read that very token: it is the caller's already.
+const bearerOf = (client, headers) => {
+  const value = client.gate ? headers?.authorization : undefined;
+  if (typeof value !== 'string' || !/^bearer ./i.test(value)) return null;
+  const token = value.slice('bearer '.length);
+  return token === client.session?.token || token === client.unknownToken ? null : token;
+};
+
+const switchedOff = () => new WrpcError('RPC is switched off', { code: 503, expose: true });
+
+// A query parameter that names one thing, where it was given twice.
+const lastOf = (value) => (Array.isArray(value) ? value[value.length - 1] : value);
+
+// What a route of a host's answers with, the host's own headers aside: CORS
+// and the rest of the security headers are the application's there.
+const ROUTE_HEADERS = Object.freeze({ 'Content-Type': 'application/json; charset=utf-8' });
+
+// A body that says nothing is none: null for the hooks and the parse alike.
+const rawBody = (body) => (body === undefined || body === null || body.length === 0 ? null : body);
+
+// The payload of a route a host matched: the bytes it kept, the value it
+// parsed — for which a hook that still asks is handed its JSON, or null
+// where a parser of the host's read something that is none — or both.
+// `decode`: what the value stands for under a body codec.
+const givenInput = ({ body, source }, form, params, query, decode) => {
+  if (body.format !== undefined && body.raw !== undefined) {
+    const read = () => ({ params, query, body: decode(body.value) });
+    const input = Input.read('body', form, rawBody(body.raw), read);
+    input.source = source;
+    return input;
+  }
+  if (body.format === undefined) {
+    // One the host refused to read is refused here, whatever a hook answers.
+    const refused = () => {
+      throw body.refused;
+    };
+    const input = Input.raw('body', body.refused ? { ...form, parse: refused } : form, rawBody(body.raw));
+    input.source = source;
+    return input;
+  }
+  const args = { params, query, body: body.value };
+  const shape = { ...form, format: body.format, encode: (value) => JSON.stringify(value.body) ?? null };
+  const input = body.format === 'parsed' ? Input.absent('body', shape, args) : Input.parsed('body', shape, args);
+  input.source = source;
+  return input;
+};
+
+// `message`, which its host read out of `text`, with the text of each payload
+// beside it (Beside in src/raw.js). One of another shape by now is the
+// application's altogether: its payloads are written anew for whoever asks.
+const besideOf = (message, text) => {
+  const raw = readRaw(text);
+  if (raw === undefined || Array.isArray(raw) !== Array.isArray(message)) return message;
+  const packets = Array.isArray(message) ? message : [message];
+  const texts = Array.isArray(raw) ? raw : [raw];
+  if (packets.length !== texts.length) return message;
+  for (let i = 0; i < packets.length; i++) {
+    if (typeof packets[i] === 'object' && packets[i] !== null) packets[i][RAW_IN] = new Beside(texts[i][RAW_IN]);
+  }
+  return message;
+};
+
+// The args of a declared route whose body is JSON and came as it arrived:
+// nearly every REST call, so its form is made once, not per request.
+const JSON_ROUTE = Object.freeze({
+  format: 'json',
+  encode: null,
+  parse: (raw, { params, query }) => ({
+    params,
+    query,
+    // The literal `null` is a body like any other, and says nothing.
+    body: raw === null || raw.length === 0 ? undefined : (JSON.parse(bodyText(raw)) ?? undefined),
+  }),
+});
+
+// The payload of a REST call, `{ params, query, body }` for a declared route
+// and one bag of the query and the body for the conventional one. Parsed in
+// the call's Parsing stage, after routing and access (handleRpc): a caller
+// the procedure refuses is not parsed for, and a preParsing hook sees the
+// body as it arrived. One that does not parse — JSON or the rest codec's —
+// is the caller's malformed input: 400 in REST shape, never a handler that
+// runs on nothing.
+const restInput = ({ route, given, body, params, query, typed, restCodec }) => {
+  if (route && given === null && !restCodec) {
+    const input = Input.raw('body', JSON_ROUTE, body);
+    input.given = { params, query };
+    return input;
+  }
+  const read = (raw) => {
+    if (typed !== null) return typed.decode(JSON.parse(bodyText(raw)));
+    return restCodec ? restCodec.decode(raw) : JSON.parse(bodyText(raw));
+  };
+  const decodeBody = (raw, fallback) => {
+    if (raw === null || raw.length === 0) return fallback;
+    const value = read(raw);
+    return restCodec ? value : (value ?? fallback);
+  };
+  // What a host parsed of a body whose codec writes JSON is that codec's
+  // still to read.
+  const decode = (value) => (restCodec ? decodeBody(Buffer.from(JSON.stringify(value)), undefined) : value);
+  let format = 'json';
+  if (typed !== null) format = 'typed';
+  else if (restCodec) format = 'codec';
+  if (route) {
+    const form = { format, encode: null, parse: (raw) => ({ params, query, body: decodeBody(raw, undefined) }) };
+    return given === null ? Input.raw('body', form, body) : givenInput(given, form, params, query, decode);
+  }
+  const form = { format, encode: null, parse: (raw) => ({ ...query, ...decodeBody(raw, null) }) };
+  if (given === null) return Input.raw('body', form, body);
+  const { value } = given.body;
+  if (body !== null) return Input.read('body', form, body, () => ({ ...query, ...decode(value) }));
+  return Input.parsed('body', { ...form, encode: JSON.stringify }, { ...query, ...value });
+};
+
+// A body its host has parsed already (fastify's JSON), rather than read.
+const isParsedBody = (body) => typeof body === 'object' && body !== null && !ArrayBuffer.isView(body);
+
+// The text of a body: a Buffer's own toString — JSON.parse reaches it
+// through ToPrimitive, ~100 ns slower on a call packet for the same string
+// (bench/http-call.js) — and the bytes a hook may have answered.
+const bodyText = (body) => {
+  if (typeof body === 'string') return body;
+  const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  return bytes.toString();
+};
 
 // Engine-agnostic RPC core: no node:http imports on the request path.
 // What a REST body's Content-Type names of a typed body — its schema's id
@@ -311,6 +444,8 @@ class RpcServer extends Emitter {
   #hsts = undefined;
   #compressionFailed;
   #httpFailed;
+  // The same for an answer of a batch nobody could write.
+  #httpUnwritable;
   // The largest inflated client frame accepted on a socket (the Node ws
   // client's per-message compression, negotiated on ping/pong).
   #maxMessage;
@@ -331,6 +466,8 @@ class RpcServer extends Emitter {
   // Binary attachments (src/attachments.js): on by default, `attachments:
   // false` sends every packet as JSON as revision 1 did.
   #attachments = true;
+  // The connections turned away already (#turnAway).
+  #turned = new WeakSet();
   // `revision.mismatch` is a configuration error, the same on every
   // connection: said once at warn, then at debug.
   #mismatchSaid = false;
@@ -346,6 +483,18 @@ class RpcServer extends Emitter {
   // The level of a line about a cluster ask refused on this node: another
   // node can ask in a loop.
   #askLevels = lineLevels();
+  /**
+   * The seams of a host framework with requests of its own (the fastify
+   * plugin sets both; null elsewhere). `viewRequest(request, call)`: what
+   * `context.request` shows of the host's request a call came with.
+   * `handshake(info)`: a handshake that is no request of the host's — a
+   * WebTransport session — run through its hooks.
+   */
+  viewRequest = null;
+  handshake = null;
+  // `acceptRpc`: whether packets are taken at all. Its declared REST routes
+  // are not RPC, and answer either way.
+  #acceptRpc = true;
 
   constructor(options = {}) {
     super({ warn: emitterWarning(options.logger) });
@@ -368,6 +517,7 @@ class RpcServer extends Emitter {
       maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
       streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
       streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
+      observerTimeout = OBSERVER_TIMEOUT,
       sse = {},
       http = {},
       compression = null,
@@ -386,15 +536,22 @@ class RpcServer extends Emitter {
       serializerCompiler,
       validation,
       serializer,
+      queueBefore,
+      eventOrder,
+      acceptRpc = true,
     } = options;
     // The host's level of the validator and serializer settings and of the
     // hooks (src/rpc/settings.js): under every router, unit and procedure.
     // `codec` is this host's packet codec, not a setting.
     const hostSettings = settingsOf(
-      { validatorCompiler, serializerCompiler, validation, serializer },
+      { validatorCompiler, serializerCompiler, validation, serializer, queueBefore },
       'RpcServer: options',
       { codec: false },
     );
+    if (typeof acceptRpc !== 'boolean' && typeof acceptRpc !== 'function') {
+      throw new ConfigError('RpcServer: options.acceptRpc must be a boolean or a function that answers one');
+    }
+    this.#acceptRpc = acceptRpc;
     // The cap on peer-declared metadata (the ws wrpc_h query parameter and
     // the per-packet meta field), measured on the encoded input.
     this.#metaMax = Number.isInteger(metaMaxBytes) && metaMaxBytes > 0 ? metaMaxBytes : DEFAULT_META_MAX;
@@ -451,6 +608,9 @@ class RpcServer extends Emitter {
     // threw is counted each time and said once (see createFailureReporter).
     this.#compressionFailed = createFailureReporter(this.#log.child({ component: 'compression' }), this.#otel);
     this.#httpFailed = (coding, error) => this.#compressionFailed('http', 'encode', coding, error);
+    this.#httpUnwritable = (id, error) => {
+      this.#log[levelFor(this, 'answer.unwritable')]({ event: 'answer.unwritable', id: clip(id), err: error });
+    };
     this.#sessions = new SessionManager(sessions, this.#log.child({ component: 'sessions' }), this.#otel);
     // Session encryption is for where TLS ends before the data does — and
     // there a cookie is the wrong credential: it stays on the OUTER request
@@ -516,14 +676,20 @@ class RpcServer extends Emitter {
       maxStreamBuffer: checkLimit('RpcServer', 'maxStreamBuffer', maxStreamBuffer),
       streamIdleTimeout: checkLimit('RpcServer', 'streamIdleTimeout', streamIdleTimeout),
       streamHoldTimeout: checkLimit('RpcServer', 'streamHoldTimeout', streamHoldTimeout),
+      observerTimeout: checkLimit('RpcServer', 'observerTimeout', observerTimeout),
       compression: normalizeSyncCompression(compression, 'RpcServer: options'),
       attachments: this.#attachments,
+      // How the events of one connection wait for each other's hooks. What a
+      // server sends has no hooks, so only the inbound half is an option.
+      eventOrder: normalizeEventOrder(eventOrder, 'RpcServer: options', { out: false }),
     };
     this.#maxMessage = maxMessageOf(maxMessage, 'RpcServer');
     this.#router = this.#withIntrospection(router, introspection).bindHost(
       { settings: hostSettings, hooks },
       'RpcServer: options.hooks',
     );
+    const disabled = this.#router.disabledHooks();
+    if (disabled.length > 0) this.#log.info({ event: 'hooks.disabled', procedures: disabled });
     this.#gate = gateFor(auth, this.#router, {
       level: 'server',
       label: 'RpcServer: options',
@@ -546,7 +712,9 @@ class RpcServer extends Emitter {
     // anonymous and every `access: 'session'` procedure on it answers 403.
     const addClient = (transport, call) => {
       const { restore, meta } = this.#identify(call, false, this.#sseLog);
-      return this.#addClient(transport, restore, meta);
+      const client = this.#addClient(transport, restore, meta);
+      client.hostRequest = call.hostRequest ?? null;
+      return client;
     };
     // The identity a request presents, bound to a channel at creation and
     // required again on every re-attach and channel POST — the id alone
@@ -1094,11 +1262,9 @@ class RpcServer extends Emitter {
     return new Set(this.#clients);
   }
 
-  // The telemetry writer, for hosts that run procedures OUTSIDE the
-  // dispatcher (the fastify adapter's delegated routes): they bracket
-  // invokeBare with the same spans/metrics the packet path gets, without
-  // reaching into private state. The writer's shape is @experimental, like
-  // the telemetry option it reflects.
+  // The telemetry writer, for whoever stands on the core from outside — a
+  // broker binding counts its deliveries by it. Its shape is @experimental,
+  // like the telemetry option it reflects.
   get otel() {
     return this.#otel;
   }
@@ -1265,44 +1431,11 @@ class RpcServer extends Emitter {
 
   /**
    * The per-call auth gate (`auth`), or null where none runs and a session
-   * is checked the way 3.1 did. What a host-delegated route (the fastify
-   * adapter's native routes) asks before its procedure runs.
+   * is checked the way 3.1 did. What a binding with a policy of its own
+   * (the broker consumers) puts its levels under.
    */
   get authGate() {
     return this.#gate;
-  }
-
-  /**
-   * A host-delegated REST route (the fastify adapter's native routes) runs
-   * its procedure outside handleHttpCall: the host owns routing, validation
-   * and serialization; wrpc still owns the session, the rooms and the
-   * client lifecycle. Returns the per-request client + context; call
-   * `release()` when the response is done (wired to its close event) so the
-   * client is evicted. The safe-method CSRF rule is the same one
-   * #handleRest applies.
-   */
-  async delegatedContext({ method = 'GET', headers = {}, remoteAddress = '', url = '' } = {}, target = null) {
-    // A host-delegated route is a plaintext request by construction — a
-    // sealed one is unwrapped by handleHttpCall and answered by the core's
-    // own REST — so under `required` it is refused here, BEFORE a client is
-    // added, the same 426 the core answers on its own surface.
-    if (this.#encryption?.required) {
-      this.#refusePlaintext('http');
-      // statusCode too: the host's error handler reads it (fastify's does).
-      throw new WrpcError('Upgrade Required: this server answers sealed requests only', {
-        code: 426,
-        expose: true,
-        statusCode: 426,
-      });
-    }
-    const transport = new ServerHttpTransport({ headers, remoteAddress, respond: () => {} }, { headers: {} });
-    const verb = `${method}`.toUpperCase();
-    const safeMethod = verb === 'GET' || verb === 'HEAD';
-    const { restore, meta } = this.#identify({ headers, url, remoteAddress }, safeMethod);
-    const client = this.#addClient(transport, restore, meta);
-    await client.ready;
-    const context = client.createContext(null, target);
-    return { client, context, transport, release: () => transport.emit('close') };
   }
 
   // One line and one metric for every plaintext request refused under
@@ -1405,6 +1538,7 @@ class RpcServer extends Emitter {
       maxStreamBuffer: this.#limits.maxStreamBuffer,
       streamIdleTimeout: this.#limits.streamIdleTimeout,
       streamHoldTimeout: this.#limits.streamHoldTimeout,
+      observerTimeout: this.#limits.observerTimeout,
       generateId: this.#generateId,
       meta,
       metaMax: this.#metaMax,
@@ -1454,7 +1588,7 @@ class RpcServer extends Emitter {
     // the per-request HTTP ones included.
     const { onConnect, onDisconnect } = this.#router.connectionHooks;
     if (onConnect.length > 0) {
-      const hooks = runHooksSafe(onConnect, client, null, this.#log, 'onConnect');
+      const hooks = runHooksSafe(onConnect, client, null, client, 'onConnect');
       client.ready = client.sessionReady.then(() => hooks);
       // A hook that never settles now holds this client's dispatch (before,
       // it silently ran late and lost broadcasts) — a stall leaves a trace.
@@ -1485,7 +1619,7 @@ class RpcServer extends Emitter {
       this.#clients.delete(client);
       this.#byId.delete(client.id);
       this.#otel.recordConnection(-1, transport.kind, transport.revision);
-      if (onDisconnect.length > 0) void runHooksSafe(onDisconnect, client, payload, this.#log, 'onDisconnect');
+      if (onDisconnect.length > 0) void runHooksSafe(onDisconnect, client, payload, client, 'onDisconnect');
     });
     return client;
   }
@@ -1572,6 +1706,11 @@ class RpcServer extends Emitter {
     return encryption.required
       ? new SealedSocket(socket, { encryption, kind, log, record, refuse: 'plaintext' })
       : null;
+  }
+
+  /** A handshake's headers as a host's own hooks are to read them (`hostHeaders` in src/rpc/handshake.js). */
+  handshakeHeaders(headers, url) {
+    return hostHeaders(headers, url, this.#metaMax, this.#declared);
   }
 
   /**
@@ -1686,12 +1825,17 @@ class RpcServer extends Emitter {
     // whose socket has no pause() (uWebSockets.js) cannot: there a reader
     // that is behind is held to `maxStreamBuffer` instead (handleBinary).
     client.paced = paced;
+    client.hostRequest = meta.hostRequest ?? null;
     let inflight = 0;
     const done = () => {
       inflight--;
       if (inflight === 0 && typeof socket.resume === 'function') socket.resume();
     };
     socket.on('message', (message, isBinary) => {
+      if (this.#acceptRpc !== true && !this.acceptsRpc) {
+        const close = () => socket.close(1013, 'RPC is switched off');
+        return void this.#turnAway(client, isBinary ? null : message, close);
+      }
       if (!isBinary) return void handleMessage(client, message, this.#router, this.#limits);
       let bytes = new Uint8Array(message);
       // A framed message (wire.js): a compressed packet is dispatched from
@@ -1770,8 +1914,12 @@ class RpcServer extends Emitter {
    * streams or subscriptions and is not one of the "connected clients"
    * broadcasts, presence and fetchClients count. Its transport's
    * `connection` is cleared, which is exactly what Client.persistent reads.
+   *
+   * `hostRequest`: what `context.request` stands on for the calls of this
+   * client — the request a peer was signalled over, say; none by default.
    */
-  attach(transport, { meta: given = null, session = null, request = null, persistent = true, encrypted = false } = {}) {
+  attach(transport, options = {}) {
+    const { meta: given = null, session = null, request = null, persistent = true, encrypted = false } = options;
     // Under `encryption.required` a wire this core cannot see into has to
     // be vouched for: a WebRTC data channel is (DTLS, end to end), a broker
     // binding is when it seals its own frames.
@@ -1818,9 +1966,13 @@ class RpcServer extends Emitter {
       meta ??= identity.meta;
     }
     const client = this.#addClient(transport, restore, meta);
+    client.hostRequest = options.hostRequest ?? null;
     // Contained: a listener that threw would reject the transport's emit()
     // — an unhandled rejection for whoever announced the packet.
-    transport.on('packet', (text) => dispatchMessage(client, text, this.#router, this.#limits));
+    transport.on('packet', (text) => {
+      if (this.#acceptRpc !== true && !this.acceptsRpc) return this.#turnAway(client, text, () => client.close());
+      dispatchMessage(client, text, this.#router, this.#limits);
+    });
     transport.on('chunk', (bytes) => dispatchBinary(client, bytes, this.#router, this.#limits));
     return client;
   }
@@ -1835,6 +1987,7 @@ class RpcServer extends Emitter {
     // consumer that hands the connect message over — in `meta.v`. Until
     // then the port is sent no framed message, and a server that sends
     // none itself never raises it.
+    client.hostRequest = meta?.hostRequest ?? null;
     if (!this.#attachments) transport.max = 1;
     if (meta?.v !== undefined) transport.negotiate(meta.v);
     port.on('message', (data) => {
@@ -1843,6 +1996,7 @@ class RpcServer extends Emitter {
       // used to hand a binary chunk to the JSON parser. Anything else
       // (a structured-clone of an object) is not on the wire and is dropped.
       if (typeof data === 'string') {
+        if (this.#acceptRpc !== true && !this.acceptsRpc) return this.#turnAway(client, data, () => client.close());
         dispatchMessage(client, data, this.#router, this.#limits);
       } else if (ArrayBuffer.isView(data)) {
         dispatchBinary(
@@ -1876,17 +2030,21 @@ class RpcServer extends Emitter {
   // ONCE, here, and the same value is dispatched (handleParsed) — so this
   // reads it exactly as handleMessage would: the frame checked before the
   // codec seam, refused when the server sends none.
-  #decodeBody(body, codec = null) {
+  // Under a router with a preParsing hook each payload is left as it came
+  // (src/raw.js), as a socket's messages are.
+  // `text`: what a body its host parsed arrived as, kept for such a hook.
+  #decodeBody(body, codec = null, text = null) {
+    const raw = this.#router.parsesRaw;
     // A body a negotiated codec wrote: its own text and frames alike.
-    if (codec !== null) {
-      try {
-        return codec.decode(body);
-      } catch {
-        return null;
-      }
+    if (codec !== null) return decodeWith(codec, body, raw);
+    if (body === null || body === undefined) return null;
+    // What a host that parses JSON made of it — for a static codec, whose
+    // text it was, written again.
+    if (isParsedBody(body)) {
+      if (this.#codec !== null) return this.#decodeBody(JSON.stringify(body));
+      return raw && text !== null ? besideOf(body, bodyText(text)) : body;
     }
-    const bytes = typeof body !== 'string' && body !== null && body !== undefined;
-    if (bytes && isAttachmentsFrame(body)) {
+    if (typeof body !== 'string' && isAttachmentsFrame(body)) {
       if (!this.#attachments) return null;
       try {
         return decodeAttachments(body);
@@ -1894,10 +2052,7 @@ class RpcServer extends Emitter {
         return null;
       }
     }
-    // The body's text handed over by hand: JSON.parse reaches a Buffer's
-    // toString() through ToPrimitive, ~100 ns slower on a call packet for
-    // the same string (bench/http-call.js).
-    if (!this.#codec) return jsonParse(bytes ? body.toString() : body);
+    if (!this.#codec) return readMessage(bodyText(body), raw);
     try {
       return this.#codec.decode(typeof body === 'string' ? body : `${body}`);
     } catch {
@@ -1976,11 +2131,22 @@ class RpcServer extends Emitter {
     }
     // An attachments frame on a channel POST: SSE is text-only in both
     // directions, and the refusal is explicit rather than a corrupt value.
-    if (typeof call.body !== 'string' && call.body !== null && isAttachmentsFrame(call.body)) {
+    if (ArrayBuffer.isView(call.body) && isAttachmentsFrame(call.body)) {
       const error = { message: 'Binary attachments need a WebSocket', code: 415 };
       return void respond(415, { type: 'callback', id: '', error });
     }
-    handleMessage(channel.client, call.body, this.#router, this.#limits);
+    // The calls of this POST came with it, whatever the channel was opened by.
+    const { client } = channel;
+    const { hostRequest } = client;
+    client.hostRequest = call.hostRequest ?? null;
+    client.hostShared = false;
+    if (isParsedBody(call.body)) {
+      const packet = this.#decodeBody(call.body, null, call.raw ?? null);
+      const length = Number(call.headers?.['content-length']) || 0;
+      handleParsed(client, packet, call.raw ?? { length }, this.#router, this.#limits);
+    } else handleMessage(client, call.body, this.#router, this.#limits);
+    client.hostRequest = hostRequest;
+    client.hostShared = true;
     call.respond({ status: 202, headers: { ...headers, 'Content-Length': 0 } });
   }
 
@@ -2081,6 +2247,8 @@ class RpcServer extends Emitter {
     const pathname = target[0];
     const params = target[1];
     const match = this.matchPath(pathname);
+    const isOff = this.#acceptRpc !== true && !this.acceptsRpc;
+    if (isOff && (match?.mode === 'packet' || pathname === this.eventsPath)) return this.#turnAwayCall(call, headers);
     if (this.#sse) {
       if (pathname === this.eventsPath && (call.method ?? 'GET').toUpperCase() === 'GET') {
         return void this.#handleSseOpen(call, params, headers);
@@ -2096,7 +2264,7 @@ class RpcServer extends Emitter {
       return void new ServerHttpTransport(call, { headers }).error(404);
     }
     if (match.mode === 'packet') return this.#handlePacketPost(call, headers);
-    return this.#handleRest(call, match.rest, params, headers);
+    return this.#handleRest(call, match.rest, params, headers, isOff);
   }
 
   // The one query-string seam: the injected parser (qs and friends) when
@@ -2110,8 +2278,8 @@ class RpcServer extends Emitter {
   #handleSseOpen(call, params, headers) {
     const query = this.#parseQuery(params);
     // `<id>.<secret>` — the header, else the query (URLs end up in logs).
-    const ref = splitChannelRef(call.headers?.[CHANNEL_HEADER] || query.channel || '');
-    const lastEventId = call.headers?.['last-event-id'] ?? query.lastEventId ?? null;
+    const ref = splitChannelRef(call.headers?.[CHANNEL_HEADER] || lastOf(query.channel) || '');
+    const lastEventId = call.headers?.['last-event-id'] ?? lastOf(query.lastEventId) ?? null;
     // A new channel's codec, from the tokens in the query: its text form —
     // a data line is text. A re-attach keeps the channel's own.
     const offered = this.selectCodec(query[CODEC_PARAM], 'sse');
@@ -2135,13 +2303,14 @@ class RpcServer extends Emitter {
     // Mode-aware: only packet-mode responses carry the packet codec's type.
     if (codec !== null) headers['Content-Type'] = `${CODEC_TYPE}; codec=${token}`;
     else if (this.#codec?.contentType) headers['Content-Type'] = this.#codec.contentType;
-    const packet = call.method === 'POST' ? this.#decodeBody(call.body, codec) : null;
+    const packet = call.method === 'POST' ? this.#decodeBody(call.body, codec, call.raw ?? null) : null;
     const batch = this.#batchIds(packet);
     const transport = new ServerHttpTransport(call, {
       headers,
       batch,
       compression: this.#compression,
       failed: this.#httpFailed,
+      unwritable: this.#httpUnwritable,
     });
     if (codec !== null) transport.codec = codec;
     if (call.method !== 'POST') {
@@ -2158,6 +2327,8 @@ class RpcServer extends Emitter {
     if (!readsFrames(call.headers)) this.#speakRevision1(transport);
     const { restore, meta } = this.#identify(call);
     const client = this.#addClient(transport, restore, meta);
+    client.hostRequest = call.hostRequest ?? null;
+    client.hostShared = batch !== null;
     // An aborted or never-answered request must still evict the client:
     // the transport only self-closes when it writes a response.
     if (typeof call.onAbort === 'function') call.onAbort(() => transport.emit('close'));
@@ -2172,7 +2343,7 @@ class RpcServer extends Emitter {
   // procedures would be a CSRF hole. Safe methods therefore run WITHOUT the
   // cookie-restored session (public procedures only) unless the request
   // proves intent with a same-origin fetch header.
-  async #handleRest(call, rest, params, headers) {
+  async #handleRest(call, rest, params, headers, isOff = false) {
     const method = (call.method ?? 'GET').toUpperCase();
     // The REST body codec (codec.rest), when configured, re-frames every
     // REST body — declared and conventional, results, errors and requests.
@@ -2184,6 +2355,7 @@ class RpcServer extends Emitter {
     // and path owns that path. The conventional /:unit/:method mode stays
     // as the fallback, so introspection-driven callers keep working.
     const route = this.#router.hasRestRoutes ? this.#matchDeclaredRoute(method, rest) : null;
+    if (route === null && isOff) return this.#turnAwayCall({ ...call, body: null }, headers);
     // Declarative-route refusals answer in REST shape too (a plain wire
     // error object), not as callback envelopes — same contract as a hit.
     if (route?.malformed) {
@@ -2197,6 +2369,46 @@ class RpcServer extends Emitter {
       const headersWithAllow = { ...headers, Allow: route.allowed.join(', ') };
       return void new ServerHttpTransport(call, { headers: headersWithAllow, rest: { codec: restCodec } }).error(405);
     }
+    return this.#runRest(call, { method, route, rest, query: this.#parseQuery(params), headers });
+  }
+
+  /**
+   * A REST call whose route its host matched itself — the fastify adapter's
+   * native routes: the host owns the listener, the routing and the reading
+   * of the body, and the call runs the lifecycle it runs everywhere. `route`
+   * is one of `router.restRoutes()`; `given`:
+   *
+   * - `params`, `query`: as the host parsed them;
+   * - `body`: `{ raw }`, the bytes or text that arrived, or null — with
+   *   `refused`, the error of a host whose own parser would not read it, the
+   *   call answers 400 and runs nothing; or `{ value, format }`, a body the host has parsed — `'parsed'` where a
+   *   parser of the host's own did, whose text is not to be had;
+   * - `source`: what the host's hooks know the request as (`extra.source`);
+   * - `router`: a view of the bound router with a plan of the host's
+   *   (`viewOf` in src/rpc/router.js), the bound router otherwise;
+   * - `fail(error, code)`: takes an error in the place of the wire answer.
+   *
+   * Answered through `call.respond`, like every HTTP call.
+   */
+  async handleRoute(call, route, given) {
+    // A route of the host's is a plaintext request by construction — a sealed
+    // one is unwrapped by handleHttpCall and answered by the core's own REST.
+    if (this.#encryption?.required && call.encrypted !== true) {
+      this.#refusePlaintext('http');
+      const rest = { codec: this.#restCodec, fail: given.fail };
+      return void new ServerHttpTransport(call, { headers: { ...ROUTE_HEADERS }, rest }).error(426);
+    }
+    const method = (call.method ?? 'GET').toUpperCase();
+    return this.#runRest(call, { method, route, rest: null, query: given.query, headers: { ...ROUTE_HEADERS }, given });
+  }
+
+  // One REST call past its routing. `given` is null for a request this core
+  // read itself (handleRoute says what it holds).
+  async #runRest(call, { method, route, rest, query, headers, given = null }) {
+    const restCodec = this.#restCodec;
+    if (restCodec?.contentType) headers['Content-Type'] = restCodec.contentType;
+    const params = given === null ? (route?.params ?? {}) : given.params;
+    const router = given?.router ?? this.#router;
     // A body written by the procedure's schema (protocol.md#rest-bodies),
     // where a level's `codec.rest` turns it on: the body that IS the value
     // a schema describes — a conventional call's args, a declared route's
@@ -2205,16 +2417,20 @@ class RpcServer extends Emitter {
     const typing = this.#restTyping(route, rest, call.headers);
     if (typing.refused) {
       this.#otel.recordCall(UNKNOWN_TARGET, 'error', 415);
-      const refusal = new ServerHttpTransport(call, { headers, rest: route ? { codec: restCodec } : null });
+      const shape = route ? { codec: restCodec, fail: given?.fail } : null;
+      const refusal = new ServerHttpTransport(call, { headers, rest: shape });
       return void refusal.error(415, { error: new WrpcError('Unsupported Media Type', { code: 415, expose: true }) });
     }
     if (typing.vary) addVary(headers, 'Accept');
     const transport = new ServerHttpTransport(call, {
       headers,
-      compression: this.#compression,
+      // A host that matched the route compresses what it answers itself.
+      compression: given === null ? this.#compression : null,
       failed: this.#httpFailed,
       rest: route
         ? {
+            fail: given?.fail,
+            isHosted: given !== null,
             status: route.http.status,
             codec: restCodec,
             typed: typing.output,
@@ -2248,44 +2464,42 @@ class RpcServer extends Emitter {
     // request line, and setHeader()/status() onto this very response.
     // Null on every other transport, and on packet-mode HTTP, where one
     // response answers a whole batch.
-    client.http = httpReply(call, method, transport);
+    client.http = httpReply(call, method, transport, params, query);
+    client.hostRequest = call.hostRequest ?? null;
+    client.hostShared = false;
     if (typeof call.onAbort === 'function') call.onAbort(() => transport.emit('close'));
     await client.ready;
-    // The body is parsed in the call's Parsing stage, after routing and
-    // access (handleRpc): a caller the procedure refuses is not parsed for,
-    // and a preParsing hook sees the body as it arrived. One under a rest
-    // codec that fails to decode is the caller's malformed input: 400 in
-    // REST shape, never a throw upward.
-    const decodeBody = (raw, fallback) => {
-      if (raw === undefined || raw === null || raw.length === 0) return fallback;
-      if (typing.input !== null) return typing.input.decode(JSON.parse(typeof raw === 'string' ? raw : raw.toString()));
-      // Converted by hand, as in #decodeBody (bench/http-call.js).
-      if (!restCodec) return jsonParse(typeof raw === 'string' ? raw : raw.toString()) ?? fallback;
-      return restCodec.decode(raw);
-    };
     const id = this.#generateId();
+    const credential = bearerOf(client, call.headers);
+    if (given === null && isParsedBody(call.body)) {
+      given = { body: { value: call.body, format: 'json', raw: call.raw ?? undefined } };
+    }
+    const body = rawBody(given === null ? call.body : given.body.raw);
+    const input = restInput({ route, given, body, params, query, typed: typing.input, restCodec });
     if (route) {
       // REST semantics: the request arrives structured, and the SAME shape
       // is what a ws caller passes by hand — the mapping only defines how
       // an HTTP request is unpacked into args.
-      const args = { params: route.params, query: this.#parseQuery(params), body: call.body };
+      const args = { params, query, body };
       const packet = { type: 'call', id, method: `${route.unitKey}/${route.methodName}`, args };
       if (data) packet.meta = data;
+      if (credential !== null) packet.auth = credential;
       copyTraceHeaders(call.headers, packet);
-      const parse = (raw) => ({ params: raw.params, query: raw.query, body: decodeBody(raw.body, undefined) });
-      return void handleRpc(client, packet, this.#router, parse);
+      // Returned, not let go of: what escapes it is answered by whoever
+      // called (handleHttpCall, a host's route) — unheard, it was an
+      // unhandled rejection, which ends the process.
+      return handleRpc(client, packet, router, input, 'rest');
     }
     const parts = split(rest, '/');
     const unit = parts[0];
     const name = parts[1];
     // The conventional mode merges the query and the body into one bag of
     // args; until it is parsed, the two are apart.
-    const args = { query: this.#parseQuery(params), body: call.body };
-    const packet = { type: 'call', id, method: `${unit}/${name}`, args };
+    const packet = { type: 'call', id, method: `${unit}/${name}`, args: { query, body } };
     if (data) packet.meta = data;
+    if (credential !== null) packet.auth = credential;
     copyTraceHeaders(call.headers, packet);
-    const parse = (raw) => ({ ...raw.query, ...decodeBody(raw.body, null) });
-    return void handleRpc(client, packet, this.#router, parse);
+    return handleRpc(client, packet, this.#router, input, 'rest');
   }
 
   // Splits and percent-decodes the path, then consults the router's trie.
@@ -2317,6 +2531,62 @@ class RpcServer extends Emitter {
     const site = headers['sec-fetch-site'];
     if (!site) return true; // curl, server-to-server, older clients
     return site === 'same-origin' || site === 'none';
+  }
+
+  /**
+   * Whether RPC is on (`acceptRpc`): off, packets, `/unit/method` calls and
+   * new connections are answered 503, and a live connection is once more
+   * and then closed (1013) — so its client moves to the declared REST
+   * routes. A switch that throws is on.
+   */
+  get acceptsRpc() {
+    if (typeof this.#acceptRpc === 'boolean') return this.#acceptRpc;
+    try {
+      return this.#acceptRpc() !== false;
+    } catch (error) {
+      this.#log[levelFor(this, 'rpc.off.failed')]({ event: 'rpc.off', err: error });
+      return true;
+    }
+  }
+
+  // A message to a host whose RPC is switched off: every packet of it that
+  // waits for an answer gets one, a heartbeat is answered with the refusal,
+  // and the connection ends. Once: what comes after it is not read.
+  #turnAway(client, data, close) {
+    if (this.#turned.has(client)) return;
+    this.#turned.add(client);
+    this.#log[levelFor(this, 'rpc.off')]({ event: 'rpc.off', transport: client.transportKind, peer: client.source });
+    const error = switchedOff();
+    const packets = data === null ? null : client.decodePacket(data);
+    const list = Array.isArray(packets) ? packets : [packets];
+    for (let i = 0; i < list.length; i++) {
+      const id = isPacketId(list[i]?.id) ? list[i].id : '';
+      if (list[i]?.type === 'call' || list[i]?.type === 'subscribe') {
+        this.#otel.recordCall(UNKNOWN_TARGET, 'error', 503);
+      }
+      if (list[i]?.type === 'subscribe') client.send({ type: 'end', id, error: wireError(503, error) });
+      else client.error(503, { id, error, level: 'debug' });
+    }
+    close();
+  }
+
+  // The same for a request: every call of its body answered 503, and the
+  // event stream it was sent beside ends as a socket does.
+  #turnAwayCall(call, headers) {
+    this.#log[levelFor(this, 'rpc.off')]({ event: 'rpc.off', transport: 'http' });
+    const packet = call.method === 'POST' ? this.#decodeBody(call.body) : null;
+    const batch = this.#batchIds(packet);
+    const transport = new ServerHttpTransport(call, { headers, batch });
+    const ids = batch ?? [packet?.id];
+    const error = switchedOff();
+    for (let i = 0; i < ids.length; i++) {
+      this.#otel.recordCall(UNKNOWN_TARGET, 'error', 503);
+      transport.error(503, { id: isPacketId(ids[i]) ? ids[i] : '', error });
+    }
+    if (this.#sse === null || call.method !== 'POST') return;
+    const ref = splitChannelRef(call.headers?.[CHANNEL_HEADER] || '');
+    const channel = ref === null ? null : this.#sse.get(ref.id);
+    if (channel && this.#sse.holds(channel, ref.secret)) channel.client.close();
   }
 
   /** True while drain() runs: new calls are refused with 503. */

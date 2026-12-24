@@ -77,6 +77,11 @@ export interface EngineCapabilities {
   pause: boolean;
   /** True when sockets implement sendPrepared (shared fan-out frames). */
   prepared: boolean;
+  /**
+   * Optional: an upgrade waits for its host's word (`attach({ admit })`) —
+   * for an engine whose upgrades no host can drive by hand.
+   */
+  admit?: boolean;
 }
 
 export interface EngineAttachOptions {
@@ -86,7 +91,14 @@ export interface EngineAttachOptions {
    */
   server?: HttpServer | HttpsServer;
   path?: string;
-  verifyClient?: (info: EngineVerifyClientInfo) => boolean;
+  verifyClient?: (info: EngineVerifyClientInfo) => boolean | number;
+  /**
+   * After `verifyClient`, on an engine with the capability `admit`: null for
+   * a handshake its host lets through, or the answer it is refused with.
+   */
+  admit?: (
+    request: EngineRequest,
+  ) => Promise<{ status: number; headers?: Record<string, string>; body?: string | Buffer } | null>;
   protocols?: Array<string>;
   handleProtocols?: (offered: Array<string>, req: EngineRequest) => string | false;
   perMessageDeflate?: boolean | PerMessageDeflateOptions;

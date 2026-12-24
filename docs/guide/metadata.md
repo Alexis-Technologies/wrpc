@@ -275,7 +275,7 @@ The `meta` channel never runs through the `validation` option — by design.
 It is a label for cross-cutting hooks (an idempotency key, a per-call trace
 tag, an A/B cohort), and a schema on it would turn a cross-cutting concern
 into something every procedure has to know about. A hook that wants checks
-writes them in its own `onRequest`.
+writes them in its own `onRequest`, where it is `head.meta` as well.
 
 **Connection phase** — the option mirrors `headers`, lands on
 `client.meta.data`:

@@ -68,7 +68,7 @@ parameters and request body straight from the fastify-shaped `schema` parts,
 plus the wire error object as the default response. A mechanical projection,
 not an inference: what the introspection carries is what the document says.
 (Under the fastify adapter you can also let `@fastify/swagger` build one
-from the delegated routes; `--openapi` covers the built-in `Server` and
+from the declared routes; `--openapi` covers the built-in `Server` and
 every other host.)
 
 `--protoarray` writes the codecs of every payload the server types with the

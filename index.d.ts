@@ -21,6 +21,7 @@ import type {
   ServerAuth,
   SessionsOptions,
   SettingsLevel,
+  QueueLevel,
   SerializedPayload,
   procedure,
 } from './src/rpc.js';
@@ -421,7 +422,15 @@ export interface HttpCall {
   method: string;
   url: string;
   headers: Record<string, string | undefined>;
-  body?: string | Buffer | null;
+  /** The body's text or bytes — or the value a host that parses JSON made of it. */
+  body?: string | Buffer | object | null;
+  /**
+   * What a `body` the host parsed arrived as, for a `preParsing` hook to
+   * read. The call works with `body`: the application may have changed it.
+   */
+  raw?: string | Buffer | null;
+  /** The host framework's request (`context.request`). */
+  hostRequest?: import('./src/rpc.js').HostRequest | null;
   remoteAddress?: string;
   respond(response: { status: number; headers: Record<string, string | number | Array<string>>; body?: Buffer }): void;
   /**
@@ -444,7 +453,7 @@ export interface HttpCall {
 // ---------------------------------------------------------------------------
 // Logging
 
-export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'> {
+export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLevel {
   router: Router;
   /**
    * The host's hooks: in front of every router's, unit's and procedure's,
@@ -546,6 +555,28 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'> {
    * `streamIdleTimeout`. Default 300000; `Infinity` turns it off.
    */
   streamHoldTimeout?: number;
+  /**
+   * Milliseconds the observers of a failure — its `onTimeout` and `onError`
+   * hooks, all of them together — may hold its answer up; the answer leaves
+   * then, and the hook works on (`hook.stalled`). Default 1000; 0 waits for
+   * none, `Infinity` for as long as they take.
+   */
+  observerTimeout?: number;
+  /**
+   * How the events of one connection wait for the hooks of the ones before
+   * them: `'all'` (default), `'event'`, `'none'` or a function that answers
+   * the queue's key — or `{ in, limit, drop }`. Only events that pass hooks
+   * wait, and only until the one before them has started.
+   */
+  eventOrder?: import('./src/rpc.js').InboundEventOrder;
+  /**
+   * Whether RPC is on: asked per message and per request where it is a
+   * function. Off, packets, `/unit/method` calls and new connections are
+   * answered 503 and a live connection is closed (1013) at its next
+   * message, so a client with `transport: ['ws', 'http']` moves to the
+   * declared REST routes, which answer either way. Default true.
+   */
+  acceptRpc?: boolean | (() => boolean);
   /** SSE channel options, or `false` to remove the events endpoint. */
   sse?: import('./src/sse/index.js').SseOptions | false;
   /**
@@ -699,19 +730,57 @@ export declare class RpcServer extends Emitter {
    */
   sessionFinalized(token: string, reason?: 'revoked' | 'expired', done?: boolean): boolean;
   /**
-   * A host-delegated REST route runs its procedure outside handleHttpCall:
-   * the host owns routing/validation/serialization, wrpc the session and
-   * client lifecycle. Call `release()` when the response closes.
+   * A REST call whose route its host matched itself (the fastify adapter's
+   * native routes): the host owns the listener, the routing and the reading
+   * of the body, and the call runs the lifecycle it runs everywhere —
+   * answered through `call.respond`, or `given.fail` for an error a host
+   * formats itself. @experimental
    */
-  delegatedContext(
-    request?: { method?: string; headers?: Record<string, string | undefined>; remoteAddress?: string; url?: string },
-    target?: { method?: string; procedure?: Procedure } | null,
-  ): Promise<{
-    client: Client;
-    context: Context;
-    transport: ServerTransport;
-    release: () => void;
-  }>;
+  handleRoute(
+    call: HttpCall,
+    route: { unitKey: string; methodName: string; proc: Procedure; http: import('./src/rpc.js').HttpRoute },
+    given: {
+      params: Record<string, string>;
+      query: Record<string, any>;
+      /** The bytes or text that arrived — a value the host parsed, and by what — or both: the value is the body then. */
+      body:
+        | { raw: string | Uint8Array | null; refused?: unknown }
+        | { value: unknown; format: 'json' | 'parsed'; raw?: string | Uint8Array };
+      source?: unknown;
+      router?: object;
+      fail?: (error: unknown, code: number) => void;
+    },
+  ): Promise<void>;
+  /** Whether RPC is on (`acceptRpc`). */
+  readonly acceptsRpc: boolean;
+  /**
+   * The seams of a host framework with requests of its own — the fastify
+   * plugin sets both, null elsewhere. `viewRequest`: what `context.request`
+   * shows of the host's request a call came with. `handshake`: a handshake
+   * that is no request of the host's (a WebTransport session) run through
+   * its hooks — `{ hostRequest }`, or the status it is refused with.
+   * @experimental
+   */
+  viewRequest:
+    | ((
+        request: unknown,
+        call: { shared: boolean; credential: unknown; args(): unknown; mapped: boolean },
+      ) => import('./src/rpc.js').HostRequest)
+    | null;
+  handshake:
+    | ((info: {
+        headers: Record<string, string>;
+        url: string;
+        remoteAddress: string;
+        kind: string;
+      }) => Promise<{ hostRequest: unknown } | { hostRequest?: undefined; status: number; reason: string }>)
+    | null;
+  /**
+   * A handshake's headers as a host's own hooks are to read them: what the
+   * client declared beside what arrived, and a page's Bearer offer as the
+   * `authorization` it stands for. @experimental
+   */
+  handshakeHeaders(headers: Record<string, string | undefined>, url?: string): Record<string, string>;
   /** Cluster-wide presence, introspection and node-to-node messaging. */
   readonly cluster: Cluster;
   constructor(options: RpcServerOptions);
@@ -738,7 +807,14 @@ export declare class RpcServer extends Emitter {
    */
   attachSocket(
     socket: WrpcSocket | Connection,
-    meta?: { headers?: Record<string, string | undefined>; url?: string; remoteAddress?: string; kind?: string },
+    meta?: {
+      headers?: Record<string, string | undefined>;
+      url?: string;
+      remoteAddress?: string;
+      kind?: string;
+      /** The host framework's request of the handshake (`context.request`). */
+      hostRequest?: import('./src/rpc.js').HostRequest | null;
+    },
   ): Client;
   /**
    * Speaks the protocol over a `MessagePort`. `meta` is what a consumer
@@ -748,7 +824,14 @@ export declare class RpcServer extends Emitter {
    * carries no `v`. Without it the port starts at revision 1 and the page
    * names its own on its first ping (protocol.md#versioning).
    */
-  attachPort(port: MessagePort, meta?: { headers?: Record<string, string | undefined>; v?: number } | null): Client;
+  attachPort(
+    port: MessagePort,
+    meta?: {
+      headers?: Record<string, string | undefined>;
+      v?: number;
+      hostRequest?: import('./src/rpc.js').HostRequest | null;
+    } | null,
+  ): Client;
   /**
    * Any persistent transport announcing its inbound traffic as 'packet'
    * (text) and 'chunk' (bytes) events — the seam a wire the core never heard
@@ -785,8 +868,16 @@ export declare class RpcServer extends Emitter {
     maxStreamBuffer: number;
     streamIdleTimeout: number;
     streamHoldTimeout: number;
+    observerTimeout: number;
     compression: NormalizedCompression | null;
     attachments: boolean;
+    eventOrder: Readonly<{
+      in: import('./src/rpc.js').EventOrderMode;
+      out: import('./src/rpc.js').EventOrderMode;
+      limit: number;
+      bytes: number;
+      drop: 'new' | 'old';
+    }>;
   }>;
   /**
    * @experimental Whether `encryption.required` is on: what a binding built
@@ -814,9 +905,9 @@ export declare class RpcServer extends Emitter {
    */
   readonly healthy: boolean;
   /**
-   * The server telemetry writer, for hosts that run procedures outside the
-   * dispatcher (the fastify adapter's delegated routes bracket invokeBare
-   * with it). @experimental — the writer's shape may change in a minor.
+   * The server telemetry writer, for whoever stands on the core from outside
+   * (a broker binding counts its deliveries by it). @experimental — the
+   * writer's shape may change in a minor.
    */
   readonly otel: unknown;
   /**
@@ -1000,6 +1091,11 @@ export type AttachOptions = {
    * own frames.
    */
   encrypted?: boolean;
+  /**
+   * What `context.request` shows the calls of this client — the request the
+   * channel was signalled over, say. None by default.
+   */
+  hostRequest?: import('./src/rpc.js').HostRequest | null;
 } & (
   | { session?: null; request?: null }
   | { session: { token?: string; state?: Record<string, unknown>; [key: string]: unknown }; request?: null }
@@ -1068,6 +1164,20 @@ declare class ServerHttpTransport extends ServerTransport {
   call: HttpCall;
   headers: Record<string, string>;
   readonly responded: boolean;
+  /** True where the host answers errors in a format of its own (`RpcServer#handleRoute`, `given.fail`). */
+  readonly ownsErrors: boolean;
+  /**
+   * An endpoint's result that leaves as the handler made it — text under a
+   * `Content-Type` of its own, bytes, a stream — as the Serialization stage
+   * hands it on; null for every other.
+   */
+  ownBody(result: unknown): {
+    field: 'result';
+    payload: string | Uint8Array | undefined;
+    projected: true;
+    isOwn: true;
+    stream?: unknown;
+  } | null;
   /** The WWW-Authenticate value a 401 carries (the host's `auth.challenge`), or null. */
   challenge: string | null;
   constructor(call: HttpCall, options?: TransportOptions);

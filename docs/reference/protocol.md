@@ -245,6 +245,9 @@ below) is addressable as `method {basePath}{path}`, args arrive structured
 as `{ params, query, body }`, and the response is the **plain result** (or
 the wire error object) with the mapped status — external REST semantics.
 This is additive: a peer that ignores `http` keeps every existing mode.
+A query key that is repeated is a list (`?tag=a&tag=b`), and a request under
+per-call auth says its [credential](#call-client-server) in `Authorization:
+Bearer`.
 
 Everything on this page describes the **JSON framing**, which is the
 protocol — and, since 4.0, the [packet codecs](#packet-codecs) two ends

@@ -43,7 +43,18 @@ const NO_CODEC = Object.freeze({
   backplane: false,
 });
 
+// Where a procedure's queue stands among the phases of a call, by the phase
+// it comes before: whoever waits in it has been through what is above, and
+// holds what it took there. A level of the host's and the router's for all,
+// a procedure's own as `queue.before`.
+const QUEUE_PLACES = Object.freeze(['preValidation', 'preHandler', 'handler']);
+const queuePlaceOf = (value, name, label) => {
+  if (value === undefined || QUEUE_PLACES.includes(value)) return value;
+  throw new ConfigError(`${label}: ${name} must be one of '${QUEUE_PLACES.join("', '")}'`);
+};
+
 const DEFAULTS = Object.freeze({
+  queueBefore: 'preHandler',
   validatorCompiler: null,
   serializerCompiler: null,
   input: true,
@@ -198,7 +209,12 @@ const settingsOf = (source, label, { codec = true, unit = false } = {}) => {
   const serializerCompiler = compilerOf(source.serializerCompiler, 'serializerCompiler', label);
   const validation = validationOf(source.validation, label);
   const serializer = flagOf(source.serializer, 'serializer', label);
+  const queueBefore = queuePlaceOf(source.queueBefore, 'queueBefore', label);
+  if (unit && queueBefore !== undefined) {
+    throw new ConfigError(`${label}: queueBefore is a router's or a host's — a procedure says queue: { before }`);
+  }
   if (
+    queueBefore === undefined &&
     validatorCompiler === undefined &&
     serializerCompiler === undefined &&
     validation === undefined &&
@@ -213,6 +229,7 @@ const settingsOf = (source, label, { codec = true, unit = false } = {}) => {
   if (validation !== undefined) settings.validation = validation;
   if (serializer !== undefined) settings.serializer = serializer;
   if (codecSettings !== undefined) settings.codec = codecSettings;
+  if (queueBefore !== undefined) settings.queueBefore = queueBefore;
   return Object.freeze(settings);
 };
 
@@ -264,7 +281,7 @@ const resolveCodec = (resolved, level) => {
  * level that set it, the defaults under all of them.
  */
 const resolveSettings = (levels) => {
-  let { validatorCompiler, serializerCompiler, input, output, serializer, codec } = DEFAULTS;
+  let { validatorCompiler, serializerCompiler, input, output, serializer, codec, queueBefore } = DEFAULTS;
   for (let i = 0; i < levels.length; i++) {
     const level = levels[i];
     if (level === EMPTY_SETTINGS || level === null || level === undefined) continue;
@@ -274,8 +291,9 @@ const resolveSettings = (levels) => {
     if (level.validation?.output !== undefined) output = level.validation.output;
     if (level.serializer !== undefined) serializer = level.serializer;
     if (level.codec !== undefined) codec = resolveCodec(codec, level.codec);
+    if (level.queueBefore !== undefined) queueBefore = level.queueBefore;
   }
-  return { validatorCompiler, serializerCompiler, input, output, serializer, codec };
+  return { validatorCompiler, serializerCompiler, input, output, serializer, codec, queueBefore };
 };
 
 module.exports = {
@@ -283,6 +301,7 @@ module.exports = {
   EMPTY_SETTINGS,
   PAYLOAD_PARTS,
   CARRIERS,
+  queuePlaceOf,
   isMethodLike,
   settingsOf,
   overlay,

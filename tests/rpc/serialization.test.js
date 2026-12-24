@@ -189,7 +189,7 @@ describe('parsing: a REST body after access', () => {
         create: procedure({
           access: 'public',
           http: { method: 'POST', path: '/items' },
-          preParsing: async (_context, raw) => void seen.push(['raw', Buffer.isBuffer(raw.body) || typeof raw.body]),
+          preParsing: async (_context, raw, extra) => void seen.push([Buffer.isBuffer(raw), extra.format, extra.part]),
           handler: async (_context, { body }) => body,
         }),
         secret: procedure({
@@ -211,7 +211,7 @@ describe('parsing: a REST body after access', () => {
     const base = `${origin}${server.rpc.basePath}`;
     const ok = await fetch(`${base}/items`, { method: 'POST', body: '{"n":1}' });
     assert.deepStrictEqual(await ok.json(), { n: 1 });
-    assert.deepStrictEqual(seen, [['raw', true]]);
+    assert.deepStrictEqual(seen, [[true, 'codec', 'body']]);
     const bad = await fetch(`${base}/items`, { method: 'POST', body: 'bad' });
     assert.strictEqual(bad.status, 400);
     assert.deepStrictEqual(await bad.json(), { message: 'Bad Request', code: 400 });
