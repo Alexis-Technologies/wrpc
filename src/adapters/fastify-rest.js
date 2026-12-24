@@ -21,7 +21,7 @@ const { eachHeader } = require('./common.js');
 const { isJsonBody, KeptBodies } = require('./fastify-body.js');
 const { callOf, answerWith } = require('./fastify-request.js');
 const { Bypass } = require('./fastify-bypass.js');
-const { ConfigError, WrpcError } = require('../errors.js');
+const { ConfigError, WrpcError, statusIn } = require('../errors.js');
 
 // Whose compilers a route runs (`routeCompilers`): 'wrpc' — the ones its
 // procedure's levels resolve to (src/rpc/settings.js), and without a
@@ -92,9 +92,8 @@ const withStatus = (error, code) => {
 // reached the lifecycle — a hook of the application's that threw, a body
 // past the limit — answered as a call's failure is.
 const wireErrorHandler = (error, request, reply) => {
-  let code = 500;
-  if (typeof error.code === 'number') code = error.code;
-  else if (typeof error.statusCode === 'number') code = error.statusCode;
+  const own = typeof error.statusCode === 'number' ? error.statusCode : 500;
+  const code = statusIn(error) ?? own;
   const details = issuesOf(error) ?? publicErrorDetails(code, error);
   const { message, expose } = error;
   const text = errorText(code, { message, expose, details });
@@ -257,7 +256,8 @@ const registerRestRoutes = (fastify, rpc, options) => {
   }
   bypass.check(routes);
   const failed = (error, request, reply) => {
-    if (typeof error?.code === 'number') error = withStatus(error, error.code);
+    const status = statusIn(error);
+    if (status !== undefined) error = withStatus(error, status);
     if (appErrors) throw error;
     wireErrorHandler(error, request, reply);
   };

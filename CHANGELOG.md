@@ -463,6 +463,15 @@ narrower promise — see
   client: anything else is a `500` that says so, where it was a packet the caller
   could not read, and a call that never ended. The body of an endpoint may be
   anything.
+- **Breaking: the numeric `code` of an error that is not wRPC's counts from 400
+  to 599.** Any number used to be the call's status, and its text went with it:
+  gRPC's `14` told the caller the address it could not connect to, MongoDB's `13`
+  the query it refused, and an `AbortSignal.timeout()` that ran out — in a handler,
+  a hook, an `authenticate` or an `authorize` — was a call that failed with `23`.
+  On a queue such a message went to the dead letters at its first blip, since no
+  such number is in `retryOn`. Those are a `500` now, whole in the log, and
+  retried. `error.code = 403` by hand counts as ever, and a `WrpcError` may say any
+  number.
 - **Breaking: fastify — the `statusCode` of a handler's error counts where it is
   meant for the caller**: with `expose: true`, as `http-errors` and
   `@fastify/sensible` set it, or a `FST_…` code. A declared route answered with any,
@@ -674,6 +683,9 @@ narrower promise — see
 - Under fastify, look for handlers that let the error of an SDK or an HTTP client
   through and relied on its `statusCode`: throw what the caller should hear —
   `new WrpcError(message, { code: 404 })`, or `app.httpErrors.notFound()`.
+- Where a client looks for a number of your own outside 400–599, throw it as a
+  `WrpcError`: `new WrpcError(message, { code: 4001 })`. On any other error it is a
+  `500`.
 - A procedure whose hooks take long needs a `timeout` that has room for them. An
   `onError` that must have finished before its caller hears of the failure:
   `observerTimeout: Infinity`, on either end.

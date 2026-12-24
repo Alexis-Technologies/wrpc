@@ -259,6 +259,34 @@ describe('attachConsumers', () => {
     ]);
   });
 
+  it('should retry a dependency that fell over, whatever number its library gives the failure', async (t) => {
+    // Taken for statuses, none of them in `retryOn`, these were dead letters
+    // on the first attempt; an Error without a number was retried.
+    const blips = {
+      deadline: new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+      grpc: coded('14 UNAVAILABLE', 14),
+      mongo: coded('not primary', 10107),
+    };
+    const calls = { deadline: 0, grpc: 0, mongo: 0 };
+    const work = (name) =>
+      procedure({
+        access: 'public',
+        consume: { retry: fastRetry, deadLetter: 'blips.dead' },
+        handler: async () => {
+          if (++calls[name] === 1) throw blips[name];
+        },
+      });
+    const consumes = { deadline: work('deadline'), grpc: work('grpc'), mongo: work('mongo') };
+    const { broker, rpc } = boot(t, { jobs: { consumes } });
+    const dead = await drain(t, broker, 'blips.dead');
+    const consumers = await attachConsumers(rpc, broker);
+    t.after(() => consumers.stop());
+    for (const name of Object.keys(blips)) await broker.queue.produce(name, '{}');
+    await waitFor(() => Object.values(calls).every((count) => count === 2));
+    await timers.setTimeout(30);
+    assert.deepStrictEqual(dead, []);
+  });
+
   it('should dead-letter an undecodable body and a failing validator on arrival', async (t) => {
     let ran = 0;
     const { broker, rpc } = boot(t, {

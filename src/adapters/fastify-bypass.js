@@ -26,7 +26,7 @@ const { codeOf, clip, levelFor } = require('../rpc/errors.js');
 const { plainExtra } = require('../lifecycle.js');
 const { refusal, codedOf, isExpired } = require('../auth/states.js');
 const { eachHeader, onResponseOver } = require('./common.js');
-const { ConfigError, ArgumentError, ClosedError, WrpcError } = require('../errors.js');
+const { ConfigError, ArgumentError, ClosedError, WrpcError, statusIn } = require('../errors.js');
 
 const MODES = new Set(['wrpc', 'fastify']);
 // The constraint two routes of one address are told apart by.
@@ -216,7 +216,7 @@ const askRights = async (log, context, policy, args) => {
 // What a handler threw, as a call of its would be answered: a status it did
 // not mean for the caller is a 500 (codeOf) — the error itself its cause.
 const failureOf = (error) => {
-  if (typeof error?.code === 'number' || error?.statusCode === undefined) return error;
+  if (statusIn(error) !== undefined || error?.statusCode === undefined) return error;
   const isMeant = codeOf(error, true, true) === error.statusCode;
   return isMeant ? error : new WrpcError('Internal Server Error', { code: 500, cause: error });
 };

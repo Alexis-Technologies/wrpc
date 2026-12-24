@@ -123,6 +123,10 @@ The outcome decides the settlement:
 | a [sealed](../encryption#brokers) delivery under a key id this service does not hold (`kid`) | **retry** like a `503` — a rotation in progress — then **dead letter** |
 | a sealed delivery that does not open, or plaintext where none is accepted | **dead letter** (`400`), logged `broker.refused` |
 
+An error that says no status is a `500`, and so is one whose `code` is a number
+of a library's own table — gRPC's `14`, MongoDB's `10107`, the `23` of
+`AbortSignal.timeout()`: [which numbers count](../../reference/errors#throwing-from-a-handler).
+
 `500` is retried here although [Errors](../../reference/errors#which-codes-are-worth-retrying)
 says not to retry one from a client: a queue's `500` is usually a dependency
 that fell over, and at-least-once delivery already demands an idempotent

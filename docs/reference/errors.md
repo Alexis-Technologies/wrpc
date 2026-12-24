@@ -60,9 +60,14 @@ handler: async (context, { id }) => {
 
 `options` takes `code` (500 when left out), `details` — the same exposure
 rule as the message applies, a 4xx's details travel and a 5xx's stay in the
-log — `expose` and `cause`, which stays in the log too. Any other error with
-a numeric `code` is answered the same way, so code that sets `error.code`
-by hand keeps working.
+log — `expose` and `cause`, which stays in the log too.
+
+Any other error is answered by its `code` where that is a whole number from
+400 to 599, so code that sets `error.code = 403` by hand keeps working. Every
+other number is a `500` without its text: libraries number their failures by
+tables of their own — gRPC's `14`, MongoDB's `11000`, the `23` of the
+`DOMException` that `AbortSignal.timeout()` rejects with — and their messages
+name hosts, queries and the data in them.
 
 ::: warning 5xx messages do not travel
 A 4xx is part of the protocol conversation and its message reaches the peer. A
@@ -72,7 +77,9 @@ text on the wire and the real one goes to the log. Opt out per error with
 traces and causes never travel.
 :::
 
-A code above `599` is reported as `500`.
+A `WrpcError` may carry any number — `4001`, say, for a client that knows it —
+and the packet says it as it is. HTTP has no such status, so the answer of an
+endpoint is a `500` there with your number in its body.
 
 ## Codes the library itself sends
 
@@ -217,8 +224,9 @@ status set after the response was written (`ERR_HTTP_HEADERS_SENT`, what a
 `ServerResponse` throws), and an `'error'` emitted with no listener
 (`ERR_UNHANDLED_ERROR`, what an `EventEmitter` throws).
 
-An error thrown by your own code is answered by its numeric `code`; without one it
-is a `500`, its message kept on the server. Inside the
+An error thrown by your own code is answered by its numeric `code`
+([which numbers count](#throwing-from-a-handler)); without one it is a `500`, its
+message kept on the server. Inside the
 [fastify plugin](../guide/adapters/fastify#error-status) the `statusCode` of an error a
 hook threw counts too, and a handler's where it is meant for the caller.
 

@@ -11,7 +11,7 @@ const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = r
 const { chunkDecode } = require('../chunks.js');
 const { MAX_STREAMS, isLimit, shown } = require('../streams.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
-const { ConfigError, ArgumentError, ClosedError, ProtocolError } = require('../errors.js');
+const { ConfigError, ArgumentError, ClosedError, ProtocolError, statusIn } = require('../errors.js');
 
 // How long the page whose limit holds a server stream back may say nothing
 // before the pages beside it stop waiting for it (#least), and how often the
@@ -446,7 +446,7 @@ class WrpcClientProxy extends Emitter {
   // to resolve with nothing sent. Anything without a caller is dropped.
   #refuse(data, port, error) {
     const parsed = parsePacket(data);
-    const code = Number.isInteger(error?.code) ? error.code : 503;
+    const code = statusIn(error) ?? 503;
     const message = typeof error?.message === 'string' ? error.message : 'Proxy could not forward the call';
     // Every call of a batch is a call that could not be forwarded.
     for (const packet of Array.isArray(parsed) ? parsed : [parsed]) {

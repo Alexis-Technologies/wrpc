@@ -7,6 +7,7 @@
 // peer host needs, while these three functions are pure.
 
 const { STATUS_CODES } = require('../status.js');
+const { statusIn } = require('../errors.js');
 
 // A peer-controlled string on its way into a log line — a method, an id,
 // a packet type: bounded before it becomes a record, because the line is
@@ -83,8 +84,9 @@ const withoutDetails = (error) => (error ? { message: error.message, expose: err
 const httpStatusOf = (code) => (Number.isInteger(code) && code >= 400 && code <= 599 ? code : 500);
 
 /**
- * The numeric status of a failure: its own `code`, 408 for a deadline, 500
- * for everything else — an error of a library, a throw of anything at all.
+ * The numeric status of a failure: its own `code` where that is a status
+ * (`statusIn` in src/errors.js), 408 for a deadline, 500 for everything else —
+ * an error of a library, a throw of anything at all.
  * `isHosted`: the invocation came with a request of a host framework, whose
  * own functions — an `authenticate(request)`, a JWT plugin — say it in
  * `statusCode`, beside a `code` that is a name: so one function answers a
@@ -97,8 +99,9 @@ const httpStatusOf = (code) => (Number.isInteger(code) && code >= 400 && code <=
  * http-errors sets it), or an error of the framework's own.
  */
 const codeOf = (error, isHosted = false, isHandler = false) => {
+  const own = statusIn(error);
+  if (own !== undefined) return own;
   const code = error?.code;
-  if (typeof code === 'number') return code;
   if (code === 'ETIMEOUT') return 408;
   const isMeant = !isHandler || error?.expose === true || `${code}`.startsWith('FST_');
   const status = isHosted && isMeant ? error?.statusCode : undefined;

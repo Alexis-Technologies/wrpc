@@ -41,7 +41,7 @@ const {
 } = require('./frames.js');
 const { createBrokerSealing } = require('../sealing.js');
 const { normalizeSyncCompression, headerNegotiator, maxMessageOf } = require('../../compression/sync.js');
-const { ConfigError, ClosedError, ProtocolError } = require('../../errors.js');
+const { ConfigError, ClosedError, ProtocolError, statusIn } = require('../../errors.js');
 
 const DEFAULT_REQUEST_TIMEOUT = 30_000;
 const DEFAULT_HIGH_WATER_MARK = 1024;
@@ -351,7 +351,7 @@ class ClientBrokerTransport extends ClientTransport {
       })
       // Nobody serves the address (a 503 the broker knows about) or the
       // send failed outright: the calls this frame carried settle now.
-      .catch((error) => this.failPackets(data, typeof error?.code === 'number' ? error.code : 503));
+      .catch((error) => this.failPackets(data, statusIn(error) ?? 503));
     return true;
   }
 

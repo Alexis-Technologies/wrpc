@@ -98,4 +98,28 @@ class WrpcError extends Error {
   }
 }
 
-module.exports = { ConfigError, ArgumentError, FramingError, TransportError, ClosedError, ProtocolError, WrpcError };
+// The wire status an error says of itself, or undefined for one that says
+// none. A WrpcError's `code` is a status whatever the number: the application
+// chose it. Any other error may be anybody's, and numbers its failures by a
+// table of its own — gRPC's 14, MongoDB's 11000, the 23 of a DOMException,
+// which is what `AbortSignal.timeout()` rejects with. Taken for statuses they
+// sent the peer their text, and a queue gave a message up at its first blip.
+// So of those only what HTTP calls an error counts: `error.code = 403` by
+// hand. By the name as well: a WrpcError of another copy of this module is one.
+const statusIn = (error) => {
+  const code = error?.code;
+  if (typeof code !== 'number') return undefined;
+  if (error instanceof WrpcError || error.name === 'WrpcError') return code;
+  return Number.isInteger(code) && code >= 400 && code <= 599 ? code : undefined;
+};
+
+module.exports = {
+  ConfigError,
+  ArgumentError,
+  FramingError,
+  TransportError,
+  ClosedError,
+  ProtocolError,
+  WrpcError,
+  statusIn,
+};

@@ -27,7 +27,7 @@
 // more subscription-specific than Emitter is.
 const { EventStream, createEventStream } = require('../utils.js');
 const { wireError, codeOf, clip } = require('./errors.js');
-const { ConfigError } = require('../errors.js');
+const { ConfigError, statusIn } = require('../errors.js');
 const { dataPayload, plainPayload } = require('./payloads.js');
 const { runSending } = require('../lifecycle.js');
 
@@ -142,7 +142,7 @@ const runSubscription = async (
   // An abort that carries a wire status — the gate's 401 — is the peer's
   // answer: the `end` says it, where an unsubscribe's stays clean.
   const reason = signal.aborted ? signal.reason : null;
-  if (typeof reason?.code === 'number') {
+  if (statusIn(reason) !== undefined) {
     terminal = { type: 'end', id, error: wireError(reason.code, reason) };
     if (stats) stats.error = reason;
     client.otel.recordIdentityEnd('feed', reason.details?.reason ?? 'error');

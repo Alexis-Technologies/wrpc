@@ -19,7 +19,7 @@ const {
   checkLimit,
   remember,
 } = require('../utils.js');
-const { ConfigError, ArgumentError, WrpcError, ClosedError, ProtocolError } = require('../errors.js');
+const { ConfigError, ArgumentError, WrpcError, ClosedError, ProtocolError, statusIn } = require('../errors.js');
 const { generateUUID } = require('../runtime/node.js');
 const { chunkDecode } = require('../chunks.js');
 const { hasBytes, encodeAttachments, decodeAttachments, isAttachmentsFrame } = require('../attachments.js');
@@ -254,7 +254,7 @@ const noResponder = (name) => ({ message: `No responder for '${name}'`, code: 50
 // properties of null (reading 'secretField')` to whoever asked, which over
 // a mesh is another peer.
 const wireOf = (error) => {
-  const code = typeof error?.code === 'number' ? error.code : 500;
+  const code = statusIn(error) ?? 500;
   const said = code < 500 || error?.expose === true;
   const wire = { message: (said && error?.message) || 'Responder failed', code };
   if (said && error?.details !== undefined) wire.details = error.details;

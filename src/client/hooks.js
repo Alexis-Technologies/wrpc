@@ -42,7 +42,7 @@ const {
 } = require('../lifecycle.js');
 const { decodePayload } = require('../attachments.js');
 const { EventOrder, normalizeEventOrder } = require('../event-order.js');
-const { ConfigError, WrpcError } = require('../errors.js');
+const { ConfigError, WrpcError, statusIn } = require('../errors.js');
 const { checkLimit } = require('../utils.js');
 
 const NO_META = Object.freeze({});
@@ -296,7 +296,7 @@ class Attempt {
     if (this.isOver) return;
     const { call } = this;
     const wasSent = this.#sent;
-    const code = typeof error?.code === 'number' ? error.code : 500;
+    const code = statusIn(error) ?? 500;
     // Told from here on as a failure, whatever else comes.
     if (!this.#end()) return void refuse?.(undefined);
     call.error = error;

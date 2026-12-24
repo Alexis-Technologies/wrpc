@@ -6,7 +6,7 @@
 // with. Browser-safe and require-light, like the gate.
 
 const { DEFAULT_REVALIDATE } = require('./policy.js');
-const { WrpcError } = require('../errors.js');
+const { WrpcError, statusIn } = require('../errors.js');
 
 // A store that failed is asked again after a growing wait, not on the next
 // call: a store that is down is not hammered by every connection at once.
@@ -37,7 +37,7 @@ const unavailable = () => {
 // Inside a host framework its function says the status in `statusCode`, as
 // `codeOf` in src/rpc/errors.js reads it.
 const codedOf = (error, context) => {
-  if (typeof error?.code === 'number') return error;
+  if (statusIn(error) !== undefined) return error;
   const { statusCode, message, details, expose } = error ?? {};
   const isStatus = Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599;
   if (!isStatus || (context.request ?? null) === null) return null;
