@@ -309,6 +309,9 @@ class Invocation {
   handling = false;
   // Called when the handler starts: what an event queue waits for.
   onHandler = null;
+  // What of a gate's policy is asked past the admission (`Rights` in
+  // src/rpc/dispatcher.js), or null where nothing is.
+  rights = null;
   #source;
 
   constructor({ transport, via, head, input, source }) {

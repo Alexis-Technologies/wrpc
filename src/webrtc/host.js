@@ -57,6 +57,7 @@ const TRUST = ['link', 'assertion', 'none'];
 const isGate = (value) =>
   Boolean(value) &&
   typeof value.check === 'function' &&
+  typeof value.authorize === 'function' &&
   typeof value.policyFor === 'function' &&
   typeof value.prepare === 'function';
 const ONCONNECT_STALL_MS = 5000;

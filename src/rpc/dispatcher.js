@@ -236,6 +236,50 @@ const admitCall = (client, context, policy, credential, call) => {
 
 const extraOf = (call) => (call === null ? null : call.extra);
 
+/**
+ * What of a policy is asked of an invocation past its admission, where
+ * Procedure#invoke and #subscribe have come to it. Each answers null for one
+ * that may go on — at once, where nothing had to be waited for — or a promise
+ * that settles; a refusal is thrown, and kept in `refused`: it is the peer's
+ * doing, and said as the gate's others are.
+ */
+class Rights {
+  #client;
+  #context;
+  #policy;
+  refused = null;
+
+  constructor(client, context, policy) {
+    this.#client = client;
+    this.#context = context;
+    this.#policy = policy;
+  }
+
+  /** The right to what the validated args name. */
+  authorize(args, extra) {
+    if (this.#policy.authorize.length === 0) return null;
+    return this.#settled(this.#client.gate.authorize(this.#client, this.#context, this.#policy, args, extra));
+  }
+
+  /** The rights of a call that waited for its slot of a queue. */
+  afterQueue() {
+    if (this.#policy.afterQueue === null) return null;
+    return this.#settled(this.#client.gate.afterQueue(this.#client, this.#context, this.#policy));
+  }
+
+  #settled(verdict) {
+    if (verdict === null) return null;
+    if (isPending(verdict)) return verdict.then((refused) => void this.#settled(refused));
+    this.refused = verdict;
+    throw verdict;
+  }
+}
+
+// Whether `policy` asks anything of an invocation of `proc` past its
+// admission, or of the args in front of it.
+const hasRights = (policy, proc) =>
+  policy !== null && (policy.asksRights || (policy.afterQueue !== null && proc.semaphore !== null));
+
 const isPending = (value) => value !== null && typeof value.then === 'function';
 
 // What the gate refused is the peer's doing — a missing or stale credential,
@@ -399,8 +443,10 @@ const originOf = (client, credential) =>
 // args are read by it — and for one whose host has a request to show:
 // `context.request` reads its args from it.
 const invocationFor = (client, packet, context, hooks, policy, input, via, origin) => {
-  if (hooks === EMPTY_HOOKS && origin === null && (policy === null || !policy.asksRights)) return null;
+  const isAsked = hasRights(policy, context.procedure);
+  if (hooks === EMPTY_HOOKS && origin === null && !isAsked) return null;
   const call = invocationOf(client, packet, context, input, via);
+  if (isAsked) call.rights = new Rights(client, context, policy);
   if (origin !== null) context.carries(origin.request, origin.shared, origin.credential, call);
   return call;
 };
@@ -648,6 +694,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         // running: its ctx.signal is what tells it to stop. Released below,
         // the call is out of client.calls, so no later disconnect could.
         if (code === 408) controller.abort(error);
+        if (error === call?.rights?.refused) level = refusalLevel(client, code, 'call');
         const unparsed = (call === null ? input : call.input)?.failure;
         if (unparsed === error) level = levelFor(client, 'call.unparsed');
         if (level === null) {
@@ -1234,6 +1281,9 @@ const orderEvents = (client, order) =>
     },
   });
 
+// What the line of an event the gate refused says: its kind, and why.
+const refusalOf = ({ code, details }) => [`event.${refusedKind(code)}`, `${code}\t${details?.reason ?? ''}`];
+
 // One event, through its phases. `started`: called once its handler runs,
 // null where nothing waits for it. An event carries no id to answer on: a
 // refusal is a line, as a failure is.
@@ -1277,7 +1327,7 @@ const runEvent = async (client, packet, router, event, started) => {
       let refused = client.gate.check(client, context, policy, credential, extraOf(call));
       if (isPending(refused)) refused = await refused;
       if (refused !== null) {
-        refusal = [`event.${refusedKind(refused.code)}`, `${refused.code}\t${refused.details?.reason ?? ''}`];
+        refusal = refusalOf(refused);
         throw refused;
       }
     }
@@ -1299,6 +1349,7 @@ const runEvent = async (client, packet, router, event, started) => {
     } else await work();
     if (call !== null) void responded(client, context, hooks, call, answerHead('event', null));
   } catch (error) {
+    if (error === call?.rights?.refused) refusal = refusalOf(error);
     // Nothing is sent, so nothing passes onSend (`sent`).
     const code = statusOf(client, error, call);
     await failedWith(client, context, hooks, call, 'event', error, code, true);

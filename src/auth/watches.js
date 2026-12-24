@@ -43,8 +43,9 @@ class Watches {
   // When the last loud line of a recheck's undecided look was said.
   #said = 0;
 
-  // `host.admit(client, context, policy, state, grant)` is the admission a call
-  // takes, `host.connectionState(client)` the connection's own state now.
+  // `host.admit(client, context, policy, state, grant)` is the admission a
+  // call takes, with the `authorize` it had passed behind it;
+  // `host.connectionState(client)` the connection's own state now.
   constructor(host) {
     this.#host = host;
   }

@@ -22,6 +22,7 @@ const {
   isExpired,
   createState,
   createGrant,
+  rechecksOf,
   createMemory,
   overOf,
   within,
@@ -112,7 +113,7 @@ class AuthGate {
   constructor(options, { level = 'server', label = 'auth', sessions = null, parent = null } = {}) {
     this.#sessions = sessions;
     this.#watches = new Watches({
-      admit: (client, context, policy, state, grant) => this.#admit(client, context, policy, state, grant),
+      admit: (client, context, policy, state, grant) => this.#again(client, context, policy, state, grant),
       connectionState: (client) => this.#connectionState(client),
     });
     const patch = normalizeAuth(options, level, label);
@@ -201,7 +202,8 @@ class AuthGate {
    * src/lifecycle.js); a policy without one needs none.
    */
   check(client, context, policy, credential = null, extra = null) {
-    const grant = policy.asksRights ? createGrant(extra) : null;
+    const waits = policy.afterQueue !== null && (context.procedure?.semaphore ?? null) !== null;
+    const grant = policy.asksRights || waits ? createGrant(extra) : null;
     context.grant = grant;
     if (credential !== null && credential !== undefined) {
       if (!isCredential(credential, this.maxCredentialBytes)) return badCredential();
@@ -213,6 +215,44 @@ class AuthGate {
       return refusal(401, missingReason(client, state));
     }
     return this.#admit(client, context, policy, state, grant);
+  }
+
+  /**
+   * The right to the very thing an admitted invocation names, once its args
+   * are parsed and validated (`authorize`): null, a refusal, or a promise of
+   * either, as `check` answers. Who the caller is, is asked again only where
+   * a recheck came since.
+   */
+  authorize(client, context, policy, args, extra = null) {
+    const { admission: state, grant } = context;
+    grant.args = args;
+    grant.extra = extra ?? grant.extra;
+    if (grant.rechecks !== rechecksOf(client)) return this.#again(client, context, policy, state, grant, true);
+    const over = this.#overNow(context, state);
+    if (over !== null) return refusal(401, over);
+    return this.#allow(client, context, policy, state, grant, 'authorize', 0);
+  }
+
+  /**
+   * Whether a call that waited in a queue may still run (the policy's
+   * `afterQueue`): refused where its session ended meanwhile, and asked again
+   * — what it had been asked before it waited — where a recheck came or the
+   * right was given too long ago. Answers as `check` does.
+   */
+  afterQueue(client, context, policy) {
+    const { admission: state, grant } = context;
+    const { recheck, maxAge } = policy.afterQueue;
+    const over = recheck ? this.#overNow(context, state) : null;
+    if (over !== null) return refusal(401, over);
+    const isChanged = recheck && grant.rechecks !== rechecksOf(client);
+    const isOld = maxAge > 0 && Date.now() - grant.at >= maxAge;
+    return isChanged || isOld ? this.#again(client, context, policy, state, grant) : null;
+  }
+
+  // Why the identity an invocation was admitted as may not go on, now.
+  #overNow(context, state) {
+    const now = Date.now();
+    return overOf(state, now) ?? (isExpired(context.principal, now) ? 'expired' : null);
   }
 
   /**
@@ -277,9 +317,21 @@ class AuthGate {
     return state.failed || now - state.checkedAt >= revalidate ? 'now' : null;
   }
 
-  // The admission: identity, then rights.
+  // The admission again, and behind it the right it had given already: a look
+  // at what outlives a call, a call that waited, a recheck that came.
+  async #again(client, context, policy, state, grant, isAsked = grant !== null && grant.isAuthorized) {
+    const refused = await this.#admit(client, context, policy, state, grant);
+    if (refused !== null || !isAsked) return refused;
+    return this.#allow(client, context, policy, state, grant, 'authorize', 0);
+  }
+
+  // The admission: identity, then the right that needs no parsing.
   #admit(client, context, policy, state, grant) {
     const now = Date.now();
+    if (grant !== null) {
+      grant.rechecks = rechecksOf(client);
+      grant.at = now;
+    }
     const over = overOf(state, now);
     if (over !== null) return refusal(401, over);
     const due = this.#readDue(client, policy, state, now);
@@ -333,44 +385,49 @@ class AuthGate {
     // Who it was admitted as, for what outlives it (`Context#watch`): read
     // after an await, the connection's session may be another caller's.
     context.admission = state;
-    return this.#allow(client, context, policy, state, grant, 0);
+    return this.#allow(client, context, policy, state, grant, 'preAuthorize', 0);
   }
 
   // Every function of a right in turn, with no promise for the ones that
   // answer at once: a synchronous one costs its own call and nothing else
   // (bench/auth-gate.js). Anything but `true` denies: a policy that forgot
-  // to return has not allowed either.
-  #allow(client, context, policy, state, grant, from) {
-    const { preAuthorize, authz } = policy;
-    for (let i = from; i < preAuthorize.length; i++) {
+  // to return has not allowed either. `stage` names the list.
+  #allow(client, context, policy, state, grant, stage, from) {
+    const functions = policy[stage];
+    const { authz } = policy;
+    const isLast = stage === 'authorize';
+    for (let i = from; i < functions.length; i++) {
+      const { principal } = context;
       let allowed = false;
       try {
-        allowed = preAuthorize[i](context, context.principal, authz, grant.extra);
+        if (isLast) allowed = functions[i](context, principal, authz, grant.args, grant.extra);
+        else allowed = functions[i](context, principal, authz, grant.extra);
       } catch (error) {
-        return this.#denied(client, context, error);
+        return this.#denied(client, context, stage, error);
       }
-      if (isThenable(allowed)) return this.#allowed(client, context, policy, state, grant, allowed, i);
+      if (isThenable(allowed)) return this.#allowed(client, context, policy, state, grant, stage, allowed, i);
       if (allowed !== true) return refusal(403, 'forbidden');
     }
+    if (isLast) grant.isAuthorized = true;
     return null;
   }
 
-  async #allowed(client, context, policy, state, grant, pending, index) {
+  async #allowed(client, context, policy, state, grant, stage, pending, index) {
     try {
       if ((await pending) !== true) return refusal(403, 'forbidden');
     } catch (error) {
-      return this.#denied(client, context, error);
+      return this.#denied(client, context, stage, error);
     }
     const over = overOf(state, Date.now());
     if (over !== null) return refusal(401, over);
-    return this.#allow(client, context, policy, state, grant, index + 1);
+    return this.#allow(client, context, policy, state, grant, stage, index + 1);
   }
 
-  #denied(client, context, error) {
+  #denied(client, context, stage, error) {
     const coded = codedOf(error, context);
     if (coded !== null) return coded;
     // Fail closed: a policy that could not decide has not allowed.
-    client.log.warn({ event: 'auth.authorize.failed', stage: 'preAuthorize', err: error, method: context.method });
+    client.log.warn({ event: 'auth.authorize.failed', stage, err: error, method: context.method });
     return refusal(403, 'forbidden', error);
   }
 
@@ -531,7 +588,8 @@ class AuthGate {
     // Under what the call was admitted with. A call that is over is not kept
     // for it: `extra` is the little of it that its functions read again.
     let grant = policy === null ? null : (context.grant ?? null);
-    if (grant !== null && extra !== null) grant = { ...grant, extra };
+    const isWhole = policy === null || policy.authorize.length === 0 || grant?.isAuthorized === true;
+    if (grant !== null && extra !== null && isWhole) grant = { ...grant, extra };
     const asked = { controller, policy: rule, state, context, grant, onAdmitted, verdict, fresh };
     return this.#watches.keep(client, asked);
   }
@@ -561,6 +619,7 @@ class AuthGate {
       enabled: true,
       asksRights: false,
       preAuthorize: EMPTY_LEVELS,
+      authorize: EMPTY_LEVELS,
     });
     const functions = state.vouched;
     if (functions === null || hasFunctions(this.#identity)) return this.#identity;
@@ -609,6 +668,7 @@ class AuthGate {
     if (client.session) this.#connectionState(client);
     const memory = client.authState;
     if (memory === null) return 0;
+    memory.rechecks++;
     const states = this.#statesOf(memory, subject);
     // Settles by RECHECK_DEADLINE whatever hangs: a look that is late by
     // then is owed (`#owe`), and goes on.
@@ -714,6 +774,7 @@ const createAuthGate = (options, settings = {}) => new AuthGate(options, setting
 const isAuthGate = (value) =>
   Boolean(value) &&
   typeof value.check === 'function' &&
+  typeof value.authorize === 'function' &&
   typeof value.policyFor === 'function' &&
   typeof value.prepare === 'function';
 

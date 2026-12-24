@@ -1153,6 +1153,10 @@ expectAssignable<ErrorCode>(configError.code);
 {
   const preAuthorize: wrpc.PreAuthorizeFunction = async (context, principal, authz, extra) =>
     principal.id === 'a' && authz !== null && extra.args !== undefined;
+  const authorize: wrpc.AuthorizeFunction = async (context, principal, authz, args, extra) => {
+    context.state.owner = principal.id;
+    return args.id === principal.id && extra.via === 'packet';
+  };
   const authenticate: wrpc.AuthenticateFunction = async (context, { principal }) =>
     principal ? { ...principal, expiresAt: Date.now() + 1000 } : null;
   const guarded = wrpc.defineRouter(
@@ -1167,7 +1171,15 @@ expectAssignable<ErrorCode>(configError.code);
   );
   expectAssignable<wrpc.RpcServerOptions>({
     router: guarded,
-    auth: { preAuthorize, revalidate: 30_000, revocation: 'broadcast', challenge: 'Bearer', maxCredentialBytes: 4096 },
+    auth: {
+      preAuthorize,
+      authorize,
+      afterQueue: { maxAge: 'revalidate' },
+      revalidate: 30_000,
+      revocation: 'broadcast',
+      challenge: 'Bearer',
+      maxCredentialBytes: 4096,
+    },
     introspection: { authz: true },
   });
   expectAssignable<wrpc.RpcServerOptions>({ router: guarded, auth: true });
@@ -1185,6 +1197,12 @@ expectAssignable<ErrorCode>(configError.code);
   expectType<Promise<{ checked: number }>>(({} as wrpc.RpcServer).recheck({ subject: 'u1' }));
   expectError(({} as wrpc.RpcServer).recheck({ token: 't' }));
   expectType<ReadonlyArray<wrpc.PreAuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).preAuthorize);
+  expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
+  expectAssignable<wrpc.ServerAuth>({ authorize: false, preAuthorize: false, afterQueue: false });
+  expectError<wrpc.ServerAuth>({ afterQueue: true });
+  expectError<wrpc.ServerAuth>({ afterQueue: { recheck: 'always' } });
+  wrpc.procedure({ queue: { concurrency: 1, before: 'authorize' }, handler: async () => 1 });
+  expectError(wrpc.procedure({ queue: { concurrency: 1, before: 'access' }, handler: async () => 1 }));
   // The router keeps what was written and checks nothing; the gate does.
   for (const { label, levels } of guarded.authLevels()) {
     expectType<string>(label);

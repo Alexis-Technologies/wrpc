@@ -1,8 +1,9 @@
 'use strict';
 
-// The rights of a call (`auth.preAuthorize`) are asked the same way whichever
-// carrier it came over: at the same stage, with the same arguments, and with
-// the same answer to a function that refuses, throws or answers garbage.
+// The rights of a call (`auth.preAuthorize`, `auth.authorize`) are asked the
+// same way whichever carrier it came over: at the same stage, with the same
+// arguments, and with the same answer to a function that refuses, throws,
+// hangs or answers garbage.
 //
 // Not a *.test.js. `runRightsContract(carrier)` takes the carriers of the
 // lifecycle contract (lifecycle-contract.js) and registers its cases in the
@@ -14,6 +15,7 @@ const { it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { defineRouter, procedure, WrpcError } = require('../../index.js');
+const { waitFor } = require('../helpers/wait.js');
 
 const ADA = Object.freeze({ id: 'ada' });
 const signIn = (client) => void (client.session = { token: 't', state: ADA, ended: false });
@@ -37,18 +39,19 @@ const rightsRouter = (ran, { input, output } = {}, isRaw = false) => {
       },
       ...options,
     });
-  const quiet = procedure({ access: 'public', handler: async () => 'quiet' });
-  const units = { life: { echo: endpoint('echo'), quiet } };
+  const http = { method: 'POST', path: '/life/quiet' };
+  const quiet = procedure({ access: 'public', http, handler: async () => 'quiet' });
+  const units = { life: { echo: endpoint('echo'), short: endpoint('short', { timeout: 60 }), quiet } };
   if (isRaw) units.other = { any: procedure({ access: 'public', preParsing: async () => {}, handler: async () => 1 }) };
   return defineRouter(units);
 };
 
 const runRightsContract = (carrier) => {
   const { caseOptions = {} } = carrier;
-  const boot = async (t, auth, { isRaw = false } = {}) => {
+  const boot = async (t, auth, { isRaw = false, hooks = {} } = {}) => {
     const ran = [];
     const router = rightsRouter(ran, carrier.schemas, isRaw);
-    const host = await carrier.open(t, { router, hooks: { onConnect: signIn }, auth, logger: false });
+    const host = await carrier.open(t, { router, hooks: { onConnect: signIn, ...hooks }, auth, logger: false });
     return { ...host, ran };
   };
   const succeeds = (n) => ({ value: carrier.answers === false ? undefined : { n } });
@@ -92,11 +95,59 @@ const runRightsContract = (carrier) => {
       [async () => Promise.reject(new Error('a bug')), { code: 403 }],
       [throws(new WrpcError('No such record', { code: 404 })), { code: 404 }],
     ];
-    for (const [preAuthorize, expected] of words) {
-      const { call, ran } = await boot(t, { preAuthorize });
-      assert.deepEqual(await call('echo', { n: 1 }), expected, String(preAuthorize));
-      assert.equal(ran.length, 'value' in expected ? 1 : 0);
+    for (const [word, expected] of words) {
+      for (const stage of ['preAuthorize', 'authorize']) {
+        const { call, ran } = await boot(t, { [stage]: word });
+        assert.deepEqual(await call('echo', { n: 1 }), expected, `${stage}: ${word}`);
+        assert.equal(ran.length, 'value' in expected ? 1 : 0);
+      }
     }
+  });
+
+  it(
+    'should ask authorize between validation and preHandler, with the args as they were validated',
+    caseOptions,
+    async (t) => {
+      const order = [];
+      const asked = [];
+      // A batch carries another call beside the one that is asked about.
+      const said = (name) => async (context) => void (context.method.endsWith('/echo') && order.push(name));
+      const authorize = async (context, principal, authz, args, extra) => {
+        order.push('authorize');
+        asked.push([principal, authz, args.body, extra.args === args]);
+        context.state.record = { owner: principal.id };
+        return args.body.n > 0;
+      };
+      const preAuthorize = () => order.push('preAuthorize') > 0;
+      const hooks = { preValidation: said('preValidation'), preHandler: said('preHandler') };
+      const { call, ran } = await boot(t, { preAuthorize, authorize }, { hooks });
+      assert.deepEqual(await call('echo', { n: 1 }), succeeds(1));
+      assert.deepEqual(order, ['preAuthorize', 'preValidation', 'authorize', 'preHandler']);
+      order.length = 0;
+      assert.deepEqual(await call('echo', { n: -1 }), { code: 403 });
+      assert.deepEqual(order, ['preAuthorize', 'preValidation', 'authorize']);
+      if (!carrier.schemas) {
+        order.length = 0;
+        assert.deepEqual(await call('echo', { n: 'x' }), { code: 400 });
+        assert.deepEqual(order, ['preAuthorize', 'preValidation'], 'args that do not hold are asked about by nobody');
+      }
+      const word = (n) => [ADA, { action: 'echo' }, { n }, true];
+      assert.deepEqual(asked, [word(1), word(-1)]);
+      assert.deepEqual(ran, ['echo']);
+    },
+  );
+
+  it('should hold an authorize that never answers to the timeout of its call', caseOptions, async (t) => {
+    const calls = [];
+    const authorize = (context) => {
+      calls.push(context.client.calls);
+      return new Promise(() => {});
+    };
+    const { call, ran } = await boot(t, { authorize });
+    assert.deepEqual(await call('short', { n: 1 }), { code: 408 });
+    await waitFor(() => calls.every((held) => held.size === 0), 'the call gave its slot back');
+    assert.deepEqual(await call('quiet', {}), { value: carrier.answers === false ? undefined : 'quiet' });
+    assert.deepEqual(ran, []);
   });
 };
 

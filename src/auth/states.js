@@ -84,8 +84,22 @@ const createState = (session, credential, checkedAt, own = false) => ({
 
 // What the rights of one invocation are asked with, kept on its context
 // (`Context#grant`) for whoever asks them again — a feed's looks, a watch's:
-// `extra` is what its functions are handed beside the principal.
-const createGrant = (extra) => ({ extra });
+// `extra` and, for `authorize`, `args` are what its functions are handed
+// beside the principal.
+const createGrant = (extra) => ({
+  extra,
+  args: undefined,
+  // Whether `authorize` has said yes: it is asked again only then — of a
+  // feed that is still being set up it was not asked at all.
+  isAuthorized: false,
+  // When the last word was given — only where a policy has a `maxAge` — and
+  // how many rechecks the connection had heard of when it was asked for: one
+  // that came since makes it a word on what may have changed.
+  at: 0,
+  rechecks: 0,
+});
+
+const rechecksOf = (client) => client.authState?.rechecks ?? 0;
 
 // What the gate remembers of one connection, on the connection itself
 // (`Client#authState`): a revocation walks every one an instance has, and a
@@ -108,6 +122,8 @@ const createMemory = () => ({
   // feed — and the timer of their next look.
   feeds: null,
   timer: null,
+  // How many times this connection was asked about anew (a recheck).
+  rechecks: 0,
 });
 
 // Why an identity may not go on, whatever the policy: it was revoked, its
@@ -153,6 +169,7 @@ module.exports = {
   isExpired,
   createState,
   createGrant,
+  rechecksOf,
   createMemory,
   overOf,
   intervalOf,

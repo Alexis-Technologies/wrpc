@@ -47,7 +47,7 @@ const NO_CODEC = Object.freeze({
 // it comes before: whoever waits in it has been through what is above, and
 // holds what it took there. A level of the host's and the router's for all,
 // a procedure's own as `queue.before`.
-const QUEUE_PLACES = Object.freeze(['preValidation', 'preHandler', 'handler']);
+const QUEUE_PLACES = Object.freeze(['preValidation', 'authorize', 'preHandler', 'handler']);
 const queuePlaceOf = (value, name, label) => {
   if (value === undefined || QUEUE_PLACES.includes(value)) return value;
   throw new ConfigError(`${label}: ${name} must be one of '${QUEUE_PLACES.join("', '")}'`);

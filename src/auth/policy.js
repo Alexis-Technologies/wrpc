@@ -15,7 +15,7 @@ const MAX_TIMER = 2 ** 31 - 1;
 // expired in the store under a live socket.
 const DEFAULT_REVALIDATE = 60_000;
 
-const BASE_FIELDS = ['enabled', 'authenticate', 'preAuthorize', 'revalidate', 'merge'];
+const BASE_FIELDS = ['enabled', 'authenticate', 'preAuthorize', 'authorize', 'revalidate', 'afterQueue', 'merge'];
 // The fields a level adds to the base. A field of another level is refused
 // by name: `revocation` on a procedure would be read by nothing.
 const LEVEL_FIELDS = {
@@ -81,6 +81,27 @@ const checkRevalidate = (value, label) => {
   throw new ConfigError(`${label}: auth.revalidate must be 'call' or milliseconds from 0 to 2^31 - 1`);
 };
 
+// What of a call's rights is asked again once it has its slot of a queue:
+// `false` for nothing, else the fields it names — the others are a level's
+// above. `recheck`: a session that ended meanwhile, and a recheck that came;
+// `maxAge`: a right given longer ago than that.
+const NEVER_AGAIN = Object.freeze({ recheck: false, maxAge: 0 });
+const isAge = (value) => value === 'revalidate' || (Number.isInteger(value) && value >= 0 && value <= MAX_TIMER);
+const normalizeAfterQueue = (value, label) => {
+  if (value === false) return NEVER_AGAIN;
+  if (!isPlainObject(value)) throw new ConfigError(`${label}: auth.afterQueue must be false or { recheck?, maxAge? }`);
+  const { recheck, maxAge, ...rest } = value;
+  const unknown = Object.keys(rest);
+  if (unknown.length > 0) throw new ConfigError(`${label}: unknown key auth.afterQueue.${unknown[0]}`);
+  if (recheck !== undefined && typeof recheck !== 'boolean') {
+    throw new ConfigError(`${label}: auth.afterQueue.recheck must be a boolean`);
+  }
+  if (maxAge !== undefined && !isAge(maxAge)) {
+    throw new ConfigError(`${label}: auth.afterQueue.maxAge must be 'revalidate' or milliseconds from 0 to 2^31 - 1`);
+  }
+  return Object.freeze({ recheck, maxAge });
+};
+
 const checkServerField = (key, value, label) => {
   if (key === 'revocation' && !REVOCATION_MODES.has(value)) {
     throw new ConfigError(`${label}: auth.revocation must be 'broadcast' or 'local'`);
@@ -100,7 +121,9 @@ const createPatch = () => ({
   identity: undefined,
   authenticate: null,
   preAuthorize: null,
+  authorize: null,
   revalidate: undefined,
+  afterQueue: null,
   merge: undefined,
   authz: undefined,
   revocation: undefined,
@@ -143,7 +166,7 @@ const normalizeAuth = (value, level, label) => {
       } else {
         throw new ConfigError(`${label}: auth.authenticate must be 'connection', 'call' or a function`);
       }
-    } else if (key === 'preAuthorize') {
+    } else if (key === 'preAuthorize' || key === 'authorize') {
       if (field !== false && typeof field !== 'function') {
         throw new ConfigError(`${label}: auth.${key} must be a function or false`);
       }
@@ -151,6 +174,8 @@ const normalizeAuth = (value, level, label) => {
     } else if (key === 'revalidate') {
       checkRevalidate(field, label);
       patch.revalidate = field;
+    } else if (key === 'afterQueue') {
+      patch.afterQueue = normalizeAfterQueue(field, label);
     } else if (key === 'merge') {
       if (!MERGE_MODES.has(field)) throw new ConfigError(`${label}: auth.merge must be 'replace' or 'compose'`);
       patch.merge = field;
@@ -193,6 +218,9 @@ const resolveAuth = (levels) => {
   let merge = 'replace';
   let authenticate = EMPTY_LIST;
   let preAuthorize = EMPTY_LIST;
+  let authorize = EMPTY_LIST;
+  let recheck = true;
+  let maxAge = 0;
   let authz = undefined;
   for (let i = 0; i < levels.length; i++) {
     const patch = levels[i];
@@ -202,17 +230,24 @@ const resolveAuth = (levels) => {
     if (patch.revalidate !== undefined) revalidate = patch.revalidate;
     authenticate = layerList(authenticate, patch.authenticate, merge);
     preAuthorize = layerList(preAuthorize, patch.preAuthorize, merge);
+    authorize = layerList(authorize, patch.authorize, merge);
+    recheck = patch.afterQueue?.recheck ?? recheck;
+    maxAge = patch.afterQueue?.maxAge ?? maxAge;
     if (patch.authz === undefined) continue;
     authz = isPlainObject(authz) && isPlainObject(patch.authz) ? { ...authz, ...patch.authz } : patch.authz;
   }
+  if (maxAge === 'revalidate') maxAge = revalidate === 'call' ? DEFAULT_REVALIDATE : revalidate;
   return Object.freeze({
     enabled,
     identity,
     revalidate,
+    // What is asked again behind a queue, or null for nothing.
+    afterQueue: recheck || maxAge > 0 ? Object.freeze({ recheck, maxAge }) : null,
     authenticate: Object.freeze(authenticate),
     // Whether it asks a right at all: what needs the args of an invocation.
-    asksRights: preAuthorize.length > 0,
+    asksRights: preAuthorize.length + authorize.length > 0,
     preAuthorize: Object.freeze(preAuthorize),
+    authorize: Object.freeze(authorize),
     authz,
   });
 };

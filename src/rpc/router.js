@@ -783,7 +783,12 @@ class Procedure {
         });
       }
     }
-    if (call !== null) call.args = input;
+    if (call !== null) {
+      call.args = input;
+      const asked = call.rights === null ? null : call.rights.authorize(input, extra);
+      if (asked !== null) await asked;
+      if (isGivenUp(context)) return;
+    }
     if (hooks.preHandler.length > 0) await runHooks(hooks.preHandler, context, input, extra);
     if (call !== null) call.start();
     const source = this.handler(context, input, options);
@@ -848,6 +853,20 @@ class Procedure {
     }
   }
 
+  // A slot of the queue, and the word that whoever waited for it may still
+  // have it (the policy's `afterQueue`); one that may not gives it back.
+  async #enter(context, deadline, rights) {
+    await this.#acquire(context, deadline);
+    if (rights === null) return;
+    try {
+      const asked = rights.afterQueue();
+      if (asked !== null) await asked;
+    } catch (error) {
+      this.semaphore.leave();
+      throw error;
+    }
+  }
+
   // How many milliseconds one call has, 0 for no deadline. `budget` is the
   // CALLER's (the packet's optional `timeout` field — CallOptions.timeout,
   // the gRPC-deadline shape). It can only SHORTEN the procedure's own limit,
@@ -888,13 +907,14 @@ class Procedure {
     // wait costs what the phases before it took, for as long as it lasts.
     const queued = this.semaphore === null ? null : (compiled?.settings ?? this.settings).queueBefore;
     const extra = call === null ? undefined : call.extra;
+    const rights = call === null ? null : call.rights;
     let held = false;
     let handlerStarted = false;
     try {
       const inputValidator = compiled === null ? this.input : compiled.input;
       const outputValidator = compiled === null ? null : compiled.output;
       if (queued === 'preValidation') {
-        await this.#acquire(context, deadline);
+        await this.#enter(context, deadline, rights);
         held = true;
       }
       if (hooks.preValidation.length > 0) {
@@ -915,17 +935,27 @@ class Procedure {
         }
       }
       if (call !== null) call.args = args;
+      if (queued === 'authorize') {
+        await this.#enter(context, deadline, rights);
+        held = true;
+      }
+      if (rights !== null) {
+        const asked = rights.authorize(args, extra);
+        if (asked !== null) await asked;
+        if (isOver(context, deadline)) return undefined;
+      }
       // The default, and what a procedure driven by hand resolves nothing to.
       if (queued !== null && !held && queued !== 'handler') {
-        await this.#acquire(context, deadline);
+        await this.#enter(context, deadline, rights);
         held = true;
+        if (isOver(context, deadline)) return undefined;
       }
       if (hooks.preHandler.length > 0) {
         await runHooks(hooks.preHandler, context, args, extra);
         if (isOver(context, deadline)) return undefined;
       }
       if (queued !== null && !held) {
-        await this.#acquire(context, deadline);
+        await this.#enter(context, deadline, rights);
         held = true;
       }
       // A validator may take its time as well.

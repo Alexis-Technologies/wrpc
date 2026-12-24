@@ -74,11 +74,12 @@ export type SubscriptionHandler = ProcedureHandler;
 
 /**
  * Where a procedure's queue stands: before `preValidation` whoever waits
- * holds nothing, valid or not; before `preHandler` (the default) only valid
- * calls wait, still holding nothing; before `handler` a waiting call holds
+ * holds nothing, valid or not; before `authorize` only valid calls wait, and
+ * the queue bounds what that function asks as well; before `preHandler` (the
+ * default) only valid calls with the right to run, still holding nothing; before `handler` a waiting call holds
  * whatever its preHandler hooks took — a transaction, a connection.
  */
-export type QueuePlace = 'preValidation' | 'preHandler' | 'handler';
+export type QueuePlace = 'preValidation' | 'authorize' | 'preHandler' | 'handler';
 
 export interface QueueOptions {
   concurrency: number;
@@ -976,6 +977,37 @@ export type PreAuthorizeFunction = (
 ) => boolean | Promise<boolean>;
 
 /**
+ * Decides the right to the very thing a call names, once its args are parsed
+ * and validated; anything but `true` refuses with 403 `forbidden`. Asked
+ * again, with the same args, while a feed, a watch or a room of the call
+ * lasts. What it loads can wait on `context.state` for the handler.
+ */
+export type AuthorizeFunction = (
+  context: Context,
+  principal: Principal,
+  authz: unknown,
+  args: any,
+  extra: HookExtra,
+) => boolean | Promise<boolean>;
+
+/**
+ * What of a call's rights is asked again once it has its slot of a `queue`,
+ * where it was given them before it waited.
+ */
+export interface AfterQueue {
+  /**
+   * A session that ended meanwhile is a 401, and a `recheck` that came asks
+   * the rights again. Default true.
+   */
+  recheck?: boolean;
+  /**
+   * Rights given longer ago than this many milliseconds are asked again;
+   * `'revalidate'` is the policy's own interval. Default 0: never by age.
+   */
+  maxAge?: number | 'revalidate';
+}
+
+/**
  * The per-call auth policy, shared by every level — server or host, router,
  * unit, procedure. Each level adds only its own fields (ServerAuth,
  * UnitAuth, ProcedureAuth). `true` / `false` are the `{ enabled }`
@@ -988,8 +1020,12 @@ export interface AuthPolicy {
   authenticate?: 'connection' | 'call' | AuthenticateFunction;
   /** Asked before the payload is parsed; false drops every inherited one. */
   preAuthorize?: false | PreAuthorizeFunction;
+  /** Asked once the args are parsed and validated; false drops every inherited one. */
+  authorize?: false | AuthorizeFunction;
   /** Milliseconds between store reads of a connection's session (default 60000); 0 never; 'call' every call. */
   revalidate?: number | 'call';
+  /** What a call that waited in a `queue` is asked again; false: nothing. Each field is a level's own. */
+  afterQueue?: false | AfterQueue;
   /** How this level's functions join the inherited ones; inherited itself, default 'replace'. */
   merge?: 'replace' | 'compose';
 }
@@ -1017,7 +1053,7 @@ export interface UnitAuth extends AuthPolicy {
 
 /** A procedure's level (also an inbound event handler's). */
 export interface ProcedureAuth extends AuthPolicy {
-  /** Opaque to wrpc: the third argument of `preAuthorize`. */
+  /** Opaque to wrpc: the third argument of `preAuthorize` and `authorize`. */
   authz?: unknown;
 }
 
@@ -1025,7 +1061,7 @@ export interface ProcedureAuth extends AuthPolicy {
 export interface ClusterHandlerAuth extends AuthPolicy {
   /** 'principal': the caller an ask carries is checked before the handler; 'node': the asking node is trusted. */
   identity?: 'node' | 'principal';
-  /** Opaque to wrpc: the third argument of `preAuthorize`. */
+  /** Opaque to wrpc: the third argument of `preAuthorize` and `authorize`. */
   authz?: unknown;
 }
 
@@ -1046,6 +1082,9 @@ export interface EffectiveAuthPolicy {
   /** Whether it asks a right at all. */
   readonly asksRights: boolean;
   readonly preAuthorize: ReadonlyArray<PreAuthorizeFunction>;
+  readonly authorize: ReadonlyArray<AuthorizeFunction>;
+  /** What is asked again behind a queue; null for nothing. */
+  readonly afterQueue: Readonly<{ recheck: boolean; maxAge: number }> | null;
   readonly authz: unknown;
 }
 
@@ -1078,6 +1117,19 @@ export interface AuthGate {
     credential?: string | null,
     extra?: HookExtra | null,
   ): Error | null | Promise<Error | null>;
+  /**
+   * The right to what the validated args name, of an invocation `check`
+   * admitted: null, the refusal, or a promise of either.
+   */
+  authorize(
+    client: Client,
+    context: Context,
+    policy: EffectiveAuthPolicy,
+    args: unknown,
+    extra?: HookExtra | null,
+  ): Error | null | Promise<Error | null>;
+  /** Whether a call that waited in a queue may still run: answers as `check` does. */
+  afterQueue(client: Client, context: Context, policy: EffectiveAuthPolicy): Error | null | Promise<Error | null>;
   /** The same admission for a principal another node asserted (a cluster ask). */
   admitPrincipal(
     log: WrpcLogger,
