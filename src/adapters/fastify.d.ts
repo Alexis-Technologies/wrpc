@@ -62,8 +62,10 @@ export interface RestHooks extends Omit<HandshakeRoute, 'config'> {
 /**
  * Declared REST routes without wRPC — the way out when its lifecycle is
  * what broke. `'fastify'`: fastify runs the route alone and calls the
- * handler itself; `access`, `auth`, the session, `input`, `output`,
- * `queue`, `timeout`, wRPC's hooks and its telemetry do not hold there.
+ * handler itself; `access`, the session, `input`, `output`, `queue`,
+ * `timeout`, wRPC's hooks and its telemetry do not hold there. The rights of
+ * a policy (`preAuthorize`, `authorize`) do, for the principal `context`
+ * answers.
  */
 export interface RestOptions {
   /**
@@ -74,7 +76,11 @@ export interface RestOptions {
   lifecycle?: 'wrpc' | 'fastify' | ((route: RestRouteInfo, raw: IncomingMessage) => 'wrpc' | 'fastify');
   /** The hooks of the `'fastify'` mode alone: its guards. */
   hooks?: RestHooks | ((route: RestRouteInfo) => RestHooks | null | undefined);
-  /** Laid over the context a handler gets there, which has no session, client or principal. */
+  /**
+   * Laid over the context a handler gets there, which has no session, client
+   * or principal. Its `principal` is whose rights are asked: required where a
+   * procedure asks any, and a caller without one is a 403.
+   */
   context?: (request: any, reply: any) => object | Promise<object>;
   /**
    * A procedure that is not public, with no guard in `hooks`, is refused
@@ -82,6 +88,12 @@ export interface RestOptions {
    * application whose own hooks guard it (`request.routeOptions.config.wrpc.lifecycle`).
    */
   unguarded?: boolean;
+  /**
+   * `false`: the rights of a policy are not asked in the `'fastify'` mode —
+   * for an application whose `hooks` ask them — and a warning says of which
+   * procedures when the plugin is registered. Default true.
+   */
+  authorize?: boolean;
 }
 
 export interface WrpcFastifyOptions extends Partial<RpcServerOptions> {

@@ -7,18 +7,24 @@
 // work: the route is fastify's from end to end, and calls the procedure's
 // handler itself. No Client, no session, no gate, no dispatcher: nothing
 // here is reached through any of them, which is the point. What a procedure
-// said to them therefore does not hold — `access`, `auth`, `input`,
-// `queue`, `timeout`, its hooks — and its guards are `rest.hooks`,
-// checked when the host starts, not in the hour the switch is thrown.
+// said to them therefore does not hold — `access`, who the caller is,
+// `input`, `queue`, `timeout`, its hooks — and its guards are `rest.hooks`,
+// checked when the host starts, not in the hour the switch is thrown. What
+// does hold is its rights: the policy's `preAuthorize` and `authorize` are the
+// application's own functions, taken off the policy when the route is
+// registered and called here with the principal `rest.context` answers.
 //
-//   app.onRequest → … → app.preHandler → rest.hooks → handler →
-//   preSerialization → app.onSend → app.onResponse
+//   app.onRequest → … → app.preHandler → rest.hooks → rest.context →
+//   preAuthorize → authorize → handler → preSerialization → app.onSend →
+//   app.onResponse
 
 const { effectiveSchema } = require('../rpc/router.js');
 const { RESERVED_HEADERS, checkHeader, isJsonType, kindOf, leavesAsIs } = require('../rpc/rest.js');
 const { buildMeta } = require('../rpc/client.js');
 const { declaredData } = require('../rpc/meta.js');
 const { codeOf, clip, levelFor } = require('../rpc/errors.js');
+const { plainExtra } = require('../lifecycle.js');
+const { refusal, codedOf, isExpired } = require('../auth/states.js');
 const { eachHeader, onResponseOver } = require('./common.js');
 const { ConfigError, ArgumentError, ClosedError, WrpcError } = require('../errors.js');
 
@@ -43,7 +49,7 @@ const HOOKS = new Set([
   'onTimeout',
   'onRequestAbort',
 ]);
-const REST_KEYS = new Set(['lifecycle', 'hooks', 'context', 'unguarded']);
+const REST_KEYS = new Set(['lifecycle', 'hooks', 'context', 'unguarded', 'authorize']);
 
 const optionalFunction = (value, name) => {
   if (value === undefined || typeof value === 'function') return value ?? null;
@@ -53,13 +59,15 @@ const optionalFunction = (value, name) => {
 /** The plugin's `rest` option, checked. */
 const normalizeRest = (rest = {}) => {
   if (typeof rest !== 'object' || rest === null || Array.isArray(rest)) {
-    throw new ConfigError('wrpcFastify: rest must be an object { lifecycle?, hooks?, context?, unguarded? }');
+    throw new ConfigError(
+      'wrpcFastify: rest must be an object { lifecycle?, hooks?, context?, unguarded?, authorize? }',
+    );
   }
   const keys = Object.keys(rest);
   for (let i = 0; i < keys.length; i++) {
     if (!REST_KEYS.has(keys[i])) throw new ConfigError(`wrpcFastify: unknown key rest.${keys[i]}`);
   }
-  const { lifecycle = 'wrpc', hooks = null, unguarded = false } = rest;
+  const { lifecycle = 'wrpc', hooks = null, unguarded = false, authorize = true } = rest;
   if (typeof lifecycle !== 'function' && !MODES.has(lifecycle)) {
     throw new ConfigError("wrpcFastify: rest.lifecycle must be 'wrpc', 'fastify' or a function that answers one");
   }
@@ -67,7 +75,8 @@ const normalizeRest = (rest = {}) => {
     throw new ConfigError('wrpcFastify: rest.hooks must be an object of fastify hooks, or a function that answers one');
   }
   if (typeof unguarded !== 'boolean') throw new ConfigError('wrpcFastify: rest.unguarded must be a boolean');
-  return { lifecycle, hooks, context: optionalFunction(rest.context, 'context'), unguarded };
+  if (typeof authorize !== 'boolean') throw new ConfigError('wrpcFastify: rest.authorize must be a boolean');
+  return { lifecycle, hooks, context: optionalFunction(rest.context, 'context'), unguarded, authorize };
 };
 
 // The hooks of one route in this mode.
@@ -177,6 +186,33 @@ const answerOf = (reply, result) => {
     : result;
 };
 
+// The rights of a procedure, as its gate would ask them: every function in
+// turn, `true` alone allows, and one that threw has not. Nobody but the
+// application says who the caller is here, and a caller nobody named has no
+// right to anything.
+const askRights = async (log, context, policy, args) => {
+  const { principal, method, request } = context;
+  if (principal === null || typeof principal !== 'object') throw refusal(403, 'forbidden');
+  if (isExpired(principal, Date.now())) throw refusal(401, 'expired');
+  const extra = plainExtra({ transport: 'http', via: 'rest', part: 'body', args, source: request });
+  const { preAuthorize, authorize, authz } = policy;
+  const asks = [];
+  for (const ask of preAuthorize) asks.push(['preAuthorize', () => ask(context, principal, authz, extra)]);
+  for (const ask of authorize) asks.push(['authorize', () => ask(context, principal, authz, args, extra)]);
+  for (const [stage, ask] of asks) {
+    let allowed = false;
+    try {
+      allowed = await ask();
+    } catch (error) {
+      const coded = codedOf(error, context);
+      if (coded !== null) throw coded;
+      log.warn({ event: 'auth.authorize.failed', stage, err: error, method });
+      throw refusal(403, 'forbidden', error);
+    }
+    if (allowed !== true) throw refusal(403, 'forbidden');
+  }
+};
+
 // What a handler threw, as a call of its would be answered: a status it did
 // not mean for the caller is a 500 (codeOf) — the error itself its cause.
 const failureOf = (error) => {
@@ -266,6 +302,15 @@ class Bypass {
     return mode;
   }
 
+  // The policy whose rights are asked of a caller of `proc`, read off the
+  // gate once — when the plugin is registered — or null where it asks none.
+  #rightsOf(proc) {
+    const { authGate, router } = this.#rpc;
+    if (authGate === null || proc.access === 'public') return null;
+    const policy = authGate.policyFor(router, proc);
+    return policy !== null && policy.asksRights ? policy : null;
+  }
+
   /**
    * Refuses, or says, what would be open to anybody: checked when the host
    * is built, for a switch nobody rehearsed.
@@ -274,11 +319,13 @@ class Bypass {
     if (!this.isOn) return;
     const open = [];
     const idle = [];
+    const asked = [];
     for (let i = 0; i < routes.length; i++) {
       const route = routes[i];
       const label = `${route.unit}/${route.method}`;
       const { procedure } = route;
       if (procedure.access !== 'public' && !isGuarded(hooksOf(this.#rest.hooks, route))) open.push(label);
+      if (this.#rightsOf(procedure) !== null) asked.push(label);
       const parts = idleOf(this.#rpc.router, procedure);
       if (parts.length > 0) idle.push(`${label}: ${parts.join(', ')}`);
     }
@@ -289,7 +336,17 @@ class Bypass {
           'or say rest.unguarded: true where the application guards them itself',
       );
     }
+    if (asked.length > 0 && this.#rest.authorize && this.#rest.context === null) {
+      throw new ConfigError(
+        `wrpcFastify: ${asked.join(', ')} ask a right (auth.preAuthorize, auth.authorize), and nobody says whose under ` +
+          "rest.lifecycle 'fastify' — give rest.context, a function that answers { principal }, " +
+          'or say rest.authorize: false where rest.hooks asks it',
+      );
+    }
     if (open.length > 0) this.#rpc.log.warn({ event: 'rest.unguarded', procedures: open });
+    if (asked.length > 0 && !this.#rest.authorize) {
+      this.#rpc.log.warn({ event: 'rest.unauthorized', procedures: asked });
+    }
     if (idle.length > 0) this.#rpc.log.info({ event: 'rest.bypass', procedures: idle });
   }
 
@@ -308,7 +365,8 @@ class Bypass {
   /** The route of one procedure, fastify's alone. `failed`: how its errors are answered. */
   options(route, { url, compilers, appErrors, failed, twin }) {
     const { procedure: proc, http } = route;
-    const { context: extend } = this.#rest;
+    const { context: extend, authorize } = this.#rest;
+    const rights = authorize ? this.#rightsOf(proc) : null;
     const schema = appErrors ? (proc.schema ?? undefined) : effectiveSchema(proc);
     const handler = async (request, reply) => {
       const context = new BypassContext(this.#rpc, route, request, reply);
@@ -316,8 +374,10 @@ class Bypass {
       if (http.headers) eachHeader(http.headers, (name, value) => reply.header(name, value));
       if (http.status !== null) reply.code(http.status);
       const { params, query, body } = request;
+      const args = { params, query, body: body ?? undefined };
       try {
-        return answerOf(reply, await proc.handler(context, { params, query, body: body ?? undefined }));
+        if (rights !== null) await askRights(this.#rpc.log, context, rights, args);
+        return answerOf(reply, await proc.handler(context, args));
       } catch (error) {
         this.#failed(route, error);
         // Under `restErrors: 'app'` the error is the application's, whole.

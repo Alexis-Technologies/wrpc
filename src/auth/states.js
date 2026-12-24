@@ -32,6 +32,18 @@ const unavailable = () => {
   return error;
 };
 
+// A thrown error with a wrpc status is the function's own answer, and null
+// for any other: a bug or an outage of the application's.
+// Inside a host framework its function says the status in `statusCode`, as
+// `codeOf` in src/rpc/errors.js reads it.
+const codedOf = (error, context) => {
+  if (typeof error?.code === 'number') return error;
+  const { statusCode, message, details, expose } = error ?? {};
+  const isStatus = Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599;
+  if (!isStatus || (context.request ?? null) === null) return null;
+  return new WrpcError(message, { code: statusCode, details, expose });
+};
+
 const isThenable = (value) => value !== null && typeof value === 'object' && typeof value.then === 'function';
 
 const isExpired = (principal, now) => {
@@ -165,6 +177,7 @@ module.exports = {
   refusal,
   STORE_DOWN,
   unavailable,
+  codedOf,
   isThenable,
   isExpired,
   createState,

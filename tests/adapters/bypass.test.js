@@ -633,3 +633,146 @@ describe('RPC switched off', () => {
     await assert.rejects(boot(t, { router: router(), acceptRpc: 'no' }), /acceptRpc must be a boolean or a function/);
   });
 });
+
+describe('the rights of a route that fastify runs alone', () => {
+  const ADA = Object.freeze({ id: 'ada', orgs: ['o1'] });
+  // Whoever the header names; the application's own `authenticate`.
+  const authenticate = async (request) => {
+    request.user = request.headers.who === 'ada' ? ADA : null;
+  };
+  const guarded = (asked, auth, rest = {}, options = {}) => ({
+    router: defineRouter({
+      orgs: {
+        auth: { authz: { resource: 'org' } },
+        read: procedure({
+          http: { method: 'POST', path: '/orgs/:id' },
+          auth: { authz: { action: 'read' } },
+          handler: async (context, { body }) => ({ ...context.state.org, ...body }),
+        }),
+        open: procedure({ ...PUBLIC, http: { method: 'GET', path: '/open' }, handler: async () => 'open' }),
+        off: procedure({ auth: false, http: { method: 'GET', path: '/off' }, handler: async () => 'off' }),
+      },
+    }),
+    sessions: { transport: bearerTransport() },
+    auth,
+    rest: {
+      hooks: { preValidation: authenticate },
+      context: (request) => ({ principal: request.user }),
+      ...rest,
+    },
+    ...options,
+  });
+  const ask = (call, id, who = 'ada') =>
+    call('POST', `/api/orgs/${id}`, { headers: { who, authorization: 'Bearer t' }, payload: { a: 1 } });
+  const isMember = (principal, args) => principal.orgs.includes(args.params.id);
+
+  it('should answer as the lifecycle of wRPC does, in either mode', caseOptions, async (t) => {
+    const asked = [];
+    const auth = {
+      preAuthorize: (context, principal, authz, extra) => {
+        asked.push(['preAuthorize', principal, authz, extra.args, extra.via, extra.transport]);
+        return true;
+      },
+      authorize: async (context, principal, authz, args, extra) => {
+        asked.push(['authorize', principal, authz, args, extra.via, extra.transport]);
+        context.state.org = { id: args.params.id };
+        return isMember(principal, args);
+      },
+    };
+    let mode = 'wrpc';
+    const { app, call } = await boot(t, guarded(asked, auth, { lifecycle: () => mode }));
+    app.wrpc.sessions.create('t', ADA);
+    await timers.setImmediate();
+    const answers = {};
+    const words = {};
+    for (mode of ['wrpc', 'fastify']) {
+      asked.length = 0;
+      const [mine, other] = [await ask(call, 'o1'), await ask(call, 'o2')];
+      answers[mode] = [mine.status, mine.body, other.status, other.body];
+      words[mode] = JSON.parse(JSON.stringify(asked));
+    }
+    assert.deepEqual(answers.wrpc, [
+      200,
+      { id: 'o1', a: 1 },
+      403,
+      { message: 'Forbidden', code: 403, details: { reason: 'forbidden' } },
+    ]);
+    assert.deepEqual(answers.fastify, answers.wrpc);
+    assert.deepEqual(words.fastify, words.wrpc);
+    assert.equal(words.wrpc.length, 4);
+  });
+
+  it(
+    'should refuse a caller nobody named, one that expired, and a function that did not say yes',
+    caseOptions,
+    async (t) => {
+      const log = recorder();
+      let word = () => true;
+      const principals = { ada: ADA, late: { id: 'late', expiresAt: 1 } };
+      const rest = {
+        lifecycle: 'fastify',
+        context: (request) => ({ principal: principals[request.headers.who] ?? null }),
+      };
+      const auth = { authorize: (...args) => word(...args) };
+      const { call } = await boot(t, guarded([], auth, rest, { logger: log.writer }));
+      const said = async (who) => {
+        const { status, body } = await ask(call, 'o1', who);
+        return [status, body.details?.reason];
+      };
+      assert.deepEqual(await said('nobody'), [403, 'forbidden']);
+      assert.deepEqual(await said('late'), [401, 'expired']);
+      const throws = (error) => () => {
+        throw error;
+      };
+      const words = [
+        [() => undefined, [403, 'forbidden']],
+        [async () => 'yes', [403, 'forbidden']],
+        // What a function written for a call reads of its connection.
+        [(context) => context.client.id !== null, [403, 'forbidden']],
+        [throws(coded('No such org', 404)), [404, undefined]],
+        [throws(Object.assign(new Error('Gone'), { statusCode: 410 })), [410, undefined]],
+        [() => true, [200, undefined]],
+      ];
+      for (const [own, expected] of words) {
+        word = own;
+        assert.deepEqual(await said('ada'), expected);
+      }
+      const line = log.find('auth.authorize.failed');
+      assert.deepEqual([line.stage, line.method, line.err.name], ['authorize', 'orgs/read', 'TypeError']);
+    },
+  );
+
+  it('should ask nothing for what is public or keeps no policy', caseOptions, async (t) => {
+    const auth = { authorize: never };
+    const { call } = await boot(t, guarded([], auth, { lifecycle: 'fastify' }));
+    assert.deepEqual((await call('GET', '/api/open')).body, 'open');
+    assert.deepEqual((await call('GET', '/api/off')).body, 'off');
+  });
+
+  it(
+    'should refuse to start where nobody says whose the rights are, unless told that the hooks ask',
+    caseOptions,
+    async (t) => {
+      const auth = { authorize: () => false };
+      for (const lifecycle of ['fastify', () => 'wrpc']) {
+        await assert.rejects(boot(t, guarded([], auth, { lifecycle, context: undefined })), {
+          name: 'ConfigError',
+          message: /orgs\/read ask a right .* give rest\.context/,
+        });
+      }
+      // Neither the mode of wRPC alone nor a policy without rights needs it.
+      await boot(t, guarded([], auth, { lifecycle: 'wrpc', context: undefined }));
+      await boot(t, guarded([], {}, { lifecycle: 'fastify', context: undefined }));
+      const log = recorder();
+      const rest = { lifecycle: 'fastify', context: undefined, authorize: false };
+      const { call } = await boot(t, guarded([], auth, rest, { logger: log.writer }));
+      const line = log.find('rest.unauthorized');
+      assert.deepEqual([line.level, line.procedures], ['warn', ['orgs/read']]);
+      assert.equal((await ask(call, 'o1')).status, 200);
+      await assert.rejects(
+        boot(t, guarded([], auth, { lifecycle: 'fastify', authorize: 'no' })),
+        /rest\.authorize must be/,
+      );
+    },
+  );
+});
