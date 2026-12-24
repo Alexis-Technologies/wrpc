@@ -255,6 +255,56 @@ const timeoutRace = (promise, ms) => {
   return Promise.race([promise, failure]).finally(() => clearTimeout(timer));
 };
 
+// The slot one call has of its procedure's queue, given back once whoever says
+// so first: a refusal in front of the handler, the handler's end — or, while
+// no handler has started, the deadline of the call and its abort. A right or a
+// hook that hung in front of it used to keep the slot for good: with a
+// database away for a minute, a queue of one answered 408 until a restart. A
+// handler keeps its own to its end whatever the caller was told: the queue
+// bounds what runs.
+class Slot {
+  #semaphore;
+  #signal;
+  #isHeld = false;
+  #isStarted = false;
+  #isGivenUp = false;
+
+  constructor(semaphore, signal) {
+    this.#semaphore = semaphore;
+    this.#signal = signal;
+    signal?.addEventListener('abort', this, { once: true });
+  }
+
+  // The abort of the call.
+  handleEvent() {
+    this.giveUp();
+  }
+
+  /** It was let in: given back at once where the call was over by then. */
+  take() {
+    this.#isHeld = true;
+    if (this.#isGivenUp) this.release();
+  }
+
+  /** Whether the handler may start: never without a slot. */
+  start() {
+    this.#isStarted = this.#isHeld;
+    return this.#isStarted;
+  }
+
+  giveUp() {
+    this.#isGivenUp = true;
+    if (!this.#isStarted) this.release();
+  }
+
+  release() {
+    this.#signal?.removeEventListener('abort', this);
+    if (!this.#isHeld) return;
+    this.#isHeld = false;
+    this.#semaphore.leave();
+  }
+}
+
 const procedure = (options) => {
   if (typeof options === 'function') return new Procedure({ handler: options });
   return new Procedure(options);
@@ -857,16 +907,12 @@ class Procedure {
 
   // A slot of the queue, and the word that whoever waited for it may still
   // have it (the policy's `afterQueue`); one that may not gives it back.
-  async #enter(context, deadline, rights) {
+  async #enter(context, deadline, rights, slot) {
     await this.#acquire(context, deadline);
+    slot.take();
     if (rights === null) return;
-    try {
-      const asked = rights.afterQueue();
-      if (asked !== null) await asked;
-    } catch (error) {
-      this.semaphore.leave();
-      throw error;
-    }
+    const asked = rights.afterQueue();
+    if (asked !== null) await asked;
   }
 
   // How many milliseconds one call has, 0 for no deadline. `budget` is the
@@ -890,9 +936,11 @@ class Procedure {
   // where it has no hooks.
   invoke(context, args, hooks = EMPTY_HOOKS, compiled = null, budget = 0, call = null) {
     const limit = this.limitOf(budget);
-    if (limit === 0) return this.#invoke(context, args, hooks, compiled, 0, call);
-    const work = this.#invoke(context, args, hooks, compiled, Date.now() + limit, call);
+    const slot = this.semaphore === null ? null : new Slot(this.semaphore, context.signal ?? null);
+    if (limit === 0) return this.#invoke(context, args, hooks, compiled, 0, call, slot);
+    const work = this.#invoke(context, args, hooks, compiled, Date.now() + limit, call, slot);
     const answer = timeoutRace(work, limit);
+    if (slot !== null) answer.catch(() => slot.giveUp());
     if (this.http === null) return answer;
     // An endpoint may answer a stream, and past the deadline nobody takes it.
     return answer.catch((error) => {
@@ -901,23 +949,22 @@ class Procedure {
     });
   }
 
-  async #invoke(context, args, hooks, compiled, deadline, call) {
+  async #invoke(context, args, hooks, compiled, deadline, call, slot) {
     if (this.kind === SUBSCRIPTION) {
       throw new WrpcError('This procedure is a subscription: use {type:"subscribe"}', { code: 400, expose: true });
     }
     // Where this call waits for its slot of the queue (`queue.before`): a
     // wait costs what the phases before it took, for as long as it lasts.
-    const queued = this.semaphore === null ? null : (compiled?.settings ?? this.settings).queueBefore;
+    const queued = slot === null ? null : (compiled?.settings ?? this.settings).queueBefore;
     const extra = call === null ? undefined : call.extra;
     const rights = call === null ? null : call.rights;
-    let held = false;
-    let handlerStarted = false;
+    let isEntered = false;
     try {
       const inputValidator = compiled === null ? this.input : compiled.input;
       const outputValidator = compiled === null ? null : compiled.output;
       if (queued === 'preValidation') {
-        await this.#enter(context, deadline, rights);
-        held = true;
+        await this.#enter(context, deadline, rights, slot);
+        isEntered = true;
       }
       if (hooks.preValidation.length > 0) {
         await runHooks(hooks.preValidation, context, args, extra);
@@ -938,8 +985,8 @@ class Procedure {
       }
       if (call !== null) call.args = args;
       if (queued === 'authorize') {
-        await this.#enter(context, deadline, rights);
-        held = true;
+        await this.#enter(context, deadline, rights, slot);
+        isEntered = true;
       }
       if (rights !== null) {
         const asked = rights.authorize(args, extra);
@@ -947,23 +994,21 @@ class Procedure {
         if (isOver(context, deadline)) return undefined;
       }
       // The default, and what a procedure driven by hand resolves nothing to.
-      if (queued !== null && !held && queued !== 'handler') {
-        await this.#enter(context, deadline, rights);
-        held = true;
+      if (queued !== null && !isEntered && queued !== 'handler') {
+        await this.#enter(context, deadline, rights, slot);
+        isEntered = true;
         if (isOver(context, deadline)) return undefined;
       }
       if (hooks.preHandler.length > 0) {
         await runHooks(hooks.preHandler, context, args, extra);
         if (isOver(context, deadline)) return undefined;
       }
-      if (queued !== null && !held) {
-        await this.#enter(context, deadline, rights);
-        held = true;
-      }
+      if (queued !== null && !isEntered) await this.#enter(context, deadline, rights, slot);
       // A validator may take its time as well.
       if (isOver(context, deadline)) return undefined;
+      // Given back already: the timer of the deadline was a little early.
+      if (slot !== null && !slot.start()) throw expired();
       if (call !== null) call.start();
-      handlerStarted = true;
       // Called directly rather than through Promise.resolve().then(): the
       // handler starts now instead of a microtask later, and a synchronous
       // throw becomes the rejection it would have been (bench/bench.js).
@@ -973,11 +1018,11 @@ class Procedure {
       } catch (error) {
         invocation = Promise.reject(error);
       }
-      if (this.semaphore) {
+      if (slot !== null) {
         // The queue slot is held until the HANDLER settles: a timeout
         // rejects the caller but cannot cancel the handler, and freeing
         // the slot early would break the concurrency guarantee.
-        const release = () => this.semaphore.leave();
+        const release = () => slot.release();
         invocation.then(release, release);
       }
       const result = await invocation;
@@ -998,8 +1043,8 @@ class Procedure {
       }
       return shaped;
     } finally {
-      // The handler never ran (validation failed) — free the slot here
-      if (held && !handlerStarted) this.semaphore.leave();
+      // The handler never ran — refused, invalid, cancelled.
+      if (slot !== null) slot.giveUp();
     }
   }
 

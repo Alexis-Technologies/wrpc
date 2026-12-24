@@ -266,7 +266,14 @@ new Server({ router, queueBefore: 'preValidation' }); // where it stood before 4
 ```
 
 `timeout` counts from `preValidation` in all four, the wait included. A slot is
-given back the moment a call fails before its handler ran.
+given back the moment a call fails before its handler ran — and, while none has
+started, at the call's `timeout`, its cancel and its caller's disconnect: a right
+or a hook that hangs in front of the handler does not keep it.
+
+::: tip Give a procedure with a queue a `timeout`
+Nothing else ends a call whose `authorize`, or a hook behind the queue, never
+answers and whose caller stays: `concurrency` of those and the queue is shut.
+:::
 
 ::: warning `'handler'` waits with its hands full
 A `preHandler` hook that opened a transaction or took a connection holds it for
