@@ -793,9 +793,9 @@ narrower promise — see
   has handshakes, `request.user` and REST without wRPC;
   [Rate limiting](./docs/guide/rate-limiting.md) a recipe with levels that holds
   on HTTP too.
-- **The size figures** are this release's: the main browser entry is 49.2 KB
+- **The size figures** are this release's: the main browser entry is 49.7 KB
   min+gzip under a 50 KB budget (34.8 in 3.1; about 8 of it are the client's hooks),
-  SSE 50.8 under 51, WebRTC 93.0 under 94, the auth gate 7.1 under 8, the
+  SSE 51.3 under 52, WebRTC 95.4 under 96, the auth gate 8.5 under 9, the
   protoarray codec 21.2 under 22. The home page, the README and four guides still
   quoted older ones.
 - **SECURITY.md** supports `4.x`, and names the per-call gate and the
@@ -803,6 +803,13 @@ narrower promise — see
 
 ### Tooling
 
+- **The options a host takes are held to the typings**
+  (`tests/package/option-keys.test.js`), and what a call leaves in memory is asked
+  of the garbage collector (`tests/rpc/held-args.test.js`), on a server and under
+  fastify.
+- Four of the five critical advisories of the devDependencies are gone; the fifth
+  is the vite of vitepress, which has no release with a patched one. The package
+  itself depends on nothing.
 - **One contract for the lifecycle** (`tests/rpc/lifecycle-contract.js`): the same
   trace of phases over thirteen carriers, the fastify plugin's two ways in on both
   backends, and the client's over eleven. Beside it, over the same ones, what a call

@@ -124,7 +124,8 @@ the hook catches it. For a rule about the *data*, use `preValidation` or
 
 ## Rules that hold everywhere
 
-- **A throw ends the call.** The error's numeric `code` becomes the wire code,
+- **A throw ends the call.** The error's numeric `code` becomes the wire code
+  ([which numbers do](../reference/errors#throwing-from-a-handler)),
   and (for a 4xx, or with `error.expose = true`) its message travels.
 - **An error is an answer.** It passes `onError`, then `onSend` (`head.error`,
   `extra.part` is `'error'`), then `onResponse`. An `onSend` that throws on an

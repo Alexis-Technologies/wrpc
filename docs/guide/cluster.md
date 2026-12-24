@@ -295,8 +295,9 @@ an `expiresAt` that passed, the `authenticate` functions, then the
 the data by `extra.args`, and `authorize`, which is handed it. Their `context` is
 `{ method, cluster: true, from, principal, state }`, with no connection behind it;
 `state` is made anew for every ask, and the handler gets it back. A refusal comes back in
-`errors` as `'401 missing'`, `'401 expired'`, `'401 invalid'` or
-`'403 forbidden'` — the code and the reason, never the text of an error one of
+`errors` as `'401 missing'`, `'401 expired'`, `'401 invalid'`,
+`'403 forbidden'` or — a right whose function threw — `'503 undecided'`: the code
+and the reason, never the text of an error one of
 those functions threw: that stays in the answering node's log
 (`cluster.ask.refused`, `auth.authorize.failed`). `auth: false` on a responder
 keeps it on the asking node's word. It needs `cluster.secret` — an unsigned principal is
