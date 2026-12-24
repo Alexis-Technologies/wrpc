@@ -28,6 +28,7 @@ const {
   HOOK_PHASES,
   normalizeHooks,
   Input,
+  UNPARSED,
   Invocation,
   formOf,
   runHooks,
@@ -401,8 +402,12 @@ class ClientHooks {
     const head = { type, id, method, meta: context.callMeta };
     if (type === 'subscribe') head.lastEventId = lastEventId ?? null;
     const given = input ?? Input.parsed(part, (value) => formOf(null, value), args);
-    const source = () => Object.freeze({ ...head, [given.part]: given.value });
-    const call = new Invocation({ transport: this.#host.transport(), via, head, input: given, source });
+    const call = new Invocation(this.#host.transport(), via, {
+      head: () => head,
+      input: () => given,
+      payload: () => UNPARSED,
+      source: () => Object.freeze({ ...head, [given.part]: given.value }),
+    });
     const attempt = new Attempt(this, this.#lists, context, call);
     if (isHeld) this.#live.add(attempt);
     return attempt;

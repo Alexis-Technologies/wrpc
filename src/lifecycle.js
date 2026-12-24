@@ -107,6 +107,7 @@ const formOf = (codec, value) => {
 };
 
 const UNSET = Symbol('unset');
+const UNPARSED = Symbol('unparsed');
 
 /**
  * The payload of an invocation on its way in: as it arrived (`raw`, what
@@ -246,8 +247,8 @@ class Extra {
    */
   static kept(extra) {
     if (extra === null || !(#invocation in extra)) return extra;
-    const { args, transport, via, input } = extra.#invocation;
-    return args === UNSET ? extra : plainExtra({ transport, via, part: input.part, args });
+    const { args, transport, via } = extra.#invocation;
+    return args === UNSET ? extra : plainExtra({ transport, via, part: extra.part, args });
   }
 
   #invocation;
@@ -274,8 +275,8 @@ class Extra {
   }
 
   get args() {
-    const { args, input } = this.#invocation;
-    return args === UNSET ? input.value : args;
+    const { args } = this.#invocation;
+    return args === UNSET ? this.#invocation.payload : args;
   }
 
   get source() {
@@ -291,7 +292,13 @@ class Extra {
   }
 }
 
-/** What the phases of one invocation share. `head` and `extra` are what its hooks are handed. */
+/**
+ * What the phases of one invocation share. `head` and `extra` are what its
+ * hooks are handed. Each part is made when it is first read: a call whose
+ * policy asks a right has one of these and, without hooks, reads the args
+ * alone — the head, the input and the closures over them, made for each,
+ * were a third of such a call (bench/auth-gate.js).
+ */
 class Invocation {
   // The stage: `args` once parsed, `format`/`part` once something is
   // written, `result`/`error` once it is over.
@@ -312,22 +319,61 @@ class Invocation {
   // What of a gate's policy is asked past the admission (`Rights` in
   // src/rpc/dispatcher.js), or null where nothing is.
   rights = null;
-  #source;
+  #parts;
+  #head = null;
+  #input = null;
+  #extra = null;
+  // Made once, and gone once the handler has been called.
+  #source = null;
+  #hasSource = true;
 
-  constructor({ transport, via, head, input, source }) {
+  /**
+   * `parts` makes what is asked for: `head()`, `input()`, `source(input)`,
+   * and `payload()`, the args of one that came parsed — UNPARSED for any
+   * other.
+   */
+  constructor(transport, via, parts) {
     this.transport = transport;
     this.via = via;
-    this.head = Object.freeze(head);
-    this.input = input;
-    this.#source = source;
-    this.extra = new Extra(this);
+    this.#parts = parts;
   }
 
-  // What arrived, in the shape its carrier gives it — made when it is read,
-  // and gone once the handler has been called.
+  get head() {
+    this.#head ??= Object.freeze(this.#parts.head());
+    return this.#head;
+  }
+
+  get input() {
+    this.#input ??= this.#parts.input();
+    return this.#input;
+  }
+
+  // Of a client, whose attempt reads its answer next.
+  set input(input) {
+    this.#input = input;
+  }
+
+  get extra() {
+    this.#extra ??= new Extra(this);
+    return this.#extra;
+  }
+
+  // What arrived, in the shape its carrier gives it.
   get source() {
-    if (typeof this.#source === 'function') this.#source = this.#source();
+    if (!this.#hasSource) return undefined;
+    this.#source ??= this.#parts.source(this.input);
     return this.#source;
+  }
+
+  // The args as they stand before the Parsing stage: parsed when read.
+  get payload() {
+    const payload = this.#input === null ? this.#parts.payload() : UNPARSED;
+    return payload === UNPARSED ? this.input.value : payload;
+  }
+
+  /** Why the payload did not parse, where somebody has read it. */
+  get failure() {
+    return this.#input === null ? null : this.#input.failure;
   }
 
   /** The args, once there are any. */
@@ -337,22 +383,27 @@ class Invocation {
 
   /** The Parsing stage: the args the invocation works with from here on. */
   parse() {
-    this.args = this.input.value;
+    this.args = this.payload;
     return this.args;
   }
 
   start() {
     this.handling = true;
-    this.#source = undefined;
+    this.#forget();
     this.onHandler?.();
   }
 
   /** What is written from here on: `part` of the answer, in `format`. */
   writes(part, format = 'json') {
     this.handling = false;
-    this.#source = undefined;
+    this.#forget();
     this.part = part;
     this.format = format;
+  }
+
+  #forget() {
+    this.#source = null;
+    this.#hasSource = false;
   }
 
   /** The end of it, once: false when somebody ended it before. */
@@ -514,6 +565,7 @@ module.exports = {
   normalizeHooks,
   JSON_FORM,
   formOf,
+  UNPARSED,
   Input,
   arrivedAs,
   plainExtra,

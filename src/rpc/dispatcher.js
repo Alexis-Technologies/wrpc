@@ -12,6 +12,7 @@ const { written } = require('./server-transport.js');
 const { types, typedData, framedPayload } = require('./payloads.js');
 const {
   Input,
+  UNPARSED,
   Invocation,
   arrivedAs,
   formOf,
@@ -276,9 +277,9 @@ class Rights {
 }
 
 // Whether `policy` asks anything of an invocation of `proc` past its
-// admission, or of the args in front of it.
-const hasRights = (policy, proc) =>
-  policy !== null && (policy.asksRights || (policy.afterQueue !== null && proc.semaphore !== null));
+// admission.
+const isAskedLater = (policy, proc) =>
+  policy !== null && (policy.authorize.length > 0 || (policy.afterQueue !== null && proc.semaphore !== null));
 
 const isPending = (value) => value !== null && typeof value.then === 'function';
 
@@ -420,18 +421,41 @@ const sourceOf = (packet, field, input) => {
   return Object.freeze(source);
 };
 
-// What the hooks of one invocation share. `input`: how its payload arrived,
-// null for one parsed with its packet; a REST call's packet holds its body
-// raw, and is the source as it is.
-const invocationOf = (client, packet, context, given, via) => {
-  const { type, id = null } = packet;
-  const field = FIELD_OF[type];
-  const input = given ?? Input.parsed(PART_OF[type], (value) => formOf(client.codec, value), packet[field]);
-  const head = { type, id, method: context.method, meta: context.callMeta };
-  if (type === 'subscribe') head.lastEventId = packet.lastEventId ?? null;
-  const source = input.source ?? (() => sourceOf(packet, via === 'rest' ? null : field, input));
-  return new Invocation({ transport: client.transportKind, via, head, input, source });
-};
+// What an invocation is made of (`Invocation` in src/lifecycle.js), read off
+// its packet when somebody asks. `given`: how its payload arrived, null for
+// one parsed with its packet; a REST call's packet holds its body raw, and is
+// the source as it is.
+class PacketParts {
+  constructor(client, packet, context, given, via) {
+    this.client = client;
+    this.packet = packet;
+    this.context = context;
+    this.given = given;
+    this.via = via;
+  }
+
+  head() {
+    const { type, id = null, lastEventId = null } = this.packet;
+    const head = { type, id, method: this.context.method, meta: this.context.callMeta };
+    if (type === 'subscribe') head.lastEventId = lastEventId;
+    return head;
+  }
+
+  input() {
+    if (this.given !== null) return this.given;
+    const form = (value) => formOf(this.client.codec, value);
+    return Input.parsed(PART_OF[this.packet.type], form, this.payload());
+  }
+
+  payload() {
+    return this.given === null ? this.packet[FIELD_OF[this.packet.type]] : UNPARSED;
+  }
+
+  source(input) {
+    const field = this.via === 'rest' ? null : FIELD_OF[this.packet.type];
+    return input.source ?? sourceOf(this.packet, field, input);
+  }
+}
 
 // The host framework's request an invocation comes with, as it is when its
 // packet is dispatched: an event may wait behind others, and a channel's
@@ -443,10 +467,11 @@ const originOf = (client, credential) =>
 // args are read by it — and for one whose host has a request to show:
 // `context.request` reads its args from it.
 const invocationFor = (client, packet, context, hooks, policy, input, via, origin) => {
-  const isAsked = hasRights(policy, context.procedure);
+  const isLater = isAskedLater(policy, context.procedure);
+  const isAsked = isLater || (policy !== null && policy.asksRights);
   if (hooks === EMPTY_HOOKS && origin === null && !isAsked) return null;
-  const call = invocationOf(client, packet, context, input, via);
-  if (isAsked) call.rights = new Rights(client, context, policy);
+  const call = new Invocation(client.transportKind, via, new PacketParts(client, packet, context, input, via));
+  if (isLater) call.rights = new Rights(client, context, policy);
   if (origin !== null) context.carries(origin.request, origin.shared, origin.credential, call);
   return call;
 };
@@ -679,7 +704,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         release(client, id, controller);
         client.send(callback, { method, serialized });
         if (serialized.stream !== undefined) stream = null;
-        if (call !== null) {
+        if (hooks !== EMPTY_HOOKS) {
           call.result = result;
           void responded(client, context, hooks, call, answerHead('callback', id));
         }
@@ -695,7 +720,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         // the call is out of client.calls, so no later disconnect could.
         if (code === 408) controller.abort(error);
         if (error === call?.rights?.refused) level = refusalLevel(client, code, 'call');
-        const unparsed = (call === null ? input : call.input)?.failure;
+        const unparsed = call === null ? input?.failure : call.failure;
         if (unparsed === error) level = levelFor(client, 'call.unparsed');
         if (level === null) {
           client.otel.recordError(handle, error, code);
@@ -707,7 +732,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         release(client, id, controller);
         code = failure.code;
         client.error(code, { id, error: bare ? null : failure.error, level, serialized: failure.serialized });
-        if (call !== null) void responded(client, context, hooks, call, answerHead('callback', id, code));
+        if (hooks !== EMPTY_HOOKS) void responded(client, context, hooks, call, answerHead('callback', id, code));
       } finally {
         discard(stream);
         release(client, id, controller);

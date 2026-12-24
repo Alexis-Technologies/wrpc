@@ -559,7 +559,10 @@ const ENTRIES = [
   // timeout, a stream nobody sends closed — 94,311 B against 94,208.
   // 93 -> 94 for `observerTimeout`, `eventOrder.bytes` and the counters of
   // hooks that failed — 95,195 B, 37 short of 95,232: another zlib would be over.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 94 },
+  // 94 -> 95: the rights of a call past its admission (`Rights` in
+  // src/rpc/dispatcher.js), a room held by the call that joined it, and the
+  // client's own two — 96,276 B, over by 20.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 95 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

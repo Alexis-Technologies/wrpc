@@ -987,8 +987,7 @@ class Procedure {
       // Nobody waits for it any more: nothing to shape or to check.
       if (isGivenUp(context)) return void (this.http === null || discard(streamOf(result)));
       if (call !== null) call.writes('result');
-      const isEvent = call !== null && call.head.type === 'event';
-      const isShaped = hooks.preSerialization.length > 0 && !isEvent;
+      const isShaped = hooks.preSerialization.length > 0 && call?.head.type !== 'event';
       if (!isShaped && !outputValidator) return result;
       const stream = this.http === null ? null : streamOf(result);
       let shaped = null;
