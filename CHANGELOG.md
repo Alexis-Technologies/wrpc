@@ -268,7 +268,8 @@ narrower promise — see
   it lasts: a member taken out of one organization loses the feed and the room of
   that one, and of no other. A room is held by the call that joined it where a
   policy asks a right, at most `maxSubscriptions` such calls a connection. Eight
-  questions of a connection are out at once.
+  questions of a connection are out at once. What a hook in front of `authorize`
+  joined or watched ends with a call that never got its yes.
 - **`auth.afterQueue`**: what a call that waited in a `queue` is asked again once
   it has its slot. By default a session that ended meanwhile is a `401`, and a
   `recheck` that came asks the rights again; `{ maxAge }` asks by age too,

@@ -1171,7 +1171,7 @@ export interface AuthGate {
    * connection's own identity — judged at once where nobody had and a
    * function can, refused at once where it is over. Answers the entry it
    * keeps, or null for nothing to watch (the controller aborted where it was
-   * refused). `extra`: what a call that is over is asked about with again.
+   * refused). `outlives`: whether it may last longer than its invocation.
    */
   watch(
     client: Client,
@@ -1179,9 +1179,14 @@ export interface AuthGate {
     policy: EffectiveAuthPolicy | null,
     context: Context,
     onAdmitted?: ((principal: Principal) => unknown) | null,
-    extra?: HookExtra | null,
+    outlives?: boolean,
   ): object | null;
   unwatch(client: Client, controller: AbortController): void;
+  /**
+   * An invocation ended without a yes of its `authorize`: what it left behind
+   * ends with `refused`, or a `403`.
+   */
+  withdraw(client: Client, context: Context, refused?: Error | null): void;
   /** The connection's session ended: the feeds it admitted end with it. */
   sessionEnded(client: Client, reason?: 'revoked' | 'expired'): void;
   /** The connection has another session (a renewed token): its feeds go on if the caller is the same. */

@@ -268,6 +268,11 @@ class Rights {
     return this.#settled(this.#client.gate.afterQueue(this.#client, this.#context, this.#policy));
   }
 
+  /** The invocation is over: what it left behind goes with it, where its right was never given. */
+  close() {
+    if (this.#policy.authorize.length > 0) this.#client.gate.withdraw(this.#client, this.#context, this.refused);
+  }
+
   #settled(verdict) {
     if (verdict === null) return null;
     if (isPending(verdict)) return verdict.then((refused) => void this.#settled(refused));
@@ -491,11 +496,18 @@ const responded = async (client, context, hooks, call, head, until = null) => {
   if (!call.end() || hooks.onResponse.length === 0) return;
   await runHooksSafe(hooks.onResponse, context, head, client, 'onResponse', call.extra, until);
 };
-const givenUp = (client, context, hooks, call, type, reason) => {
+const givenUp = async (client, context, hooks, call, type, reason) => {
   if (!call.end() || hooks.onRequestAbort.length === 0) return;
   call.error = reason;
   const head = answerHead(type, call.head.id, CANCELLED);
-  void runHooksSafe(hooks.onRequestAbort, context, head, client, 'onRequestAbort', call.extra);
+  await runHooksSafe(hooks.onRequestAbort, context, head, client, 'onRequestAbort', call.extra);
+};
+
+// An invocation is over once the hooks that observe its end are, `ending`: what
+// it left behind keeps its context, and that lets go of the rest then.
+const settled = (context, ending) => {
+  if (ending === null) context.settle();
+  else void ending.then(() => context.settle());
 };
 
 // A failure on its way to the peer: who observes it — for `observerTimeout`
@@ -611,7 +623,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
       // Said at once where the handler is what runs — it may never settle —
       // and behind a hook that is still at work everywhere else.
       const onAbort = () => {
-        if (call.handling) givenUp(client, context, hooks, call, 'callback', signal.reason);
+        if (call.handling) void givenUp(client, context, hooks, call, 'callback', signal.reason);
       };
       signal.addEventListener('abort', onAbort, { once: true });
     }
@@ -630,6 +642,8 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
       let bare = false;
       let sent = false;
       let released = false;
+      // The hooks that observe its end, once they were started.
+      let ending = null;
       // A stream the handler answered, until it is handed over: whatever
       // becomes of the call instead, it is closed (discard in rest.js).
       let stream = null;
@@ -711,7 +725,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         if (serialized.stream !== undefined) stream = null;
         if (hooks !== EMPTY_HOOKS) {
           call.result = result;
-          void responded(client, context, hooks, call, answerHead('callback', id));
+          ending = responded(client, context, hooks, call, answerHead('callback', id));
         }
       } catch (error) {
         if (signal.aborted) return void (status = 'cancelled');
@@ -737,14 +751,16 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         release(client, id, controller);
         code = failure.code;
         client.error(code, { id, error: bare ? null : failure.error, level, serialized: failure.serialized });
-        if (hooks !== EMPTY_HOOKS) void responded(client, context, hooks, call, answerHead('callback', id, code));
+        if (hooks !== EMPTY_HOOKS) ending = responded(client, context, hooks, call, answerHead('callback', id, code));
       } finally {
         discard(stream);
         release(client, id, controller);
+        call?.rights?.close();
         if (status === 'cancelled') {
           code = undefined;
-          if (call !== null) givenUp(client, context, hooks, call, 'callback', signal.reason);
+          if (call !== null) ending = givenUp(client, context, hooks, call, 'callback', signal.reason);
         }
+        settled(context, ending);
         if (enabled) {
           client.otel.endSpan(handle, { 'rpc.wrpc.status_code': code, 'wrpc.status': status });
           client.otel.recordCall(target, status, code, now() - started);
@@ -903,7 +919,7 @@ const handleSubscribe = async (client, packet, router, input = null) => {
   // that unsubscribed, or opened it again, was answered.
   const over = async (head) => {
     if (call === null) return;
-    if (client.gone) givenUp(client, context, hooks, call, 'end', signal.reason);
+    if (client.gone) void givenUp(client, context, hooks, call, 'end', signal.reason);
     else await responded(client, context, hooks, call, head, observersUntil(client.observerTimeout));
   };
   const unsubscribed = async (terminal) => {
@@ -914,7 +930,9 @@ const handleSubscribe = async (client, packet, router, input = null) => {
   // Ended by its peer before it was a feed: nobody waits for an answer.
   const left = async () => {
     abandon(client, id, controller);
+    call?.rights?.close();
     await over(answerHead('end', id));
+    context.settle();
   };
   try {
     context = client.createContext(signal, {
@@ -953,16 +971,18 @@ const handleSubscribe = async (client, packet, router, input = null) => {
     // The id is another feed's: an `end` under it would be taken for its.
     const replaced = isReplaced(client, id, controller);
     abandon(client, id, controller);
+    call?.rights?.close();
     if (!replaced) refuse(client, id, wire, target, failure.serialized);
     await over(answerHead('end', id, failure.code));
     await unsubscribed({ type: 'end', id, error: wire });
+    context?.settle();
     return;
   }
   if (hooks.onRequestAbort.length > 0) {
     // A generator that waits for its next value may never hear of the
     // disconnect: said at once, as a call's is.
     const onAbort = () => {
-      if (call.handling && client.gone) givenUp(client, context, hooks, call, 'end', signal.reason);
+      if (call.handling && client.gone) void givenUp(client, context, hooks, call, 'end', signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
   }
@@ -996,6 +1016,7 @@ const handleSubscribe = async (client, packet, router, input = null) => {
     // an SSE client dropped every feed it had just resumed.
     const replaced = isReplaced(client, id, controller);
     abandon(client, id, controller);
+    call?.rights?.close();
     // The peer is told, but nobody was: a subscription that dies server-side
     // used to leave no trace at all on this side of the wire.
     const clipped = clip(id);
@@ -1018,6 +1039,7 @@ const handleSubscribe = async (client, packet, router, input = null) => {
     // Fires on EVERY end — completion, error, unsubscribe, disconnect — so
     // a quota taken in onSubscribe always comes back.
     await unsubscribed(terminal);
+    context.settle();
     client.otel.recordSubscription(-1, method);
     client.otel.recordSubscriptionValues(stats.values, method);
     client.otel.endSpan(handle, {
@@ -1328,6 +1350,8 @@ const runEvent = async (client, packet, router, event, started) => {
   let call = null;
   // The line of a refusal, which is the peer's doing; a failure is a warning.
   let refusal = null;
+  // The hooks that observe its end, once they were started.
+  let ending = null;
   const work = async () => {
     if (hooks.preParsing.length > 0) await runParsing(hooks.preParsing, context, call.input, call.extra);
     let data = undefined;
@@ -1381,7 +1405,7 @@ const runEvent = async (client, packet, router, event, started) => {
         }
       });
     } else await work();
-    if (call !== null) void responded(client, context, hooks, call, answerHead('event', null));
+    if (call !== null) ending = responded(client, context, hooks, call, answerHead('event', null));
   } catch (error) {
     if (error === call?.rights?.refused) refusal = refusalOf(error);
     // Nothing is sent, so nothing passes onSend (`sent`).
@@ -1389,7 +1413,10 @@ const runEvent = async (client, packet, router, event, started) => {
     await failedWith(client, context, hooks, call, 'event', error, code, true);
     if (refusal !== null) said(client, refusal[0], `EVENT\t${clip(target)}\t${refusal[1]}`);
     else client.warn(`EVENT\t${clip(target)}\t${error?.stack ?? error?.message ?? error}`);
-    if (call !== null) void responded(client, context, hooks, call, answerHead('event', null, code));
+    if (call !== null) ending = responded(client, context, hooks, call, answerHead('event', null, code));
+  } finally {
+    call?.rights?.close();
+    if (context !== null) settled(context, ending);
   }
 };
 

@@ -117,7 +117,31 @@ const createGrant = (extra) => ({
   // that came since makes it a word on what may have changed.
   at: 0,
   rechecks: 0,
+  // The invocation ended without that yes: nothing is kept for it any more.
+  isWithdrawn: false,
+  // Of a watch: the grant of the invocation that made it, or null.
+  of: null,
 });
+
+// The grant of what an invocation leaves behind (`Context#watch`): the args
+// and the word of the invocation as they come to be — a hook may watch before
+// either is there — under a count of rechecks of its own. A look that shared
+// the count would tell a call waiting in its queue that the recheck was heard,
+// and the call would run on the right it had before.
+const watchedGrant = (grant) => {
+  const own = createGrant(null);
+  own.of = grant;
+  own.at = grant.at;
+  own.rechecks = grant.rechecks;
+  return own;
+};
+const followGrant = (grant) => {
+  if (grant === null || grant.of === null) return;
+  const { extra, args, isAuthorized } = grant.of;
+  grant.extra = extra;
+  grant.args = args;
+  grant.isAuthorized = isAuthorized;
+};
 
 const rechecksOf = (client) => client.authState?.rechecks ?? 0;
 
@@ -254,6 +278,8 @@ module.exports = {
   isExpired,
   createState,
   createGrant,
+  watchedGrant,
+  followGrant,
   rechecksOf,
   createMemory,
   overOf,

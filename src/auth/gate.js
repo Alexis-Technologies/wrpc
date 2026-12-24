@@ -23,6 +23,7 @@ const {
   isExpired,
   createState,
   createGrant,
+  watchedGrant,
   rechecksOf,
   createMemory,
   overOf,
@@ -516,10 +517,12 @@ class AuthGate {
    * nobody had yet and a function can (`judged`, the promise of that word),
    * refused at once where it is over, and left to the close where the
    * connection is nobody. `onAdmitted(principal)` is told every look that
-   * passed. Answers the entry it keeps, or null for nothing to watch — the
-   * controller aborted where it was refused. `unwatch` when it is over.
+   * passed. `outlives`: whether it may last longer than the invocation, as a
+   * watch of a call does and a feed does not. Answers the entry it keeps, or
+   * null for nothing to watch — the controller aborted where it was refused.
+   * `unwatch` when it is over.
    */
-  watch(client, controller, policy, context, onAdmitted = null, extra = null) {
+  watch(client, controller, policy, context, onAdmitted = null, outlives = false) {
     let state = policy === null ? null : (context.admission ?? null);
     let rule = policy;
     let verdict = null;
@@ -544,11 +547,10 @@ class AuthGate {
     // A state without a row was judged by its functions in the admission
     // that gave this invocation, just now.
     const fresh = policy !== null && state.session === null;
-    // Under what the call was admitted with. A call that is over is not kept
-    // for it: `extra` is the little of it that its functions read again.
+    // Under what the invocation was admitted with.
     let grant = policy === null ? null : (context.grant ?? null);
-    const isWhole = policy === null || policy.authorize.length === 0 || grant?.isAuthorized === true;
-    if (grant !== null && extra !== null && isWhole) grant = { ...grant, extra };
+    if (grant !== null && grant.isWithdrawn) return this.#refused(controller, refusal(403, 'forbidden'));
+    if (grant !== null && outlives) grant = watchedGrant(grant);
     const asked = { controller, policy: rule, state, context, grant, onAdmitted, verdict, fresh };
     return this.#watches.keep(client, asked);
   }
@@ -592,6 +594,20 @@ class AuthGate {
 
   unwatch(client, controller) {
     this.#watches.unwatch(client, controller);
+  }
+
+  /**
+   * An invocation is over, and `authorize` never said yes to it: it was
+   * refused, or failed, or was given up before it was asked. What a hook in
+   * front of that left behind — a watch, a room — ends with `refused`, or a
+   * 403: nobody gave it the right, and no look of its own ever asks one that
+   * was not given.
+   */
+  withdraw(client, context, refused = null) {
+    const { grant } = context;
+    if (grant === null || grant.isAuthorized) return;
+    grant.isWithdrawn = true;
+    this.#watches.withdraw(client, grant, refused ?? refusal(403, 'forbidden'));
   }
 
   /**

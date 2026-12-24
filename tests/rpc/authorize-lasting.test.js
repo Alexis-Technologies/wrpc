@@ -190,6 +190,123 @@ describe('auth.authorize: the rooms of many calls', () => {
   });
 });
 
+describe('auth.authorize: what a hook in front of it left behind', () => {
+  // A room and a watch taken before the right is asked, by a call that never
+  // got it: they used to stay for good, and nothing ever asked `authorize` of
+  // them — only `preAuthorize`, once a second, for good, after one recheck.
+  const early = (ended) => async (context, args) => {
+    const { signal } = context.watch();
+    signal.addEventListener('abort', () => ended.push([args.org, signal.reason.code]));
+    context.join(`org:${args.org}`);
+  };
+  const input = ({ org }) => {
+    if (org === 'invalid') throw new Error('no such name');
+  };
+  const refusals = { other: 403, invalid: 400, broken: 503 };
+
+  const bootEarly = async (t, { preAuthorize = () => true } = {}) => {
+    const ended = [];
+    const feed = procedure({ input, preValidation: early(ended), handler: ticking });
+    const call = procedure({ input, preValidation: early(ended), handler: async () => 'ran' });
+    const members = membership('o1');
+    const authorize = async (_context, _principal, _authz, { org }) => {
+      if (org === 'broken') throw new Error('a database away');
+      return members.has(org);
+    };
+    const world = await boot(t, members, { auth: { preAuthorize, authorize }, units: { feed, call } });
+    return { ...world, ended, members };
+  };
+
+  for (const [org, code] of Object.entries(refusals)) {
+    it(`should end with a call and a feed that were refused ${code}`, async (t) => {
+      const world = await bootEarly(t);
+      const refused = await world.client.call('p/call', { org }).catch((error) => error);
+      assert.equal(refused.code, code);
+      await waitFor(() => world.ended.length === 1);
+      assert.equal(world.isIn(org), false);
+      const feed = world.subscribe({ org });
+      await waitFor(() => feed.error !== null && world.ended.length === 2);
+      assert.equal(feed.error[0], code);
+      assert.equal(world.isIn(org), false);
+      // Args that do not hold are no word on the right: it was not given.
+      const expected = [org, code === 400 ? 403 : code];
+      assert.deepEqual(world.ended, [expected, expected]);
+      await waitFor(() => world.left.length === 2);
+      assert.deepEqual(world.left, [
+        [`org:${org}`, expected[1]],
+        [`org:${org}`, expected[1]],
+      ]);
+    });
+  }
+
+  it('should stay with a call that was given the right, which is asked again of them', async (t) => {
+    const world = await bootEarly(t);
+    assert.equal(await world.client.call('p/call', { org: 'o1' }), 'ran');
+    world.members.reads.length = 0;
+    await world.recheck();
+    assert.deepEqual(world.members.reads, ['o1', 'o1'], 'the watch and the room');
+    assert.deepEqual([world.isIn('o1'), world.ended], [true, []]);
+    world.members.orgs.clear();
+    await world.recheck();
+    assert.equal(world.isIn('o1'), false);
+    assert.deepEqual(world.ended, [['o1', 403]]);
+  });
+
+  it('should be asked nothing more once their call is over', async (t) => {
+    let asked = 0;
+    const preAuthorize = () => ++asked > 0;
+    const world = await bootEarly(t, { preAuthorize });
+    await world.client.call('p/call', { org: 'other' }).catch(() => {});
+    asked = 0;
+    await world.recheck();
+    await timers.setTimeout(1200);
+    assert.equal(asked, 0);
+  });
+
+  it('should be refused at once by a call that is over already', async (t) => {
+    const late = Promise.withResolvers();
+    const seen = [];
+    const call = procedure({
+      preValidation: async (context) => {
+        void late.promise.then(() => seen.push(context.join('late'), context.watch().signal.aborted));
+      },
+      handler: async () => 'ran',
+    });
+    const world = await boot(t, membership(), { units: { call } });
+    await world.client.call('p/call', { org: 'other' }).catch(() => {});
+    late.resolve();
+    await waitFor(() => seen.length === 2);
+    assert.deepEqual(seen, [false, true]);
+    assert.equal(world.rpc.rooms.count('late'), 0);
+  });
+
+  it('should not have a waiting call believe that it heard of a recheck its watch heard of', async (t) => {
+    const roles = { admin: true };
+    const gate = Promise.withResolvers();
+    let ran = 0;
+    const call = procedure({
+      queue: { concurrency: 1, size: 5 },
+      preValidation: async (context) => void context.join('early'),
+      handler: async (_context, { wait }) => {
+        ran++;
+        if (wait) await gate.promise;
+      },
+    });
+    const auth = { preAuthorize: () => roles.admin, authorize: false };
+    const world = await boot(t, membership(), { auth, units: { call } });
+    const first = world.client.call('p/call', { wait: true });
+    await waitFor(() => ran === 1);
+    const second = world.client.call('p/call', { wait: false }).catch((error) => error);
+    await timers.setTimeout(20);
+    roles.admin = false;
+    await world.recheck();
+    gate.resolve();
+    await first;
+    assert.equal((await second).code, 403);
+    assert.equal(ran, 1, 'the one that waited did not run');
+  });
+});
+
 describe('auth.authorize: a recheck that comes while it is asked', () => {
   it('should end a feed whose right was read before the recheck, and answered after it', async (t) => {
     const members = membership('o1');

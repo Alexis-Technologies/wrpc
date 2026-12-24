@@ -204,6 +204,33 @@ describe('Context#join: an identity no call was admitted as', () => {
     assert.deepEqual(socket.left(), [], 'it was never in the room');
   });
 
+  // A second join used to enter at once: the room was "kept" already.
+  for (const [verdict, credential] of Object.entries({ no: 'jwt:nobody:0', yes: jwt('u1', 60_000), never: 'hangs' })) {
+    it(`should enter a room joined twice no sooner than the token is judged: ${verdict}`, async (t) => {
+      const word = Promise.withResolvers();
+      const judging = async (context, identity) => {
+        if (identity.credential === 'hangs') return new Promise(() => {});
+        await word.promise;
+        return verdict === 'yes' ? authenticate(context, identity) : null;
+      };
+      const booted = await boot(t, { auth: { authenticate: judging }, rows: {} });
+      const { rpc } = booted.server;
+      const socket = await peer(t, booted.url, { authorization: `Bearer ${credential}` });
+      const answers = [];
+      for (let i = 0; i < 3; i++) answers.push((await socket.call('p/open', { room: 'r' })).result);
+      assert.deepEqual(answers, [true, false, false], 'one membership, on its way');
+      assert.equal(rpc.rooms.count('r'), 0);
+      rpc.to('r').emit('x/said', 'before the verdict');
+      word.resolve();
+      if (verdict === 'yes') await waitFor(() => rpc.rooms.count('r') === 1);
+      else await timers.setTimeout(30);
+      rpc.to('r').emit('x/said', 'after it');
+      await timers.setTimeout(30);
+      assert.deepEqual(socket.said(), verdict === 'yes' ? ['after it'] : []);
+      assert.equal(rpc.rooms.count('r'), verdict === 'yes' ? 1 : 0);
+    });
+  }
+
   it('should refuse a public join on a connection whose session was revoked', async (t) => {
     const booted = await boot(t);
     const socket = await peer(t, booted.url, { authorization: 'Bearer t' });

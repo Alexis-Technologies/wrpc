@@ -184,6 +184,17 @@ class Context {
     return this.#request;
   }
 
+  /**
+   * The dispatcher's: the invocation is over, the hooks that observe its end
+   * included. What outlives it — a watch, a room — keeps this context, and is
+   * asked with `grant` again: with the args, and not with the payload they
+   * came in, nor the result, for as long as it lasts.
+   */
+  settle() {
+    const { grant } = this;
+    if (grant !== null) grant.extra = Extra.kept(grant.extra);
+  }
+
   /** The dispatcher's: the host's request of this invocation, and what is the invocation's own of it. */
   carries(hostRequest, shared, credential, call) {
     this.#carried = { hostRequest, shared, credential, call };
@@ -1052,8 +1063,7 @@ class Client extends Emitter {
     signal.addEventListener('abort', ended, { once: true });
     const { gate } = this;
     const policy = gate === null ? null : this.#policyOf(gate, context.procedure);
-    const extra = Extra.kept(context.grant?.extra ?? null);
-    const entry = gate === null ? null : gate.watch(this, controller, policy, context, onAdmitted, extra);
+    const entry = gate === null ? null : gate.watch(this, controller, policy, context, onAdmitted, true);
     return { signal, release, entry };
   }
 

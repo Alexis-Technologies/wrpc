@@ -78,17 +78,20 @@ class Memberships {
     }
     if (hold !== null) watch.release();
     else hold = this.#hold(watch, freed);
-    const kept = this.holds(room);
+    const isNew = !this.holds(room);
+    const isWaiting = hold.rooms.has(room);
     hold.rooms.add(room);
     for (let i = 0; i < earlier.length; i++) this.#take(earlier[i], room);
     // An identity nobody had judged yet (a JWT whose first call was public):
-    // the room is entered once a function vouched for it, never before.
+    // the room is entered once a function vouched for it, never before —
+    // however often it is joined meanwhile.
     const { judged } = hold.watch.entry;
-    if (judged === null || kept) return this.#enter(room);
+    if (judged === null) return this.#enter(room);
+    if (isWaiting) return false;
     judged.then((admitted) => {
-      if (admitted && this.holds(room)) this.#enter(room);
+      if (admitted && hold.rooms.has(room) && this.#holds.has(hold)) this.#enter(room);
     });
-    return true;
+    return isNew;
   }
 
   /** `room` is not any hold's any more: left, or joined for good. */

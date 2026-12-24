@@ -14,6 +14,7 @@ const {
   MAX_TIMER,
   LOUD_INTERVAL,
   refusal,
+  followGrant,
   STORE_DOWN,
   isThenable,
   isExpired,
@@ -120,6 +121,15 @@ class Watches {
   unwatch(client, controller) {
     const entry = client.authState?.feeds?.get(controller);
     if (entry !== undefined) this.#drop(client.authState, entry);
+  }
+
+  /** Ends what an invocation left behind without the right it was to be given (`grant`: the invocation's). */
+  withdraw(client, grant, refused) {
+    const memory = client.authState;
+    if (memory === null || memory.feeds === null) return;
+    for (const entry of Array.from(memory.feeds.values())) {
+      if (entry.grant !== null && entry.grant.of === grant) this.#end(memory, entry, refused);
+    }
   }
 
   /** Ends what one state admitted; what the connection's session did with `state` null. */
@@ -329,7 +339,8 @@ class Watches {
     const { context, policy, state, grant, subject } = entry;
     const before = context.principal;
     const look = { ...policy, revalidate: intervalOf(policy) / 2 };
-    // A feed that is still being set up has not been asked for its last right
+    followGrant(grant);
+    // An invocation still on its way has not been asked for its last right
     // yet: this look will not ask it, and settles nothing of it.
     const isWhole = policy.authorize.length === 0 || grant.isAuthorized;
     let refused = LATE;

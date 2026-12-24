@@ -256,6 +256,9 @@ the feed of `o1`, and the room of `o1`, and keeps those of `o2`.
   seconds are about 185 queries a second. `revalidate: 0` with a `recheck({ subject })`
   where membership changes asks only then.
 - Up to eight questions of one connection are out at once, past any queue.
+- What a hook took before `authorize` was asked — a room joined in
+  `preValidation` — ends with a call that was not given the right, as it ends with
+  one whose args did not hold: nobody said yes to it.
 - A room is held by the call that joined it. A call that joins many rooms is asked
   about once and leaves them together; joining a room again puts the last call in
   the place of the one before. `maxSubscriptions` (256) bounds the calls of a
