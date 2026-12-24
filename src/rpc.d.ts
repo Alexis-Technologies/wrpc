@@ -1741,6 +1741,8 @@ export class Client extends Emitter {
   streamHoldTimeout: number;
   /** Milliseconds the observers of a failure may hold its answer up (RpcServerOptions.observerTimeout). */
   observerTimeout: number;
+  /** Bytes of args its watches and rooms may keep (RpcServerOptions.maxHeldArgs). */
+  maxHeldArgs: number;
   /** A hook that only observes threw: a `hook.error` line, and nothing more. */
   hookFailed(phase: string, error: unknown): void;
   /** One did not settle in the time observers have: a `hook.stalled` line. */

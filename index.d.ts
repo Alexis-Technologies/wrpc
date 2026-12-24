@@ -577,6 +577,13 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLev
    */
   observerTimeout?: number;
   /**
+   * Bytes of the args of calls that are over which the watches
+   * (`context.watch()`) and rooms (`context.join()`) they left may keep, per
+   * connection: a policy that asks a right asks it again with them. Past it the
+   * next one is a `429`. Default 1 MiB; `Infinity` counts nothing.
+   */
+  maxHeldArgs?: number;
+  /**
    * How the events of one connection wait for the hooks of the ones before
    * them: `'all'` (default), `'event'`, `'none'` or a function that answers
    * the queue's key — or `{ in, limit, drop }`. Only events that pass hooks
@@ -883,6 +890,7 @@ export declare class RpcServer extends Emitter {
     streamIdleTimeout: number;
     streamHoldTimeout: number;
     observerTimeout: number;
+    maxHeldArgs: number;
     compression: NormalizedCompression | null;
     attachments: boolean;
     eventOrder: Readonly<{

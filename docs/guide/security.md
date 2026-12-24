@@ -18,7 +18,7 @@ See [SECURITY.md](https://github.com/Alexis-Technologies/wrpc/blob/main/SECURITY
 | Set `sessions.cookie.secure` / `sameSite` | Defaults suit `http://localhost`, not the public internet. |
 | Replace `MemorySessionStore` | It is a bounded in-process map; sessions vanish on restart and do not span instances. |
 | Decide on `introspection` | `true` publishes your method list to anyone. `'session'` or `false` narrows it. |
-| Lower `maxCalls` / `maxSubscriptions` / `maxBatch` / `maxStreams` / `maxOutboundStreams` / `maxStreamBuffer` / `eventOrder.bytes` / `streamIdleTimeout` / `streamHoldTimeout` if a connection is untrusted | The defaults are generous. |
+| Lower `maxCalls` / `maxSubscriptions` / `maxBatch` / `maxStreams` / `maxOutboundStreams` / `maxStreamBuffer` / `maxHeldArgs` / `eventOrder.bytes` / `streamIdleTimeout` / `streamHoldTimeout` if a connection is untrusted | The defaults are generous. |
 
 ## The trust boundary
 
@@ -133,6 +133,7 @@ spend on your behalf.
 | --- | --- | --- |
 | `maxCalls` | `1000` | In-flight calls per connection — each holds a controller, a context and possibly a queue slot. |
 | `maxSubscriptions` | `256` | Live subscriptions per connection. |
+| `maxHeldArgs` | 1 MiB | Bytes of args a connection's [watches and rooms](./auth#what-lasts) keep, to be asked about their right with. The args of a live subscription are its handler's, and count nowhere: `maxSubscriptions` of them, each as large as `maxBuffer` lets a message be — lower that, and refuse what a schema does not name. |
 | `eventOrder` `limit`, `bytes` | `1024`, 16 MiB | Events of a connection that wait behind the [hooks](./hooks#event-order) of the ones before them, and the bytes they came in. |
 | `maxBatch` | `128` | Packets in one [batch frame](./client#batching). |
 | `maxStreams` | `256` | Binary [streams](./streams#limits) a connection holds open — each is the peer's to announce. |

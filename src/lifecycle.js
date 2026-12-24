@@ -251,6 +251,12 @@ class Extra {
     return args === UNSET ? extra : plainExtra({ transport, via, part: extra.part, args });
   }
 
+  /** The args of `extra` where they are parsed already, undefined else: reading it parses nothing. */
+  static known(extra) {
+    if (extra === null) return undefined;
+    return #invocation in extra ? extra.#invocation.known : extra.args;
+  }
+
   #invocation;
 
   constructor(invocation) {

@@ -461,7 +461,9 @@ presented, or signed out), and a host without `auth`, end it only at the
 close. Inside such a watch no right is asked: none was.
 
 Release what you no longer need: a connection holds `maxSubscriptions` watches
-at most, and the next is refused with a `429`.
+at most, and the next is refused with a `429`. So is one that would take the args
+they are asked again with past [`maxHeldArgs`](./server) (1 MiB a connection);
+the payload and the result of a call that is over are let go of.
 
 Several users' credentials on one connection are checked apart, call by call
 and feed by feed — what a backend that calls on behalf of many needs. A

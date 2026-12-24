@@ -29,7 +29,7 @@ const { clip, levelFor, withoutDetails } = require('./errors.js');
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
 const { packetText } = require('./server-transport.js');
 const { types, dataPayload } = require('./payloads.js');
-const { Memberships, tooManyWatches } = require('./memberships.js');
+const { Memberships, tooManyWatches, tooMuchHeld, weightOf } = require('./memberships.js');
 const { TYPED_IN, ROOMS_LEFT } = require('../wire.js');
 const { ConfigError, ArgumentError, WrpcError, ClosedError } = require('../errors.js');
 
@@ -39,6 +39,9 @@ const DEFAULT_MAX_SUBSCRIPTIONS = 256;
 // Same reasoning for in-flight calls: each holds a controller, a context and
 // possibly a queue slot until it settles.
 const DEFAULT_MAX_CALLS = 1000;
+// What the rights of the watches and rooms of one connection are asked again
+// with: a room named by a short string takes some fifty bytes of it.
+const DEFAULT_MAX_HELD_ARGS = 1024 * 1024;
 // The binary streams a peer announces, and what they hold before a handler
 // reads them, are capped by defaults a client shares (MAX_STREAMS and
 // MAX_STREAM_BUFFER in streams.js, where the reasons are).
@@ -114,6 +117,11 @@ class Context {
   // has requests of its own (`carries`).
   #carried = null;
   #request = null;
+  // What outlives the invocation and keeps this context for it — how many
+  // watches and rooms, and the bytes of args they are asked again with — made
+  // with the first; and whether the invocation is over.
+  #held = null;
+  #isOver = false;
 
   constructor(client, signal = null, target = null) {
     this.client = client;
@@ -173,26 +181,58 @@ class Context {
    */
   get request() {
     if (this.#request === null && this.#carried !== null) {
-      const { hostRequest, shared, credential, call } = this.#carried;
+      const { hostRequest, shared, credential } = this.#carried;
       const view = this.client.server?.viewRequest;
       if (typeof view !== 'function') this.#request = hostRequest;
       else {
         const mapped = Boolean(this.procedure?.http);
-        this.#request = view(hostRequest, { shared, credential, args: () => call.known, mapped });
+        this.#request = view(hostRequest, { shared, credential, args: () => this.#carried.call.known, mapped });
       }
     }
     return this.#request;
   }
 
-  /**
-   * The dispatcher's: the invocation is over, the hooks that observe its end
-   * included. What outlives it — a watch, a room — keeps this context, and is
-   * asked with `grant` again: with the args, and not with the payload they
-   * came in, nor the result, for as long as it lasts.
-   */
+  /** The dispatcher's: the invocation is over, the hooks that observe its end included. */
   settle() {
+    this.#isOver = true;
+    if (this.#held !== null) this.#lighten();
+  }
+
+  /**
+   * The client's: something that may outlive the invocation keeps this
+   * context — a watch, a room. Answers the bytes it is kept with, once for all
+   * of them; past `room` it is not kept, and the answer is -1.
+   */
+  hold(room) {
+    let weight = 0;
+    if (this.#held === null) {
+      // No right to ask again, no args to keep; and no limit, no counting.
+      if (this.grant !== null && room !== Infinity) weight = weightOf(Extra.known(this.grant.extra), room);
+      if (weight > room) return -1;
+      this.#held = { count: 0, weight };
+      if (this.#isOver) this.#lighten();
+    }
+    this.#held.count++;
+    return weight;
+  }
+
+  /** One of them let go: answers the bytes that are free again, with the last. */
+  letGo() {
+    if (--this.#held.count > 0) return 0;
+    const { weight } = this.#held;
+    this.#held = null;
+    return weight;
+  }
+
+  // What is kept of an invocation that is over: the args its rights are asked
+  // with again, and neither the payload they came in nor the result — a room
+  // would hold them for as long as it lasts, 256 of them a connection.
+  #lighten() {
     const { grant } = this;
     if (grant !== null) grant.extra = Extra.kept(grant.extra);
+    if (this.#carried === null) return;
+    const known = grant === null ? undefined : Extra.known(grant.extra);
+    this.#carried = { ...this.#carried, call: { known } };
   }
 
   /** The dispatcher's: the host's request of this invocation, and what is the invocation's own of it. */
@@ -270,6 +310,8 @@ class Client extends Emitter {
   #watches = null;
   // The rooms calls joined for their identities (Context#join).
   #memberships = null;
+  // The bytes of args those and the watches are asked again with.
+  #heldArgs = 0;
   #ready = null;
   #isReady = false;
   /** The REST response seam (see Context.http); null except on a REST call. */
@@ -306,6 +348,7 @@ class Client extends Emitter {
       streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
       streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
       observerTimeout = OBSERVER_TIMEOUT,
+      maxHeldArgs = DEFAULT_MAX_HELD_ARGS,
       generateId,
       codec = null,
       meta = null,
@@ -354,6 +397,9 @@ class Client extends Emitter {
     this.streamHoldTimeout = streamHoldTimeout;
     // How long the observers of a failure may hold its answer up.
     this.observerTimeout = observerTimeout;
+    // How many bytes of the args of calls that are over the watches and rooms
+    // they left may keep, to be asked about their right with.
+    this.maxHeldArgs = maxHeldArgs;
     // Whether this client's carrier can hold the peer back while a stream's
     // reader is behind (a socket with pause()): set by whoever attaches the
     // transport. Where it cannot, what a reader is behind by counts against
@@ -1023,7 +1069,8 @@ class Client extends Emitter {
    * did not admit follows the connection's session, where there is one;
    * without a gate only the close ends it. `onAdmitted(principal)` hears
    * every look that passed. `release()` when nothing needs it any more:
-   * the connection holds `maxSubscriptions` of them at most (429).
+   * the connection holds `maxSubscriptions` of them at most, and
+   * `maxHeldArgs` bytes of the args their rights are asked with (429).
    */
   watchIdentity(context, onAdmitted = null) {
     if (onAdmitted !== null && typeof onAdmitted !== 'function') {
@@ -1045,11 +1092,15 @@ class Client extends Emitter {
     }
     const watches = (this.#watches ??= new Set());
     if (capped && watches.size >= this.maxSubscriptions) throw tooManyWatches();
+    const weight = context.hold(this.maxHeldArgs - this.#heldArgs);
+    if (weight < 0) throw tooMuchHeld();
+    this.#heldArgs += weight;
     watches.add(controller);
     const kind = capped ? 'watch' : 'room';
     this.#otel.recordWatch(1, kind);
     const release = () => {
       if (!watches.delete(controller)) return;
+      this.#heldArgs -= context.letGo();
       this.#otel.recordWatch(-1, kind);
       this.gate?.unwatch(this, controller);
     };
@@ -1254,6 +1305,7 @@ module.exports = {
   DEFAULT_STREAM_HOLD_TIMEOUT,
   DEFAULT_MAX_SUBSCRIPTIONS,
   DEFAULT_MAX_CALLS,
+  DEFAULT_MAX_HELD_ARGS,
   FROZEN_EMPTY,
   EMPTY_META,
   decodeWith,

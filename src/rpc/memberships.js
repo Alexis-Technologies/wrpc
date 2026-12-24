@@ -22,6 +22,36 @@ const { WrpcError } = require('../errors.js');
 // `release()` shows as a refusal, not as memory.
 const tooManyWatches = () => new WrpcError('Too many watches', { code: 429 });
 
+// Past `maxHeldArgs`: what a right is asked again with is the args of its
+// call, and how many of those there are, how large, is the peer's to choose.
+const tooMuchHeld = () => new WrpcError('Too much held by watches and rooms', { code: 429 });
+
+// About how many bytes a parsed payload takes, counted no further than past
+// `limit`: a string by its characters, bytes by their length, and what holds
+// them by a little for each. A payload a validator made cyclic ends at the
+// limit too.
+const NODE_WEIGHT = 16;
+const weightOf = (payload, limit) => {
+  let weight = 0;
+  const pending = [payload];
+  while (pending.length > 0 && weight <= limit) {
+    const value = pending.pop();
+    if (typeof value === 'string') weight += value.length;
+    else if (typeof value === 'object' && value !== null) {
+      weight += NODE_WEIGHT;
+      if (ArrayBuffer.isView(value)) weight += value.byteLength;
+      else {
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i++) {
+          weight += keys[i].length;
+          pending.push(value[keys[i]]);
+        }
+      }
+    }
+  }
+  return weight;
+};
+
 // Two entries of one identity under one policy. An identity that came to it
 // since — a renewed credential moved it — is that one.
 const sameAsker = (a, b) => a.state === b.state && a.policy === b.policy;
@@ -138,4 +168,4 @@ class Memberships {
   }
 }
 
-module.exports = { tooManyWatches, Memberships };
+module.exports = { tooManyWatches, tooMuchHeld, weightOf, Memberships };

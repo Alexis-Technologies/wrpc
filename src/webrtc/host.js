@@ -37,6 +37,7 @@ const { RoomRegistry, Broadcast } = require('../rpc/rooms.js');
 const {
   Client,
   DEFAULT_MAX_SUBSCRIPTIONS,
+  DEFAULT_MAX_HELD_ARGS,
   DEFAULT_MAX_CALLS,
   DEFAULT_MAX_STREAMS,
   DEFAULT_MAX_STREAM_BUFFER,
@@ -96,6 +97,7 @@ class PeerHost extends Emitter {
     streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
     streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
     observerTimeout = OBSERVER_TIMEOUT,
+    maxHeldArgs = DEFAULT_MAX_HELD_ARGS,
     metaMaxBytes = DEFAULT_META_MAX,
     trust = 'link',
     instanceId = null,
@@ -147,6 +149,7 @@ class PeerHost extends Emitter {
       streamIdleTimeout: checkLimit('PeerHost', 'streamIdleTimeout', streamIdleTimeout),
       streamHoldTimeout: checkLimit('PeerHost', 'streamHoldTimeout', streamHoldTimeout),
       observerTimeout: checkLimit('PeerHost', 'observerTimeout', observerTimeout),
+      maxHeldArgs: checkLimit('PeerHost', 'maxHeldArgs', maxHeldArgs),
       attachments: this.#attachments,
       eventOrder: normalizeEventOrder(eventOrder, 'PeerHost: options', { out: false }),
     };
@@ -273,6 +276,7 @@ class PeerHost extends Emitter {
       streamIdleTimeout: this.#limits.streamIdleTimeout,
       streamHoldTimeout: this.#limits.streamHoldTimeout,
       observerTimeout: this.#limits.observerTimeout,
+      maxHeldArgs: this.#limits.maxHeldArgs,
       generateId: this.#generateId,
       meta: buildMeta({ data: about, remoteAddress: peer }),
       metaMax: this.#metaMax,

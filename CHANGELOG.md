@@ -270,6 +270,10 @@ narrower promise — see
   policy asks a right, at most `maxSubscriptions` such calls a connection. Eight
   questions of a connection are out at once. What a hook in front of `authorize`
   joined or watched ends with a call that never got its yes.
+- **`maxHeldArgs`** (1 MiB), an option of a server and a `PeerHost`: the bytes of
+  args a connection's watches and rooms may keep to be asked about their right
+  with, past which the next is a `429`. Of a call that is over nothing else is
+  kept.
 - **`auth.afterQueue`**: what a call that waited in a `queue` is asked again once
   it has its slot. By default a session that ended meanwhile is a `401`, and a
   `recheck` that came asks the rights again; `{ maxAge }` asks by age too,

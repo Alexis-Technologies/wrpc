@@ -411,6 +411,8 @@ export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLeve
   streamHoldTimeout?: number;
   /** Milliseconds the observers of a failure may hold its answer up (RpcServerOptions.observerTimeout). Default 1000. */
   observerTimeout?: number;
+  /** Bytes of args the watches and rooms of one link may keep for the rights they are asked again (RpcServerOptions.maxHeldArgs). Default 1 MiB. */
+  maxHeldArgs?: number;
   /** How the events of one link wait for the hooks of the ones before them (RpcServerOptions.eventOrder). */
   eventOrder?: import('../rpc.js').InboundEventOrder;
   metaMaxBytes?: number;

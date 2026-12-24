@@ -195,7 +195,8 @@ class AuthGate {
    */
   check(client, context, policy, credential = null, extra = null) {
     const waits = policy.afterQueue !== null && (context.procedure?.semaphore ?? null) !== null;
-    const grant = policy.asksRights || waits ? createGrant(extra) : null;
+    // A call that is only to be asked about behind its queue keeps no args.
+    const grant = policy.asksRights || waits ? createGrant(policy.asksRights ? extra : null) : null;
     context.grant = grant;
     if (credential !== null && credential !== undefined) {
       if (!isCredential(credential, this.maxCredentialBytes)) return badCredential();
