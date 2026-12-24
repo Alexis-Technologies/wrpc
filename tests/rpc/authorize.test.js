@@ -137,8 +137,15 @@ describe('auth.preAuthorize: the args it reads', () => {
       if (context.method === 'p/watch') looks.push(extra);
       return true;
     };
-    const units = { p: { watch: procedure({ handler: async (context) => void context.watch() }) } };
-    const { server, url } = await boot(t, units, { auth: { preAuthorize, revalidate: 0 } });
+    const handler = async (context) => {
+      context.watch();
+      return { big: 'x'.repeat(100) };
+    };
+    const units = { p: { watch: procedure({ handler }) } };
+    // With a hook that reads the result, the call's own `extra` has it.
+    const results = [];
+    const hooks = { onResponse: (_context, _head, extra) => void results.push(extra.result) };
+    const { server, url } = await boot(t, units, { auth: { preAuthorize, revalidate: 0 }, hooks });
     const client = await connectClient(t, url, bearer);
     await client.call('p/watch', { org: 'o1' });
     await server.rpc.recheck({ subject: 'u1' });
@@ -146,6 +153,7 @@ describe('auth.preAuthorize: the args it reads', () => {
     const [, look] = looks;
     assert.deepEqual([look.args, look.transport, look.via], [{ org: 'o1' }, 'ws', 'packet']);
     assert.deepEqual([look.source, look.result], [undefined, undefined]);
+    assert.equal(results[0].big.length, 100);
   });
 });
 
@@ -170,7 +178,10 @@ describe('auth.authorize: a refusal, and what comes while it is asked', () => {
       yield 1;
     };
     const units = {
-      p: { get: procedure({ handler: async () => ran.push('get') }), feed: procedure({ handler: feed }) },
+      p: {
+        get: procedure({ preHandler: async () => ran.push('preHandler'), handler: async () => ran.push('get') }),
+        feed: procedure({ handler: feed }),
+      },
     };
     const booted = await boot(t, units, { auth: { authorize, ...extra } });
     const client = await connectClient(t, booted.url, bearer);
@@ -212,7 +223,7 @@ describe('auth.authorize: a refusal, and what comes while it is asked', () => {
     assert.deepEqual(ran, []);
   });
 
-  it('should start no handler for a call that was cancelled meanwhile', async (t) => {
+  it('should start no hook and no handler for a call that was cancelled meanwhile', async (t) => {
     const { server, client, asked, answer, ran } = await held(t);
     const controller = new AbortController();
     const settled = outcomeOf(client.call('p/get', {}, { signal: controller.signal }));
@@ -223,6 +234,27 @@ describe('auth.authorize: a refusal, and what comes while it is asked', () => {
     await waitFor(() => connection.calls.size === 0);
     answer(true);
     await timers.setTimeout(20);
+    assert.deepEqual(ran, []);
+  });
+
+  it('should ask no right of a session that was revoked between the two', async (t) => {
+    const waiting = Promise.withResolvers();
+    const go = Promise.withResolvers();
+    const ran = [];
+    const preValidation = async () => {
+      waiting.resolve();
+      await go.promise;
+    };
+    const get = procedure({ preValidation, handler: async () => ran.push('handler') });
+    // Answers at once: nothing is awaited that would look at the session.
+    const auth = { authorize: () => ran.push('authorize') > 0 };
+    const { server, url } = await boot(t, { p: { get } }, { auth });
+    const client = await connectClient(t, url, bearer);
+    const settled = outcomeOf(client.call('p/get'));
+    await waiting.promise;
+    await server.rpc.revoke({ token: 't' });
+    go.resolve();
+    assert.deepEqual(await settled, [401, 'revoked']);
     assert.deepEqual(ran, []);
   });
 

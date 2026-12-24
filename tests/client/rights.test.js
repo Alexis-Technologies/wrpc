@@ -233,6 +233,8 @@ describe('the rights of a client: a feed', () => {
   };
 
   it('should refuse it before the server hears of it, by a promise as well', async (t) => {
+    const sent = t.mock.method(WebSocket.prototype, 'send');
+    const packets = (type) => sent.mock.calls.filter(({ arguments: [text] }) => `${text}`.includes(`"${type}"`)).length;
     for (const isLater of [false, true]) {
       const authorize = (_context, _principal, _authz, { org }) => {
         const word = org === 'o1';
@@ -246,11 +248,14 @@ describe('the rights of a client: a feed', () => {
       assert.equal(refused.handle.closed, true);
       await timers.setTimeout(10);
       assert.deepEqual([heard, peer.subscriptions.size], [[], 0]);
+      assert.deepEqual([packets('subscribe'), packets('unsubscribe')], [0, 0]);
       const allowed = open(client, 'o1');
       await waitFor(() => allowed.values.length === 1);
       assert.deepEqual(heard, ['subscribe orgs/feed']);
       allowed.handle.unsubscribe();
       await waitFor(() => peer.subscriptions.size === 0);
+      assert.deepEqual([packets('subscribe'), packets('unsubscribe')], [1, 1]);
+      sent.mock.resetCalls();
     }
   });
 
