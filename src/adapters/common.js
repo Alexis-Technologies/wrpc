@@ -205,6 +205,29 @@ const revisionProtocols = (rpc, ws = {}) => {
   return rpc.revision === 1 ? { protocols: [WRPC_V1] } : null;
 };
 
+// The options of createUwsEngine, apart from those of its attach(): the
+// fastify plugin takes both in one bag, `ws`, and hands on what is the
+// engine's.
+const UWS_ENGINE_KEYS = new Set([
+  'logger',
+  'uws',
+  'app',
+  'ssl',
+  'idleTimeout',
+  'maxPayloadLength',
+  'maxBackpressure',
+  'closeOnBackpressureLimit',
+  'maxLifetime',
+  'compression',
+  'sendPingsAutomatically',
+  'maxBodySize',
+]);
+const engineOptionsOf = (options = {}) => {
+  const picked = {};
+  for (const key of UWS_ENGINE_KEYS) if (options[key] !== undefined) picked[key] = options[key];
+  return picked;
+};
+
 module.exports = {
   getPathname,
   MAX_BODY_SIZE,
@@ -218,4 +241,6 @@ module.exports = {
   statusLine,
   eachHeader,
   revisionProtocols,
+  UWS_ENGINE_KEYS,
+  engineOptionsOf,
 };

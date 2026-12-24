@@ -47,7 +47,6 @@ const router = () =>
       }),
       count: procedure({
         access: 'public',
-        subscription: true,
         handler: async function* (_context, { to }) {
           for (let n = 1; n <= to; n++) yield { n };
         },

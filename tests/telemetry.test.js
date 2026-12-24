@@ -527,7 +527,6 @@ describe('a live server emits spans and metrics for real traffic', () => {
           }),
           feed: procedure({
             access: 'public',
-            subscription: true,
             handler: async function* () {
               yield 1;
               yield 2;

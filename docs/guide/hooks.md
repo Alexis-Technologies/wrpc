@@ -259,6 +259,10 @@ router.addHook('onError', reportToSentry);     // additive, after the fact
 ```
 
 The server's hooks run first, then the router's, the unit's and the procedure's.
+A procedure takes its phases as keys of its own, beside `handler`; the other three
+take them under `hooks`. A phase in the wrong place is a `ConfigError` that says
+where it goes, as is any option nobody reads: a guard that looks set and never runs
+is the one thing a hook must not be.
 Any level may name any phase of a call; `onConnect` and `onDisconnect` belong to
 the server and the router. The levels are flattened **once**, when the router is
 bound to its server, and a phase nobody registered costs a length check.

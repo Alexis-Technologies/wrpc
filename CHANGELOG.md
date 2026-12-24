@@ -480,6 +480,15 @@ narrower promise — see
   such number is in `retryOn`. Those are a `500` now, whole in the log, and
   retried. `error.code = 403` by hand counts as ever, and a `WrpcError` may say any
   number.
+- **Breaking: an option nobody reads is refused.** `procedure({ hooks: {
+  preValidation } })`, `procedure({ authorize })`, `defineRouter(units, {
+  preValidation })` and `new Server({ authorize })` were taken without a word, and
+  the check they look like never ran; so were `cluster: { secrt }` and `sessions: {
+  cookie: { httponly } }`. A key that is not an option of a procedure, its `queue`,
+  a router, a server, an adapter or a peer — or of `cors`, `rooms`, `cluster`,
+  `sessions`, `sse`, `http` and `introspection` — is a `ConfigError` where it is
+  given, with the place it belongs to. A key set to `undefined` says nothing, as
+  before. The `cors.option` and `rooms.option` warnings are gone with it.
 - **Breaking: fastify — the `statusCode` of a handler's error counts where it is
   meant for the caller**: with `expose: true`, as `http-errors` and
   `@fastify/sensible` set it, or a `FST_…` code. A declared route answered with any,
@@ -696,6 +705,10 @@ narrower promise — see
 - Under fastify, look for handlers that let the error of an SDK or an HTTP client
   through and relied on its `statusCode`: throw what the caller should hear —
   `new WrpcError(message, { code: 404 })`, or `app.httpErrors.notFound()`.
+- **Start the server once before you deploy it**: an option it does not know is a
+  `ConfigError` now, and names where it belongs. Look twice at each one it names —
+  a guard among them has never run. `subscription: true` on a procedure is one: a
+  feed is an async generator, or `procedure.subscription()`.
 - Where a client looks for a number of your own outside 400–599, throw it as a
   `WrpcError`: `new WrpcError(message, { code: 4001 })`. On any other error it is a
   `500`.

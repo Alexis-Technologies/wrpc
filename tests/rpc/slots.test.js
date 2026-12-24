@@ -22,7 +22,6 @@ const router = defineRouter({
     echo: procedure({ access: 'public', handler: async (context) => ({ meta: context.meta?.call ?? null }) }),
     feed: procedure({
       access: 'public',
-      subscription: true,
       async *handler() {
         yield 1;
       },
@@ -143,8 +142,8 @@ describe('the slot of a queue', () => {
   const boot = async (t, options, auth = {}) => {
     const store = new RemoteStore();
     store.rows.set('t', { id: 'u1' });
-    const router = defineRouter({ q: { work: procedure({ handler: async () => 'ran', ...options }) } });
-    const { url } = await bootServer(t, { router, sessions: { store, transport: bearerTransport() }, auth });
+    const own = defineRouter({ q: { work: procedure({ handler: async () => 'ran', ...options }) } });
+    const { url } = await bootServer(t, { router: own, sessions: { store, transport: bearerTransport() }, auth });
     const headers = { authorization: 'Bearer t' };
     return () => connectClient(t, url, { headers });
   };

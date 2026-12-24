@@ -212,7 +212,6 @@ describe('logger', () => {
         feed: {
           broken: procedure({
             access: 'public',
-            subscription: true,
             handler: async function* () {
               yield 1;
               throw new Error('feed collapsed');

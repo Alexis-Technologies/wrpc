@@ -562,7 +562,9 @@ const ENTRIES = [
   // 94 -> 95: the rights of a call past its admission (`Rights` in
   // src/rpc/dispatcher.js), a room held by the call that joined it, and the
   // client's own two — 96,276 B, over by 20.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 95 },
+  // 95 -> 96: a slot of a queue with one owner, the args a room keeps counted
+  // (`maxHeldArgs`), and an option nobody reads refused — 97,678 B against 97,280.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 96 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

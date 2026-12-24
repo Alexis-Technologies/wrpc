@@ -33,6 +33,7 @@ const { defineRouter, procedure } = require('../rpc/router.js');
 const { OBSERVER_TIMEOUT, runHooksSafe } = require('../lifecycle.js');
 const { normalizeEventOrder } = require('../event-order.js');
 const { settingsOf } = require('../rpc/settings.js');
+const { NO_KEYS, checkKeys } = require('../options.js');
 const { RoomRegistry, Broadcast } = require('../rpc/rooms.js');
 const {
   Client,
@@ -111,9 +112,11 @@ class PeerHost extends Emitter {
     serializer,
     queueBefore,
     eventOrder,
+    ...rest
   } = {}) {
     // `logger` is false unless given, so a host's listener warning is too.
     super({ warn: emitterWarning(logger) });
+    checkKeys(rest, NO_KEYS, 'PeerHost: options');
     if (!router || typeof router.getProcedure !== 'function') {
       throw new ConfigError('PeerHost: options.router (a Router from defineRouter) is required');
     }

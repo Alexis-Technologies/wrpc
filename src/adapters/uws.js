@@ -4,7 +4,8 @@ const { EventEmitter } = require('node:events');
 const { createLoggerWriter } = require('../logging.js');
 const { gateVerdict, negotiateProtocol } = require('../websocket/upgrade.js');
 
-const { MAX_BODY_SIZE, statusLine, eachHeader } = require('./common.js');
+const { MAX_BODY_SIZE, UWS_ENGINE_KEYS, statusLine, eachHeader } = require('./common.js');
+const { checkKeys } = require('../options.js');
 const { ConfigError, TransportError } = require('../errors.js');
 
 // uWebSockets.js engine adapter. The module itself is NEVER a dependency of
@@ -49,6 +50,7 @@ const createUpgradeRequest = (path, query, headers, remoteAddress) => ({
 });
 
 const createUwsEngine = (engineOptions = {}) => {
+  checkKeys(engineOptions, UWS_ENGINE_KEYS, 'createUwsEngine: options');
   const {
     uws = null,
     app: providedApp = null,

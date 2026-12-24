@@ -32,6 +32,7 @@ const { isSignaler, isSignalMessage } = require('./signaler.js');
 const { isPeerId } = require('./ids.js');
 const { createAssertionVerifier, sdpFingerprint, isAssertion, AssertionError, outcomeOf } = require('./assertions.js');
 const { normalizeCompression } = require('../compression/index.js');
+const { NO_KEYS, checkKeys } = require('../options.js');
 const { ConfigError, ArgumentError, ClosedError } = require('../errors.js');
 
 // Signals held for a peer whose accept() has not answered yet; past it
@@ -102,7 +103,9 @@ class WrpcPeer extends Emitter {
       assertions = null,
       logger = false,
       telemetry = null,
+      ...rest
     } = options;
+    checkKeys(rest, NO_KEYS, 'WrpcPeer: options');
     if (!isSignaler(signaler)) throw new ConfigError('WrpcPeer: options.signaler must satisfy the Signaler contract');
     if (assertions !== null && (typeof assertions !== 'object' || Array.isArray(assertions))) {
       throw new ConfigError('WrpcPeer: options.assertions must be an object');

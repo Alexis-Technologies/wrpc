@@ -9,6 +9,7 @@ const { readRaw, readMessage, Beside } = require('../raw.js');
 const { Input, OBSERVER_TIMEOUT, plainExtra, runHooksSafe } = require('../lifecycle.js');
 const { normalizeEventOrder } = require('../event-order.js');
 const { settingsOf } = require('./settings.js');
+const { checkKeys } = require('../options.js');
 const { RoomRegistry, Broadcast, RoomsBackplane, BROADCAST_CHANNEL } = require('./rooms.js');
 const { Cluster, instanceOfClientId } = require('./cluster.js');
 const { SseChannels } = require('../sse/server.js');
@@ -153,7 +154,37 @@ const DEFAULT_BASE_PATH = '/api';
 const CORS_OPTION_KEYS = new Set(['origins', 'credentials', 'headers', 'metaHeaders', 'methods']);
 
 const ROOMS_OPTION_KEYS = new Set(['epoch', 'linger', 'maxTracked', 'compression', 'encryption', 'maxMessage']);
-const RPC_OPTION_KEYS = [
+const CLUSTER_OPTION_KEYS = new Set([
+  'presenceInterval',
+  'presenceTimeout',
+  'requestTimeout',
+  'rooms',
+  'maxFetch',
+  'secret',
+  'identity',
+  'replay',
+  'maxSkew',
+  'compression',
+  'maxMessage',
+  'encryption',
+]);
+const SESSIONS_OPTION_KEYS = new Set(['store', 'cookie', 'generateToken', 'transport']);
+const COOKIE_OPTION_KEYS = new Set(['name', 'path', 'httpOnly', 'secure', 'sameSite', 'maxAge']);
+const SSE_OPTION_KEYS = new Set([
+  'retention',
+  'replay',
+  'heartbeat',
+  'generateId',
+  'retry',
+  'replayBytes',
+  'maxChannels',
+  'maxChannelsPerAddress',
+  'clientAddress',
+  'compression',
+]);
+const HTTP_OPTION_KEYS = new Set(['compression', 'hsts']);
+const INTROSPECTION_KEYS = new Set(['access', 'schemas', 'authz', 'snapshots']);
+const RPC_OPTION_KEYS = new Set([
   'router',
   'sessions',
   'cors',
@@ -195,7 +226,7 @@ const RPC_OPTION_KEYS = [
   'queueBefore',
   'eventOrder',
   'acceptRpc',
-];
+]);
 
 // The transport a socket attached with `meta.kind` gets: a registered
 // ServerWsTransport subclass under that name ('wt' from @alexify/wrpc/wt,
@@ -228,7 +259,7 @@ const isStringList = (list) => {
   return true;
 };
 
-const checkCors = (cors, log) => {
+const checkCors = (cors) => {
   if (cors === null || cors === undefined) return null;
   if (typeof cors !== 'object') throw new ConfigError('RpcServer: options.cors must be an object');
   if (Object.hasOwn(cors, 'origin')) {
@@ -244,17 +275,18 @@ const checkCors = (cors, log) => {
   if (!valid) {
     throw new ConfigError('RpcServer: options.cors.origins must be an origin, an array of them or a function');
   }
-  const keys = Object.keys(cors);
-  for (let i = 0; i < keys.length; i++) {
-    if (!CORS_OPTION_KEYS.has(keys[i])) log.warn({ event: 'cors.option', key: keys[i] });
-  }
+  checkKeys(cors, CORS_OPTION_KEYS, 'RpcServer: options.cors');
   return cors;
 };
 
-const rpcOptions = (options = {}) => {
+/**
+ * What of a shell's options is the core's; `own` are the shell's (a Set), and
+ * a key that is neither's is refused in its name, `label`.
+ */
+const rpcOptions = (options, own, label) => {
+  checkKeys(options, own.union(RPC_OPTION_KEYS), label);
   const picked = {};
-  for (let i = 0; i < RPC_OPTION_KEYS.length; i++) {
-    const key = RPC_OPTION_KEYS[i];
+  for (const key of RPC_OPTION_KEYS) {
     if (options[key] !== undefined) picked[key] = options[key];
   }
   return picked;
@@ -538,6 +570,13 @@ class RpcServer extends Emitter {
 
   constructor(options = {}) {
     super({ warn: emitterWarning(options.logger) });
+    checkKeys(options, RPC_OPTION_KEYS, 'RpcServer: options');
+    checkKeys(options.sessions, SESSIONS_OPTION_KEYS, 'RpcServer: options.sessions');
+    checkKeys(options.sessions?.cookie, COOKIE_OPTION_KEYS, 'RpcServer: options.sessions.cookie');
+    checkKeys(options.cluster, CLUSTER_OPTION_KEYS, 'RpcServer: options.cluster');
+    checkKeys(options.sse, SSE_OPTION_KEYS, 'RpcServer: options.sse');
+    checkKeys(options.http, HTTP_OPTION_KEYS, 'RpcServer: options.http');
+    checkKeys(options.introspection, INTROSPECTION_KEYS, 'RpcServer: options.introspection');
     const {
       router,
       sessions,
@@ -820,8 +859,7 @@ class RpcServer extends Emitter {
     // instrument rides the callbacks that already exist rather than costing
     // the hot join/leave path anything.
     const countRoom = (delta) => this.#otel.recordRooms(delta);
-    // `rooms` is a 1.0 option, so an unknown key is a warning, not a
-    // TypeError — except `rooms.backplane`, the one spelling that reads as
+    // `rooms.backplane` has a word of its own: the one spelling that reads as
     // if it worked (the backplane is a top-level option) and did nothing.
     if (roomsOptions !== null && typeof roomsOptions === 'object') {
       if (roomsOptions.backplane !== undefined) {
@@ -829,10 +867,7 @@ class RpcServer extends Emitter {
           'RpcServer: options.rooms.backplane is not an option — pass the backplane as options.backplane',
         );
       }
-      const keys = Object.keys(roomsOptions);
-      for (let i = 0; i < keys.length; i++) {
-        if (!ROOMS_OPTION_KEYS.has(keys[i])) this.#roomsLog.warn({ event: 'rooms.option', key: keys[i] });
-      }
+      checkKeys(roomsOptions, ROOMS_OPTION_KEYS, 'RpcServer: options.rooms');
     }
     // Built before the no-backplane return, so `rooms.compression` and
     // `rooms.encryption` are validated where they are written even on an

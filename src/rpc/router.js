@@ -22,6 +22,7 @@ const {
   runHooks,
   runShaping,
 } = require('../lifecycle.js');
+const { checkKeys } = require('../options.js');
 const { isError } = require('./errors.js');
 const { SETTING_KEYS, EMPTY_SETTINGS, settingsOf, queuePlaceOf, overlay, resolveSettings } = require('./settings.js');
 
@@ -697,6 +698,27 @@ const unitAuthOf = (unitKey, value) => {
   return value === undefined || value === null ? null : authLevel('unit', value, `${unitKey}.auth`);
 };
 
+// What the d.ts of each names, held to it by tests/options.test.js.
+const PROCEDURE_KEYS = new Set([
+  'handler',
+  'access',
+  'auth',
+  'input',
+  'output',
+  'http',
+  'schema',
+  'timeout',
+  'queue',
+  'meta',
+  'signature',
+  'kind',
+  'consume',
+  ...SETTING_KEYS,
+  ...INVOCATION_PHASES,
+]);
+const QUEUE_KEYS = new Set(['concurrency', 'size', 'timeout', 'before']);
+const ROUTER_KEYS = new Set(['strict', 'hooks', 'rest', 'auth', 'queueBefore', ...SETTING_KEYS]);
+
 class Procedure {
   constructor(options = {}) {
     const {
@@ -742,6 +764,8 @@ class Procedure {
     if (options.queueBefore !== undefined) {
       throw new ConfigError('procedure() queueBefore is queue: { before } here');
     }
+    checkKeys(options, PROCEDURE_KEYS, 'procedure()', true);
+    checkKeys(queue, QUEUE_KEYS, 'procedure() queue');
     const queueBefore = queuePlaceOf(queue?.before, 'queue.before', 'procedure()');
     const settings = settingsOf(options, 'procedure()');
     this.settings = queueBefore === undefined ? settings : Object.freeze({ ...settings, queueBefore });
@@ -1141,6 +1165,7 @@ class Router {
   #hasAuth = false;
 
   constructor(definition = {}, options = {}) {
+    checkKeys(options, ROUTER_KEYS, 'defineRouter');
     this.#hooks = normalizeHooks(options.hooks, ROUTER_PHASES, 'defineRouter');
     const auth = options.auth ?? null;
     this.#auth = auth === null ? null : authLevel('router', auth, 'defineRouter');

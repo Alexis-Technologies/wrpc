@@ -3,7 +3,14 @@
 const { RpcServer, rpcOptions } = require('../rpc/core.js');
 const { createNodeEngine, isEngine } = require('../engine/index.js');
 const { createUwsEngine } = require('./uws.js');
-const { nodeStream, onResponseOver, createUpgradeGate, shutdown, revisionProtocols } = require('./common.js');
+const {
+  nodeStream,
+  onResponseOver,
+  createUpgradeGate,
+  shutdown,
+  revisionProtocols,
+  engineOptionsOf,
+} = require('./common.js');
 const { KeptBodies } = require('./fastify-body.js');
 const { Handshakes } = require('./fastify-handshake.js');
 const { callOf, answerWith, viewRequest } = require('./fastify-request.js');
@@ -53,7 +60,7 @@ const resolveEngine = (fastify, options) => {
   }
   const { server } = fastify;
   const app = findUwsApp(server);
-  if (app) return createUwsEngine({ ...options.ws, app });
+  if (app) return createUwsEngine({ ...engineOptionsOf(options.ws), app });
   // A node server by what it does, not by its class: it announces upgrades
   // to listeners and it listens. `instanceof http.Server` was the test, and
   // an `https.Server` is not one (it extends tls.Server) — so
@@ -70,6 +77,25 @@ const resolveEngine = (fastify, options) => {
   );
 };
 
+// The plugin's own, and what fastify itself reads of the options of any plugin
+// (`register(plugin, { prefix })`), which it hands on with the rest.
+const PLUGIN_KEYS = new Set([
+  'rpc',
+  'engine',
+  'drain',
+  'ws',
+  'wt',
+  'handshake',
+  'maxBodySize',
+  'rest',
+  'mirror',
+  'restErrors',
+  'routeCompilers',
+  'prefix',
+  'logLevel',
+  'logSerializers',
+]);
+
 const wrpcFastify = async (fastify, options = {}) => {
   const { cors = null, ws = {}, maxBodySize } = options;
   // Checked up front, routes or not: a typo is a ConfigError at register.
@@ -77,7 +103,8 @@ const wrpcFastify = async (fastify, options = {}) => {
   // fastify's logger IS a pino, so it goes straight in: the core detects the
   // structured shape and calls child()/info(entry, message) natively.
   const logger = options.logger ?? fastify.log;
-  const rpc = options.rpc ?? new RpcServer(rpcOptions({ ...options, cors, logger }));
+  const picked = rpcOptions({ ...options, cors, logger }, PLUGIN_KEYS, 'wrpcFastify: options');
+  const rpc = options.rpc ?? new RpcServer(picked);
   const base = rpc.basePath;
   const engine = resolveEngine(fastify, options);
   rpc.viewRequest = viewRequest;

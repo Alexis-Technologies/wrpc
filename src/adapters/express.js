@@ -27,9 +27,12 @@ const { ConfigError } = require('../errors.js');
 // rather than answered with 404, so wrpc composes with the rest of the app
 // instead of swallowing its routes.
 
+const WRPC_KEYS = new Set(['rpc', 'engine', 'ws', 'maxBodySize']);
+
 const createWrpc = (options = {}) => {
   const { cors = null, logger = globalThis.console, ws = {}, maxBodySize = MAX_BODY_SIZE } = options;
-  const rpc = options.rpc ?? new RpcServer(rpcOptions({ ...options, cors, logger }));
+  const picked = rpcOptions({ ...options, cors, logger }, WRPC_KEYS, 'createWrpc: options');
+  const rpc = options.rpc ?? new RpcServer(picked);
   const engine = options.engine ?? createNodeEngine(ws);
   if (!isEngine(engine)) {
     throw new ConfigError('createWrpc: options.engine does not implement the Engine contract');

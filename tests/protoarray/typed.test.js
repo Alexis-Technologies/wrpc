@@ -34,7 +34,6 @@ const router = (options = {}) =>
         loose: procedure({ access: 'public', handler: async (_context, args) => args }),
         feed: procedure({
           access: 'public',
-          subscription: true,
           input: In,
           output: Out,
           handler: async function* (_context, { name }) {
@@ -152,7 +151,6 @@ describe('typed payloads', () => {
               }),
               feed: procedure({
                 access: 'public',
-                subscription: true,
                 output: Out,
                 handler: async function* () {
                   yield { greeting: 'a', at: 1 };

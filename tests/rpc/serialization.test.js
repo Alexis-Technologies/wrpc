@@ -152,7 +152,6 @@ describe('serialization: a serializer that answers no string', () => {
         feed: {
           ticks: procedure({
             access: 'public',
-            subscription: true,
             schema: RESPONSE,
             handler: async function* () {
               yield LEAKY;

@@ -1215,7 +1215,7 @@ describe('the source', () => {
 
   it('should match RPC_OPTION_KEYS to the RpcServer constructor destructure', () => {
     const core = read('src/rpc/core.js');
-    const keysStart = core.indexOf('const RPC_OPTION_KEYS = [');
+    const keysStart = core.indexOf('const RPC_OPTION_KEYS = new Set([');
     const keys = [...core.slice(keysStart, core.indexOf(']', keysStart)).matchAll(/'([^']+)'/g)].map((m) => m[1]);
     assert.ok(keys.length > 0);
     const ctorStart = core.indexOf('constructor(options = {})');
