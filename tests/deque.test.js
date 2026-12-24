@@ -83,8 +83,8 @@ describe('Deque', () => {
 
   it('should take from the head in time linear in what was queued', () => {
     // The reason it exists: an array read with shift() moves the rest on every
-    // take past a few thousand elements. A ratio, not an absolute — it holds on
-    // any machine, loaded or not.
+    // take past a few thousand elements. A ratio, not an absolute, of the best
+    // of five: another process can only make a run slower.
     const time = (n) => {
       const deque = new Deque();
       for (let i = 0; i < n; i++) deque.push(i);
@@ -92,9 +92,10 @@ describe('Deque', () => {
       while (deque.length > 0) deque.shift();
       return Number(process.hrtime.bigint() - started);
     };
+    const best = (n) => Math.min(...Array.from({ length: 5 }, () => time(n)));
     time(8_000);
-    const small = Math.max(time(8_000), 1);
-    const large = time(256_000);
+    const small = Math.max(best(8_000), 1);
+    const large = best(256_000);
     // 32× the elements: linear is 32×, an array's shift() is several hundred.
     assert.ok(large / small < 200, `256k took ${(large / small).toFixed(0)}× the time of 8k`);
   });

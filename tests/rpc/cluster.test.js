@@ -1379,7 +1379,6 @@ describe('cluster: asks on behalf of a caller', () => {
   });
 
   it('should say on its own node that a responder threw, once in a while, and mark the span of the ask', async (t) => {
-    const { recorder } = require('../helpers/recorder.js');
     const { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-base');
     const exporter = new InMemorySpanExporter();
     const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });

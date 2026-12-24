@@ -47,12 +47,15 @@ const get = async (port, path) => {
   const res = await fetch(`http://127.0.0.1:${port}/api/${path}`);
   return { status: res.status, text: await res.text() };
 };
-const hangUp = (port, path, ms) =>
-  new Promise((resolve) => {
-    const request = http.get({ host: '127.0.0.1', port, path: `/api/${path}`, agent: false });
-    request.on('error', () => resolve());
-    setTimeout(() => request.destroy(), ms);
-  });
+// Asks, and leaves once `reached` says the handler has it: after so many
+// milliseconds, on a busy machine, the request was not even there.
+const hangUp = async (port, path, reached) => {
+  const request = http.get({ host: '127.0.0.1', port, path: `/api/${path}`, agent: false });
+  const over = new Promise((resolve) => request.on('error', () => resolve()));
+  await reached;
+  request.destroy();
+  await over;
+};
 
 describe('a stream an endpoint answers', () => {
   for (const [backend, skip] of [
@@ -63,12 +66,16 @@ describe('a stream an endpoint answers', () => {
 
     it(`should be closed where its caller hung up before it, over ${backend}`, { skip }, async (t) => {
       const { made, file, closed } = source();
-      const late = async () => {
-        await timers.setTimeout(60);
+      let arrived = 0;
+      const all = Promise.withResolvers();
+      const late = async (context) => {
+        const left = new Promise((resolve) => context.signal.addEventListener('abort', resolve, { once: true }));
+        if (++arrived === 3) all.resolve();
+        await left;
         return file();
       };
       const port = await boot(t, { late: endpoint('late', { handler: late }) }, { onUws });
-      await Promise.all([hangUp(port, 'late', 15), hangUp(port, 'late', 15), hangUp(port, 'late', 15)]);
+      await Promise.all([1, 2, 3].map(() => hangUp(port, 'late', all.promise)));
       await waitFor(() => made.length === 3);
       await closed(3);
     });
