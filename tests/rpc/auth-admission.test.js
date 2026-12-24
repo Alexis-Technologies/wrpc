@@ -197,11 +197,11 @@ describe('per-call auth: what an operator reads', () => {
       units: {
         off: {
           auth: false,
-          a: procedure({ auth: { authorize: deny }, handler: async () => 1 }),
-          b: procedure({ auth: { enabled: true, authorize: deny }, handler: async () => 1 }),
+          a: procedure({ auth: { preAuthorize: deny }, handler: async () => 1 }),
+          b: procedure({ auth: { enabled: true, preAuthorize: deny }, handler: async () => 1 }),
           c: procedure({ auth: false, handler: async () => 1 }),
         },
-        on: { d: procedure({ auth: { authorize: deny }, handler: async () => 1 }) },
+        on: { d: procedure({ auth: { preAuthorize: deny }, handler: async () => 1 }) },
       },
     });
     const lines = log.all('auth.inactive');
@@ -212,7 +212,7 @@ describe('per-call auth: what an operator reads', () => {
   it('should name the consumers a broker binding without auth leaves unchecked', async (t) => {
     const log = recorder();
     const consume = { queue: 'work', identity: { trust: 'service' } };
-    const work = procedure({ auth: { authorize: () => false }, consume, handler: async () => {} });
+    const work = procedure({ auth: { preAuthorize: () => false }, consume, handler: async () => {} });
     const { server } = await boot(t, { units: { orders: { consumes: { work } } } });
     const unchecked = await attachConsumers(server, new MemoryBroker(), {}, { logger: log.writer });
     t.after(() => unchecked.stop());
@@ -237,9 +237,9 @@ describe('per-call auth: a cluster ask on behalf of a caller', () => {
     return { ask: a.server.rpc.cluster, respond: b.server.rpc.cluster, log };
   };
 
-  it('should answer 403 for an authorize that threw, and keep its message on the node', async (t) => {
+  it('should answer 403 for a preAuthorize that threw, and keep its message on the node', async (t) => {
     const { ask, respond, log } = await pair(t, {
-      authorize: () => {
+      preAuthorize: () => {
         throw new Error('db password=hunter2');
       },
     });
@@ -284,21 +284,22 @@ describe('createAuthGate: a synchronous verdict', () => {
       identity: 'call',
       revalidate: 0,
       authenticate: [],
-      authorize: options.authorize ? [].concat(options.authorize) : [],
+      asksRights: options.preAuthorize !== undefined,
+      preAuthorize: options.preAuthorize ? [].concat(options.preAuthorize) : [],
     };
     return gate.check(client(), {}, policy);
   };
 
   it('should add no promise for functions that answer at once', () => {
-    assert.equal(check({ authorize: () => true }), null);
-    const refused = check({ authorize: () => false });
+    assert.equal(check({ preAuthorize: () => true }), null);
+    const refused = check({ preAuthorize: () => false });
     assert.ok(refused instanceof WrpcError);
     assert.equal(refused.code, 403);
   });
 
   it('should deny a function that forgot to answer, and wait for one that promised', async () => {
-    assert.equal(check({ authorize: () => undefined }).code, 403);
-    assert.equal(await check({ authorize: async () => true }), null);
-    assert.equal((await check({ authorize: async () => 'yes' })).code, 403);
+    assert.equal(check({ preAuthorize: () => undefined }).code, 403);
+    assert.equal(await check({ preAuthorize: async () => true }), null);
+    assert.equal((await check({ preAuthorize: async () => 'yes' })).code, 403);
   });
 });

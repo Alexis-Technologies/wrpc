@@ -6,7 +6,7 @@ const { hasTransportShape, isInboundTransport } = require('./server-transport.js
 const { SessionManager, hashToken, tokenHashOf, isRevoked } = require('./sessions.js');
 const { defineRouter, procedure } = require('./router.js');
 const { readRaw, readMessage, Beside } = require('../raw.js');
-const { Input, OBSERVER_TIMEOUT, runHooksSafe } = require('../lifecycle.js');
+const { Input, OBSERVER_TIMEOUT, plainExtra, runHooksSafe } = require('../lifecycle.js');
 const { normalizeEventOrder } = require('../event-order.js');
 const { settingsOf } = require('./settings.js');
 const { RoomRegistry, Broadcast, RoomsBackplane, BROADCAST_CHANNEL } = require('./rooms.js');
@@ -961,7 +961,7 @@ class RpcServer extends Emitter {
       },
       // On behalf of a caller (Cluster#respond under identity 'principal'):
       // the principal an ask carried, checked by this instance's gate.
-      admit: (name, principal, auth, from) => this.#admitPrincipal(name, principal, auth, from),
+      admit: (name, principal, auth, from, data) => this.#admitPrincipal(name, principal, auth, from, data),
     };
   }
 
@@ -969,14 +969,15 @@ class RpcServer extends Emitter {
   // policy and the responder's: the gate's own admission, whose functions are
   // handed `{ method, cluster: true, from, principal }` where a call hands
   // its Context. What a function threw stays in this node's log.
-  async #admitPrincipal(name, principal, auth, from) {
+  async #admitPrincipal(name, principal, auth, from, data) {
     const asserted =
       principal !== null && typeof principal === 'object' && !Array.isArray(principal) ? principal : null;
     const context = { method: name, cluster: true, from, principal: asserted };
+    const extra = plainExtra({ transport: 'cluster', part: 'data', args: data });
     const gate = this.#gate ?? createAuthGate(undefined);
     let refused = null;
     try {
-      refused = await gate.admitPrincipal(this.#log, context, asserted, auth);
+      refused = await gate.admitPrincipal(this.#log, context, asserted, auth, extra);
     } catch (error) {
       this.#log.warn({ event: 'cluster.ask.refused', name: clip(name), from: clip(from), err: error, code: 500 });
       return { error: '500 authentication failed', principal: null };

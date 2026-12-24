@@ -43,7 +43,7 @@ class Watches {
   // When the last loud line of a recheck's undecided look was said.
   #said = 0;
 
-  // `host.admit(client, context, policy, state)` is the admission a call
+  // `host.admit(client, context, policy, state, grant)` is the admission a call
   // takes, `host.connectionState(client)` the connection's own state now.
   constructor(host) {
     this.#host = host;
@@ -51,17 +51,19 @@ class Watches {
 
   /**
    * Keeps an entry under watch: `policy` is what it is looked at under,
-   * `state` the identity it runs on, `verdict` the first word on a token
-   * nobody had judged (a promise; null where an admission came first), and
-   * `fresh` says that admission ran its functions just now. Answers it.
+   * `state` the identity it runs on, `grant` what its rights are asked with,
+   * `verdict` the first word on a token nobody had judged (a promise; null
+   * where an admission came first), and `fresh` says that admission ran its
+   * functions just now. Answers it.
    */
-  keep(client, { controller, policy, state, context, onAdmitted, verdict, fresh }) {
+  keep(client, { controller, policy, state, context, grant, onAdmitted, verdict, fresh }) {
     const memory = client.authState;
     const principal = context.principal ?? state.admitted ?? state.principal;
     const entry = {
       controller,
       policy,
       context,
+      grant,
       principal,
       state,
       dueAt: Infinity,
@@ -308,12 +310,13 @@ class Watches {
   // The admission a call takes, for a feed that runs; a row read for this
   // connection within half the interval needs no second read.
   async #look(client, memory, entry) {
-    const { context, policy, state, subject } = entry;
+    const { context, policy, state, grant, subject } = entry;
     const before = context.principal;
     const look = { ...policy, revalidate: intervalOf(policy) / 2 };
     let refused = LATE;
     try {
-      refused = await within(Promise.resolve(this.#host.admit(client, context, look, state)), RECHECK_DEADLINE);
+      const verdict = Promise.resolve(this.#host.admit(client, context, look, state, grant));
+      refused = await within(verdict, RECHECK_DEADLINE);
     } catch (error) {
       // An `authenticate` that threw: who the caller is could not be asked,
       // and the feed goes on until it can.

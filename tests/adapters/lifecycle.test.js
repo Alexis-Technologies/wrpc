@@ -13,6 +13,7 @@ const { wrpcFastify } = require('../../src/adapters/fastify.js');
 const { waitFor } = require('../helpers/server.js');
 const { runLifecycleContract, outcomeOf } = require('../rpc/lifecycle-contract.js');
 const { runHostileHooksContract } = require('../rpc/hostile-hooks-contract.js');
+const { runRightsContract } = require('../rpc/rights-contract.js');
 const { optional, requireUws } = require('./boots.js');
 
 const uws = requireUws();
@@ -83,12 +84,14 @@ describe('the lifecycle of a call on fastify', () => {
     describe(`as ${name}`, () => {
       runLifecycleContract({ ...carrier, caseOptions: { skip: noFastify } });
       runHostileHooksContract({ ...carrier, caseOptions: { skip: noFastify } });
+      runRightsContract({ ...carrier, caseOptions: { skip: noFastify } });
     });
   }
   for (const [name, carrier] of Object.entries(carriers(true))) {
     describe(`as ${name}, over uWebSockets.js`, () => {
       runLifecycleContract({ ...carrier, caseOptions: { skip: noUws } });
       runHostileHooksContract({ ...carrier, caseOptions: { skip: noUws } });
+      runRightsContract({ ...carrier, caseOptions: { skip: noUws } });
     });
   }
 });

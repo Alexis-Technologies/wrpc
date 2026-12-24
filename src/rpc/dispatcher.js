@@ -203,11 +203,12 @@ const hasSession = (client) => {
 const refusedFor = (client) => (client.sessionUnavailable === true ? 503 : 403);
 
 // The effective auth policy of `proc` on this connection, or null where
-// none runs — no gate on the host, or a policy that is off for this
-// procedure — and the 3.1 session check applies instead.
+// none runs — no gate on the host, a public procedure, one nobody has, or a
+// policy that is off for this one — and the 3.1 session check applies
+// instead.
 const policyOf = (client, router, proc) => {
-  const gate = client.gate;
-  return gate ? gate.policyFor(router, proc) : null;
+  const { gate } = client;
+  return gate && proc && proc.access !== 'public' ? gate.policyFor(router, proc) : null;
 };
 
 // The packet's own credential (`auth`, since 4.0), taken off it before
@@ -228,11 +229,12 @@ const takeCredential = (packet) => {
 // of the same shape (403, or 503 when the store could not be asked). A
 // promise only when something had to be asked: an identity read lately and
 // functions that answer at once decide with no microtask added.
-const admitCall = (client, router, proc, context, credential = null) => {
-  const policy = client.gate.policyFor(router, proc);
-  if (policy !== null) return client.gate.check(client, context, policy, credential);
+const admitCall = (client, context, policy, credential, call) => {
+  if (policy !== null) return client.gate.check(client, context, policy, credential, extraOf(call));
   return hasSession(client) ? null : noSession(refusedFor(client));
 };
+
+const extraOf = (call) => (call === null ? null : call.extra);
 
 const isPending = (value) => value !== null && typeof value.then === 'function';
 
@@ -393,10 +395,11 @@ const invocationOf = (client, packet, context, given, via) => {
 const originOf = (client, credential) =>
   client.hostRequest === null ? null : { request: client.hostRequest, shared: client.hostShared, credential };
 
-// Made for an invocation with hooks, and for one whose host has a request
-// to show: `context.request` reads its args from it.
-const invocationFor = (client, packet, context, hooks, input, via, origin) => {
-  if (hooks === EMPTY_HOOKS && origin === null) return null;
+// Made for an invocation with hooks, for one whose policy asks a right — its
+// args are read by it — and for one whose host has a request to show:
+// `context.request` reads its args from it.
+const invocationFor = (client, packet, context, hooks, policy, input, via, origin) => {
+  if (hooks === EMPTY_HOOKS && origin === null && (policy === null || !policy.asksRights)) return null;
   const call = invocationOf(client, packet, context, input, via);
   if (origin !== null) context.carries(origin.request, origin.shared, origin.credential, call);
   return call;
@@ -526,7 +529,8 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
     });
     // What its hooks share; nothing is made for a call that has none.
     const origin = originOf(client, credential);
-    const call = invocationFor(client, packet, context, hooks, input, via, origin);
+    const policy = policyOf(client, router, proc);
+    const call = invocationFor(client, packet, context, hooks, policy, input, via, origin);
     if (hooks.onRequestAbort.length > 0) {
       // Said at once where the handler is what runs — it may never settle —
       // and behind a hook that is still at work everywhere else.
@@ -574,7 +578,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         // one read in front of it (bench/auth-gate.js); the gate's verdict
         // is awaited only when it is a promise.
         if (client.gate && proc.access !== 'public') {
-          let refused = admitCall(client, router, proc, context, credential);
+          let refused = admitCall(client, context, policy, credential, call);
           if (isPending(refused)) refused = await refused;
           if (signal.aborted) return void (status = 'cancelled');
           if (refused !== null) {
@@ -815,7 +819,7 @@ const handleSubscribe = async (client, packet, router, input = null) => {
   // The gate's policy for this feed, when one admitted it: it keeps the feed
   // under watch for as long as it runs — from the verdict on, so a logout
   // that lands while an onSubscribe hook is awaited ends it too.
-  let policy = null;
+  const policy = policyOf(client, router, proc);
   // The end of the feed for its hooks: a peer that left gave it up; one
   // that unsubscribed, or opened it again, was answered.
   const over = async (head) => {
@@ -839,7 +843,7 @@ const handleSubscribe = async (client, packet, router, input = null) => {
       procedure: proc,
       callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
     });
-    call = invocationFor(client, packet, context, hooks, input, 'packet', origin);
+    call = invocationFor(client, packet, context, hooks, policy, input, 'packet', origin);
     if (!client.isReady) await client.ready;
     if (signal.aborted) return void (await left());
     if (call !== null) {
@@ -848,13 +852,12 @@ const handleSubscribe = async (client, packet, router, input = null) => {
       if (signal.aborted) return void (await left());
     }
     if (wrong !== null) throw wrong;
-    policy = proc.access === 'public' ? null : policyOf(client, router, proc);
     if (policy === null && !hasSession(client) && proc.access !== 'public') throw noSession(refusedFor(client), true);
     compiled = router.compiledFor(proc);
     // The gate takes the context: its functions read the call, and the
     // principal it admits rides on it into the handler.
     if (policy !== null) {
-      let refused = client.gate.check(client, context, policy, credential);
+      let refused = client.gate.check(client, context, policy, credential, extraOf(call));
       if (isPending(refused)) refused = await refused;
       if (signal.aborted) return void (await left());
       if (refused !== null) throw refused;
@@ -1255,7 +1258,8 @@ const runEvent = async (client, packet, router, event, started) => {
       procedure: handler,
       callMeta: packet.meta === undefined ? null : sanitizeMeta(packet.meta, client.metaMax),
     });
-    call = invocationFor(client, packet, context, hooks, input, 'packet', origin);
+    const policy = policyOf(client, router, handler);
+    call = invocationFor(client, packet, context, hooks, policy, input, 'packet', origin);
     if (call !== null) {
       call.onHandler = started;
       call.begun = true;
@@ -1265,13 +1269,12 @@ const runEvent = async (client, packet, router, event, started) => {
       refusal = ['event.unknown', 'no handler'];
       throw new WrpcError('Not Found', { code: 404 });
     }
-    const policy = handler.access === 'public' ? null : policyOf(client, router, handler);
     if (policy === null && !hasSession(client) && handler.access !== 'public') {
       refusal = ['event.forbidden', 'session required'];
       throw noSession(refusedFor(client));
     }
     if (policy !== null) {
-      let refused = client.gate.check(client, context, policy, credential);
+      let refused = client.gate.check(client, context, policy, credential, extraOf(call));
       if (isPending(refused)) refused = await refused;
       if (refused !== null) {
         refusal = [`event.${refusedKind(refused.code)}`, `${refused.code}\t${refused.details?.reason ?? ''}`];
@@ -1524,7 +1527,6 @@ module.exports = {
   split,
   parseParams,
   parseTarget,
-  admitCall,
   handleRpc,
   handleCancel,
   handleSubscribe,

@@ -15,12 +15,14 @@ const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { attachConsumers } = require('../../src/broker/index.js');
+const { createAuthGate } = require('../../src/auth/gate.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { createFakeRtc } = require('../webrtc/fake-rtc.js');
 const { FakeSignalHub } = require('../webrtc/fake-signal-hub.js');
 const { runLifecycleContract, outcomeOf, overClient } = require('./lifecycle-contract.js');
 const { runHostileHooksContract } = require('./hostile-hooks-contract.js');
+const { runRightsContract } = require('./rights-contract.js');
 
 const JSON_TYPE = { 'content-type': 'application/json' };
 const argsOf = (body) => ({ params: {}, query: {}, body });
@@ -134,7 +136,7 @@ const carriers = {
     },
   },
   'a WebRTC peer': {
-    async open(t, { router, hooks, observerTimeout }) {
+    async open(t, { router, hooks, observerTimeout, auth }) {
       const fake = createFakeRtc();
       const hub = new FakeSignalHub();
       t.after(() => fake.world.close());
@@ -150,7 +152,9 @@ const carriers = {
         return instance;
       };
       const caller = peer('a', { router: defineRouter({}) });
-      const callee = peer('b', { router, host: { hooks, observerTimeout, trust: 'none' } });
+      const host = { hooks, observerTimeout, trust: 'none' };
+      if (auth) host.auth = createAuthGate(auth, { level: 'host' });
+      const callee = peer('b', { router, host });
       const link = await caller.connect('b');
       await callee.link('a').ready();
       return overClient(link.remote ?? link);
@@ -206,8 +210,9 @@ carriers['a broker'] = {
     for (const name of Object.keys(options.router.introspect().life)) {
       const identity = { trust: name === 'guarded' ? 'token' : 'none' };
       table[name] = { target: `life/${name}`, retry: false, identity };
+      if (options.auth) table[name].identity = { trust: 'service', session: { id: 'ada' } };
     }
-    const consumers = await attachConsumers(server, { queue }, table);
+    const consumers = await attachConsumers(server, { queue }, table, options.auth ? { auth: true } : {});
     t.after(() => consumers.stop());
     const deliver = async (name, body) => {
       let outcome = null;
@@ -234,6 +239,7 @@ describe('the lifecycle of a call', () => {
     describe(`over ${name}`, () => {
       runLifecycleContract(carrier);
       runHostileHooksContract(carrier);
+      runRightsContract(carrier);
     });
   }
 });

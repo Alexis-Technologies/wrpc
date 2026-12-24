@@ -37,7 +37,7 @@ const router = (seen) =>
   });
 
 // Guests may do nothing.
-const authorize = (context, principal) => principal.role !== 'guest';
+const preAuthorize = (context, principal) => principal.role !== 'guest';
 
 const boot = async (t, { auth = {}, store = new RemoteStore(), options = {} } = {}) => {
   if (!store.rows.has('t')) store.rows.set('t', { id: 'u1', role: 'admin' });
@@ -45,7 +45,7 @@ const boot = async (t, { auth = {}, store = new RemoteStore(), options = {} } = 
   const booted = await bootServer(t, {
     router: router(seen),
     sessions: { store, transport: bearerTransport() },
-    auth: { authorize, ...auth },
+    auth: { preAuthorize, ...auth },
     ...options,
   });
   return { ...booted, store, seen };
@@ -137,7 +137,7 @@ describe('RpcServer#recheck', () => {
 });
 
 describe('RpcServer#recheck: a look that says nothing', () => {
-  // An authorize that answers as the row says, or throws or hangs as told.
+  // A preAuthorize that answers as the row says, or throws or hangs as told.
   const policy = () => {
     const told = { mode: 'answer', calls: 0, inFlight: new Map(), most: 0 };
     const ask = async (context, principal) => {
@@ -154,10 +154,10 @@ describe('RpcServer#recheck: a look that says nothing', () => {
     return { told, ask };
   };
 
-  it('should ask again a look whose authorize threw, and end what the next look refuses', async (t) => {
+  it('should ask again a look whose preAuthorize threw, and end what the next look refuses', async (t) => {
     const { told, ask } = policy();
     const log = recorder();
-    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask }, options: { logger: log.writer } });
+    const booted = await boot(t, { auth: { revalidate: 0, preAuthorize: ask }, options: { logger: log.writer } });
     const { feed } = await running(t, booted.url);
     booted.store.rows.set('t', { id: 'u1', role: 'guest' });
     told.mode = 'throw';
@@ -172,7 +172,7 @@ describe('RpcServer#recheck: a look that says nothing', () => {
 
   it('should end 403 what no look a recheck asked for could decide, its rooms too', async (t) => {
     const { told, ask } = policy();
-    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask } });
+    const booted = await boot(t, { auth: { revalidate: 0, preAuthorize: ask } });
     const { client, feed } = await running(t, booted.url);
     const left = [];
     client.on('rooms-left', (data) => left.push(data));
@@ -197,7 +197,7 @@ describe('RpcServer#recheck: a look that says nothing', () => {
 
   it('should answer by its deadline whatever hangs', async (t) => {
     const { told, ask } = policy();
-    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask } });
+    const booted = await boot(t, { auth: { revalidate: 0, preAuthorize: ask } });
     const { client } = await running(t, booted.url);
     await client.call('p/watch');
     await client.call('p/watch');
@@ -209,7 +209,7 @@ describe('RpcServer#recheck: a look that says nothing', () => {
 
   it('should look once at a time at what two rechecks ask about together', async (t) => {
     const { told, ask } = policy();
-    const booted = await boot(t, { auth: { revalidate: 0, authorize: ask } });
+    const booted = await boot(t, { auth: { revalidate: 0, preAuthorize: ask } });
     await running(t, booted.url);
     told.mode = 'slow';
     booted.store.rows.set('t', { id: 'u1', role: 'editor' });

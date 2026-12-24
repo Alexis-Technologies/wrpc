@@ -1361,8 +1361,8 @@ describe('cluster: asks on behalf of a caller', () => {
   });
 
   it("should check the caller's principal under identity 'principal', by the answering node's gate", async (t) => {
-    const authorize = async (context, principal, authz) => principal.role === 'admin' && authz.action === 'report';
-    const { a, b } = await pair(t, { b: { auth: { authorize } } });
+    const preAuthorize = async (context, principal, authz) => principal.role === 'admin' && authz.action === 'report';
+    const { a, b } = await pair(t, { b: { auth: { preAuthorize } } });
     const seen = [];
     b.cluster.respond('report', async (data, from, { principal }) => seen.push(principal.id), {
       auth: { identity: 'principal', authz: { action: 'report' } },

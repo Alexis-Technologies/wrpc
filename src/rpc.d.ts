@@ -963,8 +963,17 @@ export type AuthenticateFunction = (
   input: AuthenticateInput,
 ) => Principal | null | Promise<Principal | null>;
 
-/** Decides a right, per call; anything but `true` refuses with 403 `forbidden`. */
-export type AuthorizeFunction = (context: Context, principal: Principal, authz: unknown) => boolean | Promise<boolean>;
+/**
+ * Decides a right before the payload is parsed, per call; anything but `true`
+ * refuses with 403 `forbidden`. `extra.args` parses the args when they are
+ * first read — unchecked: what they say is the caller's word.
+ */
+export type PreAuthorizeFunction = (
+  context: Context,
+  principal: Principal,
+  authz: unknown,
+  extra: HookExtra,
+) => boolean | Promise<boolean>;
 
 /**
  * The per-call auth policy, shared by every level — server or host, router,
@@ -977,8 +986,8 @@ export interface AuthPolicy {
   enabled?: boolean;
   /** 'connection': the cached principal only; 'call' (default): plus functions and `revalidate`. */
   authenticate?: 'connection' | 'call' | AuthenticateFunction;
-  /** false drops every inherited authorizer. */
-  authorize?: false | AuthorizeFunction;
+  /** Asked before the payload is parsed; false drops every inherited one. */
+  preAuthorize?: false | PreAuthorizeFunction;
   /** Milliseconds between store reads of a connection's session (default 60000); 0 never; 'call' every call. */
   revalidate?: number | 'call';
   /** How this level's functions join the inherited ones; inherited itself, default 'replace'. */
@@ -1008,7 +1017,7 @@ export interface UnitAuth extends AuthPolicy {
 
 /** A procedure's level (also an inbound event handler's). */
 export interface ProcedureAuth extends AuthPolicy {
-  /** Opaque to wrpc: the third argument of `authorize`. */
+  /** Opaque to wrpc: the third argument of `preAuthorize`. */
   authz?: unknown;
 }
 
@@ -1016,7 +1025,7 @@ export interface ProcedureAuth extends AuthPolicy {
 export interface ClusterHandlerAuth extends AuthPolicy {
   /** 'principal': the caller an ask carries is checked before the handler; 'node': the asking node is trusted. */
   identity?: 'node' | 'principal';
-  /** Opaque to wrpc: the third argument of `authorize`. */
+  /** Opaque to wrpc: the third argument of `preAuthorize`. */
   authz?: unknown;
 }
 
@@ -1034,7 +1043,9 @@ export interface EffectiveAuthPolicy {
   readonly identity: 'connection' | 'call';
   readonly revalidate: number | 'call';
   readonly authenticate: ReadonlyArray<AuthenticateFunction>;
-  readonly authorize: ReadonlyArray<AuthorizeFunction>;
+  /** Whether it asks a right at all. */
+  readonly asksRights: boolean;
+  readonly preAuthorize: ReadonlyArray<PreAuthorizeFunction>;
   readonly authz: unknown;
 }
 
@@ -1056,13 +1067,16 @@ export interface AuthGate {
   /**
    * null when the invocation may run — the principal is then on the context —
    * else the refusal (401, 403, 429, 503 or a function's own). A promise only
-   * when something had to be asked. `credential`: the packet's own.
+   * when something had to be asked. `credential`: the packet's own. `extra`:
+   * what the functions read the args by; needed where the policy
+   * `asksRights`.
    */
   check(
     client: Client,
     context: Context,
     policy: EffectiveAuthPolicy,
     credential?: string | null,
+    extra?: HookExtra | null,
   ): Error | null | Promise<Error | null>;
   /** The same admission for a principal another node asserted (a cluster ask). */
   admitPrincipal(
@@ -1070,6 +1084,7 @@ export interface AuthGate {
     context: { method: string; cluster: true; from: string; principal: Principal | null },
     principal: Principal | null,
     auth: Readonly<Record<string, unknown>> | null,
+    extra?: HookExtra | null,
   ): Promise<Error | null>;
   /**
    * Keeps what an invocation admitted under watch — a feed, or a call's
@@ -1078,7 +1093,7 @@ export interface AuthGate {
    * connection's own identity — judged at once where nobody had and a
    * function can, refused at once where it is over. Answers the entry it
    * keeps, or null for nothing to watch (the controller aborted where it was
-   * refused).
+   * refused). `extra`: what a call that is over is asked about with again.
    */
   watch(
     client: Client,
@@ -1086,6 +1101,7 @@ export interface AuthGate {
     policy: EffectiveAuthPolicy | null,
     context: Context,
     onAdmitted?: ((principal: Principal) => unknown) | null,
+    extra?: HookExtra | null,
   ): object | null;
   unwatch(client: Client, controller: AbortController): void;
   /** The connection's session ended: the feeds it admitted end with it. */
@@ -1459,6 +1475,8 @@ export declare class Context {
   principal: Principal | null;
   /** The gate's record of who it admitted the invocation as: the gate's to write and read. */
   admission: Record<string, unknown> | null;
+  /** What its rights are asked with: the gate's to write and read. */
+  grant: Record<string, unknown> | null;
   /**
    * A watch of the identity this invocation was admitted as, for what
    * outlives it — `signal` aborts with the refusal a feed would end with

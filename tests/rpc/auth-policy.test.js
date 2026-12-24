@@ -42,7 +42,10 @@ describe('normalizeAuth', () => {
 
   it('should refuse values of the wrong kind', () => {
     assert.throws(() => normalizeAuth({ authenticate: 'always' }, 'router', 'r'), /authenticate must be/);
-    assert.throws(() => normalizeAuth({ authorize: true }, 'router', 'r'), /authorize must be a function or false/);
+    assert.throws(
+      () => normalizeAuth({ preAuthorize: true }, 'router', 'r'),
+      /preAuthorize must be a function or false/,
+    );
     assert.throws(() => normalizeAuth({ revalidate: -1 }, 'router', 'r'), /revalidate must be/);
     assert.throws(() => normalizeAuth({ merge: 'append' }, 'router', 'r'), /merge must be/);
     assert.throws(() => normalizeAuth({ challenge: 'Bearer\r\nX: 1' }, 'server', 's'), /challenge must be/);
@@ -69,7 +72,7 @@ describe('resolveAuth', () => {
     assert.equal(policy.enabled, true);
     assert.equal(policy.identity, 'call');
     assert.equal(policy.revalidate, DEFAULT_REVALIDATE);
-    assert.deepEqual(policy.authorize, []);
+    assert.deepEqual(policy.preAuthorize, []);
   });
 
   it('should let the lowest level win a scalar', () => {
@@ -78,28 +81,34 @@ describe('resolveAuth', () => {
   });
 
   it('should replace an inherited function by default', () => {
-    const policy = resolveAuth([level({ authorize: allow }, 'server'), level({ authorize: deny })]);
-    assert.deepEqual(policy.authorize, [deny]);
+    const policy = resolveAuth([level({ preAuthorize: allow }, 'server'), level({ preAuthorize: deny })]);
+    assert.deepEqual(policy.preAuthorize, [deny]);
   });
 
   it('should chain functions under compose, top first', () => {
-    const policy = resolveAuth([level({ authorize: allow, merge: 'compose' }, 'server'), level({ authorize: deny })]);
-    assert.deepEqual(policy.authorize, [allow, deny]);
+    const policy = resolveAuth([
+      level({ preAuthorize: allow, merge: 'compose' }, 'server'),
+      level({ preAuthorize: deny }),
+    ]);
+    assert.deepEqual(policy.preAuthorize, [allow, deny]);
   });
 
   it('should let a lower level take compose back to replace', () => {
-    const top = level({ authorize: allow, merge: 'compose' }, 'server');
-    const policy = resolveAuth([top, level({ authorize: deny, merge: 'replace' })]);
-    assert.deepEqual(policy.authorize, [deny]);
+    const top = level({ preAuthorize: allow, merge: 'compose' }, 'server');
+    const policy = resolveAuth([top, level({ preAuthorize: deny, merge: 'replace' })]);
+    assert.deepEqual(policy.preAuthorize, [deny]);
   });
 
-  it('should drop every inherited authorizer on authorize false', () => {
-    const policy = resolveAuth([level({ authorize: allow, merge: 'compose' }, 'server'), level({ authorize: false })]);
-    assert.deepEqual(policy.authorize, []);
+  it('should drop every inherited authorizer on preAuthorize false', () => {
+    const policy = resolveAuth([
+      level({ preAuthorize: allow, merge: 'compose' }, 'server'),
+      level({ preAuthorize: false }),
+    ]);
+    assert.deepEqual(policy.preAuthorize, []);
   });
 
   it('should keep opt-in mode off until a lower level enables it', () => {
-    const top = level({ enabled: false, authorize: allow }, 'server');
+    const top = level({ enabled: false, preAuthorize: allow }, 'server');
     assert.equal(resolveAuth([top]).enabled, false);
     assert.equal(resolveAuth([top, level(true)]).enabled, true);
   });
@@ -128,7 +137,7 @@ describe('Router auth levels', () => {
     const update = procedure({ handler, auth: { authz: { action: 'update' } } });
     const router = defineRouter(
       { patient: { auth: { authz: { resource: 'patient' } }, update } },
-      { auth: { authorize: allow } },
+      { auth: { preAuthorize: allow } },
     );
     const levels = router.authFor(update);
     assert.deepEqual(
@@ -170,7 +179,7 @@ describe('Router auth levels', () => {
   it('should keep each router its own levels through merge', () => {
     const first = procedure({ handler });
     const second = procedure({ handler });
-    const a = defineRouter({ a: { first } }, { auth: { authorize: allow } });
+    const a = defineRouter({ a: { first } }, { auth: { preAuthorize: allow } });
     const b = defineRouter({ b: { second } });
     const merged = a.merge(b);
     assert.equal(merged.hasAuth, true);
@@ -220,18 +229,18 @@ describe('gateFor', () => {
   });
 
   it('should resolve the server level on top and cache the policy', () => {
-    const gate = createAuthGate({ authorize: allow, revalidate: 'call' });
+    const gate = createAuthGate({ preAuthorize: allow, revalidate: 'call' });
     const b = procedure({ handler, auth: { authenticate: 'connection' } });
     const router = defineRouter({ a: { b } });
     const policy = gate.policyFor(router, b);
     assert.equal(policy.identity, 'connection');
     assert.equal(policy.revalidate, 'call');
-    assert.deepEqual(policy.authorize, [allow]);
+    assert.deepEqual(policy.preAuthorize, [allow]);
     assert.equal(gate.policyFor(router, b), policy);
   });
 
   it('should answer null for a procedure whose policy is off', () => {
-    const gate = createAuthGate({ authorize: allow });
+    const gate = createAuthGate({ preAuthorize: allow });
     const b = procedure({ handler, auth: false });
     assert.equal(gate.policyFor(defineRouter({ a: { b } }), b), null);
   });

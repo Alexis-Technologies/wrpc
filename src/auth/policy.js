@@ -15,7 +15,7 @@ const MAX_TIMER = 2 ** 31 - 1;
 // expired in the store under a live socket.
 const DEFAULT_REVALIDATE = 60_000;
 
-const BASE_FIELDS = ['enabled', 'authenticate', 'authorize', 'revalidate', 'merge'];
+const BASE_FIELDS = ['enabled', 'authenticate', 'preAuthorize', 'revalidate', 'merge'];
 // The fields a level adds to the base. A field of another level is refused
 // by name: `revocation` on a procedure would be read by nothing.
 const LEVEL_FIELDS = {
@@ -99,7 +99,7 @@ const createPatch = () => ({
   enabled: undefined,
   identity: undefined,
   authenticate: null,
-  authorize: null,
+  preAuthorize: null,
   revalidate: undefined,
   merge: undefined,
   authz: undefined,
@@ -143,11 +143,11 @@ const normalizeAuth = (value, level, label) => {
       } else {
         throw new ConfigError(`${label}: auth.authenticate must be 'connection', 'call' or a function`);
       }
-    } else if (key === 'authorize') {
+    } else if (key === 'preAuthorize') {
       if (field !== false && typeof field !== 'function') {
-        throw new ConfigError(`${label}: auth.authorize must be a function or false`);
+        throw new ConfigError(`${label}: auth.${key} must be a function or false`);
       }
-      patch.authorize = field;
+      patch[key] = field;
     } else if (key === 'revalidate') {
       checkRevalidate(field, label);
       patch.revalidate = field;
@@ -170,8 +170,11 @@ const normalizeAuth = (value, level, label) => {
 };
 
 // A function list grows only under `compose`; `replace` (the default)
-// starts it over with this level's function.
+// starts it over with this level's function. `false` takes back what the
+// levels above gave, a level that says nothing leaves it.
 const layerList = (list, own, mode) => {
+  if (own === null) return list;
+  if (own === false) return EMPTY_LIST;
   if (mode === 'compose') return list.concat(own);
   return [own];
 };
@@ -189,7 +192,7 @@ const resolveAuth = (levels) => {
   let revalidate = DEFAULT_REVALIDATE;
   let merge = 'replace';
   let authenticate = EMPTY_LIST;
-  let authorize = EMPTY_LIST;
+  let preAuthorize = EMPTY_LIST;
   let authz = undefined;
   for (let i = 0; i < levels.length; i++) {
     const patch = levels[i];
@@ -197,9 +200,8 @@ const resolveAuth = (levels) => {
     if (patch.enabled !== undefined) enabled = patch.enabled;
     if (patch.identity !== undefined) identity = patch.identity;
     if (patch.revalidate !== undefined) revalidate = patch.revalidate;
-    if (patch.authenticate !== null) authenticate = layerList(authenticate, patch.authenticate, merge);
-    if (patch.authorize === false) authorize = EMPTY_LIST;
-    else if (patch.authorize !== null) authorize = layerList(authorize, patch.authorize, merge);
+    authenticate = layerList(authenticate, patch.authenticate, merge);
+    preAuthorize = layerList(preAuthorize, patch.preAuthorize, merge);
     if (patch.authz === undefined) continue;
     authz = isPlainObject(authz) && isPlainObject(patch.authz) ? { ...authz, ...patch.authz } : patch.authz;
   }
@@ -208,7 +210,9 @@ const resolveAuth = (levels) => {
     identity,
     revalidate,
     authenticate: Object.freeze(authenticate),
-    authorize: Object.freeze(authorize),
+    // Whether it asks a right at all: what needs the args of an invocation.
+    asksRights: preAuthorize.length > 0,
+    preAuthorize: Object.freeze(preAuthorize),
     authz,
   });
 };

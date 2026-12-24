@@ -39,7 +39,7 @@ const boot = (t, options = {}) =>
     router: definition(options.seen),
     sessions: { transport: bearerTransport() },
     auth: {
-      authorize: async (context, principal, authz) =>
+      preAuthorize: async (context, principal, authz) =>
         authz.action === 'read' || authz.action === 'watch' || principal.role === 'admin',
       ...options.auth,
     },

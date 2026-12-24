@@ -139,9 +139,9 @@ describe('per-call auth over the other carriers', () => {
 
 describe('per-call auth: the policy a watch is looked at under', () => {
   it('should be the one its call was admitted under, on a socket and on a broker binding', async (t) => {
-    // What every authorize was asked with: the call's admission first, then the watch's looks.
+    // What every preAuthorize was asked with: the call's admission first, then the watch's looks.
     const asked = new Map();
-    const authorize = (context, principal, authz) => {
+    const preAuthorize = (context, principal, authz) => {
       const list = asked.get(context.method) ?? [];
       list.push(authz);
       asked.set(context.method, list);
@@ -166,7 +166,7 @@ describe('per-call auth: the policy a watch is looked at under', () => {
     const { server, url } = await bootServer(t, {
       router: units,
       sessions: { store, transport: bearerTransport() },
-      auth: { authorize, revalidate: 30 },
+      auth: { preAuthorize, revalidate: 30 },
     });
     const broker = new MemoryBroker({ logger: false });
     t.after(() => broker.close());

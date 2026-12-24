@@ -1,6 +1,6 @@
 'use strict';
 
-// A procedure that brings an `authorize`, an `authenticate` or an `authz` of
+// A procedure that brings a `preAuthorize`, an `authenticate` or an `authz` of
 // its own which nothing runs: a level above turned the policy off and none
 // turned it on again, or the host runs no gate at all (a broker binding with
 // no `auth`). It looks enforced and is not. Not a mistake by itself —
@@ -24,7 +24,7 @@ const isInactive = (levels, above) => {
   }
   if (own === null || own.enabled === false) return false;
   if (above !== null && resolveAuth(patches).enabled) return false;
-  return own.authenticate !== null || own.authorize !== null || own.authz !== undefined;
+  return own.authenticate !== null || own.preAuthorize !== null || own.authz !== undefined;
 };
 
 // How many names the line carries; `count` says how many there are.

@@ -127,7 +127,7 @@ describe('Context#watch: the end of the identity a call was admitted as', () => 
   });
 
   it('should abort 403 once a look finds the right taken away', async (t) => {
-    const auth = { revalidate: 40, authorize: (context, principal) => principal.role === 'admin' };
+    const auth = { revalidate: 40, preAuthorize: (context, principal) => principal.role === 'admin' };
     const booted = await boot(t, { auth, rows: { t: { id: 'u1', role: 'admin' } } });
     await watching(t, booted);
     booted.store.rows.set('t', { id: 'u1', role: 'guest' });

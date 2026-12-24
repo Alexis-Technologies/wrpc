@@ -188,9 +188,9 @@ describe('per-call auth: functions', () => {
     assert.deepEqual([error.code, error.details], [401, { reason: 'invalid' }]);
   });
 
-  it('should refuse 403 forbidden when authorize says no, with the merged authz', async (t) => {
+  it('should refuse 403 forbidden when preAuthorize says no, with the merged authz', async (t) => {
     const seen = [];
-    const authorize = async (context, principal, authz) => {
+    const preAuthorize = async (context, principal, authz) => {
       seen.push(authz);
       return principal.role === 'admin';
     };
@@ -201,7 +201,7 @@ describe('per-call auth: functions', () => {
           update: procedure({ auth: { authz: { action: 'update' } }, handler: async () => 'updated' }),
         },
       },
-      server: { auth: { authorize } },
+      server: { auth: { preAuthorize } },
     });
     const admin = await connectClient(t, url, bearer(await signedIn(server, { id: 'a', role: 'admin' })));
     assert.equal(await admin.call('patient/update'), 'updated');
@@ -211,14 +211,14 @@ describe('per-call auth: functions', () => {
     assert.deepEqual(seen[0], { resource: 'patient', action: 'update' });
   });
 
-  it('should fail closed when authorize throws, and keep a coded error of its own', async (t) => {
-    const authorize = async (context) => {
+  it('should fail closed when preAuthorize throws, and keep a coded error of its own', async (t) => {
+    const preAuthorize = async (context) => {
       if (context.method === 'profile/whoami') throw new Error('policy store down');
       throw new WrpcError('Too many', { code: 429 });
     };
     const definitionWithOther = definition();
     definitionWithOther.profile.other = procedure({ handler: async () => 'never' });
-    const { server, url } = await boot(t, { definition: definitionWithOther, server: { auth: { authorize } } });
+    const { server, url } = await boot(t, { definition: definitionWithOther, server: { auth: { preAuthorize } } });
     const client = await connectClient(t, url, bearer(await signedIn(server)));
     assert.equal((await refusal(client.call('profile/whoami'))).code, 403);
     assert.equal((await refusal(client.call('profile/other'))).code, 429);
@@ -235,8 +235,8 @@ describe('per-call auth: functions', () => {
       return false;
     };
     const { server: host, url } = await boot(t, {
-      definition: { doc: { write: procedure({ auth: { authorize: own }, handler: async () => 'written' }) } },
-      server: { auth: { authorize: server, merge: 'compose' } },
+      definition: { doc: { write: procedure({ auth: { preAuthorize: own }, handler: async () => 'written' }) } },
+      server: { auth: { preAuthorize: server, merge: 'compose' } },
     });
     const client = await connectClient(t, url, bearer(await signedIn(host)));
     assert.equal((await refusal(client.call('doc/write'))).code, 403);
@@ -271,7 +271,7 @@ describe('per-call auth: levels', () => {
   });
 
   it('should not check a public procedure', async (t) => {
-    const { url } = await boot(t, { server: { auth: { authorize: async () => false } } });
+    const { url } = await boot(t, { server: { auth: { preAuthorize: async () => false } } });
     const client = await connectClient(t, url);
     assert.equal(await client.call('auth/signIn'), 'ok');
   });

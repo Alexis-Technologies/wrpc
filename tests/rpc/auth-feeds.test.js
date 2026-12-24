@@ -209,7 +209,7 @@ describe('per-call auth: a feed and the hooks in front of it', () => {
 describe('per-call auth: a feed takes the admission of a call again', () => {
   const roles = (extra = {}) => ({
     rows: { t: { id: 'u1', role: 'admin' } },
-    auth: { revalidate: 40, authorize: (context, principal) => principal.role === 'admin', ...extra },
+    auth: { revalidate: 40, preAuthorize: (context, principal) => principal.role === 'admin', ...extra },
   });
 
   it('should end 403 once the right it was opened with is gone', async (t) => {
@@ -241,7 +241,7 @@ describe('per-call auth: a feed takes the admission of a call again', () => {
   ]) {
     it(`should keep a feed through ${title}, and end it on the next definite answer`, async (t) => {
       let answer = () => true;
-      const { url } = await boot(t, { auth: { revalidate: 30, authorize: () => answer() } });
+      const { url } = await boot(t, { auth: { revalidate: 30, preAuthorize: () => answer() } });
       const seen = await open(await connectClient(t, url, bearer('t')));
       answer = () => {
         throw fail();
@@ -289,7 +289,7 @@ describe('per-call auth: a feed takes the admission of a call again', () => {
 
   it('should ask nothing again under revalidate: 0', async (t) => {
     let asked = 0;
-    const { url } = await boot(t, { auth: { revalidate: 0, authorize: () => ++asked > 0 } });
+    const { url } = await boot(t, { auth: { revalidate: 0, preAuthorize: () => ++asked > 0 } });
     const seen = await open(await connectClient(t, url, bearer('t')));
     await timers.setTimeout(60);
     await stillRuns(seen);
@@ -397,8 +397,8 @@ describe('per-call auth: a packet credential renewed before it runs out', () => 
   });
 
   it('should check the right under the new credential', async (t) => {
-    const authorize = (context, principal) => principal.role === 'user';
-    const feed = await renewed(t, jwt('u1', 60_000, 'guest'), { authorize });
+    const preAuthorize = (context, principal) => principal.role === 'user';
+    const feed = await renewed(t, jwt('u1', 60_000, 'guest'), { preAuthorize });
     await waitFor(() => feed.of('end').length === 1);
     assert.deepEqual(feed.of('end')[0].error.details, { reason: 'forbidden' });
   });

@@ -1152,7 +1152,7 @@ class Cluster extends Emitter {
       // On behalf of a caller: the answering node's gate decides — a 401 or
       // 403 comes back as the error, said as `<code> <reason>`.
       if (responder.identity === 'principal') {
-        const verdict = await this.#local.admit(args.name, args.principal ?? null, responder.auth, from);
+        const verdict = await this.#local.admit(args.name, args.principal ?? null, responder.auth, from, args.data);
         if (verdict.error !== null) return { error: verdict.error };
         principal = verdict.principal;
       }

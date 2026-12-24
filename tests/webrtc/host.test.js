@@ -405,11 +405,11 @@ describe('PeerHost: per-call auth', () => {
   });
 
   it("should check every call with the injected gate, the link's facts for the principal", async () => {
-    const authorize = async (context, principal, authz) => authz.action === 'read' || principal.room === 'editors';
+    const preAuthorize = async (context, principal, authz) => authz.action === 'read' || principal.room === 'editors';
     const host = new PeerHost({
       router: guarded(),
       logger: quiet,
-      auth: createAuthGate({ authorize }, { level: 'host', label: 'PeerHost' }),
+      auth: createAuthGate({ preAuthorize }, { level: 'host', label: 'PeerHost' }),
     });
     const transport = new FakePeerTransport('them');
     host.attach(transport, { peer: 'them', room: 'readers' });

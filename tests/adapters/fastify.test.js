@@ -713,14 +713,14 @@ describe('delegated REST', () => {
           }),
         },
       });
-      const authorize = async (context, principal, authz) => principal.role === 'admin' && authz.action === 'read';
+      const preAuthorize = async (context, principal, authz) => principal.role === 'admin' && authz.action === 'read';
       const app = fastify({ logger: false });
       t.after(() => app.close());
       await app.register(wrpcFastify, {
         router,
         logger: false,
         sessions: { transport: bearerTransport() },
-        auth: { authorize, challenge: 'Bearer' },
+        auth: { preAuthorize, challenge: 'Bearer' },
       });
       await app.ready();
       const anonymous = await app.inject({ method: 'GET', url: '/api/records/1' });
@@ -763,7 +763,7 @@ describe('delegated REST', () => {
         logger: false,
         sessions: { transport: bearerTransport() },
         auth: {
-          authorize: () => {
+          preAuthorize: () => {
             throw unpaid;
           },
         },
@@ -774,6 +774,26 @@ describe('delegated REST', () => {
         const reply = await app.inject({ url: '/api/read', headers: { authorization: 'Bearer t' } });
         assert.deepStrictEqual([reply.statusCode, reply.json()], [402, { message: 'No plan', code: 402 }]);
       }
+    },
+  );
+
+  it(
+    'should read the statusCode of an error a right threw, as fastify functions say it',
+    { skip: noFastify },
+    async (t) => {
+      const read = procedure({ http: { method: 'GET', path: '/read' }, handler: async () => 'read' });
+      const app = fastify({ logger: false });
+      t.after(() => app.close());
+      const gone = () => {
+        throw Object.assign(new Error('Gone'), { statusCode: 404, code: 'FST_ERR_GONE' });
+      };
+      const router = defineRouter({ records: { read } });
+      const sessions = { transport: bearerTransport() };
+      await app.register(wrpcFastify, { router, logger: false, sessions, auth: { preAuthorize: gone } });
+      app.wrpc.sessions.create('t', { id: 'u1' });
+      await new Promise((resolve) => setImmediate(resolve));
+      const reply = await app.inject({ url: '/api/read', headers: { authorization: 'Bearer t' } });
+      assert.deepStrictEqual([reply.statusCode, reply.json()], [404, { message: 'Gone', code: 404 }]);
     },
   );
 

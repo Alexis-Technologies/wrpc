@@ -40,7 +40,7 @@ const auth = {
   challenge: 'Bearer',
   authenticate: (context, { credential, principal }) =>
     principal ?? (credential?.startsWith('jwt:') ? { id: credential.slice(4) } : null),
-  authorize: (context, principal, authz) => authz.action === 'read' || principal.role === 'admin',
+  preAuthorize: (context, principal, authz) => authz.action === 'read' || principal.role === 'admin',
 };
 
 for (const entry of buildBoots()) {

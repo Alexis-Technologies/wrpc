@@ -10,9 +10,9 @@
 //                        the same check behind one cached policy lookup
 //   connection identity  `authenticate: 'connection'`, no authorizer: the
 //                        synchronous verdict on a cached principal
-//   one authorize        the default identity, revalidation not due, one
-//                        synchronous `authorize`: no promise for it
-//   async authorize      the same, answered by a promise
+//   one preAuthorize        the default identity, revalidation not due, one
+//                        synchronous `preAuthorize`: no promise for it
+//   async preAuthorize      the same, answered by a promise
 //   packet credential    a session looked up once, presented by every packet
 //                        (`auth`), which is taken off it
 //
@@ -21,7 +21,7 @@
 // Measured on Node 24 (2026-12, M-series): no gate 2.13 M calls/s against
 // 2.24 M on 3.1 — within the run-to-run spread once the new Client fields
 // went last in its constructor (in the middle they cost ~3%); auth: false
-// 2.13 M; connection identity 1.99 M (-6%). One authorize was 1.44 M while
+// 2.13 M; connection identity 1.99 M (-6%). One preAuthorize was 1.44 M while
 // the verdict of any function was a promise, and is 2.02 M (-11%) since a
 // function that answers at once adds none; an async one is the price of its
 // promise, and of nothing else.
@@ -92,8 +92,12 @@ const main = async () => {
   const connection = routerOf({ authenticate: 'connection' });
   await run('gate, connection identity', connection, createAuthGate({}).prepare(connection));
   const authorized = routerOf(undefined);
-  await run('gate, one authorize', authorized, createAuthGate({ authorize: () => true }).prepare(authorized));
-  await run('gate, async authorize', authorized, createAuthGate({ authorize: async () => true }).prepare(authorized));
+  await run('gate, one preAuthorize', authorized, createAuthGate({ preAuthorize: () => true }).prepare(authorized));
+  await run(
+    'gate, async preAuthorize',
+    authorized,
+    createAuthGate({ preAuthorize: async () => true }).prepare(authorized),
+  );
   await run('gate, packet credential', authorized, createAuthGate({}, { sessions }).prepare(authorized), 'a-token');
 };
 

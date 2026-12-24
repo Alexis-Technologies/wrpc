@@ -21,6 +21,7 @@ const {
   isThenable,
   isExpired,
   createState,
+  createGrant,
   createMemory,
   overOf,
   within,
@@ -74,15 +75,15 @@ const isCredential = (value, max) => typeof value === 'string' && value.length >
 const badCredential = () => new WrpcError('Invalid credential', { code: 400, expose: true });
 const tooManyRefused = () => new WrpcError('Too many refused credentials', { code: 429, expose: true });
 
-// A thrown error with a wrpc status is the function's own answer; anything
-// else is a bug or an outage of the application's, and goes up as one.
+// A thrown error with a wrpc status is the function's own answer, and null
+// for any other: a bug or an outage of the application's.
 // Inside a host framework its function says the status in `statusCode`, as
 // `codeOf` in src/rpc/errors.js reads it.
-const codedOrThrow = (error, context) => {
+const codedOf = (error, context) => {
   if (typeof error?.code === 'number') return error;
   const { statusCode, message, details, expose } = error ?? {};
   const isStatus = Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599;
-  if (!isStatus || (context.request ?? null) === null) throw error;
+  if (!isStatus || (context.request ?? null) === null) return null;
   return new WrpcError(message, { code: statusCode, details, expose });
 };
 
@@ -111,7 +112,7 @@ class AuthGate {
   constructor(options, { level = 'server', label = 'auth', sessions = null, parent = null } = {}) {
     this.#sessions = sessions;
     this.#watches = new Watches({
-      admit: (client, context, policy, state) => this.#admit(client, context, policy, state),
+      admit: (client, context, policy, state, grant) => this.#admit(client, context, policy, state, grant),
       connectionState: (client) => this.#connectionState(client),
     });
     const patch = normalizeAuth(options, level, label);
@@ -195,19 +196,23 @@ class AuthGate {
    * error). Synchronous while nothing needs waiting for — an identity read
    * lately, and functions that answer at once — a promise of the same
    * otherwise. A packet that brought its own credential is checked by it
-   * alone: the connection's session is not this call's.
+   * alone: the connection's session is not this call's. `extra`: what a
+   * `preAuthorize` reads the args by, before they are parsed (`Extra` in
+   * src/lifecycle.js); a policy without one needs none.
    */
-  check(client, context, policy, credential = null) {
+  check(client, context, policy, credential = null, extra = null) {
+    const grant = policy.asksRights ? createGrant(extra) : null;
+    context.grant = grant;
     if (credential !== null && credential !== undefined) {
       if (!isCredential(credential, this.maxCredentialBytes)) return badCredential();
-      return this.#checkCredential(client, context, policy, credential);
+      return this.#checkCredential(client, context, policy, credential, grant);
     }
     const state = this.#connectionState(client);
     if (!client.session && !(state !== null && state.credential !== null && hasFunctions(policy))) {
       if (client.sessionUnavailable === true) return unavailable();
       return refusal(401, missingReason(client, state));
     }
-    return this.#admit(client, context, policy, state);
+    return this.#admit(client, context, policy, state, grant);
   }
 
   /**
@@ -215,15 +220,16 @@ class AuthGate {
    * (an ask `{ as }`), under this gate's levels and the responder's: its
    * `expiresAt`, the `authenticate` functions — handed neither a session nor
    * a credential: the node vouched for the caller, and its envelope is
-   * signed — then the `authorize` ones. Settles with the refusal, or null
-   * and the principal on `context.principal`.
+   * signed — then the `preAuthorize` ones, handed the ask's data by `extra`.
+   * Settles with the refusal, or null and the principal on
+   * `context.principal`.
    */
-  async admitPrincipal(log, context, principal, auth) {
+  async admitPrincipal(log, context, principal, auth, extra = null) {
     const policy = resolveAuth(auth === null ? this.#levels : this.#levels.concat(auth));
     if (principal === null || typeof principal !== 'object') return refusal(401, 'missing');
     const state = createState(null, null, Date.now());
     state.principal = principal;
-    return await this.#admit({ log, transportKind: 'cluster' }, context, policy, state);
+    return await this.#admit({ log, transportKind: 'cluster' }, context, policy, state, createGrant(extra));
   }
 
   // The state of the connection itself: its session's — made again when the
@@ -272,7 +278,7 @@ class AuthGate {
   }
 
   // The admission: identity, then rights.
-  #admit(client, context, policy, state) {
+  #admit(client, context, policy, state, grant) {
     const now = Date.now();
     const over = overOf(state, now);
     if (over !== null) return refusal(401, over);
@@ -281,12 +287,12 @@ class AuthGate {
     // Nobody is known behind a credential whose read failed: said as such.
     const blind = state.failed && state.session === null;
     if (due === 'now' || blind || hasFunctions(policy)) {
-      return this.#identify(client, context, policy, state, due === 'now');
+      return this.#identify(client, context, policy, state, grant, due === 'now');
     }
-    return this.#named(client, context, policy, state, state.principal);
+    return this.#named(client, context, policy, state, grant, state.principal);
   }
 
-  async #identify(client, context, policy, state, read) {
+  async #identify(client, context, policy, state, grant, read) {
     if (read) {
       await this.#read(client, state);
       // A recheck came while that read was on its way: the read it asks for
@@ -308,16 +314,18 @@ class AuthGate {
         if (principal === null || typeof principal !== 'object') return refusal(401, 'invalid');
       }
     } catch (error) {
-      return codedOrThrow(error, context);
+      const coded = codedOf(error, context);
+      if (coded === null) throw error;
+      return coded;
     }
     // Revoked, or ended, while a function was asked.
     const over = isExpired(principal, Date.now()) ? 'expired' : overOf(state, Date.now());
     if (over !== null) return refusal(401, over);
     if (functions.length > 0) state.vouched = functions;
-    return this.#named(client, context, policy, state, principal);
+    return this.#named(client, context, policy, state, grant, principal);
   }
 
-  #named(client, context, policy, state, principal) {
+  #named(client, context, policy, state, grant, principal) {
     // A host's session with no state is somebody, if nobody in particular.
     if (principal === null && state.session === null) return refusal(401, 'invalid');
     state.admitted = principal;
@@ -325,29 +333,29 @@ class AuthGate {
     // Who it was admitted as, for what outlives it (`Context#watch`): read
     // after an await, the connection's session may be another caller's.
     context.admission = state;
-    return this.#authorize(client, context, policy, state, 0);
+    return this.#allow(client, context, policy, state, grant, 0);
   }
 
-  // Every authorizer in turn, with no promise for the ones that answer at
-  // once: a synchronous `authorize` costs its own call and nothing else
+  // Every function of a right in turn, with no promise for the ones that
+  // answer at once: a synchronous one costs its own call and nothing else
   // (bench/auth-gate.js). Anything but `true` denies: a policy that forgot
   // to return has not allowed either.
-  #authorize(client, context, policy, state, from) {
-    const { authorize, authz } = policy;
-    for (let i = from; i < authorize.length; i++) {
+  #allow(client, context, policy, state, grant, from) {
+    const { preAuthorize, authz } = policy;
+    for (let i = from; i < preAuthorize.length; i++) {
       let allowed = false;
       try {
-        allowed = authorize[i](context, context.principal, authz);
+        allowed = preAuthorize[i](context, context.principal, authz, grant.extra);
       } catch (error) {
         return this.#denied(client, context, error);
       }
-      if (isThenable(allowed)) return this.#authorized(client, context, policy, state, allowed, i);
+      if (isThenable(allowed)) return this.#allowed(client, context, policy, state, grant, allowed, i);
       if (allowed !== true) return refusal(403, 'forbidden');
     }
     return null;
   }
 
-  async #authorized(client, context, policy, state, pending, index) {
+  async #allowed(client, context, policy, state, grant, pending, index) {
     try {
       if ((await pending) !== true) return refusal(403, 'forbidden');
     } catch (error) {
@@ -355,13 +363,14 @@ class AuthGate {
     }
     const over = overOf(state, Date.now());
     if (over !== null) return refusal(401, over);
-    return this.#authorize(client, context, policy, state, index + 1);
+    return this.#allow(client, context, policy, state, grant, index + 1);
   }
 
   #denied(client, context, error) {
-    if (typeof error?.code === 'number') return error;
+    const coded = codedOf(error, context);
+    if (coded !== null) return coded;
     // Fail closed: a policy that could not decide has not allowed.
-    client.log.warn({ event: 'auth.authorize.failed', err: error, method: context.method });
+    client.log.warn({ event: 'auth.authorize.failed', stage: 'preAuthorize', err: error, method: context.method });
     return refusal(403, 'forbidden', error);
   }
 
@@ -446,17 +455,18 @@ class AuthGate {
     if (oldest !== null) states.delete(oldest);
   }
 
-  #checkCredential(client, context, policy, credential) {
+  #checkCredential(client, context, policy, credential, grant) {
     const state = this.#stateOf(client, credential);
     // Known to be somebody's: nothing to guard.
-    if (state.admitted !== null || state.session !== null) return this.#admit(client, context, policy, state);
-    return this.#introduce(client, context, policy, client.authState, state);
+    if (state.admitted !== null || state.session !== null) return this.#admit(client, context, policy, state, grant);
+    return this.#introduce(client, context, policy, state, grant);
   }
 
   // A credential nobody has vouched for yet: a read of the store, or a
   // signature to verify, that whoever opened the connection can drive — so
   // only so many at once, and only so many that turn out to be nobody's.
-  async #introduce(client, context, policy, memory, state) {
+  async #introduce(client, context, policy, state, grant) {
+    const memory = client.authState;
     const lookups = (memory.lookups ??= new Set());
     while (lookups.size >= MAX_LOOKUPS) await Promise.race(lookups);
     const now = Date.now();
@@ -465,7 +475,7 @@ class AuthGate {
       memory.refused = 0;
     }
     if (memory.refused >= MAX_REFUSED) return tooManyRefused();
-    const admission = Promise.resolve(this.#admit(client, context, policy, state));
+    const admission = Promise.resolve(this.#admit(client, context, policy, state, grant));
     const settled = admission.then(
       () => void lookups.delete(settled),
       () => void lookups.delete(settled),
@@ -493,7 +503,7 @@ class AuthGate {
    * passed. Answers the entry it keeps, or null for nothing to watch — the
    * controller aborted where it was refused. `unwatch` when it is over.
    */
-  watch(client, controller, policy, context, onAdmitted = null) {
+  watch(client, controller, policy, context, onAdmitted = null, extra = null) {
     let state = policy === null ? null : (context.admission ?? null);
     let rule = policy;
     let verdict = null;
@@ -511,14 +521,19 @@ class AuthGate {
       // kept until the close.
       if (state.session === null && state.admitted === null) {
         if (!hasFunctions(rule)) return null;
-        verdict = this.#admit(client, context, rule, state);
+        verdict = this.#admit(client, context, rule, state, null);
         if (verdict !== null && !isThenable(verdict)) return this.#refused(controller, verdict);
       }
     }
     // A state without a row was judged by its functions in the admission
     // that gave this invocation, just now.
     const fresh = policy !== null && state.session === null;
-    return this.#watches.keep(client, { controller, policy: rule, state, context, onAdmitted, verdict, fresh });
+    // Under what the call was admitted with. A call that is over is not kept
+    // for it: `extra` is the little of it that its functions read again.
+    let grant = policy === null ? null : (context.grant ?? null);
+    if (grant !== null && extra !== null) grant = { ...grant, extra };
+    const asked = { controller, policy: rule, state, context, grant, onAdmitted, verdict, fresh };
+    return this.#watches.keep(client, asked);
   }
 
   // The connection's own state while the connection holds it — its session,
@@ -541,7 +556,12 @@ class AuthGate {
   // for the state (a JWT), those say it again: the host's levels alone would
   // have no principal to give, and the watch ended `401 invalid` at its look.
   #identityPolicy(state) {
-    this.#identity ??= Object.freeze({ ...resolveAuth(this.#levels), enabled: true, authorize: EMPTY_LEVELS });
+    this.#identity ??= Object.freeze({
+      ...resolveAuth(this.#levels),
+      enabled: true,
+      asksRights: false,
+      preAuthorize: EMPTY_LEVELS,
+    });
     const functions = state.vouched;
     if (functions === null || hasFunctions(this.#identity)) return this.#identity;
     let policy = this.#borrowed.get(functions);

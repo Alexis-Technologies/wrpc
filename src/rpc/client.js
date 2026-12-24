@@ -7,7 +7,7 @@
 
 const { Emitter, remember } = require('../utils.js');
 const { readMessage, payloadOf } = require('../raw.js');
-const { OBSERVER_TIMEOUT } = require('../lifecycle.js');
+const { OBSERVER_TIMEOUT, Extra } = require('../lifecycle.js');
 const { STATUS_CODES } = require('../status.js');
 const { generateUUID } = require('../runtime/node.js');
 const {
@@ -136,8 +136,10 @@ class Context {
     this.principal = null;
     // Last, so the fields every call reads keep their slots
     // (bench/auth-gate.js). The gate's record of who it admitted the
-    // invocation as — the gate's to write and read (`watch`).
+    // invocation as, and what its rights are asked with — the gate's to
+    // write and read (`watch`).
     this.admission = null;
+    this.grant = null;
   }
 
   /** Which side of the call this is: a server's invocation is always the one that answers. */
@@ -1050,7 +1052,8 @@ class Client extends Emitter {
     signal.addEventListener('abort', ended, { once: true });
     const { gate } = this;
     const policy = gate === null ? null : this.#policyOf(gate, context.procedure);
-    const entry = gate === null ? null : gate.watch(this, controller, policy, context, onAdmitted);
+    const extra = Extra.kept(context.grant?.extra ?? null);
+    const entry = gate === null ? null : gate.watch(this, controller, policy, context, onAdmitted, extra);
     return { signal, release, entry };
   }
 

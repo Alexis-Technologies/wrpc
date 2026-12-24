@@ -1151,14 +1151,15 @@ expectAssignable<ErrorCode>(configError.code);
 
 // Per-call auth: one base policy, each level extending it with its own fields
 {
-  const authorize: wrpc.AuthorizeFunction = async (context, principal, authz) => principal.id === 'a' && authz !== null;
+  const preAuthorize: wrpc.PreAuthorizeFunction = async (context, principal, authz, extra) =>
+    principal.id === 'a' && authz !== null && extra.args !== undefined;
   const authenticate: wrpc.AuthenticateFunction = async (context, { principal }) =>
     principal ? { ...principal, expiresAt: Date.now() + 1000 } : null;
   const guarded = wrpc.defineRouter(
     {
       patient: {
         auth: { authz: { resource: 'patient' }, merge: 'compose' },
-        update: wrpc.procedure({ auth: { authz: { action: 'update' }, authorize }, handler: async () => 'ok' }),
+        update: wrpc.procedure({ auth: { authz: { action: 'update' }, preAuthorize }, handler: async () => 'ok' }),
         ping: wrpc.procedure({ auth: false, handler: async () => 'pong' }),
       },
     },
@@ -1166,7 +1167,7 @@ expectAssignable<ErrorCode>(configError.code);
   );
   expectAssignable<wrpc.RpcServerOptions>({
     router: guarded,
-    auth: { authorize, revalidate: 30_000, revocation: 'broadcast', challenge: 'Bearer', maxCredentialBytes: 4096 },
+    auth: { preAuthorize, revalidate: 30_000, revocation: 'broadcast', challenge: 'Bearer', maxCredentialBytes: 4096 },
     introspection: { authz: true },
   });
   expectAssignable<wrpc.RpcServerOptions>({ router: guarded, auth: true });
@@ -1183,7 +1184,7 @@ expectAssignable<ErrorCode>(configError.code);
   expectType<wrpc.AuthGate | null>(({} as wrpc.RpcServer).authGate);
   expectType<Promise<{ checked: number }>>(({} as wrpc.RpcServer).recheck({ subject: 'u1' }));
   expectError(({} as wrpc.RpcServer).recheck({ token: 't' }));
-  expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
+  expectType<ReadonlyArray<wrpc.PreAuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).preAuthorize);
   // The router keeps what was written and checks nothing; the gate does.
   for (const { label, levels } of guarded.authLevels()) {
     expectType<string>(label);

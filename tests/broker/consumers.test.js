@@ -935,7 +935,7 @@ describe('attachConsumers: per-call auth', () => {
   };
 
   it("should leave a binding without auth on the 3.1 check, whatever the server's auth", async (t) => {
-    const { rpc, broker, seen } = world(t, { authorize: async () => false });
+    const { rpc, broker, seen } = world(t, { preAuthorize: async () => false });
     const dead = await drain(t, broker, 'work.dead');
     const ada = rpc.sessions.create(undefined, { user: 'ada' });
     await timers.setTimeout(5);
@@ -985,8 +985,8 @@ describe('attachConsumers: per-call auth', () => {
   });
 
   it('should check every delivery of a binding with auth: 401 and 403 are dead-lettered with their reason', async (t) => {
-    const authorize = async (ctx, principal, authz) => principal.user === 'ada' && authz.action === 'work';
-    const { rpc, broker, seen } = world(t, { authorize });
+    const preAuthorize = async (ctx, principal, authz) => principal.user === 'ada' && authz.action === 'work';
+    const { rpc, broker, seen } = world(t, { preAuthorize });
     const dead = await drain(t, broker, 'work.dead');
     const ada = rpc.sessions.create(undefined, { user: 'ada' });
     const bob = rpc.sessions.create(undefined, { user: 'bob' });

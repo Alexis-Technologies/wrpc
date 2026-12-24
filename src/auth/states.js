@@ -82,6 +82,11 @@ const createState = (session, credential, checkedAt, own = false) => ({
   tokenHash: null,
 });
 
+// What the rights of one invocation are asked with, kept on its context
+// (`Context#grant`) for whoever asks them again — a feed's looks, a watch's:
+// `extra` is what its functions are handed beside the principal.
+const createGrant = (extra) => ({ extra });
+
 // What the gate remembers of one connection, on the connection itself
 // (`Client#authState`): a revocation walks every one an instance has, and a
 // call reads it every time (bench/revocation.js, bench/auth-gate.js).
@@ -147,6 +152,7 @@ module.exports = {
   isThenable,
   isExpired,
   createState,
+  createGrant,
   createMemory,
   overOf,
   intervalOf,

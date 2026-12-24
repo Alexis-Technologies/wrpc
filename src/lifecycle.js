@@ -226,11 +226,30 @@ const arrivedAs = (packet, part, payload, payloads, keyOf, asText) => {
 };
 
 /**
+ * An `extra` that is known whole: of a call that is over, and of what has no
+ * lifecycle — a cluster ask, a route that runs without wRPC.
+ */
+const plainExtra = ({ transport, via = 'packet', part = 'args', args, source }) =>
+  Object.freeze({ transport, via, format: 'json', part, args, source, result: undefined, error: undefined });
+
+/**
  * The last argument of every phase: what depends on the carrier or on the
  * stage the invocation is at, behind getters — `args` parses the payload
  * the first time somebody reads it before the Parsing stage. Read-only.
  */
 class Extra {
+  /**
+   * What a right asked again reads of an invocation that is over: its args,
+   * and where it came from — not the payload it came in, nor its result,
+   * which a room joined by the call would keep for as long as it lasts. The
+   * same `extra` while the args are not known.
+   */
+  static kept(extra) {
+    if (extra === null || !(#invocation in extra)) return extra;
+    const { args, transport, via, input } = extra.#invocation;
+    return args === UNSET ? extra : plainExtra({ transport, via, part: input.part, args });
+  }
+
   #invocation;
 
   constructor(invocation) {
@@ -494,6 +513,8 @@ module.exports = {
   formOf,
   Input,
   arrivedAs,
+  plainExtra,
+  Extra,
   Invocation,
   runHooks,
   runShaping,
