@@ -265,11 +265,21 @@ class AuthGate {
    * `context.principal`.
    */
   async admitPrincipal(log, context, principal, auth, extra = null) {
-    const policy = resolveAuth(auth === null ? this.#levels : this.#levels.concat(auth));
+    const policy = this.#principalPolicy(auth);
     if (principal === null || typeof principal !== 'object') return refusal(401, 'missing');
     const state = createState(null, null, Date.now());
     state.principal = principal;
-    return await this.#admit({ log, transportKind: 'cluster' }, context, policy, state, createGrant(extra));
+    context.grant = createGrant(extra);
+    return await this.#admit({ log, transportKind: 'cluster' }, context, policy, state, context.grant);
+  }
+
+  /** The right of a principal `admitPrincipal` admitted to what the ask's data names, once that is checked. */
+  async authorizePrincipal(log, context, auth, data, extra = null) {
+    return await this.authorize({ log, transportKind: 'cluster' }, context, this.#principalPolicy(auth), data, extra);
+  }
+
+  #principalPolicy(auth) {
+    return resolveAuth(auth === null ? this.#levels : this.#levels.concat(auth));
   }
 
   // The state of the connection itself: its session's — made again when the

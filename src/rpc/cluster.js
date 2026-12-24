@@ -10,6 +10,7 @@ const { hasBytes, encodeAttachments, ENVELOPE_DEPTH } = require('../attachments.
 const { ReplayWindow, DEFAULT_REPLAY_WINDOW } = require('../encryption/envelope.js');
 const { ConfigError, ArgumentError, ProtocolError } = require('../errors.js');
 const { isJsonValue, normalizeAuth } = require('../auth/policy.js');
+const { clip } = require('./errors.js');
 
 // Cluster: presence, introspection and node-to-node messaging across every
 // wrpc instance sharing a backplane. Built ON TOP of the pub/sub contract
@@ -55,6 +56,8 @@ const DEFAULT_MAX_SKEW = 30_000;
 // with it, and the value is whatever was published to the channel: anything
 // outside this set is one `<unknown>` series, not a series of its own.
 const ENVELOPE_TYPES = new Set(['hello', 'state', 'digest', 'sync', 'delta', 'bye', 'e', 'q', 'a', 'cmd']);
+// What a refusal says of an ask's data to the node that asked.
+const MAX_REFUSAL = 512;
 // Refusal keys remembered for rate-limiting their lines at once (#loud).
 const MAX_REFUSED_KEYS = 1024;
 // Refusals in a row for a sender's clock before it is called 'degraded'.
@@ -154,6 +157,23 @@ const instanceOfClientId = (id) => {
   if (typeof id !== 'string') return null;
   const dot = id.indexOf('.');
   return dot > 0 ? id.slice(0, dot) : null;
+};
+
+const SCHEMA_PARTS = new Set(['data', 'returns']);
+
+// A responder's `schema`, its two parts and nothing else: a part misspelled
+// would be a check nobody makes.
+const schemaOf = (schema, name) => {
+  if (schema === undefined || schema === null) return {};
+  const label = `Cluster.respond('${name}')`;
+  if (typeof schema !== 'object' || Array.isArray(schema)) {
+    throw new ConfigError(`${label}: schema must be { data?, returns? }`);
+  }
+  const keys = Object.keys(schema);
+  for (let i = 0; i < keys.length; i++) {
+    if (!SCHEMA_PARTS.has(keys[i])) throw new ConfigError(`${label}: unknown key schema.${keys[i]}`);
+  }
+  return schema;
 };
 
 class Cluster extends Emitter {
@@ -820,6 +840,8 @@ class Cluster extends Emitter {
   /**
    * Registers this node's answer to `cluster.ask(name)` from other nodes.
    * One responder per name: two answers to one question are ambiguous.
+   * `schema: { data, returns }` holds what an ask brings and what the handler
+   * answers, whoever the ask runs as.
    */
   respond(name, handler, options = {}) {
     if (typeof handler !== 'function') {
@@ -838,7 +860,14 @@ class Cluster extends Emitter {
     if (identity === 'principal' && this.#secret === null) {
       throw new ConfigError(`Cluster.respond('${name}'): identity 'principal' needs cluster.secret`);
     }
-    this.#responders.set(name, { handler, auth, identity });
+    const { data = null, returns = null } = schemaOf(options.schema, name);
+    this.#responders.set(name, {
+      handler,
+      auth,
+      identity,
+      checkData: data === null ? null : this.#local.check(name, 'data', data),
+      checkAnswer: returns === null ? null : this.#local.check(name, 'returns', returns),
+    });
   }
 
   unrespond(name) {
@@ -1147,16 +1176,42 @@ class Cluster extends Emitter {
   async #respondTo(args, from) {
     const responder = this.#responders.get(args.name);
     if (!responder) return { error: `No responder for '${args.name}'` };
-    let principal = null;
+    const { name } = args;
+    const { handler, auth, identity, checkData, checkAnswer } = responder;
+    let { data } = args;
+    // What the rights leave for the handler: this node's own, never the wire's.
+    let info = { principal: null, state: {} };
     try {
       // On behalf of a caller: the answering node's gate decides — a 401 or
-      // 403 comes back as the error, said as `<code> <reason>`.
-      if (responder.identity === 'principal') {
-        const verdict = await this.#local.admit(args.name, args.principal ?? null, responder.auth, from, args.data);
-        if (verdict.error !== null) return { error: verdict.error };
-        principal = verdict.principal;
+      // 403 comes back as the error, said as `<code> <reason>` — in the order
+      // a call is asked: who it is and the coarse right, the data, the right
+      // to what the data names.
+      const isAsked = identity === 'principal';
+      const admitted = isAsked ? await this.#local.admit(name, args.principal ?? null, auth, from, data) : null;
+      if (isAsked && admitted.error !== null) return { error: admitted.error };
+      if (checkData !== null) {
+        try {
+          data = await checkData(data);
+        } catch (error) {
+          return { error: `400 ${clip(`${error?.message ?? error}`, MAX_REFUSAL)}` };
+        }
       }
-      return { value: await responder.handler(args.data, from, { principal }) };
+      if (isAsked) {
+        const error = await this.#local.authorize(admitted, auth, from, data);
+        if (error !== null) return { error };
+        const { principal, state } = admitted.context;
+        info = { principal, state };
+      }
+      const value = await handler(data, from, info);
+      if (checkAnswer === null) return { value };
+      // An answer that does not hold is this node's fault: what is wrong with
+      // it is said here, and the asking node hears only that it is.
+      try {
+        return { value: await checkAnswer(value) };
+      } catch (error) {
+        this.#log.error({ event: 'cluster.ask.invalid', name: clip(name), from: clip(from), err: error });
+        return { error: '500 Invalid answer' };
+      }
     } catch (error) {
       return { error: error?.message ?? 'Responder failed' };
     }

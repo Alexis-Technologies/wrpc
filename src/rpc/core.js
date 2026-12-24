@@ -4,7 +4,7 @@ const { Emitter, isCodec, isNegotiatedCodec, codecOfType, resolveGenerateId, che
 const { ServerTransport, buildHeaders, isOriginAllowed, readsFrames } = require('../transport.js');
 const { hasTransportShape, isInboundTransport } = require('./server-transport.js');
 const { SessionManager, hashToken, tokenHashOf, isRevoked } = require('./sessions.js');
-const { defineRouter, procedure } = require('./router.js');
+const { defineRouter, procedure, isValidator, compileValue, runValidator } = require('./router.js');
 const { readRaw, readMessage, Beside } = require('../raw.js');
 const { Input, OBSERVER_TIMEOUT, plainExtra, runHooksSafe } = require('../lifecycle.js');
 const { normalizeEventOrder } = require('../event-order.js');
@@ -288,6 +288,40 @@ const bearerOf = (client, headers) => {
   return token === client.session?.token || token === client.unknownToken ? null : token;
 };
 
+// What the rights of an ask read its data by, as those of a call read args.
+const askExtra = (data) => plainExtra({ transport: 'cluster', part: 'data', args: data });
+
+// The check of one part of what a cluster ask carries: a validator as it is
+// given, a JSON Schema by the server's compiler. A schema with nobody to
+// compile it is refused where it is declared: a check that looks made and is
+// not.
+const ASK_PARTS = { __proto__: null, data: 'Invalid data', returns: 'Invalid answer' };
+const askCheck = (compiler, name, part, schema) => {
+  const label = `Cluster.respond('${name}')`;
+  const what = `schema.${part}`;
+  const named = ASK_PARTS[part];
+  if (isValidator(schema)) {
+    return async (value) => {
+      try {
+        return await runValidator(schema, value);
+      } catch (error) {
+        throw new WrpcError(`${named}: ${error?.message ?? error}`, {
+          code: 400,
+          details: error?.details,
+          cause: error,
+        });
+      }
+    };
+  }
+  if (typeof schema !== 'object' || schema === null) {
+    throw new ConfigError(`${label}: ${what} must be a JSON Schema or a validator`);
+  }
+  if (typeof compiler !== 'function') {
+    throw new ConfigError(`${label}: ${what} needs a validatorCompiler on the server`);
+  }
+  return compileValue(compiler, schema, { target: name, label, what, named });
+};
+
 const switchedOff = () => new WrpcError('RPC is switched off', { code: 503, expose: true });
 
 // A query parameter that names one thing, where it was given twice.
@@ -483,6 +517,9 @@ class RpcServer extends Emitter {
   // The level of a line about a cluster ask refused on this node: another
   // node can ask in a loop.
   #askLevels = lineLevels();
+  // The server's own validatorCompiler: what a cluster responder's schema is
+  // compiled by.
+  #compiler = null;
   /**
    * The seams of a host framework with requests of its own (the fastify
    * plugin sets both; null elsewhere). `viewRequest(request, call)`: what
@@ -548,6 +585,7 @@ class RpcServer extends Emitter {
       'RpcServer: options',
       { codec: false },
     );
+    this.#compiler = hostSettings?.validatorCompiler ?? null;
     if (typeof acceptRpc !== 'boolean' && typeof acceptRpc !== 'function') {
       throw new ConfigError('RpcServer: options.acceptRpc must be a boolean or a function that answers one');
     }
@@ -962,37 +1000,50 @@ class RpcServer extends Emitter {
       // On behalf of a caller (Cluster#respond under identity 'principal'):
       // the principal an ask carried, checked by this instance's gate.
       admit: (name, principal, auth, from, data) => this.#admitPrincipal(name, principal, auth, from, data),
+      authorize: (admitted, auth, from, data) => this.#authorizePrincipal(admitted, auth, from, data),
+      // The check of one part of a responder's schema, by this server's
+      // level of the settings.
+      check: (name, part, schema) => askCheck(this.#compiler, name, part, schema),
     };
   }
 
   // A principal another node asserted, under this server's level of the auth
   // policy and the responder's: the gate's own admission, whose functions are
-  // handed `{ method, cluster: true, from, principal }` where a call hands
-  // its Context. What a function threw stays in this node's log.
+  // handed `{ method, cluster: true, from, principal, state }` where a call
+  // hands its Context — `state` made here, never read off the wire, so that a
+  // function which leaves what it loaded there serves an ask as it is. What a
+  // function threw stays in this node's log.
   async #admitPrincipal(name, principal, auth, from, data) {
     const asserted =
       principal !== null && typeof principal === 'object' && !Array.isArray(principal) ? principal : null;
-    const context = { method: name, cluster: true, from, principal: asserted };
-    const extra = plainExtra({ transport: 'cluster', part: 'data', args: data });
+    const context = { method: name, cluster: true, from, principal: asserted, state: {} };
     const gate = this.#gate ?? createAuthGate(undefined);
+    const refused = () => gate.admitPrincipal(this.#log, context, asserted, auth, askExtra(data));
+    return { context, error: await this.#refusedAsk(name, from, refused) };
+  }
+
+  // The second half of it, once the ask's data is checked.
+  async #authorizePrincipal({ context }, auth, from, data) {
+    const gate = this.#gate ?? createAuthGate(undefined);
+    const refused = () => gate.authorizePrincipal(this.#log, context, auth, data, askExtra(data));
+    return await this.#refusedAsk(context.method, from, refused);
+  }
+
+  // What the asking node is told of a refusal — `<code> <reason>` — or null
+  // for an ask that may go on.
+  async #refusedAsk(name, from, ask) {
+    const entry = { event: 'cluster.ask.refused', name: clip(name), from: clip(from) };
     let refused = null;
     try {
-      refused = await gate.admitPrincipal(this.#log, context, asserted, auth, extra);
+      refused = await ask();
     } catch (error) {
-      this.#log.warn({ event: 'cluster.ask.refused', name: clip(name), from: clip(from), err: error, code: 500 });
-      return { error: '500 authentication failed', principal: null };
+      this.#log.warn({ ...entry, err: error, code: 500 });
+      return '500 authentication failed';
     }
-    if (refused === null) return { error: null, principal: context.principal };
+    if (refused === null) return null;
     const { code, message, details } = refused;
-    const level = this.#askLevels(`${code}`);
-    this.#log[level]({
-      event: 'cluster.ask.refused',
-      name: clip(name),
-      from: clip(from),
-      code,
-      reason: details?.reason,
-    });
-    return { error: `${code} ${details?.reason ?? message}`, principal: null };
+    this.#log[this.#askLevels(`${code}`)]({ ...entry, code, reason: details?.reason });
+    return `${code} ${details?.reason ?? message}`;
   }
 
   /** Cluster-wide presence, introspection and node-to-node messaging. */

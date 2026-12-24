@@ -1133,9 +1133,23 @@ export interface AuthGate {
   /** The same admission for a principal another node asserted (a cluster ask). */
   admitPrincipal(
     log: WrpcLogger,
-    context: { method: string; cluster: true; from: string; principal: Principal | null },
+    context: {
+      method: string;
+      cluster: true;
+      from: string;
+      principal: Principal | null;
+      state: Record<string, unknown>;
+    },
     principal: Principal | null,
     auth: Readonly<Record<string, unknown>> | null,
+    extra?: HookExtra | null,
+  ): Promise<Error | null>;
+  /** The right of a principal `admitPrincipal` admitted to what the ask's data names. */
+  authorizePrincipal(
+    log: WrpcLogger,
+    context: object,
+    auth: Readonly<Record<string, unknown>> | null,
+    data: unknown,
     extra?: HookExtra | null,
   ): Promise<Error | null>;
   /**

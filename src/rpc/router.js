@@ -487,22 +487,24 @@ const compileOutput = (compiler, proc, success, label) => {
   };
 };
 
-// The check of an ask's answer: the answer, or a 400 that lists its issues.
-const compileAnswer = (compiler, schema, name) => {
-  const validate = compileWith(compiler, { schema, httpPart: 'body', target: name }, `emits ${name}`, 'schema.returns');
+// The check of what an ask carries, by a schema: the value, or a 400 that
+// lists its issues. `label` and `what` are for a schema that does not
+// compile, `named` says what does not hold.
+const compileValue = (compiler, schema, { target, label, what, named }) => {
+  const validate = compileWith(compiler, { schema, httpPart: 'body', target }, label, what);
   const conclude = (holder, errors) => {
-    if (errors === null) return holder.answer;
+    if (errors === null) return holder.value;
     const issues = [];
     const messages = [];
     for (let i = 0; i < errors.length; i++) {
       issues.push({ message: errors[i].message, path: errors[i].instancePath });
       messages.push(`${errors[i].instancePath} ${errors[i].message}`);
     }
-    throw new WrpcError(`Invalid answer: ${messages.join('; ')}`, { code: 400, details: { issues }, expose: true });
+    throw new WrpcError(`${named}: ${messages.join('; ')}`, { code: 400, details: { issues }, expose: true });
   };
-  return (answer) => {
-    const holder = { answer };
-    const errors = verdictOf(validate, answer, holder, 'answer');
+  return (value) => {
+    const holder = { value };
+    const errors = verdictOf(validate, value, holder, 'value');
     return isThenable(errors) ? errors.then((found) => conclude(holder, found)) : conclude(holder, errors);
   };
 };
@@ -1428,7 +1430,8 @@ class Router {
       this.#missing.push(`emits ${name}`);
       return null;
     }
-    return compileAnswer(settings.validatorCompiler, origin.schema.returns, name);
+    const words = { target: name, label: `emits ${name}`, what: 'schema.returns', named: 'Invalid answer' };
+    return compileValue(settings.validatorCompiler, origin.schema.returns, words);
   }
 
   // The trie — one tree per HTTP verb, the find-my-way shape, so
@@ -1835,8 +1838,10 @@ const viewOf = (router, proc, plan = null) => ({
 module.exports = {
   EMPTY_HOOKS,
   runValidator,
+  isValidator,
   timeoutRace,
   procedure,
+  compileValue,
   effectiveSchema,
   defineRouter,
   Procedure,

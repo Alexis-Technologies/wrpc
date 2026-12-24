@@ -24,6 +24,7 @@ import type {
   QueueLevel,
   SerializedPayload,
   procedure,
+  Validator,
 } from './src/rpc.js';
 import {
   Emitter,
@@ -371,11 +372,24 @@ export declare class Cluster extends Emitter {
    * `authz`) before the handler runs, and hands it over; 'node' (the
    * cluster's default) trusts the asking node, as 3.1 did, and so does
    * `auth: false`.
+   *
+   * `schema`: `data` holds what an ask brings — checked behind
+   * `preAuthorize` and before `authorize`, whoever the ask runs as; what the
+   * check answers is what the handler gets — and `returns` what the handler
+   * answers. Each is a validator, or a JSON Schema for the server's
+   * `validatorCompiler`; one nobody can compile is a ConfigError here. In
+   * `errors` a wrong ask is `'400 …'`, a wrong answer `'500 Invalid answer'`.
+   *
+   * `state` is what an `authorize` left on its `context.state`.
    */
   respond(
     name: string,
-    handler: (data: unknown, from: string, info: { principal: Principal | null }) => unknown,
-    options?: { auth?: ClusterHandlerAuth },
+    handler: (
+      data: any,
+      from: string,
+      info: { principal: Principal | null; state: Record<string, unknown> },
+    ) => unknown,
+    options?: { auth?: ClusterHandlerAuth; schema?: { data?: Validator | object; returns?: Validator | object } },
   ): void;
   unrespond(name: string): boolean;
 }

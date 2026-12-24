@@ -495,6 +495,15 @@ expectType<void>(rpc.cluster.disconnect({}));
 expectType<void>(rpc.cluster.sendEvent('cache/invalidate', { key: 'users' }));
 expectType<Promise<wrpc.ClusterAskResult>>(rpc.cluster.ask('stats', {}, { timeout: 500 }));
 expectType<void>(rpc.cluster.respond('stats', (data, from) => ({ data, from })));
+rpc.cluster.respond(
+  'export',
+  (data, from, { principal, state }) => {
+    expectType<wrpc.Principal | null>(principal);
+    return state.record;
+  },
+  { schema: { data: { type: 'object' }, returns: (value) => value }, auth: { identity: 'principal' } },
+);
+expectError(rpc.cluster.respond('export', () => 1, { schema: { result: {} } }));
 expectType<boolean>(rpc.cluster.unrespond('stats'));
 expectAssignable<wrpc.RpcServerOptions>({ router, cluster: { presenceInterval: 1000, requestTimeout: 500 } });
 
