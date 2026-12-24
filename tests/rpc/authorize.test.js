@@ -12,6 +12,7 @@ const assert = require('node:assert/strict');
 const { defineRouter, procedure, Server } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { createMetrics, point } = require('../helpers/metrics.js');
 const { recorder } = require('../helpers/recorder.js');
 const { RemoteStore } = require('../helpers/store.js');
 
@@ -208,9 +209,60 @@ describe('auth.authorize: a refusal, and what comes while it is asked', () => {
     const auth = { authorize: async (_context, _principal, _authz, args) => args.missing.id };
     const { url } = await boot(t, { p: { get } }, { auth, options: { logger: log.writer } });
     const client = await connectClient(t, url, bearer);
-    assert.deepEqual(await outcomeOf(client.call('p/get', {})), [403, 'forbidden']);
+    assert.deepEqual(await outcomeOf(client.call('p/get', {})), [503, 'undecided']);
     const line = log.find('auth.authorize.failed');
     assert.deepEqual([line.stage, line.method, line.err.name], ['authorize', 'p/get', 'TypeError']);
+  });
+
+  it('should tell the caller nothing of what threw, and say it once in a while: an outage is every call', async (t) => {
+    const log = recorder();
+    const metrics = createMetrics();
+    const feed = async function* () {
+      yield 1;
+    };
+    const units = { p: { get: procedure({ handler: async () => 1 }), feed: procedure({ handler: feed }) } };
+    const auth = {
+      authorize: async () => {
+        throw new Error('connect ECONNREFUSED 10.1.2.3:27017');
+      },
+    };
+    const { url } = await boot(t, units, {
+      auth,
+      options: { logger: log.writer, telemetry: { meter: metrics.meter } },
+    });
+    const client = await connectClient(t, url, bearer);
+    await client.load('p');
+    const errors = [];
+    for (let i = 0; i < 20; i++) errors.push(await client.call('p/get', {}).catch((error) => error));
+    for (let i = 0; i < 20; i++) {
+      errors.push(
+        await new Promise((resolve) => void client.api.p.feed.subscribe({}, { onData() {}, onError: resolve })),
+      );
+    }
+    assert.equal(errors.length, 40);
+    for (const { code, message, details } of errors) {
+      assert.deepEqual([code, message, details], [503, 'Authorization unavailable', { reason: 'undecided' }]);
+    }
+    const loud = log.loud();
+    // One of the right itself, one of the calls it refused, one of the feeds.
+    assert.ok(loud.length <= 3, `${loud.length} lines above debug`);
+    assert.equal(loud.filter(({ event }) => event === 'auth.authorize.failed').length, 1);
+    const isOurs = (attributes) => attributes['wrpc.auth.stage'] === 'authorize';
+    assert.equal(point(await metrics.collect(), 'wrpc.server.auth.undecided', isOurs)?.value, 40);
+  });
+
+  it('should be asked again by a client that retries: 503 is what retry goes by', async (t) => {
+    let asked = 0;
+    const auth = {
+      authorize: async () => {
+        if (++asked < 3) throw new Error('a database that restarts');
+        return true;
+      },
+    };
+    const { url } = await boot(t, { p: { get: procedure({ handler: async () => 'ran' }) } }, { auth });
+    const client = await connectClient(t, url, { ...bearer, retry: { attempts: 5, minDelay: 1, maxDelay: 5 } });
+    assert.equal(await client.call('p/get', {}), 'ran');
+    assert.equal(asked, 3);
   });
 
   it('should let nothing run for a session that was revoked while the right was asked about', async (t) => {

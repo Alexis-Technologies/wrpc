@@ -283,13 +283,18 @@ const isAskedLater = (policy, proc) =>
 
 const isPending = (value) => value !== null && typeof value.then === 'function';
 
+// A right nobody could ask: the function threw, and that was said, once in a
+// while (`auth.authorize.failed`). With a database away it is every call.
+const isUndecided = ({ code, details }) => code === 503 && details?.reason === 'undecided';
+
 // What the gate refused is the peer's doing — a missing or stale credential,
 // a right it does not have — and said at the level a peer-driven line gets;
 // a store that could not be asked (503) is this side's, and stays an error.
-const refusalLevel = (client, code, kind) => {
+const refusalLevel = (client, refused, kind) => {
+  const { code } = refused;
   if (code === 401) return levelFor(client, `${kind}.unauthenticated`);
   if (code === 403) return levelFor(client, `${kind}.forbidden`);
-  if (code === 503) return 'error';
+  if (code === 503 && !isUndecided(refused)) return 'error';
   return levelFor(client, `${kind}.refused`);
 };
 
@@ -653,7 +658,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
           if (isPending(refused)) refused = await refused;
           if (signal.aborted) return void (status = 'cancelled');
           if (refused !== null) {
-            level = refusalLevel(client, refused.code, 'call');
+            level = refusalLevel(client, refused, 'call');
             throw refused;
           }
         } else if (!hasSession(client) && proc.access !== 'public') {
@@ -719,7 +724,7 @@ const handleRpc = async (client, packet, router, input = null, via = 'packet') =
         // running: its ctx.signal is what tells it to stop. Released below,
         // the call is out of client.calls, so no later disconnect could.
         if (code === 408) controller.abort(error);
-        if (error === call?.rights?.refused) level = refusalLevel(client, code, 'call');
+        if (error === call?.rights?.refused) level = refusalLevel(client, error, 'call');
         const unparsed = call === null ? input?.failure : call.failure;
         if (unparsed === error) level = levelFor(client, 'call.unparsed');
         if (level === null) {
@@ -797,14 +802,16 @@ const sendEnd = (client, packet, serialized) => {
 // A subscription's terminal packet is `end`, refusals included: answering
 // with a `callback` would make the client look for a call it never made.
 // A 401 and a 403 are what a token that ran out looks like on every feed of
-// every connection: one warning in ten seconds, the rest at debug.
+// every connection, and a right nobody could ask is every feed's at once: one
+// warning in ten seconds, the rest at debug.
 const refuse = (client, id, error, target, serialized = null) => {
   const { code, message, details } = error;
   sendEnd(client, { type: 'end', id, error }, serialized);
   // The id is the peer's: bounded to 255 by the packet rule, bounded again
   // for a log line, as every peer-supplied text in one is.
   const clipped = clip(id);
-  const level = code === 401 || code === 403 ? levelFor(client, `subscribe.${refusedKind(code)}`) : 'warn';
+  const isLimited = code === 401 || code === 403 || isUndecided(error);
+  const level = isLimited ? levelFor(client, `subscribe.${refusedKind(code)}`) : 'warn';
   client.log[level](
     { event: 'subscribe.refused', id: clipped, code, reason: details?.reason },
     `${client.source}\tSUBSCRIBE\t${clipped}\t${code}\t${message}`,
@@ -996,8 +1003,10 @@ const handleSubscribe = async (client, packet, router, input = null) => {
     const reason = terminal.error?.details?.reason;
     const entry = { event: 'subscribe.end', id: clipped, method: clip(method), code, reason };
     // A feed the gate ended is a credential that ran out, or was taken back:
-    // the peer's to renew, and said at the level a peer-driven line gets.
-    const ended = gated && (code === 401 || code === 403);
+    // the peer's to renew, and said at the level a peer-driven line gets; so
+    // is a right nobody could ask.
+    const isRefusal = code === 401 || code === 403 || isUndecided({ code, details: terminal.error?.details });
+    const ended = gated && isRefusal;
     const level = ended ? levelFor(client, `subscribe.end.${refusedKind(code)}`) : 'warn';
     if (terminal.error) client.log[level](entry, `${client.source}\tSUBSCRIBE\t${clipped}\t${code}`);
     else client.log.debug(entry);

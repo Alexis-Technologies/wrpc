@@ -146,8 +146,9 @@ flowchart TB
 | `401` | `invalid` | a token the store does not know, and no `authenticate` function vouches for, or one that returned `null` |
 | `401` | `expired` | the principal's `expiresAt` passed, the store no longer has the row, or the token was renewed elsewhere |
 | `401` | `revoked` | the session was ended — a logout of the same token, on any connection |
-| `403` | `forbidden` | a `preAuthorize` or an `authorize` function said anything but `true`, or threw |
+| `403` | `forbidden` | a `preAuthorize` or an `authorize` function said anything but `true` |
 | `429` | — | this connection presented 32 credentials that were nobody's within ten seconds; the store is not asked until they passed |
+| `503` | `undecided` | a `preAuthorize` or an `authorize` function threw: nobody knows. Nothing ran, and another try may succeed |
 | `503` | — | the store could not be asked; retryable, and never a reason to sign out |
 
 A logout ends the session of **its own token**: another device of the same user
@@ -216,9 +217,11 @@ Either may be left out, and both follow the same rules:
 
 - **`true` allows, and nothing else does** — a function that forgot to return has
   not allowed.
-- An error without a numeric `code` is a bug or an outage: it refuses with
-  `403` `forbidden`, and `auth.authorize.failed` says which `stage` threw. One
-  with a `code` is the function's own answer — a `404` for a record whose
+- An error that says no [status](../reference/errors#throwing-from-a-handler) is a
+  bug or an outage: nothing runs, and the answer is a `503` `undecided` — one a
+  client's [`retry`](./client) and a queue take for another try, where a `403` is
+  for good. `auth.authorize.failed` says which `stage` threw, once in ten seconds.
+  One with a `code` is the function's own answer — a `404` for a record whose
   existence is nobody's business. Inside fastify a `statusCode` counts too.
 - What `authorize` loads it can leave on `context.state` for the handler.
 - They are asked of a call, a feed and an inbound event, on every carrier, and of

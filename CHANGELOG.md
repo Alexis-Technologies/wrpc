@@ -258,9 +258,12 @@ narrower promise — see
   `authorize(context, principal, authz, args, extra)` decides once the args are
   validated and before `preHandler`: the right to the very record a call names,
   for which it may ask a database, and leave what it read on `context.state`.
-  Anything but `true` refuses, a function that threw has not allowed
-  (`auth.authorize.failed`, with its `stage`), an error with a `code` — a
-  `statusCode` inside fastify — is the function's own answer. Both are asked
+  Anything but `true` refuses with a `403`, and an error with a status in its
+  `code` — a `statusCode` inside fastify — is the function's own answer. A
+  function that threw anything else has not allowed either, but nobody knows: a
+  `503` with `details.reason: 'undecided'`, which a client's `retry` and a queue
+  take for another try (`auth.authorize.failed`, with its `stage`, and the counter
+  `wrpc.server.auth.undecided`). Both are asked
   again, with the args of their call, for as long as a feed, a watch or a room of
   it lasts: a member taken out of one organization loses the feed and the room of
   that one, and of no other. A room is held by the call that joined it where a

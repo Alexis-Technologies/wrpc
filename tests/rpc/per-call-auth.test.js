@@ -220,7 +220,7 @@ describe('per-call auth: functions', () => {
     definitionWithOther.profile.other = procedure({ handler: async () => 'never' });
     const { server, url } = await boot(t, { definition: definitionWithOther, server: { auth: { preAuthorize } } });
     const client = await connectClient(t, url, bearer(await signedIn(server)));
-    assert.equal((await refusal(client.call('profile/whoami'))).code, 403);
+    assert.equal((await refusal(client.call('profile/whoami'))).code, 503);
     assert.equal((await refusal(client.call('profile/other'))).code, 429);
   });
 

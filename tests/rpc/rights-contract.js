@@ -91,8 +91,11 @@ const runRightsContract = (carrier) => {
       [() => undefined, { code: 403 }],
       [() => 'yes', { code: 403 }],
       [async () => 1, { code: 403 }],
-      [throws(new Error('a bug')), { code: 403 }],
-      [async () => Promise.reject(new Error('a bug')), { code: 403 }],
+      // Nobody knows: refused, and worth another try.
+      [throws(new Error('a bug')), { code: 503 }],
+      [async () => Promise.reject(new Error('a bug')), { code: 503 }],
+      [throws(Object.assign(new Error('gRPC UNAVAILABLE'), { code: 14 })), { code: 503 }],
+      [async () => Promise.reject(new DOMException('late', 'TimeoutError')), { code: 503 }],
       [throws(new WrpcError('No such record', { code: 404 })), { code: 404 }],
     ];
     for (const [word, expected] of words) {

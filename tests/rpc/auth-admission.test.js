@@ -237,7 +237,7 @@ describe('per-call auth: a cluster ask on behalf of a caller', () => {
     return { ask: a.server.rpc.cluster, respond: b.server.rpc.cluster, log };
   };
 
-  it('should answer 403 for a preAuthorize that threw, and keep its message on the node', async (t) => {
+  it('should answer 503 for a preAuthorize that threw, and keep its message on the node', async (t) => {
     const { ask, respond, log } = await pair(t, {
       preAuthorize: () => {
         throw new Error('db password=hunter2');
@@ -245,10 +245,10 @@ describe('per-call auth: a cluster ask on behalf of a caller', () => {
     });
     respond.respond('x', async () => 'ran');
     const { answers, errors } = await ask.ask('x', 1, { as: { id: 'u1' } });
-    assert.deepEqual([answers, errors], [[], ['403 forbidden']]);
+    assert.deepEqual([answers, errors], [[], ['503 undecided']]);
     assert.ok(log.find('auth.authorize.failed'));
     const line = log.find('cluster.ask.refused');
-    assert.deepEqual([line.name, line.from, line.code, line.reason], ['x', 'a', 403, 'forbidden']);
+    assert.deepEqual([line.name, line.from, line.code, line.reason], ['x', 'a', 503, 'undecided']);
   });
 
   it('should say nothing of an authenticate that threw but that it did', async (t) => {

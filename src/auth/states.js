@@ -14,8 +14,16 @@ const RETRY_BASE = 1_000;
 // The longest delay a timer holds.
 const MAX_TIMER = 2 ** 31 - 1;
 
+// The first line of a kind in this long is a warning, the rest debug.
+const LOUD_INTERVAL = 10_000;
+
+// 401 and 403 are the caller's: who it is, what it may. A 503 is a right that
+// could not be asked — its function threw, a database of the application's was
+// away: refused all the same, and retryable, where a 403 is for good (a
+// client gives the call up, a queue its message).
+const REFUSALS = { __proto__: null, 401: 'Unauthenticated', 403: 'Forbidden', 503: 'Authorization unavailable' };
 const refusal = (code, reason, cause = undefined) => {
-  const message = code === 401 ? 'Unauthenticated' : 'Forbidden';
+  const message = REFUSALS[code];
   const options = { code, details: { reason }, expose: true };
   if (cause !== undefined) options.cause = cause;
   return new WrpcError(message, options);
@@ -155,9 +163,72 @@ const intervalOf = (policy) => {
 
 // Whether a second look at a running feed settled it. Only a definite answer
 // ends one — the client does not open it again after a 403 — so a function
-// that threw (a 403 with its cause), a 408, a 429 and a 5xx leave it running
-// for the next look.
+// that threw (a 503 `undecided`), a 408, a 429 and any other 5xx leave it
+// running for the next look; and so does a 4xx with a `cause`: something
+// behind the function failed.
 const isFinal = ({ code, cause }) => cause === undefined && code >= 400 && code < 500 && code !== 408 && code !== 429;
+
+/**
+ * What asks the functions of a right (`preAuthorize`, `authorize`), one of a
+ * host: the gate has one, and what runs a procedure's rights without a gate
+ * (src/adapters/fastify-bypass.js) its own.
+ */
+class RightsRunner {
+  // When the last loud line of a stage's failure was said.
+  #said = { preAuthorize: 0, authorize: 0 };
+
+  /**
+   * Every function of `stage` in turn: null once all of them allowed, else
+   * the refusal — and a promise of either only where one of them answered a
+   * promise: a synchronous one costs its own call and nothing else
+   * (bench/auth-gate.js). Anything but `true` denies: a policy that forgot to
+   * return has not allowed either. `state`: the identity that may end while a
+   * function is awaited, or null for one nothing ends.
+   */
+  ask(client, context, policy, state, grant, stage, from = 0) {
+    const functions = policy[stage];
+    const { authz } = policy;
+    const isLast = stage === 'authorize';
+    for (let i = from; i < functions.length; i++) {
+      const { principal } = context;
+      let allowed = false;
+      try {
+        if (isLast) allowed = functions[i](context, principal, authz, grant.args, grant.extra);
+        else allowed = functions[i](context, principal, authz, grant.extra);
+      } catch (error) {
+        return this.#failed(client, context, stage, error);
+      }
+      if (isThenable(allowed)) return this.#awaited(client, context, policy, state, grant, stage, allowed, i);
+      if (allowed !== true) return refusal(403, 'forbidden');
+    }
+    if (isLast) grant.isAuthorized = true;
+    return null;
+  }
+
+  async #awaited(client, context, policy, state, grant, stage, pending, index) {
+    try {
+      if ((await pending) !== true) return refusal(403, 'forbidden');
+    } catch (error) {
+      return this.#failed(client, context, stage, error);
+    }
+    const over = state === null ? null : overOf(state, Date.now());
+    if (over !== null) return refusal(401, over);
+    return this.ask(client, context, policy, state, grant, stage, index + 1);
+  }
+
+  // Fail closed: a policy that could not decide has not allowed. Said once in
+  // a while: with a database away it is every call, a stack in each line.
+  #failed(client, context, stage, error) {
+    const coded = codedOf(error, context);
+    if (coded !== null) return coded;
+    client.otel?.recordUndecided(stage);
+    const now = Date.now();
+    const level = now - this.#said[stage] < LOUD_INTERVAL ? 'debug' : 'warn';
+    if (level === 'warn') this.#said[stage] = now;
+    client.log[level]({ event: 'auth.authorize.failed', stage, err: error, method: context.method });
+    return refusal(503, 'undecided', error);
+  }
+}
 
 const LATE = Symbol('late');
 
@@ -174,6 +245,7 @@ const within = (promise, ms) => {
 module.exports = {
   RETRY_BASE,
   MAX_TIMER,
+  LOUD_INTERVAL,
   refusal,
   STORE_DOWN,
   unavailable,
@@ -187,6 +259,7 @@ module.exports = {
   overOf,
   intervalOf,
   isFinal,
+  RightsRunner,
   LATE,
   within,
 };

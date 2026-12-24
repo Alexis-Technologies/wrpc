@@ -1144,7 +1144,7 @@ export interface AuthGate {
   afterQueue(client: Client, context: Context, policy: EffectiveAuthPolicy): Error | null | Promise<Error | null>;
   /** The same admission for a principal another node asserted (a cluster ask). */
   admitPrincipal(
-    log: WrpcLogger,
+    host: { log: WrpcLogger; otel?: object },
     context: {
       method: string;
       cluster: true;
@@ -1158,7 +1158,7 @@ export interface AuthGate {
   ): Promise<Error | null>;
   /** The right of a principal `admitPrincipal` admitted to what the ask's data names. */
   authorizePrincipal(
-    log: WrpcLogger,
+    host: { log: WrpcLogger; otel?: object },
     context: object,
     auth: Readonly<Record<string, unknown>> | null,
     data: unknown,

@@ -100,6 +100,7 @@ const createServerTelemetry = (telemetry) => {
   let queueDepth = null;
   let watches = null;
   let identityEnds = null;
+  let undecided = null;
   let hookFailures = null;
   let eventsDropped = null;
 
@@ -152,6 +153,10 @@ const createServerTelemetry = (telemetry) => {
       identityEnds = meter.createCounter('wrpc.server.identity.ends', {
         unit: '{end}',
         description: 'Feeds, watches and rooms that ended with the identity they were admitted as, by kind and reason',
+      });
+      undecided = meter.createCounter('wrpc.server.auth.undecided', {
+        unit: '{ask}',
+        description: 'Rights whose function threw, so that nobody knows: refused with 503, by stage',
       });
       hookFailures = meter.createCounter('wrpc.server.hooks.failures', {
         unit: '{failure}',
@@ -266,6 +271,7 @@ const createServerTelemetry = (telemetry) => {
       encryption = null;
       compressionFailures = null;
       identityEnds = null;
+      undecided = null;
       hookFailures = null;
       eventsDropped = null;
     }
@@ -618,6 +624,16 @@ const createServerTelemetry = (telemetry) => {
     recordIdentityEnd(kind, reason) {
       try {
         identityEnds?.add(1, { 'wrpc.watch.kind': kind, 'wrpc.auth.reason': reason });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // A right that could not be asked (`preAuthorize`, `authorize`): a 503 on
+    // the call's own metrics, which a store that is down is as well.
+    recordUndecided(stage) {
+      try {
+        undecided?.add(1, { 'wrpc.auth.stage': stage });
       } catch {
         // An SDK that throws must not break the call it measures.
       }

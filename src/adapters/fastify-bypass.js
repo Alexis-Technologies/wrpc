@@ -24,7 +24,7 @@ const { buildMeta } = require('../rpc/client.js');
 const { declaredData } = require('../rpc/meta.js');
 const { codeOf, clip, levelFor } = require('../rpc/errors.js');
 const { plainExtra } = require('../lifecycle.js');
-const { refusal, codedOf, isExpired } = require('../auth/states.js');
+const { refusal, isExpired, createGrant, RightsRunner } = require('../auth/states.js');
 const { eachHeader, onResponseOver } = require('./common.js');
 const { ConfigError, ArgumentError, ClosedError, WrpcError, statusIn } = require('../errors.js');
 
@@ -186,30 +186,21 @@ const answerOf = (reply, result) => {
     : result;
 };
 
-// The rights of a procedure, as its gate would ask them: every function in
-// turn, `true` alone allows, and one that threw has not. Nobody but the
-// application says who the caller is here, and a caller nobody named has no
-// right to anything.
-const askRights = async (log, context, policy, args) => {
-  const { principal, method, request } = context;
+const RIGHTS = ['preAuthorize', 'authorize'];
+
+// The rights of a procedure, as its gate asks them, and by the same runner.
+// Nobody but the application says who the caller is here, and a caller nobody
+// named has no right to anything.
+const askRights = async (runner, host, context, policy, args) => {
+  const { principal, request } = context;
   if (principal === null || typeof principal !== 'object') throw refusal(403, 'forbidden');
   if (isExpired(principal, Date.now())) throw refusal(401, 'expired');
   const extra = plainExtra({ transport: 'http', via: 'rest', part: 'body', args, source: request });
-  const { preAuthorize, authorize, authz } = policy;
-  const asks = [];
-  for (const ask of preAuthorize) asks.push(['preAuthorize', () => ask(context, principal, authz, extra)]);
-  for (const ask of authorize) asks.push(['authorize', () => ask(context, principal, authz, args, extra)]);
-  for (const [stage, ask] of asks) {
-    let allowed = false;
-    try {
-      allowed = await ask();
-    } catch (error) {
-      const coded = codedOf(error, context);
-      if (coded !== null) throw coded;
-      log.warn({ event: 'auth.authorize.failed', stage, err: error, method });
-      throw refusal(403, 'forbidden', error);
-    }
-    if (allowed !== true) throw refusal(403, 'forbidden');
+  const grant = createGrant(extra);
+  grant.args = args;
+  for (let i = 0; i < RIGHTS.length; i++) {
+    const refused = await runner.ask(host, context, policy, null, grant, RIGHTS[i]);
+    if (refused !== null) throw refused;
   }
 };
 
@@ -229,6 +220,7 @@ class Bypass {
   #rpc;
   #rest;
   #said = null;
+  #rights = new RightsRunner();
 
   constructor(fastify, rpc, options) {
     this.#rpc = rpc;
@@ -356,7 +348,9 @@ class Bypass {
   #failed(route, error) {
     const code = codeOf(error, true, true);
     const entry = { event: 'rest.failed', method: `${route.unit}/${route.method}`, code, err: error };
-    this.#rpc.log[code >= 500 ? 'error' : 'debug'](
+    // A right nobody could ask has said so itself (`auth.authorize.failed`).
+    const isUndecided = code === 503 && error?.details?.reason === 'undecided';
+    this.#rpc.log[code >= 500 && !isUndecided ? 'error' : 'debug'](
       entry,
       `REST\t${entry.method}\t${code}\t${clip(`${error?.message}`)}`,
     );
@@ -376,7 +370,7 @@ class Bypass {
       const { params, query, body } = request;
       const args = { params, query, body: body ?? undefined };
       try {
-        if (rights !== null) await askRights(this.#rpc.log, context, rights, args);
+        if (rights !== null) await askRights(this.#rights, this.#rpc, context, rights, args);
         return answerOf(reply, await proc.handler(context, args));
       } catch (error) {
         this.#failed(route, error);

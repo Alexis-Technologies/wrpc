@@ -133,6 +133,7 @@ credential, not an identity, and the two do not share a switch.
 | `wrpc.server.rooms` | UpDownCounter | `{room}` |
 | `wrpc.server.watches` | UpDownCounter | `{watch}` — live [watches](./auth#what-outlives-the-call) by `wrpc.watch.kind`: `watch` (`context.watch()`), `room` (a hold of the rooms `context.join` joined). A `watch` series that only grows is a `release()` forgotten; `maxSubscriptions` is its end, a `429` |
 | `wrpc.server.identity.ends` | Counter | `{end}` — what ended with the identity it was admitted as, by `wrpc.watch.kind` (`feed`, `watch`, `room`) and `wrpc.auth.reason` (`expired`, `revoked`, `invalid`, `forbidden`). A connection that closed is not counted: a rise of `invalid` or `forbidden` is the gate's doing, not the users' |
+| `wrpc.server.auth.undecided` | Counter | `{ask}` — [rights](./auth#rights) whose function threw, by `wrpc.auth.stage`: refused with a `503`, and nobody was told no. Alert on it — it is a database of the application's that is away, or a bug — while a rise of `403` is the callers' doing |
 | `wrpc.server.hooks.failures` | Counter | `{failure}` — [hooks](./hooks) that only observe and failed at it, by `wrpc.hook.phase` and `wrpc.hook.reason`: `error` (threw), `stalled` (did not settle within [`observerTimeout`](./hooks#observer-timeout)). What they observed went on; a report that is not getting out looks like this |
 | `wrpc.server.events.dropped` | Counter | `{event}` — inbound events that found no room behind the hooks of the ones before them ([`eventOrder`](./hooks#event-order) `limit` and `bytes`): a hook is slower than its peers send |
 | `wrpc.cluster.verifications` | Counter | `{envelope}` — cluster envelopes refused under `cluster.secret`, by `wrpc.cluster.outcome`: `unsigned`, `badsig`, `error`, and `replay` (signed, but a repeat, on another channel, outside the clock window or uncounted) — and `unsequenced`, an envelope with no counter **accepted** under `replay: 'accept'`: a 1.x node still in the cluster. When that series stays flat, the option can go |
@@ -248,6 +249,7 @@ nothing is `<unknown>`).
 | `wrpc.cluster.outcome` | `wrpc.cluster.verifications` | `unsigned`, `badsig`, `error`, `replay`, `unsequenced` |
 | `wrpc.watch.kind` | `wrpc.server.watches`, `wrpc.server.identity.ends` | `watch`, `room`; and `feed` on the ends |
 | `wrpc.auth.reason` | `wrpc.server.identity.ends` | `expired`, `revoked`, `invalid`, `forbidden` |
+| `wrpc.auth.stage` | `wrpc.server.auth.undecided` | `preAuthorize`, `authorize` |
 | `wrpc.hook.phase`, `wrpc.hook.reason` | `wrpc.server.hooks.failures` | the phase's name; `error`, `stalled` |
 | `wrpc.rtc.role`, `wrpc.rtc.outcome`, `wrpc.rtc.reason`, `wrpc.rtc.side` | the `wrpc.rtc.*` instruments | above |
 | `messaging.system` | the `wrpc.broker.*` instruments | the broker's `name` |

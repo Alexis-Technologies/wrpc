@@ -514,6 +514,7 @@ class RpcServer extends Emitter {
   // `introspection: { authz: true }`: introspection carries each method's
   // effective `auth.authz`, which the gate resolves.
   #introspectAuthz = false;
+  #bareGate = null;
   // The level of a line about a cluster ask refused on this node: another
   // node can ask in a loop.
   #askLevels = lineLevels();
@@ -1007,6 +1008,13 @@ class RpcServer extends Emitter {
     };
   }
 
+  // The gate of the asks of other nodes: the server's, or — where it has none
+  // and a responder asks a right all the same — one with no level of its own.
+  get #askGate() {
+    this.#bareGate ??= this.#gate ?? createAuthGate(undefined);
+    return this.#bareGate;
+  }
+
   // A principal another node asserted, under this server's level of the auth
   // policy and the responder's: the gate's own admission, whose functions are
   // handed `{ method, cluster: true, from, principal, state }` where a call
@@ -1017,15 +1025,15 @@ class RpcServer extends Emitter {
     const asserted =
       principal !== null && typeof principal === 'object' && !Array.isArray(principal) ? principal : null;
     const context = { method: name, cluster: true, from, principal: asserted, state: {} };
-    const gate = this.#gate ?? createAuthGate(undefined);
-    const refused = () => gate.admitPrincipal(this.#log, context, asserted, auth, askExtra(data));
+    const host = { log: this.#log, otel: this.#otel };
+    const refused = () => this.#askGate.admitPrincipal(host, context, asserted, auth, askExtra(data));
     return { context, error: await this.#refusedAsk(name, from, refused) };
   }
 
   // The second half of it, once the ask's data is checked.
   async #authorizePrincipal({ context }, auth, from, data) {
-    const gate = this.#gate ?? createAuthGate(undefined);
-    const refused = () => gate.authorizePrincipal(this.#log, context, auth, data, askExtra(data));
+    const host = { log: this.#log, otel: this.#otel };
+    const refused = () => this.#askGate.authorizePrincipal(host, context, auth, data, askExtra(data));
     return await this.#refusedAsk(context.method, from, refused);
   }
 

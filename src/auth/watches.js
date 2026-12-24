@@ -12,6 +12,7 @@
 const {
   RETRY_BASE,
   MAX_TIMER,
+  LOUD_INTERVAL,
   refusal,
   STORE_DOWN,
   isThenable,
@@ -36,8 +37,6 @@ const RECHECK_ATTEMPTS = 3;
 // application's database, most likely, and one that hangs holds up its own
 // RECHECK_DEADLINE and nobody else's.
 const LOOKS_AT_ONCE = 8;
-// The first line of a kind in this long is a warning, the rest debug.
-const LOUD_INTERVAL = 10_000;
 
 // An interval a little short of its length: the feeds of a thousand
 // connections that came back together do not ask the store together.

@@ -935,7 +935,7 @@ describe('attachConsumers', () => {
 });
 
 describe('attachConsumers: per-call auth', () => {
-  const world = (t, serverAuth) => {
+  const world = (t, serverAuth, { retry = false } = {}) => {
     const seen = [];
     const rpc = new RpcServer({
       router: defineRouter({
@@ -943,7 +943,7 @@ describe('attachConsumers: per-call auth', () => {
           consumes: {
             work: procedure({
               auth: { authz: { action: 'work' } },
-              consume: { identity: { trust: 'token' }, retry: false, deadLetter: 'work.dead' },
+              consume: { identity: { trust: 'token' }, retry, deadLetter: 'work.dead' },
               handler: async (ctx) => void seen.push(ctx.principal?.user ?? ctx.session.state.user),
             }),
           },
@@ -1010,6 +1010,22 @@ describe('attachConsumers: per-call auth', () => {
     await broker.queue.produce('work', '{}', { headers });
     await waitFor(() => seen.length === 2);
     assert.deepStrictEqual(seen, ['admin', 'guest']);
+  });
+
+  it('should retry a delivery whose right could not be asked, and not call it forbidden', async (t) => {
+    let asked = 0;
+    const authorize = async () => {
+      if (++asked === 1) throw new Error('a database that restarts');
+      return true;
+    };
+    const { rpc, broker, seen } = world(t, { authorize }, { retry: fastRetry });
+    const dead = await drain(t, broker, 'work.dead');
+    const ada = rpc.sessions.create(undefined, { user: 'ada' });
+    await timers.setTimeout(5);
+    await attachConsumers(rpc, broker, {}, { auth: true });
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${ada.token}` } });
+    await waitFor(() => seen.length === 1);
+    assert.deepStrictEqual([asked, dead], [2, []]);
   });
 
   it('should check every delivery of a binding with auth: 401 and 403 are dead-lettered with their reason', async (t) => {

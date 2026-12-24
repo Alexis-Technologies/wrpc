@@ -728,7 +728,7 @@ describe('the rights of a route that fastify runs alone', () => {
         [() => undefined, [403, 'forbidden']],
         [async () => 'yes', [403, 'forbidden']],
         // What a function written for a call reads of its connection.
-        [(context) => context.client.id !== null, [403, 'forbidden']],
+        [(context) => context.client.id !== null, [503, 'undecided']],
         [throws(coded('No such org', 404)), [404, undefined]],
         [throws(Object.assign(new Error('Gone'), { statusCode: 410 })), [410, undefined]],
         [() => true, [200, undefined]],

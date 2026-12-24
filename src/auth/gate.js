@@ -26,6 +26,7 @@ const {
   rechecksOf,
   createMemory,
   overOf,
+  RightsRunner,
   within,
 } = require('./states.js');
 const { RECHECK_DEADLINE, Watches } = require('./watches.js');
@@ -96,6 +97,7 @@ class AuthGate {
   #borrowed = new WeakMap();
   // What its admissions keep under watch (src/auth/watches.js).
   #watches;
+  #rights = new RightsRunner();
 
   // `parent`: the gate of the server a host level stands under (a broker
   // binding): its level goes on top of this one, and its server fields hold.
@@ -219,7 +221,7 @@ class AuthGate {
     if (grant.rechecks !== rechecksOf(client)) return this.#again(client, context, policy, state, grant, true);
     const over = this.#overNow(context, state);
     if (over !== null) return refusal(401, over);
-    return this.#allow(client, context, policy, state, grant, 'authorize', 0);
+    return this.#rights.ask(client, context, policy, state, grant, 'authorize');
   }
 
   /**
@@ -251,20 +253,21 @@ class AuthGate {
    * a credential: the node vouched for the caller, and its envelope is
    * signed — then the `preAuthorize` ones, handed the ask's data by `extra`.
    * Settles with the refusal, or null and the principal on
-   * `context.principal`.
+   * `context.principal`. `host`: the answering node's `{ log, otel }`.
    */
-  async admitPrincipal(log, context, principal, auth, extra = null) {
+  async admitPrincipal({ log, otel }, context, principal, auth, extra = null) {
     const policy = this.#principalPolicy(auth);
     if (principal === null || typeof principal !== 'object') return refusal(401, 'missing');
     const state = createState(null, null, Date.now());
     state.principal = principal;
     context.grant = createGrant(extra);
-    return await this.#admit({ log, transportKind: 'cluster' }, context, policy, state, context.grant);
+    return await this.#admit({ log, otel, transportKind: 'cluster' }, context, policy, state, context.grant);
   }
 
   /** The right of a principal `admitPrincipal` admitted to what the ask's data names, once that is checked. */
-  async authorizePrincipal(log, context, auth, data, extra = null) {
-    return await this.authorize({ log, transportKind: 'cluster' }, context, this.#principalPolicy(auth), data, extra);
+  async authorizePrincipal({ log, otel }, context, auth, data, extra = null) {
+    const asker = { log, otel, transportKind: 'cluster' };
+    return await this.authorize(asker, context, this.#principalPolicy(auth), data, extra);
   }
 
   #principalPolicy(auth) {
@@ -321,7 +324,7 @@ class AuthGate {
   async #again(client, context, policy, state, grant, isAsked = grant !== null && grant.isAuthorized) {
     const refused = await this.#admit(client, context, policy, state, grant);
     if (refused !== null || !isAsked) return refused;
-    return this.#allow(client, context, policy, state, grant, 'authorize', 0);
+    return this.#rights.ask(client, context, policy, state, grant, 'authorize');
   }
 
   // The admission: identity, then the right that needs no parsing.
@@ -384,50 +387,7 @@ class AuthGate {
     // Who it was admitted as, for what outlives it (`Context#watch`): read
     // after an await, the connection's session may be another caller's.
     context.admission = state;
-    return this.#allow(client, context, policy, state, grant, 'preAuthorize', 0);
-  }
-
-  // Every function of a right in turn, with no promise for the ones that
-  // answer at once: a synchronous one costs its own call and nothing else
-  // (bench/auth-gate.js). Anything but `true` denies: a policy that forgot
-  // to return has not allowed either. `stage` names the list.
-  #allow(client, context, policy, state, grant, stage, from) {
-    const functions = policy[stage];
-    const { authz } = policy;
-    const isLast = stage === 'authorize';
-    for (let i = from; i < functions.length; i++) {
-      const { principal } = context;
-      let allowed = false;
-      try {
-        if (isLast) allowed = functions[i](context, principal, authz, grant.args, grant.extra);
-        else allowed = functions[i](context, principal, authz, grant.extra);
-      } catch (error) {
-        return this.#denied(client, context, stage, error);
-      }
-      if (isThenable(allowed)) return this.#allowed(client, context, policy, state, grant, stage, allowed, i);
-      if (allowed !== true) return refusal(403, 'forbidden');
-    }
-    if (isLast) grant.isAuthorized = true;
-    return null;
-  }
-
-  async #allowed(client, context, policy, state, grant, stage, pending, index) {
-    try {
-      if ((await pending) !== true) return refusal(403, 'forbidden');
-    } catch (error) {
-      return this.#denied(client, context, stage, error);
-    }
-    const over = overOf(state, Date.now());
-    if (over !== null) return refusal(401, over);
-    return this.#allow(client, context, policy, state, grant, stage, index + 1);
-  }
-
-  #denied(client, context, stage, error) {
-    const coded = codedOf(error, context);
-    if (coded !== null) return coded;
-    // Fail closed: a policy that could not decide has not allowed.
-    client.log.warn({ event: 'auth.authorize.failed', stage, err: error, method: context.method });
-    return refusal(403, 'forbidden', error);
+    return this.#rights.ask(client, context, policy, state, grant, 'preAuthorize');
   }
 
   // Asks the store about a state — one read at a time, every call that finds
