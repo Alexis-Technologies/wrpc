@@ -14,8 +14,8 @@
 // a group of wRPC, 49k over Piscina — a port for every call — and 225k by a
 // bare piscina.run(). A whole call: 138k here, 58k there: some 10 µs of the
 // connection's thread for sending a handler away, which is what it has to
-// take longer than. And what that is for: the p99 of the loop's delay under
-// forty jobs of 20 ms is 801 ms with them here, 1.7 ms with them there.
+// take longer than. And what that is for: the most the loop was late under
+// forty jobs of 20 ms is 801 ms with them here, 2 ms with them there.
 
 const { monitorEventLoopDelay } = require('node:perf_hooks');
 
@@ -56,12 +56,19 @@ const rate = async (call) => {
   return perSecond;
 };
 
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const delayUnder = async (call) => {
   const histogram = monitorEventLoopDelay({ resolution: 1 });
   histogram.enable();
+  // It counts from its first tick, and the one that was held up comes after:
+  // without a pause on either side the delay was in it or not, by chance.
+  await pause(20);
   await Promise.all(Array.from({ length: 40 }, () => call()));
+  await pause(20);
   histogram.disable();
-  return histogram.percentile(99) / 1e6;
+  // Not a percentile: one long hold is one sample, and p99 of a hundred leaves it out.
+  return histogram.max / 1e6;
 };
 
 const main = async () => {
@@ -94,8 +101,8 @@ const main = async () => {
     say(`call over ws, its handler ${where}`, `${round(await rate(() => client.call(`${where}/echo`, args)))} calls/s`);
   }
   for (const where of ['here', 'there']) {
-    const p99 = await delayUnder(() => client.call(`${where}/compute`, { ms: 20 }));
-    say(`loop delay p99, 40 × 20 ms of computing ${where}`, `${p99.toFixed(1)} ms`);
+    const most = await delayUnder(() => client.call(`${where}/compute`, { ms: 20 }));
+    say(`loop delay, the most, 40 × 20 ms ${where}`, `${most.toFixed(1)} ms`);
   }
   client.close();
   await server.close();

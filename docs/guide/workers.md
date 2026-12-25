@@ -63,7 +63,7 @@ does in every thread.
 Sending a handler away costs the thread of the connection some 10 µs a call
 (`bench/worker-pool.js`): worth it for one that computes for longer than
 that, and for nothing else. What it buys, for forty jobs of 20 ms: the timers
-of that thread were up to 801 ms late with the handlers in it, 1.7 ms with
+of that thread were up to 801 ms late with the handlers in it, 2 ms with
 them in a group.
 
 A group that lacks a procedure somebody means to run in it, holds it as a
