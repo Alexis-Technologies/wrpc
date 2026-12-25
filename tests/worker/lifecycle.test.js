@@ -112,6 +112,16 @@ describe('the threads a group answers for', () => {
     await restarted;
   });
 
+  it('should be ended where one lost its link and lives on', async (t) => {
+    const group = await boot(t);
+    const ticket = await group.pool.claim();
+    // As a message that cannot be read makes of it.
+    ticket.link.fail(new Error('lost'));
+    await waitFor(() => group.spawned.length === 2 && group.pool.stats.ready === 1, 'another in its place');
+    await waitFor(() => !group.alive.has(group.spawned[0]), 'the end of the first');
+    await assertOwned(group);
+  });
+
   it('should all be over once a start has failed, those that had loaded included', async (t) => {
     const flag = new SharedArrayBuffer(4);
     const group = describeGroup(t, { file: fixture('doomed.js'), size: 3, workerData: { flag, good: 1 } });

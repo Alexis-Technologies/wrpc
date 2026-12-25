@@ -432,7 +432,7 @@ class WorkerPool extends Emitter {
     thread.link.close();
     this.#supervisor.gone?.(thread);
     thread.onIdle?.();
-    void thread.exited.then(() => this.#alive.delete(thread));
+    void this.#bury(thread);
     // One that dies on its way up fails its start, which knows what to do.
     if (this.#state !== 'started' || state !== 'ready' || this.#threads.get(slot) !== thread) return;
     this.#threads.delete(slot);
@@ -442,6 +442,13 @@ class WorkerPool extends Emitter {
     if (this.#isStable(thread)) this.#failures.delete(slot);
     this.#replace(slot, thread.error);
     this.#pump();
+  }
+
+  // It may have lost its link and live on: another is in its place all the
+  // same. One that is dying is let say what of, which its end would cut off.
+  async #bury(thread) {
+    await Promise.race([thread.exited, wait(EXIT_GRACE)]);
+    await this.#end(thread);
   }
 
   // The first death is taken for an accident and replaced at once; one that
