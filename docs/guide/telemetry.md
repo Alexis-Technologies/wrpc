@@ -113,6 +113,12 @@ credential, not an identity, and the two do not share a switch.
 | `wrpc.server.sse.channels` | UpDownCounter | `{channel}` |
 | `wrpc.server.sse.events` | Counter | `{event}` |
 | `wrpc.server.codecs` | Counter | `{connection}` — connections that agreed on a [negotiated packet codec](./protoarray), by `wrpc.transport` (the carrier: `ws`, `sse`, `port`, `wt`, `broker`) and `wrpc.codec` (its form); beside `wrpc.server.connections`, the share of connections that speak it. An HTTP request is not a connection, and is not counted |
+| `wrpc.worker.threads` | UpDownCounter | `{thread}` — threads that take work, by `wrpc.worker.group`. The six of [worker threads](./workers) come of `createWorkers(groups, { telemetry })`, not of a server's option |
+| `wrpc.worker.active` | UpDownCounter | `{call}` — what the threads of a group have now, by `wrpc.worker.group` and `wrpc.worker.use` (`call`, `feed`, `session`) |
+| `wrpc.worker.queue.depth` | UpDownCounter | `{call}` — work that waits for a thread, by `wrpc.worker.group` |
+| `wrpc.worker.queue.wait` | Histogram | `ms` — how long what waited did so; what found a thread at once is not in it |
+| `wrpc.worker.deaths` | Counter | `{thread}` — threads that died and were replaced, by `wrpc.worker.group`. Alert on it: every one of them failed what it was doing |
+| `wrpc.worker.refused` | Counter | `{call}` — work answered `503` for want of a thread, by `wrpc.worker.group` and `wrpc.worker.reason` (`worker-queue-full`, `worker-feeds-full`, `worker-unavailable`, `worker-closed`) |
 | `wrpc.cluster.messages` | Counter | `{message}` |
 | `wrpc.cluster.requests` | Counter | `{request}` |
 | `wrpc.cluster.instances` | UpDownCounter | `{instance}` |

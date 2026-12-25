@@ -27,8 +27,9 @@ const { Moved } = require('./link.js');
 const { isEntry } = require('./host.js');
 const { createRunner } = require('./handlers.js');
 const { Shared } = require('./shared.js');
+const { createWorkerMetrics } = require('./metrics.js');
 
-const WORKERS_KEYS = new Set(['logger', 'sessions', 'backplane', 'instanceId']);
+const WORKERS_KEYS = new Set(['logger', 'telemetry', 'sessions', 'backplane', 'instanceId']);
 // The name is part of a thread's address (`worker://<group>`) and of its
 // instance's id, where a dot separates.
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
@@ -73,12 +74,13 @@ class Workers extends Emitter {
     }
     this.#instanceId = instanceId ?? generateUUID();
     this.#shared = new Shared({ sessions, backplane, logger: this.#log });
+    const metrics = createWorkerMetrics(options.telemetry);
     const names = Object.keys(groups);
     if (names.length === 0) throw new ConfigError('createWorkers: at least one group is required');
-    for (let i = 0; i < names.length; i++) this.#add(names[i], groups[names[i]], options);
+    for (let i = 0; i < names.length; i++) this.#add(names[i], groups[names[i]], options.logger, metrics(names[i]));
   }
 
-  #add(name, given, { logger }) {
+  #add(name, given, logger, metrics) {
     if (!NAME.test(name)) {
       throw new ConfigError(`createWorkers: '${name}' is no name for a group: letters, digits, '-' and '_'`);
     }
@@ -95,10 +97,10 @@ class Workers extends Emitter {
       gone: (thread) => this.#gone(thread),
     };
     if (isWorkerPool(given)) {
-      given.bind?.({ name, supervisor, logger });
+      given.bind?.({ name, supervisor, logger, metrics });
       return void this.#groups.set(name, given);
     }
-    const pool = new WorkerPool(name, isEntry(given) ? inThisThread(given) : given, { logger, supervisor });
+    const pool = new WorkerPool(name, isEntry(given) ? inThisThread(given) : given, { logger, supervisor, metrics });
     pool.on('spawn', (thread) => this.emit('spawn', thread));
     pool.on('lost', (thread) => this.emit('lost', thread));
     this.#groups.set(name, pool);

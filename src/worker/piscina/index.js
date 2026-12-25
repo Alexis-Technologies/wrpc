@@ -22,6 +22,7 @@ const { hasFunctions, checkUse } = require('../port.js');
 const { WorkerPool } = require('../pool.js');
 const { Link } = require('../link.js');
 const { runTarget } = require('../handlers.js');
+const { OFF } = require('../metrics.js');
 const { WorkerError, unavailable } = require('../errors.js');
 
 const THREAD = path.join(__dirname, 'thread.js');
@@ -107,6 +108,7 @@ class PiscinaPool {
   #log;
   #links = null;
   #supervisor = {};
+  #metrics = OFF;
   #tasks = new Set();
   #calls = 0;
   #sequence = 0;
@@ -133,8 +135,9 @@ class PiscinaPool {
   }
 
   /** createWorkers()': the name of the group, and what its threads may ask. */
-  bind({ name, supervisor, logger }) {
+  bind({ name, supervisor, logger, metrics = OFF }) {
     this.name = name;
+    this.#metrics = metrics;
     this.#supervisor = supervisor;
     const own = this.#options.logger ?? logger;
     this.#log = createLoggerWriter(own ?? globalThis.console).child({ component: 'worker', group: name });
@@ -142,7 +145,7 @@ class PiscinaPool {
     const { links, maxFeeds, readyTimeout } = this.#options;
     const group = { spawn: () => this.#hold(), size: links, maxFeeds, readyTimeout, stallTimeout: this.stallTimeout };
     const init = (thread) => ({ groups: [name], fallback: name, ...supervisor.init?.(thread), file: this.#file });
-    this.#links = new WorkerPool(name, group, { logger: own, supervisor: { ...supervisor, init } });
+    this.#links = new WorkerPool(name, group, { logger: own, supervisor: { ...supervisor, init }, metrics });
   }
 
   // A thread for good: one task that ends with its link.
@@ -231,6 +234,7 @@ class PiscinaPool {
     const kill = exclusive ? new AbortController() : null;
     const ticket = new TaskTicket(this, link, kill);
     this.#calls++;
+    this.#metrics.active('call', 1);
     this.#tasks.add(ticket);
     // Piscina reads the end of a task ahead of the messages of any other port,
     // the answer of the call among them.
@@ -243,7 +247,9 @@ class PiscinaPool {
     };
     this.#run('job', { port: port2, init: this.#init() }, [port2], kill?.signal ?? null).then(over, (error) => {
       link.drain();
-      link.fail(refusalOf(error));
+      const refusal = refusalOf(error);
+      if (refusal.details.reason === 'worker-queue-full') this.#metrics.refused(refusal.details.reason);
+      link.fail(refusal);
       over();
     });
     return ticket;
@@ -252,6 +258,7 @@ class PiscinaPool {
   /** A ticket's: its call is over. */
   released() {
     this.#calls--;
+    this.#metrics.active('call', -1);
     if (this.#calls === 0) this.#onIdle?.();
   }
 

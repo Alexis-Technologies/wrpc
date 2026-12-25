@@ -47,6 +47,15 @@ it is ended by the close that follows. Size `drain` against your slowest
 
 Without `drain`, the same sequence runs with a zero-length window.
 
+A process with [worker threads](./workers#network) is stopped by the one that
+started them — signals reach no other. `threads.close({ drain })` closes the
+servers of the threads first, by the sequence above, and then the groups that
+work for them:
+
+```js
+process.once('SIGTERM', () => threads.close({ drain: 10_000 }));
+```
+
 ## Health checks
 
 Point liveness at the process and readiness at the listener. Because intake
@@ -65,6 +74,9 @@ With a [standalone engine](../reference/engine#hosted-vs-standalone)
 `null`, and `server.httpServer.address()` throws. `server.address()` covers
 both shapes.
 :::
+
+Of worker threads `threads.healthy` tells: `false` until every group is up,
+and while one has no thread that stays up.
 
 ## Naming the instance
 

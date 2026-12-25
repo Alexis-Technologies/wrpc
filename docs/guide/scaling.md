@@ -300,6 +300,11 @@ nothing.
 | Broker binding | **No** | A stateless request reaches any instance; a session is bound to the one that answered its `hello`, through the broker, not a balancer. |
 | Subscriptions with `createEventLog` | No, but visible | The log is per-process; a resume against another instance presents a foreign epoch, `since()` answers `null`, the handler sends a snapshot. |
 
+Threads of one process are instances like any others, and find each other
+without a broker: `host.shared` gives them [one store and one
+backplane](./workers#shared), and between them even an event stream needs no
+sticky routing.
+
 Share: the session store, the backplane. Keep local: event logs, SSE
 channels. Never pin on anything wRPC emits — the client id is a routing
 address for the cluster, not a cookie for a balancer.

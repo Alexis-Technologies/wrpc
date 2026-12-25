@@ -50,7 +50,7 @@ expectType<Array<string>>(threads.groups);
 expectAssignable<RpcServer>(new RpcServer({ router, ...threads.shared }));
 createWorkers(
   { web: { file: '/web.js' } },
-  { sessions: new MemorySessionStore(), backplane: new MemoryBackplane(), instanceId: 'app' },
+  { sessions: new MemorySessionStore(), backplane: new MemoryBackplane(), instanceId: 'app', telemetry: { api: {} } },
 );
 expectError(createWorkers({ web: { file: '/web.js' } }, { session: null }));
 serveWorker((host) => {

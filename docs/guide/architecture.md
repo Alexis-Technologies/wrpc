@@ -110,7 +110,7 @@ flowchart LR
 | `attachSocket(socket, meta)` | anything shaped like the engine port's `WrpcSocket`: `send`, `close`, `'message'` and `'close'` events | every WebSocket engine; WebTransport, whose session becomes a `WtSocket`; under [session encryption](./encryption#session), a `SealedSocket` wrapped around either |
 | `handleHttpCall(call)` | an abstract `{ method, url, headers, body, respond, stream? }`, never a node `req`/`res` pair | the `Server` shell, the express middleware, the fastify routes, the uWebSockets.js engine's `onHttpCall`, a stateless broker request; SSE channels open here too |
 | `attach(transport, options)` | any transport that announces inbound text as `'packet'` and bytes as `'chunk'` | a WebRTC data channel, a broker session, a queue consumer (`persistent: false`: it runs calls, never receives events) |
-| `attachPort(port)` | a `MessagePort` | a worker thread, an embedded peer, a test harness |
+| `attachPort(port)` | a `MessagePort` | a Service Worker, an embedded peer, a test harness |
 
 From there every connection takes the same steps. A `Client` is created, its
 session is restored from whatever the connection presented, and the router's
@@ -118,6 +118,32 @@ session is restored from whatever the connection presented, and the router's
 dispatcher awaits before the first access check. Every packet after that goes
 through one dispatcher. A procedure cannot tell a WebSocket client from a
 broker message, except by asking `ctx.client.transportKind`.
+
+One step may be taken elsewhere: the handler of a procedure marked `worker`
+runs in [another thread](./workers#handlers), and all the others stay where
+the connection is.
+
+```mermaid
+flowchart LR
+  c1["clients"] --> w1 & w2
+  subgraph p["one process"]
+    direction LR
+    subgraph web["group web: listens"]
+      w1["thread · Server"]
+      w2["thread · Server"]
+    end
+    subgraph cpu["group cpu"]
+      h1["thread · handlers"]
+    end
+    m["main thread<br>queues · sessions · backplane"]
+    w1 -- "a call's handler" --> h1
+    w2 -- "a call's handler" --> h1
+    w1 -. "which thread is free?" .-> m
+  end
+```
+
+A thread asks the main one which of the others may take a call; the call
+itself goes to that thread directly.
 
 ## One connection on the server {#connection}
 

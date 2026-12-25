@@ -356,9 +356,9 @@ framework request.
 socket: JSON packets as strings, binary chunks as `Uint8Array`. A port has no
 handshake, so the [revision](../reference/protocol#versioning) rides its first
 `ping` — a wRPC client sends it by itself — and until then the port is sent
-no framed message. That covers a
-worker thread, an embedded peer, or a test harness that wants a real client
-against a real server with no network in between. The `Server` shell wires it
+no framed message. That covers an embedded peer, or a test harness that wants a
+real client against a real server with no network in between; for worker
+threads there are [groups](./workers) of them. The `Server` shell wires it
 to a `'port'` event, so a host can hand ports in without reaching for
 `server.rpc`:
 

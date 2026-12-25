@@ -58,6 +58,9 @@ narrower promise — see
   `createWorkers(groups, { sessions, backplane })` puts Redis there — one
   connection for a process, not for a thread. A POST for an event stream that
   another thread holds is answered there (`rpc.streamHost`).
+- **Metrics of the groups**: `createWorkers(groups, { telemetry })` counts
+  their threads, the work they have, who waits and for how long, deaths and
+  refusals (`wrpc.worker.*`).
 - **The `worker` client transport**, registered by that subpath: a client of a
   server in another thread. `connect('worker://cpu', { transport: 'worker',
   workers })` holds a session with one thread of the group — calls, events,

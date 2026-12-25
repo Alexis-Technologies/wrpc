@@ -23,6 +23,7 @@ const { Link, LINK_VERSION } = require('./link.js');
 const { listeningOf } = require('./listen.js');
 const { WorkerError, unavailable } = require('./errors.js');
 const { runTarget } = require('./handlers.js');
+const { OFF } = require('./metrics.js');
 
 const ENTRY = path.join(__dirname, 'entry.js');
 
@@ -229,13 +230,15 @@ class WorkerPool extends Emitter {
   #closing = null;
   // What the threads are told and may ask: the supervisor's (workers.js).
   #supervisor;
+  #metrics;
 
-  constructor(name, options, { logger = globalThis.console, supervisor = {} } = {}) {
+  constructor(name, options, { logger = globalThis.console, supervisor = {}, metrics = OFF } = {}) {
     super({ warn: emitterWarning(logger) });
     this.name = name;
     this.#options = normalizeGroup(name, options);
     this.#log = createLoggerWriter(logger).child({ component: 'worker', group: name });
     this.#supervisor = supervisor;
+    this.#metrics = metrics;
   }
 
   get size() {
@@ -336,28 +339,35 @@ class WorkerPool extends Emitter {
 
   claim({ use = 'call', exclusive = false, signal = null } = {}) {
     checkUse(use);
-    if (this.#state === 'closing' || this.#state === 'closed') return Promise.reject(unavailable('worker-closed'));
+    if (this.#state === 'closing' || this.#state === 'closed') return this.#refuse('worker-closed');
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.#isDown()) return Promise.reject(unavailable('worker-unavailable'));
+    if (this.#isDown()) return this.#refuse('worker-unavailable');
     const queue = this.#queueOf(use, exclusive);
     const thread = queue.size === 0 ? this.#threadFor(use, exclusive) : null;
     if (thread !== null) return Promise.resolve(this.#grant(thread, use, exclusive));
-    if (use === 'feed' && this.stats.ready > 0) return Promise.reject(unavailable('worker-feeds-full'));
-    if (this.stats.queued >= this.#options.queueSize) return Promise.reject(unavailable('worker-queue-full'));
+    if (use === 'feed' && this.stats.ready > 0) return this.#refuse('worker-feeds-full');
+    if (this.stats.queued >= this.#options.queueSize) return this.#refuse('worker-queue-full');
     return new Promise((resolve, reject) => {
       const id = ++this.#sequence;
-      const waiting = { use, exclusive, resolve, reject, signal, onAbort: null };
+      const waiting = { use, exclusive, resolve, reject, signal, onAbort: null, since: performance.now() };
       if (signal !== null) {
         waiting.onAbort = () => {
           queue.delete(id);
+          this.#metrics.queued(-1);
           reject(signal.reason);
           this.#pump();
         };
         signal.addEventListener('abort', waiting.onAbort, { once: true });
       }
       queue.set(id, waiting);
+      this.#metrics.queued(1);
       this.#pump();
     });
+  }
+
+  #refuse(reason) {
+    this.#metrics.refused(reason);
+    return Promise.reject(unavailable(reason));
   }
 
   /** Runs a procedure of the group, or the export of a file, for the code of this thread. */
@@ -412,11 +422,13 @@ class WorkerPool extends Emitter {
       thread.isCaptured = true;
       thread.isReserved = false;
     }
+    this.#metrics.active(use, 1);
     return new Ticket(this, thread, use);
   }
 
   /** A ticket's: its work is over. */
   released(thread, use) {
+    this.#metrics.active(use, -1);
     if (use === 'call') {
       thread.calls--;
       if (thread.isIdle) thread.isCaptured = false;
@@ -429,7 +441,7 @@ class WorkerPool extends Emitter {
   // Gives what came free to whoever waits for it.
   #pump() {
     if (this.#state !== 'started') return;
-    if (this.#isDown()) return this.#refuseAll(unavailable('worker-unavailable'));
+    if (this.#isDown()) return this.#refuseAll('worker-unavailable');
     this.#serveAll(this.#others);
     do this.#unreserve();
     while (this.#serveCalls());
@@ -438,6 +450,8 @@ class WorkerPool extends Emitter {
 
   #serve(queue, id, waiting, thread) {
     queue.delete(id);
+    this.#metrics.queued(-1);
+    this.#metrics.waited(waiting.since);
     waiting.signal?.removeEventListener('abort', waiting.onAbort);
     waiting.resolve(this.#grant(thread, waiting.use, waiting.exclusive));
   }
@@ -510,14 +524,16 @@ class WorkerPool extends Emitter {
     for (const thread of this.#threads.values()) if (thread.state === 'ready') void this.suspect(thread);
   }
 
-  #refuseAll(error) {
+  #refuseAll(reason) {
     const queues = [this.#calls, this.#exclusive, this.#others];
     for (let i = 0; i < queues.length; i++) {
       const waiting = Array.from(queues[i].values());
       queues[i].clear();
       for (let j = 0; j < waiting.length; j++) {
         waiting[j].signal?.removeEventListener('abort', waiting[j].onAbort);
-        waiting[j].reject(error);
+        this.#metrics.queued(-1);
+        this.#metrics.refused(reason);
+        waiting[j].reject(unavailable(reason));
       }
     }
   }
@@ -608,6 +624,7 @@ class WorkerPool extends Emitter {
     this.#options.listening?.accept(thread.slot, thread.address);
     if (thread.state !== 'loaded') throw new ClosedError(`Worker group '${this.name}': the thread is gone`);
     thread.state = 'ready';
+    this.#metrics.threads(1);
     thread.readyAt = Date.now();
   }
 
@@ -617,6 +634,7 @@ class WorkerPool extends Emitter {
     if (thread.state === 'gone') return;
     const { state, slot } = thread;
     thread.state = 'gone';
+    if (state === 'ready') this.#metrics.threads(-1);
     thread.link.close();
     this.#supervisor.gone?.(thread);
     thread.onIdle?.();
@@ -624,6 +642,7 @@ class WorkerPool extends Emitter {
     if (this.#state !== 'started' || state !== 'ready' || this.#threads.get(slot) !== thread) return;
     this.#threads.delete(slot);
     this.#restarts++;
+    this.#metrics.died();
     const isStable = thread.readyAt > 0 && Date.now() - thread.readyAt >= this.#options.restart.max;
     if (isStable) this.#failures.delete(slot);
     this.#replace(slot, thread.error);
@@ -712,6 +731,7 @@ class WorkerPool extends Emitter {
   // own stop, and its end.
   async #retire(thread, drain) {
     if (thread.state === 'gone') return this.#end(thread);
+    if (thread.state === 'ready') this.#metrics.threads(-1);
     thread.state = 'draining';
     const finished = thread.isIdle || drain === 0 ? null : this.#idle(thread, drain);
     // One that listens is told at once: what it takes in is its own to end.
@@ -773,7 +793,7 @@ class WorkerPool extends Emitter {
     for (const timer of this.#timers) clearTimeout(timer);
     this.#timers.clear();
     clearInterval(this.#watch);
-    this.#refuseAll(unavailable('worker-closed'));
+    this.#refuseAll('worker-closed');
     const ending = [];
     for (const thread of this.#starts) ending.push(this.#end(thread));
     for (const thread of this.#threads.values()) ending.push(this.#retire(thread, drain));

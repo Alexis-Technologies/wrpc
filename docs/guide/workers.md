@@ -212,6 +212,10 @@ module.exports = serveWorker(async (host) => {
 });
 ```
 
+On four threads a call that does nothing is answered 2.2 times as often as on
+one, a call that computes for a millisecond 4.0 times (`bench/worker-listen.js`,
+a port for each thread, M3 Max).
+
 A socket cannot be handed to another thread, so each has a listener, and where
 several listen depends on the system:
 
@@ -284,6 +288,7 @@ const threads = createWorkers(groups, {
 | `backplane` | these threads | What their rooms span; yours to close |
 | `instanceId` | a UUID | What the id of each thread's instance begins with; no `.` in it |
 | `logger` | the console | `false` silences the groups |
+| `telemetry` | — | `{ api }` or `{ meter }`: the [metrics](./telemetry#metrics) of the groups, `wrpc.worker.*` — threads, work, who waits, deaths, refusals |
 
 The options of a session beside its store — the cookie's name, `secure` — are
 the server's: `sessions: { ...host.shared.sessions, secure: true }`. A server
@@ -326,6 +331,17 @@ least one thread that is not a link where there are calls to run.
 Set `minThreads`: by default Piscina ends an idle thread above it at once, and
 the next call pays for loading your router again. And close the group first:
 Piscina waits for its tasks to end, and a link ends when the group does.
+
+## Which one? {#which}
+
+| You have | Then |
+| --- | --- |
+| Handlers that wait — a database, another service | None of this. One event loop does thousands of them |
+| A few handlers that compute for more than a few milliseconds | [`worker: { exclusive: true }`](#handlers) and one group. The rest of the server stays as it is |
+| A core that is full with ordinary traffic | [`listen`](#network): the network in every thread. Or more processes, if your platform starts them for you: the two add up |
+| Both | A group that listens and a group that computes |
+| A part of the application to keep apart: its memory, its crashes, a library that blocks | [A service](#service) in a group of its own |
+| A Piscina already | [Its adapter](#piscina) for what computes; the network needs a group of wRPC's |
 
 ## The life of a group {#life}
 

@@ -17,7 +17,14 @@ export type {
   WorkerContextClient,
   WorkerContextServer,
 } from '../rpc.js';
-import type { ClientTransport, Emitter, RpcServer, RpcServerOptions, WrpcLogger } from '../../index.js';
+import type {
+  ClientTransport,
+  Emitter,
+  RpcServer,
+  RpcServerOptions,
+  WrpcLogger,
+  WrpcTelemetryOptions,
+} from '../../index.js';
 
 /** A group of threads wRPC runs itself. Give it a `file` or a `spawn`. */
 export interface WorkerGroupOptions {
@@ -193,6 +200,8 @@ export interface Workers extends Emitter, ProcedureWorkers {
 
 export interface WorkersOptions {
   logger?: WrpcLogger | boolean;
+  /** Counts what the groups do (`wrpc.worker.*`); the servers of the threads have options of their own. */
+  telemetry?: WrpcTelemetryOptions | null;
   /** Where the sessions of the threads' servers are kept; default the memory of the thread that creates the groups. */
   sessions?: SessionStore;
   /**
