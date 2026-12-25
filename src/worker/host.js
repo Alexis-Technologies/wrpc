@@ -36,6 +36,8 @@ const SERVED = { __proto__: null, session: serveSession, request: serveRequest, 
 // said, and how often it is looked at while such calls run.
 const BLOCKED_MS = 200;
 const LOOK_MS = 50;
+// How many procedures are remembered to have been named for it.
+const MAX_NAMED = 1024;
 // The kind of a handler's span: INTERNAL, the call's own is the server's.
 const SPAN_KIND_INTERNAL = 0;
 
@@ -43,10 +45,14 @@ const SPAN_KIND_INTERNAL = 0;
 // there, and serveWorker() has nobody to listen to by itself.
 let isDriven = false;
 
+const noop = () => {};
+
 const hasMethod = (value, name) => typeof value?.[name] === 'function';
 
 class WorkerHost {
   #given;
+  // The threads that ask this one over a port of their own.
+  #peers = new Set();
   // The console until the core of the thread has a word on it.
   #log = createLoggerWriter(globalThis.console);
   // What the factory answered — anything with listen() and close() — or null.
@@ -69,7 +75,7 @@ class WorkerHost {
   #sharing = new Map();
   #turnedAt = 0;
   #looking = null;
-  #levels = lineLevels();
+  #levels = lineLevels(undefined, MAX_NAMED);
   // The streams that handlers of other threads' calls have open, and who
   // waits for the last of them.
   #streams = 0;
@@ -111,6 +117,18 @@ class WorkerHost {
   peer({ port }) {
     const link = new Link(port, { logger: this.#log });
     link.onOpen = (channel, payload) => this.open(link, channel, payload);
+    link.onClose = () => this.#peers.delete(link);
+    this.#peers.add(link);
+  }
+
+  /**
+   * Its group let go of it. The end of a thread closes what it has to others;
+   * a host in the thread that created the groups has none, and each port two
+   * of them had between them held the process.
+   */
+  leave() {
+    for (const link of Array.from(this.#peers)) link.close();
+    this.workers?.leave();
   }
 
   /** Serves what another thread opened a channel for. */
@@ -196,7 +214,10 @@ class WorkerHost {
     this.#turnedAt = now;
     if (ms < BLOCKED_MS) return;
     const targets = Array.from(new Set(this.#sharing.values()));
-    const level = this.#levels(targets.join());
+    // By each of them and not by the mix, which is another one nearly every
+    // time: aloud where it names somebody it has not named for a while.
+    let level = 'debug';
+    for (let i = 0; i < targets.length; i++) if (this.#levels(targets[i]) === 'warn') level = 'warn';
     this.#log[level]({ event: 'worker.blocked', group: this.group, slot: this.slot, ms, targets });
   }
 
@@ -275,7 +296,7 @@ const loadEntry = async (file) => {
   throw new ConfigError(`${file} must export what serveWorker() answers, as module.exports or its default export`);
 };
 
-const answerOn = (port, entryOf) => {
+const answerOn = (port, entryOf, onOver = noop) => {
   const link = new Link(port, { logger: globalThis.console });
   let host = null;
   link.serve = {
@@ -289,6 +310,10 @@ const answerOn = (port, entryOf) => {
     stop: (options) => host?.stop(options),
     peer: (given) => host.peer(given),
     check: (expected) => host.check(expected),
+  };
+  link.onClose = () => {
+    host?.leave();
+    onOver();
   };
   return link;
 };

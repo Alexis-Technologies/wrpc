@@ -377,14 +377,13 @@ class Job {
 // What crosses to the thread, and what in it is moved rather than copied.
 const payloadOf = (call, context, args, more) => {
   const isMoved = args instanceof Moved;
-  const payload = { ...call, ...more, args: isMoved ? args.value : args, context, trace: null };
+  const payload = { trace: null, ...call, ...more, args: isMoved ? args.value : args, context };
   return { payload, moved: isMoved ? args.transfer : undefined };
 };
 
 // The trace this call is part of, for a span of the handler's own.
-const traceOf = (context) => {
-  const { otel } = context.client;
-  if (!otel.enabled || typeof otel.inject !== 'function') return null;
+const traceOf = (otel) => {
+  if (!otel?.enabled || typeof otel.inject !== 'function') return null;
   const carrier = {};
   otel.inject(carrier);
   return carrier;
@@ -401,7 +400,7 @@ const runCall = async (pool, call, context, args) => {
     job.onFailure = reject;
   });
   const { payload, moved } = payloadOf(call, contextOf(context), args);
-  payload.trace = traceOf(context);
+  payload.trace = traceOf(context.client.otel);
   job.open(payload, call.target, moved);
   return answered;
 };
@@ -437,7 +436,7 @@ const runFeed = async function* (pool, call, context, args, options) {
   const { payload, moved } = payloadOf(call, contextOf(context), args, {
     options: { lastEventId: options.lastEventId },
   });
-  payload.trace = traceOf(context);
+  payload.trace = traceOf(context.client.otel);
   try {
     job.open(payload, call.target, moved);
     for (;;) {
@@ -516,6 +515,8 @@ const runTarget = async (pool, target, args, { signal = null, timeout = 0, exclu
     options: null,
   };
   const controller = new AbortController();
+  // Here, and not behind the wait for a thread: what is active now is whose work it is.
+  const trace = pool.carrier?.() ?? null;
   const giveUp = () => controller.abort(signal.reason);
   if (signal?.aborted) throw signal.reason;
   signal?.addEventListener('abort', giveUp, { once: true });
@@ -526,7 +527,7 @@ const runTarget = async (pool, target, args, { signal = null, timeout = 0, exclu
     controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
   });
   try {
-    return await Promise.race([aborted, runBare(pool, call, args, controller.signal)]);
+    return await Promise.race([aborted, runBare(pool, { ...call, trace }, args, controller.signal)]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', giveUp);
@@ -545,4 +546,4 @@ const runBare = async (pool, call, args, signal) => {
   return answered;
 };
 
-module.exports = { createRunner, runTarget };
+module.exports = { traceOf, createRunner, runTarget };

@@ -268,9 +268,11 @@ describe('giving work to a group', () => {
     await assert.rejects(pool.claim({ use: 'feed' }), { code: 503, details: { reason: 'worker-feeds-full' } });
     const session = await pool.claim({ use: 'session' });
     const call = await pool.claim({ exclusive: true });
-    assert.deepStrictEqual(pool.threads[0], {
+    const [{ eventLoop, ...thread }] = pool.threads;
+    assert.ok(eventLoop.active > 0);
+    assert.deepStrictEqual(thread, {
       slot: 0,
-      threadId: pool.threads[0].threadId,
+      threadId: thread.threadId,
       state: 'ready',
       calls: 1,
       feeds: 2,
@@ -318,6 +320,24 @@ describe('a thread that dies', () => {
     );
     assert.strictEqual(lost[1].error.message, 'thrown in the thread');
     assert.strictEqual(pool.stats.restarts, 2);
+  });
+
+  it('should tell how busy each is, and nothing of one that is no Worker', async (t) => {
+    const { pool, workers } = await boot(t, { size: 2 });
+    const [idle, busy] = pool.threads;
+    const { worker } = workers.find(({ slot }) => slot === busy.slot);
+    worker.postMessage({ do: 'spin', ms: 200 });
+    const answered = new Promise((resolve) => worker.once('message', resolve));
+    worker.postMessage({ do: 'echo' });
+    await answered;
+    const shareOf = ({ slot, eventLoop }) =>
+      performance.eventLoopUtilization(pool.threads[slot].eventLoop, eventLoop).utilization;
+    assert.ok(shareOf(busy) > 0.7, `${shareOf(busy)}`);
+    assert.ok(shareOf(idle) < 0.5, `${shareOf(idle)}`);
+    const here = createWorkers({ here: serveWorker({ router: defineRouter({}), logger: false }) }, { logger: false });
+    t.after(() => here.close());
+    await here.start();
+    assert.strictEqual(here.pool('here').threads[0].eventLoop, null);
   });
 
   it('should wait longer for every death that follows another, and refuse the calls meanwhile', async (t) => {

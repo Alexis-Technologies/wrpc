@@ -28,6 +28,8 @@ class Thread {
   address = null;
   // Why it died, when it said so before it did.
   error = null;
+  // Ended by its group, which it did not answer.
+  isStalled = false;
   // Settled once the thread is really over.
   exited = null;
   // The promise of its end, once it is being let go of.
@@ -48,6 +50,21 @@ class Thread {
 
   get threadId() {
     return this.worker?.threadId ?? this.facts?.threadId ?? 0;
+  }
+
+  /**
+   * How busy its loop has been since it started, as node:perf_hooks says it,
+   * or null for a thread that is no Worker of the group's.
+   */
+  get eventLoop() {
+    return this.worker?.performance?.eventLoopUtilization() ?? null;
+  }
+
+  /** What it died of, for a meter. */
+  get reason() {
+    if (this.isStalled) return 'stalled';
+    if (this.error === null) return 'exit';
+    return this.error.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'memory' : 'error';
   }
 
   get isIdle() {

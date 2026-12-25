@@ -10,7 +10,7 @@ const { ConfigError } = require('../errors.js');
 const { checkUse } = require('./port.js');
 const { unavailable } = require('./errors.js');
 const { Link } = require('./link.js');
-const { createRunner, runTarget } = require('./handlers.js');
+const { createRunner, runTarget, traceOf } = require('./handlers.js');
 
 class RemoteTicket {
   #workers;
@@ -48,6 +48,11 @@ class RemotePool {
 
   run(target, args, options) {
     return runTarget(this, target, args, options);
+  }
+
+  /** A runner's: the trace that is active here, by the telemetry of this thread's server. */
+  carrier() {
+    return this.#workers.carrier();
   }
 
   // The thread that created the group starts it and ends it.
@@ -97,6 +102,10 @@ class RemoteWorkers {
 
   expect(group, call) {
     this.expected.push({ group, ...call });
+  }
+
+  carrier() {
+    return traceOf(this.#host.rpc?.otel);
   }
 
   get groups() {
@@ -156,6 +165,11 @@ class RemoteWorkers {
     }
   }
 
+  /** The host's: its thread is let go of. */
+  leave() {
+    for (const link of Array.from(this.#links.values())) link.close();
+  }
+
   /** The link to a thread, by what the owner of the groups answered of the way to it. */
   linkTo(key, port) {
     if (port === null) {
@@ -165,7 +179,12 @@ class RemoteWorkers {
       return held;
     }
     const link = new Link(port, { isOwner: true, logger: this.#host.log });
-    link.onClose = () => this.#links.delete(key);
+    link.onClose = () => {
+      this.#links.delete(key);
+      // Dead, or lost to a message nobody could read: the owner would go on
+      // telling this one that it has a link there.
+      this.say('parted', key);
+    };
     this.#links.set(key, link);
     return link;
   }

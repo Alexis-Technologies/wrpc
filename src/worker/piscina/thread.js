@@ -47,7 +47,7 @@ const makeHost = async (init) => {
 /** A thread that stays: its link is answered as that of a thread of wRPC's own. */
 const link = ({ port }) =>
   new Promise((resolve) => {
-    answerOn(port, ({ file }) => loadEntry(file)).onClose = resolve;
+    answerOn(port, ({ file }) => loadEntry(file), resolve);
   });
 
 /** One call, over `port` or over a port of whoever asked for the thread. */

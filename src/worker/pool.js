@@ -175,11 +175,11 @@ class WorkerPool extends Emitter {
     return stats;
   }
 
-  /** The threads as they are now: `{ slot, threadId, state, calls, feeds, sessions, address }` each. */
+  /** The threads as they are now: `{ slot, threadId, state, calls, feeds, sessions, address, eventLoop }` each. */
   get threads() {
     const threads = [];
-    for (const { slot, threadId, state, calls, feeds, sessions, address } of this.#threads.values()) {
-      threads.push({ slot, threadId, state, calls, feeds, sessions, address });
+    for (const { slot, threadId, state, calls, feeds, sessions, address, eventLoop } of this.#threads.values()) {
+      threads.push({ slot, threadId, state, calls, feeds, sessions, address, eventLoop });
     }
     return threads;
   }
@@ -284,6 +284,11 @@ class WorkerPool extends Emitter {
     return runTarget(this, target, args, options);
   }
 
+  /** A runner's: the trace that is active here, for what it runs to go on with. */
+  carrier() {
+    return this.#supervisor.carrier?.() ?? null;
+  }
+
   // Every thread died twice in a row or more: a call that waited for the next
   // one would wait out its deadline, and one with no deadline for good.
   #isDown() {
@@ -381,7 +386,9 @@ class WorkerPool extends Emitter {
     thread.link.serve = { __proto__: null, ...this.#supervisor.serve?.(thread) };
     thread.link.onClose = () => this.#lost(thread);
     if (thread.exited === null) thread.exited = Promise.resolve();
-    void this.emit('spawn', { group: thread.group, slot: thread.slot, worker }).catch((error) => {
+    // One that is held is its pool's: nothing of it is the application's.
+    const own = isHeld ? null : worker;
+    void this.emit('spawn', { group: thread.group, slot: thread.slot, worker: own }).catch((error) => {
       this.#log.error({ err: error, event: 'listener.spawn' });
     });
   }
@@ -430,7 +437,8 @@ class WorkerPool extends Emitter {
     if (this.#state !== 'started' || state !== 'ready' || this.#threads.get(slot) !== thread) return;
     this.#threads.delete(slot);
     this.#restarts++;
-    this.#metrics.died();
+    // Once it is over: what it died of may be heard behind its port.
+    void thread.exited.then(() => this.#metrics.died(thread.reason));
     if (this.#isStable(thread)) this.#failures.delete(slot);
     this.#replace(slot, thread.error);
     this.#pump();
@@ -516,7 +524,10 @@ class WorkerPool extends Emitter {
     thread.isSuspect = false;
     if (isAlive || thread.state === 'gone') return;
     if (isSparing && thread.isComputing) return void (thread.isDoubted = true);
-    this.#log.error({ event: 'worker.stalled', slot: thread.slot, ms: this.#options.stallTimeout });
+    const { stallTimeout: ms } = this.#options;
+    this.#log.error({ event: 'worker.stalled', slot: thread.slot, ms });
+    thread.isStalled = true;
+    thread.error = new ClosedError(`The thread did not answer in ${ms} ms`);
     void this.#end(thread);
   }
 

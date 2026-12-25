@@ -5,6 +5,7 @@
  * @experimental The API may change in a minor release.
  */
 
+import type { EventLoopUtilization } from 'node:perf_hooks';
 import type { ResourceLimits, Worker, MessagePort } from 'node:worker_threads';
 import type { ProcedureWorkers, SessionStore } from '../rpc.js';
 import type { Backplane } from '../scaling/index.js';
@@ -100,6 +101,12 @@ export interface WorkerThreadInfo {
   sessions: number;
   /** Where the thread's server listens, when it has an `address()` that says. */
   address: { address: string; family: string; port: number } | null;
+  /**
+   * How busy the thread's loop has been since it started: what
+   * `performance.eventLoopUtilization(now, before)` makes the share of an
+   * interval of. `null` for a thread that is no `Worker` of the group's.
+   */
+  eventLoop: EventLoopUtilization | null;
 }
 
 export interface WorkerClaim {
@@ -165,11 +172,11 @@ export interface WorkerPool extends WorkerPoolLike, WorkerRun {
   readonly healthy: boolean;
 }
 
-/** A thread that started. `worker` is what the group runs it by: its messages are the application's. */
+/** A thread that started. `worker` is what the group runs it by, its messages the application's; null for one of Piscina's. */
 export interface WorkerSpawnEvent {
   group: string;
   slot: number;
-  worker: Worker | MessagePort;
+  worker: Worker | MessagePort | null;
 }
 
 /** A thread that died and is being replaced; `failures` in a row. */

@@ -110,6 +110,9 @@ describe('createPiscinaPool', () => {
   it('should hold the threads of its links, and take another for one that died', async (t) => {
     const piscina = pooled(t, { minThreads: 2, maxThreads: 2 });
     const workers = await start(t, { cpu: createPiscinaPool({ piscina, file, links: 1 }) });
+    const told = [];
+    workers.on('spawn', ({ group, slot, worker }) => told.push(['spawn', group, slot, worker]));
+    workers.on('lost', ({ group, slot, failures }) => told.push(['lost', group, slot, failures]));
     const { url } = await bootServer(t, { router, workers });
     const pool = workers.pool('cpu');
     const client = await connectClient(t, url, { logger: false });
@@ -121,6 +124,11 @@ describe('createPiscinaPool', () => {
     assert.strictEqual(failed.code, 503);
     await waitFor(() => pool.stats.restarts === 1 && pool.threads[0]?.state === 'ready', 'another link');
     assert.notStrictEqual(pool.threads[0].threadId, threadId);
+    // As those of a group of wRPC's own, but for the Worker, which is Piscina's.
+    assert.deepStrictEqual(told, [
+      ['lost', 'cpu', 0, 1],
+      ['spawn', 'cpu', 0, null],
+    ]);
     await workers.restart('cpu');
     assert.strictEqual(pool.healthy, true);
   });

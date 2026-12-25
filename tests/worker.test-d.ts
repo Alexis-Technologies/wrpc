@@ -74,6 +74,7 @@ expectError(createWorkers({ web: { file: '/web.js', listen: { port: 1, ports: [1
 expectError(createWorkers({ web: { file: '/web.js', listen: {} } }));
 expectType<boolean>(threads.pool('cpu').listens);
 expectType<number | undefined>(threads.pool('cpu').threads[0]?.address?.port);
+expectType<number | undefined>(threads.pool('cpu').threads[0]?.eventLoop?.utilization);
 new Server({ router, port: 8000, reusePort: true });
 expectType<WorkerPool>(threads.pool('cpu'));
 expectType<WorkerPoolStats>(threads.pool('cpu').stats);
@@ -81,7 +82,7 @@ expectType<Promise<WorkerTicket>>(threads.pool('cpu').claim({ use: 'feed', signa
 threads.on('spawn', ({ group, slot, worker }) => {
   expectType<string>(group);
   expectType<number>(slot);
-  expectType<Worker | MessagePort>(worker);
+  expectType<Worker | MessagePort | null>(worker);
 });
 threads.on('lost', ({ failures, error }) => {
   expectType<number>(failures);

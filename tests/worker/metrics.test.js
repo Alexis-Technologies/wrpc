@@ -54,11 +54,39 @@ describe('the metrics of the groups', () => {
     assert.strictEqual(of(metrics, 'wrpc.worker.queue.wait', { group }).count, 1);
     assert.strictEqual(of(metrics, 'wrpc.worker.active', { group, use: 'call' }), 0);
     assert.strictEqual(of(metrics, 'wrpc.worker.active', { group, use: 'feed' }), 0);
-    assert.strictEqual(of(metrics, 'wrpc.worker.deaths', { group }), 1);
+    assert.strictEqual(of(metrics, 'wrpc.worker.deaths', { group, reason: 'exit' }), 1);
     assert.strictEqual(of(metrics, 'wrpc.worker.threads', { group }), 1);
     await workers.restart();
     await workers.close();
     assert.strictEqual(of(await collect(), 'wrpc.worker.threads', { group }), 0);
+  });
+
+  it('should say what the threads died of', async (t) => {
+    const { meter, collect } = createMetrics();
+    const plain = path.join(__dirname, 'fixtures', 'plain.js');
+    const workers = createWorkers(
+      { cpu: { file: plain, size: 1, stallTimeout: 60 } },
+      { logger: false, telemetry: { meter } },
+    );
+    t.after(() => workers.close());
+    let latest = null;
+    const lost = [];
+    workers.on('spawn', ({ worker }) => (latest = worker));
+    workers.on('lost', ({ error }) => lost.push(error?.message ?? null));
+    await workers.start();
+    const pool = workers.pool('cpu');
+    const again = (restarts) =>
+      waitFor(() => pool.stats.restarts === restarts && pool.stats.ready === 1, 'another thread');
+    latest.postMessage({ do: 'throw' });
+    await again(1);
+    const ticket = await pool.claim();
+    latest.postMessage({ do: 'spin', ms: 60_000 });
+    ticket.overdue();
+    await again(2);
+    const metrics = await collect();
+    const deaths = (reason) => of(metrics, 'wrpc.worker.deaths', { group: 'cpu', reason });
+    assert.deepStrictEqual([deaths('error'), deaths('stalled'), deaths('exit')], [1, 1, undefined]);
+    assert.deepStrictEqual(lost, ['thrown in the thread', 'The thread did not answer in 60 ms']);
   });
 
   it('should count the work of a group over Piscina', async (t) => {

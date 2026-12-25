@@ -258,6 +258,23 @@ describe('the errors between threads', () => {
     assert.strictEqual(back.stack, error.stack);
   });
 
+  it('should keep the errors behind one, ten at most', () => {
+    const errors = Array.from({ length: 12 }, (_, n) => new WrpcError(`replica ${n}`, { code: 503 }));
+    const back = restoreError(
+      structuredClone(describeError(new AggregateError(errors, 'all of them', { cause: 'x' }))),
+    );
+    assert.ok(back instanceof AggregateError);
+    assert.strictEqual(back.message, 'all of them');
+    assert.strictEqual(back.cause.message, 'x');
+    assert.strictEqual(back.errors.length, 10);
+    assert.ok(back.errors[9] instanceof WrpcError);
+    assert.strictEqual(back.errors[9].message, 'replica 9');
+    // One that holds itself is described as deep as a chain of causes.
+    const loop = new AggregateError([], 'loop');
+    loop.errors.push(loop);
+    assert.strictEqual(restoreError(describeError(loop)).errors[0].errors[0].errors[0].errors, undefined);
+  });
+
   it('should leave out details that cannot be cloned, bound a chain of causes, and take a throw of anything', () => {
     const error = new WrpcError('x', { code: 400, details: { fn() {} } });
     assert.strictEqual('details' in restoreError(describeError(error)), false);

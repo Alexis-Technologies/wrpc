@@ -25,6 +25,7 @@ const { recorder } = require('../helpers/recorder.js');
 const { quiet } = require('../broker/support.js');
 
 const EXPORTS = path.join(__dirname, 'fixtures', 'exports.js');
+const noop = () => {};
 const work = (handler, options = {}) => procedure({ access: 'public', worker: true, handler, ...options });
 
 const start = async (t, given, options = {}) => {
@@ -110,6 +111,10 @@ describe('what a thread writes', () => {
           while (Date.now() < until);
         },
       }),
+      rest: procedure({
+        access: 'public',
+        handler: () => new Promise((resolve) => setTimeout(resolve, 350)),
+      }),
       watch: procedure({
         access: 'public',
         worker: { group: 'here' },
@@ -141,6 +146,26 @@ describe('what a thread writes', () => {
       assert.deepStrictEqual(log.find('worker.blocked').targets, ['a/hold']);
       await workers.close();
     }
+  });
+
+  it('should name whoever held it once, whatever else ran beside', async (t) => {
+    const log = recorder();
+    const workers = await start(t, { router: logged, logger: log.writer });
+    const run = (target) => workers.pool('here').run(target);
+    const blocked = () => log.all('worker.blocked').map(({ level, targets }) => [level, targets.toSorted().join()]);
+    await run('a/hold');
+    await Promise.all([run('a/hold'), run('a/rest')]);
+    await Promise.all([run('a/rest'), run('a/hold')]);
+    const lines = blocked();
+    assert.deepStrictEqual(lines[0], ['warn', 'a/hold']);
+    assert.deepStrictEqual(
+      lines.filter(([level]) => level === 'warn'),
+      [
+        ['warn', 'a/hold'],
+        ['warn', 'a/hold,a/rest'],
+      ],
+    );
+    assert.ok(lines.length > 2);
   });
 
   it('should have a listener of the application that threw', async (t) => {
@@ -324,6 +349,61 @@ describe('the trace of a call', () => {
       assert.strictEqual(handler.status.code, target === 'job/fails' ? 2 : 0);
     }
   });
+
+  it('should go on in the thread for a feed, and for what code runs there, from another thread too', async (t) => {
+    const router = defineRouter({
+      job: {
+        fine: work(async () => 1),
+        count: work(
+          async function* () {
+            yield 1;
+          },
+          { kind: 'subscription' },
+        ),
+      },
+    });
+    const [there, between, here] = [createTracing(), createTracing(), createTracing()];
+    const workers = createWorkers(
+      {
+        here: serveWorker({ router, logger: false, telemetry: there.telemetry }),
+        relay: serveWorker((host) => {
+          const run = async () => host.workers.pool('here').run('job/fine');
+          const own = defineRouter({ relay: { fine: procedure({ access: 'public', handler: run }) } });
+          return { router: own, logger: false, telemetry: between.telemetry };
+        }),
+      },
+      { logger: false, telemetry: here.telemetry },
+    );
+    t.after(() => workers.close());
+    const named = defineRouter({
+      job: { count: procedure({ access: 'public', worker: { group: 'here' }, kind: 'subscription', handler: noop }) },
+    });
+    const { url } = await bootServer(t, { router: named, workers, telemetry: here.telemetry });
+    await workers.start();
+    const client = await connectClient(t, url, { logger: false });
+    await client.load('job');
+    await new Promise((resolve, reject) => {
+      client.api.job.count.subscribe({}, { onEnd: resolve, onError: reject });
+    });
+    // The client's own asking what there is to call has a span as well.
+    const own = () => here.spans().find(({ name }) => name === 'job/count subscribe');
+    await waitFor(() => there.spans().length === 1 && own() !== undefined, 'the spans of the feed');
+    const [feed] = there.spans();
+    assert.strictEqual(feed.name, 'job/count subscribe');
+    assert.strictEqual(feed.parentSpanContext.spanId, own().spanContext().spanId);
+    await here.telemetry.tracer.startActiveSpan('nightly', async (span) => {
+      await workers.pool('relay').run('relay/fine');
+      span.end();
+    });
+    await waitFor(() => there.spans().length === 2 && between.spans().length === 1, 'the spans of the job');
+    const [relayed] = between.spans();
+    assert.strictEqual(relayed.parentSpanContext.spanId, here.spans().at(-1).spanContext().spanId);
+    assert.strictEqual(there.spans()[1].parentSpanContext.spanId, relayed.spanContext().spanId);
+    // Nothing is active: it is part of no trace, and starts none.
+    await workers.pool('here').run('job/fine');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.strictEqual(there.spans().length, 2);
+  });
 });
 
 describe('the groups as a thread sees them', () => {
@@ -333,7 +413,14 @@ describe('the groups as a thread sees them', () => {
     const told = [];
     const owner = new Link(port1, { isOwner: true, logger: false });
     const say = (word) => (id) => void told.push([word, id]);
-    owner.serve = { __proto__: null, claim, release: say('release'), unclaim: say('unclaim'), overdue: say('overdue') };
+    owner.serve = {
+      __proto__: null,
+      claim,
+      release: say('release'),
+      unclaim: say('unclaim'),
+      overdue: say('overdue'),
+      parted: say('parted'),
+    };
     const link = new Link(port2, { logger: false });
     t.after(() => link.close());
     const workers = new RemoteWorkers(
@@ -384,10 +471,11 @@ describe('the groups as a thread sees them', () => {
     far.close();
     await waitFor(() => ticket.link.closed, 'the end of the link');
     await assert.rejects(workers.pool('cpu').claim(), { code: 503, details: { reason: 'worker-lost' } });
-    await waitFor(() => told.length === 3, 'the words');
+    await waitFor(() => told.length === 4, 'the words');
     assert.deepStrictEqual(told, [
       ['overdue', 1],
       ['release', 1],
+      ['parted', 'cpu-0#1'],
       ['release', 2],
     ]);
   });

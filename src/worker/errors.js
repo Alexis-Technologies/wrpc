@@ -12,6 +12,8 @@ const { WrpcError } = require('../errors.js');
 
 // A cause of a cause of a cause: past it a chain is history nobody reads.
 const MAX_CAUSES = 3;
+// How many of the errors behind one (AggregateError) are told of.
+const MAX_ERRORS = 10;
 
 // The threads of a group that could not start: its file does not load, its
 // factory threw, it was not ready in time.
@@ -57,7 +59,21 @@ const describeError = (error, depth = 0) => {
   if (typeof expose === 'boolean') said.expose = expose;
   if (typeof statusCode === 'number') said.statusCode = statusCode;
   if (cause !== undefined && depth < MAX_CAUSES) said.cause = describeError(cause, depth + 1);
+  if (error instanceof AggregateError && depth < MAX_CAUSES) said.errors = describeAll(error.errors, depth + 1);
   return said;
+};
+
+const describeAll = (errors, depth) => {
+  const all = [];
+  const count = Math.min(errors.length, MAX_ERRORS);
+  for (let i = 0; i < count; i++) all.push(describeError(errors[i], depth));
+  return all;
+};
+
+const restoreAll = ({ message, errors }, options) => {
+  const all = [];
+  for (let i = 0; i < errors.length; i++) all.push(restoreError(errors[i]));
+  return new AggregateError(all, message, options);
 };
 
 const restoreError = (said) => {
@@ -69,7 +85,7 @@ const restoreError = (said) => {
     error.stack = stack;
     return error;
   }
-  const error = new Error(message, options);
+  const error = said.errors === undefined ? new Error(message, options) : restoreAll(said, options);
   error.name = name;
   error.stack = stack;
   if (code !== undefined) error.code = code;

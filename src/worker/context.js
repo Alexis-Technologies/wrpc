@@ -600,8 +600,9 @@ const serveJob = async (host, link, channel, payload) => {
     job.context = context;
     const args = isBare ? await checked(host, proc, payload.args, context) : payload.args;
     if (isFeed) {
-      const signal = job.signal;
-      await pump(job, handler(context, args, { ...options, signal }));
+      const { signal } = job;
+      // One span for as long as it runs, as the feed's own is where its client is.
+      await host.traced(`${target} subscribe`, trace, () => pump(job, handler(context, args, { ...options, signal })));
       return void job.end();
     }
     const result = await host.traced(target, trace, () => handler(context, args));

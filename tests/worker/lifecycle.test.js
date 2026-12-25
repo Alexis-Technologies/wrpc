@@ -6,10 +6,14 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 
-const { createWorkers, WorkerError } = require('../../src/worker/index.js');
+const { createWorkers, serveWorker, WorkerError } = require('../../src/worker/index.js');
+const { defineRouter, procedure } = require('../../index.js');
 const { waitFor } = require('../helpers/wait.js');
 
+const execute = promisify(execFile);
 const fixture = (name) => path.join(__dirname, 'fixtures', name);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -120,6 +124,85 @@ describe('the threads a group answers for', () => {
     await assert.rejects(group.threads.start(), { name: 'WorkerError', message: /thread 0 died as the group started/ });
     assert.strictEqual(group.threads.healthy, false);
     assert.strictEqual(group.alive.size, 0);
+  });
+});
+
+describe('the ports between the threads', () => {
+  const router = defineRouter({ job: { fine: procedure({ access: 'public', handler: async () => 'fine' }) } });
+  // A group that has what it is asked done by `fine`, the group of this very thread.
+  const asking = (host) => {
+    const handler = async () => host.workers.pool('fine').run('job/fine');
+    return { router: defineRouter({ job: { ask: procedure({ access: 'public', handler }) } }), logger: false };
+  };
+
+  const bootAsking = async (t) => {
+    const groups = { fine: serveWorker({ router, logger: false }), asks: serveWorker(asking) };
+    const threads = createWorkers(groups, { logger: false });
+    t.after(() => threads.close());
+    await threads.start();
+    assert.strictEqual(await threads.pool('asks').run('job/ask'), 'fine');
+    return threads;
+  };
+
+  it('should be forgotten with the thread that asked', async (t) => {
+    const threads = await bootAsking(t);
+    for (let i = 0; i < 3; i++) {
+      await threads.restart('asks');
+      assert.strictEqual(await threads.pool('asks').run('job/ask'), 'fine');
+    }
+    const ticket = await threads.pool('fine').claim();
+    const known = [1, 2, 3, 4].filter((serial) => {
+      const { port } = ticket.share(`asks-0#${serial}`);
+      port?.close();
+      return port === null;
+    });
+    assert.deepStrictEqual(known, [4], 'the one that is there');
+    ticket.release();
+  });
+
+  it('should be given anew to a thread that lost one', async (t) => {
+    let link = null;
+    const groups = {
+      fine: serveWorker({ router, logger: false }),
+      asks: serveWorker((host) => {
+        const handler = async () => {
+          const ticket = await host.workers.pool('fine').claim();
+          ({ link } = ticket);
+          ticket.release();
+        };
+        return { router: defineRouter({ job: { ask: procedure({ access: 'public', handler }) } }), logger: false };
+      }),
+    };
+    const threads = createWorkers(groups, { logger: false });
+    t.after(() => threads.close());
+    await threads.start();
+    await threads.pool('asks').run('job/ask');
+    const first = link;
+    // As a message that cannot be read makes of it: both threads live on.
+    first.fail(new Error('lost'));
+    await threads.pool('asks').run('job/ask');
+    assert.notStrictEqual(link, first);
+    assert.strictEqual(link.closed, false);
+  });
+
+  it('should hold no process once the groups are closed', async () => {
+    const source = `
+      const { createWorkers, serveWorker } = require(${JSON.stringify(require.resolve('../../src/worker/index.js'))});
+      const { defineRouter, procedure } = require(${JSON.stringify(require.resolve('../../index.js'))});
+      const open = (handler) => procedure({ access: 'public', handler });
+      const threads = createWorkers({
+        fine: serveWorker({ router: defineRouter({ job: { fine: open(async () => 'fine') } }), logger: false }),
+        asks: serveWorker((host) => {
+          const ask = open(async () => host.workers.pool('fine').run('job/fine'));
+          return { router: defineRouter({ job: { ask } }), logger: false };
+        }),
+      }, { logger: false });
+      threads.start()
+        .then(() => threads.pool('asks').run('job/ask'))
+        .then((said) => threads.close().then(() => console.log(said)));
+    `;
+    const { stdout } = await execute(process.execPath, ['-e', source], { timeout: 10_000 });
+    assert.strictEqual(stdout.trim(), 'fine');
   });
 });
 

@@ -128,7 +128,7 @@ class PiscinaPool {
   }
 
   /** createWorkers()': the name of the group, and what its threads may ask. */
-  bind({ name, supervisor, logger, metrics = OFF }) {
+  bind({ name, supervisor, logger, metrics = OFF, announce = null }) {
     this.name = name;
     this.#metrics = metrics;
     this.#supervisor = supervisor;
@@ -139,6 +139,9 @@ class PiscinaPool {
     const group = { spawn: () => this.#hold(), size: links, maxFeeds, readyTimeout, stallTimeout: this.stallTimeout };
     const init = (thread) => ({ groups: [name], fallback: name, ...supervisor.init?.(thread), file: this.#file });
     this.#links = new WorkerPool(name, group, { logger: own, supervisor: { ...supervisor, init }, metrics });
+    if (announce === null) return;
+    this.#links.on('spawn', announce.spawn);
+    this.#links.on('lost', announce.lost);
   }
 
   // A thread for good: one task that ends with its link.
@@ -271,6 +274,11 @@ class PiscinaPool {
 
   run(target, args, options) {
     return runTarget(this, target, args, options);
+  }
+
+  /** A runner's: the trace that is active here. */
+  carrier() {
+    return this.#supervisor.carrier?.() ?? null;
   }
 
   get size() {

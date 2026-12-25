@@ -26,7 +26,7 @@ const { Moved } = require('./link.js');
 const { isEntry } = require('./host.js');
 const { createRunner } = require('./handlers.js');
 const { Shared } = require('./shared.js');
-const { createWorkerMetrics } = require('./metrics.js');
+const { createCarrier, createWorkerMetrics } = require('./metrics.js');
 
 const WORKERS_KEYS = new Set(['logger', 'telemetry', 'sessions', 'backplane', 'instanceId', 'generateId']);
 // The name is part of a thread's address (`worker://<group>`) and of its
@@ -53,12 +53,15 @@ class Workers extends Emitter {
   // it asked under: `{ controller, ticket }`.
   #held = new Map();
   #stops = new Map();
+  // The threads there are, by their keys.
+  #threads = new Map();
   // What the routers of this thread mean to run in the groups.
   #expected = [];
   // What the servers of the threads have in common, and the id of the
   // instance each of theirs begins with.
   #shared;
   #instanceId;
+  #carrier;
 
   constructor(groups, options = {}) {
     super({ warn: emitterWarning(options.logger) });
@@ -77,6 +80,7 @@ class Workers extends Emitter {
     }
     this.#instanceId = instanceId ?? first;
     this.#shared = new Shared({ sessions, backplane, logger: this.#log });
+    this.#carrier = createCarrier(options.telemetry);
     const metrics = createWorkerMetrics(options.telemetry);
     const names = Object.keys(groups);
     if (names.length === 0) throw new ConfigError('createWorkers: at least one group is required');
@@ -98,14 +102,16 @@ class Workers extends Emitter {
       }),
       serve: (thread) => this.#serve(thread),
       gone: (thread) => this.#gone(thread),
+      carrier: this.#carrier,
     };
+    const announce = { spawn: (thread) => this.emit('spawn', thread), lost: (thread) => this.emit('lost', thread) };
     if (isWorkerPool(given)) {
-      given.bind?.({ name, supervisor, logger, metrics });
+      given.bind?.({ name, supervisor, logger, metrics, announce });
       return void this.#groups.set(name, given);
     }
     const pool = new WorkerPool(name, isEntry(given) ? inThisThread(given) : given, { logger, supervisor, metrics });
-    pool.on('spawn', (thread) => this.emit('spawn', thread));
-    pool.on('lost', (thread) => this.emit('lost', thread));
+    pool.on('spawn', announce.spawn);
+    pool.on('lost', announce.lost);
     this.#groups.set(name, pool);
   }
 
@@ -113,6 +119,7 @@ class Workers extends Emitter {
   #serve(thread) {
     const held = new Map();
     const { serve, stop } = this.#shared.serve(thread);
+    this.#threads.set(thread.key, thread);
     this.#held.set(thread.key, held);
     this.#stops.set(thread.key, stop);
     return {
@@ -124,6 +131,8 @@ class Workers extends Emitter {
         held.get(id)?.ticket?.release();
         held.delete(id);
       },
+      // It has no link to that one any more: the next claim gives it another.
+      parted: (key) => this.#threads.get(key)?.peers.delete(thread.key),
     };
   }
 
@@ -154,6 +163,8 @@ class Workers extends Emitter {
   #gone(thread) {
     this.#stops.get(thread.key)?.();
     this.#stops.delete(thread.key);
+    this.#threads.delete(thread.key);
+    for (const other of this.#threads.values()) other.peers.delete(thread.key);
     const held = this.#held.get(thread.key);
     if (held === undefined) return;
     this.#held.delete(thread.key);
