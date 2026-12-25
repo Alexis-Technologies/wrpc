@@ -332,6 +332,22 @@ one — and bound to the remote `peer`.
 | `listener.close`, `listener.draining`, `listener.attach`, `listener.detach` | error | An application listener of a client's `close`, of the server's `close`/`draining`, or of a peer host's `attach`/`detach`, threw. The server's `close()` still resolves — it awaits its `close` listeners, and one that fails is this line |
 | `emitter.listeners` | warn | `MaxListenersExceededWarning`: one event of a server, a client, a connection or a peer has more listeners than its `maxListeners` — usually a leak, never a throw. Without a `logger` option it goes to `console.warn`; a peer host and a peer, whose `logger` is `false` unless given, stay silent |
 
+### Worker threads {#worker-threads}
+
+Written by the thread that called `createWorkers()`, under `component:
+'worker'` and the `group`. A thread writes its own lines through the `logger`
+of its own `serveWorker()` options.
+
+| `event` | Level | Means |
+| ------- | ----- | ----- |
+| `worker.lost` | warn/error | A thread died (`slot`, `failures` in a row, `delay` — ms until another takes its place, `err` when it said why). `warn` for the first, which is replaced at once; `error` for one that follows another |
+| `worker.error` | error | What a thread died of (`slot`, `threadId`, `err`): an error nobody caught in it, or the memory it was given (`ERR_WORKER_OUT_OF_MEMORY`) |
+| `worker.ready` | info | A thread took the place of one that died (`slot`, `threadId`) |
+| `worker.stalled` | error | A thread whose work was overdue did not answer for `stallTimeout` (`slot`, `ms`) and is ended: a loop that no signal reaches |
+| `worker.stop` | warn | A thread asked to stop did not say it had, or failed to (`slot`, `err`): it is ended all the same |
+| `link.listener` | error | Something wRPC runs on a frame of another thread threw (`err`): a defect, worth a report |
+| `listener.spawn`, `listener.lost` | error | A listener of yours for that event of a group threw |
+
 ### Client events
 
 The client writes through its own `logger` — **off by default**, so none of

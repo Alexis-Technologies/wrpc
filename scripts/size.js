@@ -213,6 +213,7 @@ const ENTRIES = [
   { label: 'nats broker (@alexify/wrpc/broker/nats)', entry: 'src/broker/nats/index.js', platform: 'node' },
   { label: 'amqp broker (@alexify/wrpc/broker/amqp)', entry: 'src/broker/amqp/index.js', platform: 'node' },
   { label: 'kafka broker (@alexify/wrpc/broker/kafka)', entry: 'src/broker/kafka/index.js', platform: 'node' },
+  { label: 'worker threads (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
   // 12 -> 13 alongside the main-entry raise: the sse entry bundles the same
   // client core, so the REST-bridge bytes land here too. 13 -> 14 with the
   // main entry's static-introspection raise, for the same reason; 14 -> 15

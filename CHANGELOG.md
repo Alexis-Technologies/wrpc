@@ -13,6 +13,21 @@ narrower promise — see
 
 ### Changed (breaking)
 
+### Added
+
+- **The threads of a server process, `@alexify/wrpc/worker`**
+  (`@experimental`). `createWorkers({ cpu: { file, size } })` describes them
+  in one place, a group by its name, and `start()` brings them up together:
+  all of them, or none and a `WorkerError` that says what the first said.
+  What a group's file exports is `serveWorker({ router })`. Work is given to
+  the least busy thread, up to `concurrency` calls of it; an exclusive call
+  waits for one it has to itself, and a stream of shared ones cannot hold it
+  off. A thread that dies fails what it was doing at once, with a `503`
+  (`details.reason: 'worker-lost'`), and is replaced — immediately the first
+  time, after a pause that doubles when it goes on dying. One whose work is
+  overdue and that does not even answer is replaced as well. `restart()`
+  replaces the threads one by one, each once the next is ready.
+
 ## [4.0.0] - 2026-12-25
 
 ### Added

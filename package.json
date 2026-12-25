@@ -80,6 +80,9 @@
       ],
       "protoarray": [
         "./src/protoarray/index.d.ts"
+      ],
+      "worker": [
+        "./src/worker/index.d.ts"
       ]
     }
   },
@@ -183,6 +186,10 @@
     "./protoarray": {
       "types": "./src/protoarray/index.d.ts",
       "default": "./src/protoarray/index.js"
+    },
+    "./worker": {
+      "types": "./src/worker/index.d.ts",
+      "default": "./src/worker/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -316,6 +323,7 @@
     "oxfmt": "^0.84.0",
     "oxlint": "^1.77.0",
     "pino": "^10.3.1",
+    "piscina": "^5.4.0",
     "playwright-core": "^1.63.0",
     "quico": "^0.4.0",
     "socket.io": "^4.8.3",
