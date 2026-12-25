@@ -236,8 +236,9 @@ Whether a port can be shared is found out by trying, as the groups start: a
   for a moment.
 - **A thread that dies** takes its connections with it; clients reconnect, to
   another one, and find their session there. One that hangs is found without
-  any work being late: it is asked every few seconds, and replaced after
-  `stallTimeout`, 30 s for a group that listens.
+  any work being late: it is asked again and again whether it is there, and
+  replaced once it has not answered for `stallTimeout`, 30 s for a group that
+  listens.
 - **Computing stays out.** `worker: true` never means a group that listens, so
   a handler that computes goes to `cpu`, and one that names no group where
   there are several fails the start.

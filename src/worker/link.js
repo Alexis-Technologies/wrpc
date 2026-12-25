@@ -386,15 +386,6 @@ class Link {
     if (this.#channels.delete(id) && this.#channels.size === 0) this.onIdle();
   }
 
-  /** Whether this link keeps its thread alive. */
-  ref() {
-    this.#port.ref();
-  }
-
-  unref() {
-    this.#port.unref();
-  }
-
   /** Says goodbye: what was posted before it still arrives. */
   close() {
     if (this.closed) return;

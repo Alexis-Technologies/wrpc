@@ -5,8 +5,10 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
+const { MessageChannel } = require('node:worker_threads');
 
-const { createWorkers } = require('../../src/worker/index.js');
+const { createWorkers, serveWorker } = require('../../src/worker/index.js');
+const { listeningOf } = require('../../src/worker/listen.js');
 const { connect } = require('../../index.js');
 const { connectClient } = require('../helpers/server.js');
 const { waitFor } = require('../helpers/wait.js');
@@ -211,6 +213,26 @@ describe('a group that listens', () => {
     );
   });
 
+  it('should have another in the place of one that could not take the port over', async (t) => {
+    const heard = [];
+    const spawn = () => {
+      const { port1, port2 } = new MessageChannel();
+      const listen = async () => {
+        heard.push('listen');
+        if (heard.length === 3) throw Object.assign(new Error('taken'), { code: 'EADDRINUSE' });
+      };
+      const close = () => void heard.push('close');
+      serveWorker(() => ({ listen, close, address: () => `/tmp/${heard.length}.sock` })).attach(port2);
+      return port1;
+    };
+    const workers = await start(t, { web: { spawn, size: 1, listen: { port: 0 } } });
+    // What says no port is not asked about one.
+    assert.strictEqual(workers.pool('web').threads[0].address, null);
+    await assert.rejects(workers.restart('web'), { code: 'EADDRINUSE' });
+    await waitFor(() => workers.pool('web').stats.ready === 1, 'another');
+    assert.deepStrictEqual(heard, ['listen', 'close', 'listen', 'listen']);
+  });
+
   for (const kind of ['fastify', 'express']) {
     it(`should do with ${kind} in its threads`, async (t) => {
       const listen = { ports: [0, 0], host: HOST };
@@ -262,6 +284,70 @@ const openStream = async (port) => {
   };
   return { body: { until }, controller };
 };
+
+describe('whether a port can be shared', () => {
+  // Listeners of a system told what to say, and those of them still open.
+  const system = (t, answers) => {
+    const open = new Set();
+    t.mock.method(net, 'createServer', () => {
+      const listeners = {};
+      const server = {
+        once: (name, listener) => void (listeners[name] = listener),
+        listen: ({ port, reusePort }, resolve) => {
+          assert.strictEqual(reusePort, true);
+          const code = answers.shift();
+          if (code !== null) return void listeners.error(Object.assign(new Error(code), { code }));
+          server.port = port === 0 ? 4321 : port;
+          open.add(server);
+          resolve();
+        },
+        address: () => ({ port: server.port }),
+        close: (resolve) => {
+          open.delete(server);
+          resolve();
+        },
+      };
+      return server;
+    });
+    return open;
+  };
+
+  it('should be asked with two listeners, and hold a port of any until the threads have it', async (t) => {
+    const open = system(t, [null, null]);
+    const { listening, size } = listeningOf('web', { port: 0, host: HOST }, 3, 1);
+    assert.strictEqual(size, 3);
+    await listening.prepare();
+    assert.strictEqual(open.size, 1);
+    assert.deepStrictEqual(listening.optionsFor(2), { port: 4321, reusePort: true, host: HOST });
+    listening.accept(2, { port: 4321 });
+    assert.throws(() => listening.accept(2, { port: 1 }), { name: 'ConfigError' });
+    await listening.settle();
+    await listening.settle();
+    assert.strictEqual(open.size, 0);
+  });
+
+  it('should hold nothing where the port was given', async (t) => {
+    const open = system(t, [null, null]);
+    const { listening, size } = listeningOf('web', { port: 8000 }, undefined, 2);
+    assert.strictEqual(size, 2);
+    await listening.prepare();
+    assert.strictEqual(open.size, 0);
+    assert.deepStrictEqual(listening.optionsFor(1), { port: 8000, reusePort: true });
+  });
+
+  it('should be no where the system says so, or takes the option and does nothing about it', async (t) => {
+    for (const answers of [['ENOTSUP'], [null, 'EADDRINUSE']]) {
+      const open = system(t, answers);
+      const { listening } = listeningOf('web', { port: 8000 }, 2, 1);
+      await assert.rejects(listening.prepare(), { name: 'ConfigError', message: /cannot listen on one port here/ });
+      assert.strictEqual(open.size, 0);
+      t.mock.restoreAll();
+    }
+    system(t, ['EACCES']);
+    const { listening } = listeningOf('web', { port: 80 }, 2, 1);
+    await assert.rejects(listening.prepare(), { code: 'EACCES' });
+  });
+});
 
 describe('a group on one port', async () => {
   const skip = (await canShare()) ? false : 'two listeners cannot share a port here';

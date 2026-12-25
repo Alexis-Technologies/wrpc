@@ -48,6 +48,10 @@ const { spawnSync } = require('node:child_process');
 // Measured 2026-12-17, the protoarray codec (its generated envelope.js
 // and snapshots.js are outside coverage):
 //   protoarray    96.6 / 89.3 / 93.5   (index.js)
+//
+// Measured 2026-12-25, the worker threads (a thread that is terminated
+// writes no coverage, so what runs in one is looked at from this one too):
+//   worker        97.0 / 90.9 / 93.8   (workers.js, context.js)
 const FLOORS = [
   { include: 'src/*.js', lines: 96, branches: 87, functions: 92 },
   { include: 'src/sse/**', lines: 94, branches: 88, functions: 95 },
@@ -71,7 +75,7 @@ const FLOORS = [
   { include: 'src/compression/**', lines: 98, branches: 93, functions: 95 },
   { include: 'src/deflate/**', lines: 97, branches: 89, functions: 92 },
   { include: 'src/protoarray/**', lines: 96, branches: 88, functions: 93 },
-  { include: 'src/worker/**', lines: 95, branches: 88, functions: 90 },
+  { include: 'src/worker/**', lines: 96, branches: 89, functions: 92 },
 ];
 
 const c8 = require.resolve('c8/bin/c8.js');

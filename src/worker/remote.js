@@ -8,6 +8,7 @@
 
 const { ConfigError } = require('../errors.js');
 const { checkUse } = require('./port.js');
+const { unavailable } = require('./errors.js');
 const { Link } = require('./link.js');
 const { createRunner, runTarget } = require('./handlers.js');
 
@@ -128,7 +129,14 @@ class RemoteWorkers {
     const asked = this.#link.request('claim', { id, group, use, exclusive });
     // The answer is taken whatever became of who asked: it may hold the port
     // of a link the next one will be told this thread has.
-    const granted = asked.then(({ key, port }) => new RemoteTicket(this, id, this.linkTo(key, port)));
+    const granted = asked.then(({ key, port }) => {
+      try {
+        return new RemoteTicket(this, id, this.linkTo(key, port));
+      } catch (error) {
+        this.say('release', id);
+        throw error;
+      }
+    });
     if (signal === null) return granted;
     let giveUp = null;
     const aborted = new Promise((_resolve, reject) => {
@@ -150,7 +158,12 @@ class RemoteWorkers {
 
   /** The link to a thread, by what the owner of the groups answered of the way to it. */
   linkTo(key, port) {
-    if (port === null) return this.#links.get(key);
+    if (port === null) {
+      const held = this.#links.get(key);
+      // It died, and this thread heard of it before the owner did.
+      if (held === undefined) throw unavailable('worker-lost');
+      return held;
+    }
     const link = new Link(port, { isOwner: true, logger: this.#log });
     link.onClose = () => this.#links.delete(key);
     this.#links.set(key, link);

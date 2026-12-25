@@ -64,7 +64,10 @@ serveWorker(async (host) => {
   const { wrpc: rpc } = app as unknown as { wrpc: RpcServer };
   return { rpc, listen: () => app.listen({ ...host.listen }), close: () => app.close() };
 });
-createWorkers({ web: { file: '/web.js', listen: { port: 8000, host: '::' } }, more: { file: '/', listen: { ports: [1] } } });
+createWorkers({
+  web: { file: '/web.js', listen: { port: 8000, host: '::' } },
+  more: { file: '/', listen: { ports: [1] } },
+});
 expectError(createWorkers({ web: { file: '/web.js', listen: { port: 1, ports: [1] } } }));
 expectError(createWorkers({ web: { file: '/web.js', listen: {} } }));
 expectType<boolean>(threads.pool('cpu').listens);
