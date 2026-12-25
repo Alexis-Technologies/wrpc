@@ -597,7 +597,8 @@ export interface ProcedureWorker {
   group?: string;
   /**
    * The call has its thread to itself: for a handler that computes, which
-   * would hold up whatever shares the thread with it. Default false.
+   * would hold up whatever shares the thread with it. Default false; a
+   * subscription, which has no end to wait for, is refused with it.
    */
   exclusive?: boolean;
 }
@@ -610,7 +611,11 @@ export interface WorkerProcedureOptions extends Omit<ProcedureOptions, 'handler'
 
 /** A procedure whose handler is the export of a file, loaded by the threads that run it. */
 export interface WorkerFileProcedureOptions extends Omit<ProcedureOptions, 'handler' | 'worker'> {
-  /** `name`: the export; default the default one (`module.exports` of a CommonJS file). */
+  /**
+   * `file`: an absolute path or a `file:` URL. `name`: the export; default
+   * the default one (`module.exports` of a CommonJS file). Looked for as the
+   * groups start.
+   */
   worker: ProcedureWorker & { file: string; name?: string };
   handler?: undefined;
 }

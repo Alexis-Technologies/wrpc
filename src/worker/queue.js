@@ -48,15 +48,22 @@ class Queue {
     const queue = this.#queueOf(use, exclusive);
     return new Promise((resolve, reject) => {
       const id = ++this.#sequence;
-      const waiting = { use, exclusive, resolve, reject, signal, onAbort: null, since: performance.now() };
+      const waiting = { use, exclusive, resolve, reject, signal, onAbort: null, timer: null, since: performance.now() };
+      const leave = (reason) => {
+        this.#leave(queue, id, waiting);
+        reject(reason);
+        onLeft();
+      };
       if (signal !== null) {
-        waiting.onAbort = () => {
-          queue.delete(id);
-          this.#metrics.queued(-1);
-          reject(signal.reason);
-          onLeft();
-        };
+        waiting.onAbort = () => leave(signal.reason);
         signal.addEventListener('abort', waiting.onAbort, { once: true });
+      }
+      const { queueTimeout } = this.#limits;
+      if (queueTimeout > 0) {
+        waiting.timer = setTimeout(() => {
+          this.#metrics.refused('worker-queue-timeout');
+          leave(unavailable('worker-queue-timeout'));
+        }, queueTimeout);
       }
       queue.set(id, waiting);
       this.#metrics.queued(1);
@@ -85,15 +92,22 @@ class Queue {
   refuseAll(reason) {
     const queues = [this.#calls, this.#exclusive, this.#others];
     for (let i = 0; i < queues.length; i++) {
-      const waiting = Array.from(queues[i].values());
-      queues[i].clear();
-      for (let j = 0; j < waiting.length; j++) {
-        waiting[j].signal?.removeEventListener('abort', waiting[j].onAbort);
-        this.#metrics.queued(-1);
+      // A copy: whoever is refused may come again at once.
+      const entries = Array.from(queues[i]);
+      for (let j = 0; j < entries.length; j++) {
+        this.#leave(queues[i], entries[j][0], entries[j][1]);
         this.#metrics.refused(reason);
-        waiting[j].reject(unavailable(reason));
+        entries[j][1].reject(unavailable(reason));
       }
     }
+  }
+
+  // Waits no more, for whatever reason.
+  #leave(queue, id, waiting) {
+    queue.delete(id);
+    clearTimeout(waiting.timer);
+    waiting.signal?.removeEventListener('abort', waiting.onAbort);
+    this.#metrics.queued(-1);
   }
 
   #queueOf(use, exclusive) {
@@ -140,10 +154,8 @@ class Queue {
   }
 
   #serve(queue, id, waiting, thread) {
-    queue.delete(id);
-    this.#metrics.queued(-1);
+    this.#leave(queue, id, waiting);
     this.#metrics.waited(waiting.since);
-    waiting.signal?.removeEventListener('abort', waiting.onAbort);
     waiting.resolve(this.#grant(thread, waiting.use, waiting.exclusive));
   }
 

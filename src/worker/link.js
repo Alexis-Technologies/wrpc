@@ -292,7 +292,31 @@ class Link {
     this.#queue = [];
     this.#moved = [];
     this.#weight = 0;
-    this.#port.postMessage(batch, moved);
+    try {
+      this.#port.postMessage(batch, moved);
+    } catch (error) {
+      this.#postEach(batch, error);
+    }
+  }
+
+  // A batch with something in it that cannot be cloned, which nothing of
+  // wRPC's own should have: only what it belongs to is to suffer for it.
+  // Thrown from here it would be nobody's to catch, and the end of the thread.
+  #postEach(batch, refused) {
+    this.log.error({ err: refused, event: 'link.frame' });
+    const failed = [];
+    for (let i = 0; i < batch.length; i += STRIDE) {
+      const frame = batch.slice(i, i + STRIDE);
+      const moved = ArrayBuffer.isView(frame[3]) ? [frame[3].buffer] : undefined;
+      try {
+        this.#port.postMessage(frame, moved);
+      } catch {
+        // Said above; the channel it was for is over, and its two ends hear it.
+        if (frame[0] === DATA || frame[0] === CLOSE) failed.push(frame[1]);
+      }
+    }
+    const error = new ProtocolError('What was sent between threads cannot be cloned', { cause: refused });
+    for (let i = 0; i < failed.length; i++) this.#channels.get(failed[i])?.close(error);
   }
 
   /**

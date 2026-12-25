@@ -5,7 +5,6 @@
 // of in turn.
 
 const path = require('node:path');
-const { fileURLToPath } = require('node:url');
 const { availableParallelism } = require('node:os');
 const { Worker, MessageChannel, MessagePort } = require('node:worker_threads');
 
@@ -20,6 +19,7 @@ const { WorkerError, unavailable } = require('./errors.js');
 const { Thread } = require('./thread.js');
 const { Queue } = require('./queue.js');
 const { runTarget } = require('./handlers.js');
+const { pathOf } = require('./files.js');
 const { OFF } = require('./metrics.js');
 
 const ENTRY = path.join(__dirname, 'entry.js');
@@ -40,11 +40,12 @@ const GROUP_KEYS = new Set([
   'execArgv',
   'resourceLimits',
 ]);
-const QUEUE_KEYS = new Set(['size']);
+const QUEUE_KEYS = new Set(['size', 'timeout']);
 const RESTART_KEYS = new Set(['min', 'max']);
 
 const DEFAULT_CONCURRENCY = 64;
 const DEFAULT_QUEUE_SIZE = 1024;
+const DEFAULT_QUEUE_TIMEOUT = 30_000;
 const DEFAULT_MAX_FEEDS = 256;
 const DEFAULT_READY_TIMEOUT = 10_000;
 const DEFAULT_STALL_TIMEOUT = 10_000;
@@ -70,14 +71,13 @@ const positive = (name, key, value) => {
   throw new ConfigError(`Worker group '${name}': ${key} must be a positive integer`);
 };
 
-const defaultSize = () => Math.max(1, availableParallelism() - 1);
-
-const fileOf = (name, file) => {
-  if (file instanceof URL) return fileURLToPath(file);
-  if (typeof file === 'string' && file.startsWith('file:')) return fileURLToPath(file);
-  if (typeof file === 'string' && path.isAbsolute(file)) return file;
-  throw new ConfigError(`Worker group '${name}': file must be an absolute path or a file: URL`);
+// Milliseconds, 0 for no end.
+const durationOf = (label, key, value) => {
+  if (Number.isInteger(value) && value >= 0 && value < 2 ** 31) return value;
+  throw new ConfigError(`${label}: ${key} must be a number of milliseconds from 0 to 2^31 - 1`);
 };
+
+const defaultSize = () => Math.max(1, availableParallelism() - 1);
 
 const normalizeGroup = (name, options) => {
   if (typeof options !== 'object' || options === null) {
@@ -98,12 +98,13 @@ const normalizeGroup = (name, options) => {
   const { listening, size } = listeningOf(label, options.listen, options.size, defaultSize());
   const stallTimeout = listening === null ? DEFAULT_STALL_TIMEOUT : DEFAULT_LISTEN_STALL_TIMEOUT;
   return {
-    file: file === undefined ? null : fileOf(name, file),
+    file: file === undefined ? null : pathOf(file, `${label}: file`),
     spawn: spawn ?? null,
     size: positive(name, 'size', size),
     listening,
     concurrency: positive(name, 'concurrency', options.concurrency ?? DEFAULT_CONCURRENCY),
     queueSize: checkLimit(label, 'queue.size', options.queue?.size ?? DEFAULT_QUEUE_SIZE),
+    queueTimeout: durationOf(label, 'queue.timeout', options.queue?.timeout ?? DEFAULT_QUEUE_TIMEOUT),
     maxFeeds: checkLimit(label, 'maxFeeds', options.maxFeeds ?? DEFAULT_MAX_FEEDS),
     readyTimeout: positive(name, 'readyTimeout', options.readyTimeout ?? DEFAULT_READY_TIMEOUT),
     stallTimeout: positive(name, 'stallTimeout', options.stallTimeout ?? stallTimeout),
@@ -545,11 +546,14 @@ class WorkerPool extends Emitter {
     if (thread.state === 'gone') return this.#end(thread);
     if (thread.state === 'ready') this.#metrics.threads(-1);
     thread.state = 'draining';
+    // One budget for all of it: the calls, and then the streams they left.
+    const until = performance.now() + drain;
     const finished = thread.isIdle || drain === 0 ? null : this.#idle(thread, drain);
     // One that listens is told at once: what it takes in is its own to end.
     if (!this.listens) await finished;
+    const rest = Math.max(0, Math.ceil(until - performance.now()));
     try {
-      await thread.link.request('stop', { drain }, { timeout: drain + STOP_GRACE });
+      await thread.link.request('stop', { drain: rest }, { timeout: rest + STOP_GRACE });
     } catch (error) {
       this.#log.warn({ err: error, event: 'worker.stop', slot: thread.slot });
     }

@@ -16,7 +16,7 @@ const { Deque } = require('../deque.js');
 const { tracked } = require('../rpc/subscriptions.js');
 const { Moved } = require('./link.js');
 const { describeError, restoreError, unavailable } = require('./errors.js');
-const { loadHandler } = require('./files.js');
+const { isLocated, loadHandler, pathOf } = require('./files.js');
 const JOB = require('./job.js');
 
 const WORKER_KEYS = new Set(['group', 'exclusive', 'file', 'name']);
@@ -27,7 +27,7 @@ const noop = () => {};
 const goneFor = (error) => (error.code === 503 ? error : unavailable('worker-lost', error));
 
 // How a procedure's `worker` option reads: true, or an object.
-const normalizeWorker = (value, label) => {
+const normalizeWorker = (value, label, isFeed) => {
   const said = value === true ? {} : value;
   if (typeof said !== 'object' || said === null || Array.isArray(said)) {
     throw new ConfigError(`${label}: worker must be true or an object { group, exclusive, file, name }`);
@@ -37,7 +37,10 @@ const normalizeWorker = (value, label) => {
   if (group !== null && typeof group !== 'string') throw new ConfigError(`${label}: worker.group must be a string`);
   if (typeof exclusive !== 'boolean') throw new ConfigError(`${label}: worker.exclusive must be a boolean`);
   if (typeof name !== 'string') throw new ConfigError(`${label}: worker.name must be a string`);
-  return { group, exclusive, file, name };
+  if (exclusive && isFeed) {
+    throw new ConfigError(`${label}: worker.exclusive is for a call: a subscription has no end to wait for`);
+  }
+  return { group, exclusive, file: file === null ? null : pathOf(file, `${label}: worker.file`), name };
 };
 
 const isCloneable = (value) => {
@@ -249,6 +252,12 @@ class Job {
 
   /** Opens the job in its thread; throws what makes it impossible. */
   open(payload, target, moved) {
+    // Given up on between the ticket and here: its handler never starts, and
+    // an aborted signal would not say so again.
+    if (this.#signal?.aborted) {
+      this.#ticket.release();
+      throw this.#signal.reason;
+    }
     const { link } = this.#ticket;
     let jobs = jobsOf.get(link);
     if (jobs === undefined) {
@@ -394,13 +403,13 @@ const runCall = async (pool, call, context, args) => {
   const { payload, moved } = payloadOf(call, contextOf(context), args);
   payload.trace = traceOf(context);
   job.open(payload, call.target, moved);
-  if (signal?.aborted) job.cancel(signal.reason);
   return answered;
 };
 
 const runFeed = async function* (pool, call, context, args, options) {
   const { signal } = context;
   const ticket = await pool.claim({ use: 'feed', signal });
+  if (signal?.aborted) return void ticket.release();
   const job = new Job(ticket, context, signal);
   const values = new Deque();
   // `isLeft`: unsubscribed, and what still waits is nobody's.
@@ -431,7 +440,6 @@ const runFeed = async function* (pool, call, context, args, options) {
   payload.trace = traceOf(context);
   try {
     job.open(payload, call.target, moved);
-    if (signal?.aborted) return;
     for (;;) {
       while (values.length > 0 && !state.isLeft) yield values.shift();
       if (state.isOver) break;
@@ -453,13 +461,14 @@ const runFeed = async function* (pool, call, context, args, options) {
  * then its handler is here. `own` is the group of this thread, if it is one.
  */
 const createRunner = (workers, own, proc, label) => {
-  const { group: named, exclusive, file, name } = normalizeWorker(proc.worker, label);
-  const group = named ?? workers.defaultGroup(label);
   const isFeed = proc.subscription;
+  const { group: named, exclusive, file, name } = normalizeWorker(proc.worker, label, isFeed);
+  const group = named ?? workers.defaultGroup(label);
+  // A thread's own procedures are there, but a file may be no less missing.
+  if (group !== own || file !== null) workers.expect(group, { target: label, isFeed, file, name });
   if (group === own) return runHere(proc, file, name, isFeed);
   const pool = workers.pool(group);
   const call = { target: label, file, name, isFeed, isExclusive: exclusive, isBare: false, options: null };
-  if (file === null) workers.expect(group, { target: label, isFeed });
   if (isFeed) return (context, args, options) => runFeed(pool, call, context, args, options);
   return (context, args) => runCall(pool, call, context, args);
 };
@@ -492,6 +501,7 @@ const runTarget = async (pool, target, args, { signal = null, timeout = 0, exclu
   if (isFile ? typeof target.file !== 'string' : typeof target !== 'string') {
     throw new ArgumentError("run: target must be 'unit/method' or { file, name }");
   }
+  if (isFile && !isLocated(target.file)) throw new ArgumentError('run: file must be an absolute path or a file: URL');
   if (!(Number.isInteger(timeout) && timeout >= 0 && timeout < 2 ** 31)) {
     throw new ArgumentError('run: timeout must be a number of milliseconds');
   }

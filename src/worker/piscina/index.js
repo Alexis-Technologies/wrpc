@@ -11,7 +11,6 @@
 // wRPC's own (pool.js) but for who started them.
 
 const path = require('node:path');
-const { fileURLToPath } = require('node:url');
 const { MessageChannel } = require('node:worker_threads');
 
 const { checkLimit } = require('../../utils.js');
@@ -22,6 +21,7 @@ const { hasFunctions, checkUse } = require('../port.js');
 const { WorkerPool } = require('../pool.js');
 const { Link } = require('../link.js');
 const { runTarget } = require('../handlers.js');
+const { pathOf } = require('../files.js');
 const { OFF } = require('../metrics.js');
 const { WorkerError, unavailable } = require('../errors.js');
 
@@ -37,13 +37,6 @@ const isPiscina = (value) =>
 // Piscina's refusals are plain errors with a message: which it was goes by
 // that, and only into the reason — every one of them is a 503.
 const refusalOf = (error) => unavailable(/queue/i.test(error?.message) ? 'worker-queue-full' : 'worker-lost', error);
-
-const fileOf = (file) => {
-  if (file === undefined || file === null) return null;
-  if (file instanceof URL || `${file}`.startsWith('file:')) return fileURLToPath(file);
-  if (typeof file === 'string' && path.isAbsolute(file)) return file;
-  throw new ConfigError('createPiscinaPool: file must be an absolute path or a file: URL');
-};
 
 // One call: a task of Piscina from the moment it is asked for.
 class TaskTicket {
@@ -128,7 +121,7 @@ class PiscinaPool {
     }
     checkLimit('createPiscinaPool', 'stallTimeout', stallTimeout);
     this.#piscina = piscina;
-    this.#file = fileOf(file);
+    this.#file = file === undefined || file === null ? null : pathOf(file, 'createPiscinaPool: file');
     this.#options = { ...options, links };
     this.stallTimeout = stallTimeout;
     this.bind({ name: 'piscina', supervisor: {}, logger: undefined });
@@ -197,16 +190,18 @@ class PiscinaPool {
 
   /** What the group lacks of what is meant to run in it. */
   async ask(_name, expected) {
-    const missing = this.#file === null && expected.length > 0 ? ['it was given no file'] : [];
-    if (missing.length > 0) return missing;
+    // Nothing to load, and nothing to look for in it.
+    if (this.#file === null && expected.length === 0) return [];
+    const missing = [];
     const { links } = this.#options;
     let calls = 0;
     for (let i = 0; i < expected.length; i++) {
+      if (this.#file === null && expected[i].file === null) return ['it was given no file'];
       if (!expected[i].isFeed) calls++;
       else if (links === 0) missing.push(`'${expected[i].target}' is a subscription, and needs links: 1 or more`);
     }
     if (calls > 0 && links >= this.#piscina.maxThreads) missing.push('its links leave no thread for a call');
-    if (this.#file === null || missing.length > 0) return missing;
+    if (missing.length > 0) return missing;
     // Asked of a link where there is one: they may hold every thread.
     if (this.#links !== null) return this.#links.ask('check', expected);
     return await this.#run('check', { init: this.#init(), expected }, []);
@@ -244,6 +239,7 @@ class PiscinaPool {
       this.#tasks.delete(ticket);
       link.close();
       ticket.release();
+      if (this.#tasks.size === 0) this.#onIdle?.();
     };
     this.#run('job', { port: port2, init: this.#init() }, [port2], kill?.signal ?? null).then(over, (error) => {
       link.drain();
@@ -259,7 +255,6 @@ class PiscinaPool {
   released() {
     this.#calls--;
     this.#metrics.active('call', -1);
-    if (this.#calls === 0) this.#onIdle?.();
   }
 
   nextKey() {
@@ -311,7 +306,8 @@ class PiscinaPool {
   /** Lets go of its threads; the instance is its owner's to close, after this. */
   async close({ drain = 0 } = {}) {
     this.#isClosed = true;
-    if (this.#calls > 0 && drain > 0) {
+    // The tasks and not the calls: one lasts until the streams its call left are over.
+    if (this.#tasks.size > 0 && drain > 0) {
       let timer = null;
       const idle = new Promise((resolve) => {
         this.#onIdle = resolve;

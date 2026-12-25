@@ -6,17 +6,20 @@
 //
 // `harness.open(t, options)` starts a group named `cpu` whose threads load
 // fixtures/jobs.js — `{ size, stallTimeout, links }` — and answers the
-// workers. `harness.threads: false`: a group in this thread, where nothing
+// workers; `prepare(workers)`, its third argument, is called before the start.
+// `harness.threads: false`: a group in this thread, where nothing
 // can be killed.
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { isWorkerPool } = require('../../src/worker/index.js');
-const { connect } = require('../../index.js');
+const { connect, defineRouter, procedure, RpcServer } = require('../../index.js');
 const { router } = require('./fixtures/jobs.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { waitFor } = require('../helpers/wait.js');
+
+const HANDLER = require.resolve('./fixtures/handler.js');
 
 const runWorkerPoolContract = (title, harness) => {
   const threaded = { skip: harness.threads === false ? 'nothing to kill in this thread' : false };
@@ -161,6 +164,44 @@ const runWorkerPoolContract = (title, harness) => {
       assert.ok((await waiting) >= 0);
       await closing;
       assert.strictEqual(pool.healthy, false);
+    });
+
+    it('should let the streams its calls left open go on as it closes, for as long as it is given', async (t) => {
+      const { api, client, workers } = await serve(t);
+      const size = 6 * 1024 * 1024;
+      const { id } = await api.file.down({ size });
+      let got = 0;
+      let closing = null;
+      for await (const chunk of client.getStream(id)) {
+        got += chunk.length;
+        closing ??= workers.close({ drain: 10_000 });
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      assert.strictEqual(got, size);
+      await closing;
+    });
+
+    it('should never start a call that was given up on in the turn it was made', async (t) => {
+      const { pool } = await serve(t);
+      const controller = new AbortController();
+      const made = pool.run('job/mark', { exclusive: 'given up on' }, { signal: controller.signal });
+      controller.abort(new Error('never mind'));
+      await assert.rejects(made, /never mind/);
+      await waitFor(() => pool.stats.calls === 0, 'the ticket to come back');
+      assert.deepStrictEqual((await seen(pool)).marks, []);
+    });
+
+    it('should find out as it starts whether the files of its handlers are there', async (t) => {
+      const handler = (name) => procedure({ worker: { file: HANDLER, name } });
+      const workers = await harness
+        .open(t, {}, (threads) => {
+          const own = defineRouter({ a: { there: handler('triple'), missing: handler('nobody') } });
+          const rpc = new RpcServer({ router: own, workers: threads, logger: false });
+          t.after(() => rpc.close());
+        })
+        .catch((error) => error);
+      assert.strictEqual(workers.name, 'ConfigError');
+      assert.match(workers.message, /'cpu' cannot run what is meant for it: the file of 'a\/missing' does not load/);
     });
   });
 };

@@ -99,6 +99,7 @@ class ClientWorkerTransport extends ClientTransport {
     const ticket = await this.#pool.claim({ use: 'session', signal });
     let welcome = null;
     try {
+      signal.throwIfAborted();
       const channel = ticket.link.open('session', { headers: this.#headers, meta, session, v: reads, codecs });
       this.#channel = channel;
       this.#ticket = ticket;
@@ -156,6 +157,7 @@ class ClientWorkerTransport extends ClientTransport {
     let timer = null;
     try {
       ticket = await this.#pool.claim({ use: 'call', signal });
+      signal.throwIfAborted();
       const codec = this.codec?.contentType ?? null;
       const channel = ticket.link.open('request', { headers: this.#headers, codec, body: data });
       const answer = await new Promise((resolve, reject) => {

@@ -50,8 +50,12 @@ export interface WorkerGroupOptions {
     | { ports: Array<number>; port?: undefined; host?: string };
   /** How many calls share a thread; default 64. An `exclusive` call shares it with none. */
   concurrency?: number;
-  /** How many may wait for a thread before the next is refused with a 503; default 1024. */
-  queue?: { size?: number };
+  /**
+   * How many may wait for a thread before the next is refused with a 503,
+   * default 1024, and for how long each does before it is, in ms: default
+   * 30 000, 0 for as long as it takes. Not the time the work itself takes.
+   */
+  queue?: { size?: number; timeout?: number };
   /** How many subscriptions a thread runs at once, counted apart from its calls; default 256. */
   maxFeeds?: number;
   /** How long a thread may take to load and, once more, to be ready, in ms; default 10 000. */
@@ -121,7 +125,7 @@ export interface WorkerTicket {
   overdue(): void;
 }
 
-/** What `run()` runs: a procedure of the group's router, or the export of a file. */
+/** What `run()` runs: a procedure of the group's router, or the export of a file, by its absolute path or `file:` URL. */
 export type WorkerTarget = string | { file: string; name?: string };
 
 export interface WorkerRunOptions {

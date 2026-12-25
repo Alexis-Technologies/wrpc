@@ -311,6 +311,7 @@ const bareContext = (target) => ({
 
 // One handler at work, at the thread's end.
 class ThreadJob {
+  #host;
   #link;
   #channel;
   #controller = new AbortController();
@@ -325,7 +326,8 @@ class ThreadJob {
   #wake = noop;
   context = null;
 
-  constructor(link, channel) {
+  constructor(host, link, channel) {
+    this.#host = host;
     this.#link = link;
     this.#channel = channel;
     channel.onMessage = (type, value) => this.#receive(type, value);
@@ -417,7 +419,9 @@ class ThreadJob {
     const channel = this.#link.open('down', { job: this.#channel.id, stream: id });
     const writable = new WrpcWritable(id, name, size, new StreamTransport(channel, id));
     this.#held++;
+    const over = this.#host.streaming();
     channel.onClose = (error) => {
+      over();
       // Its reader let go of it, or the connection is gone: the writer stops.
       if (!writable.closed) writable.cancel(error ?? new ClosedError('The stream is over'));
       this.#letGo();
@@ -432,6 +436,7 @@ class ThreadJob {
     readable.maxWaiting = Infinity;
     const channel = this.#link.open('up', { job: this.#channel.id, stream: id });
     this.#held++;
+    const over = this.#host.streaming();
     readable.onCancel = (reason) =>
       channel.close(reason ?? new WrpcError('The stream is no longer read', { code: 499 }));
     channel.onMessage = (type, bytes) => {
@@ -442,6 +447,7 @@ class ThreadJob {
       taken.then(() => readable.waiting === 0 && channel.resume(), noop);
     };
     channel.onClose = (error) => {
+      over();
       if (error !== null) readable.fail(error.message, typeof error.code === 'number' ? error.code : 500);
       this.#letGo();
     };
@@ -515,19 +521,30 @@ const procedureAt = (router, target) => {
   return router.getProcedure(unit, version, name);
 };
 
-/** What the router of a thread lacks of what others mean to run in it, as a sentence each. */
-const missingIn = (router, expected) => {
-  const missing = [];
-  for (let i = 0; i < expected.length; i++) {
-    const { target, isFeed } = expected[i];
-    const proc = procedureAt(router, target);
-    if (proc === null) {
-      missing.push(`it holds no procedure '${target}'`);
-    } else if (proc.subscription !== isFeed) {
-      missing.push(`'${target}' is a ${proc.subscription ? 'feed' : 'call'} there`);
+// What is wrong with one thing that is meant to run here, or null.
+const missingOf = async (router, { target, isFeed, file = null, name }) => {
+  if (file !== null) {
+    try {
+      await loadHandler(file, name);
+      return null;
+    } catch (error) {
+      return `the file of '${target}' does not load: ${error.message}`;
     }
   }
-  return missing;
+  if (router === null) return 'it has no router';
+  const proc = procedureAt(router, target);
+  if (proc === null) return `it holds no procedure '${target}'`;
+  return proc.subscription === isFeed ? null : `'${target}' is a ${proc.subscription ? 'feed' : 'call'} there`;
+};
+
+/** What a thread lacks of what others mean to run in it, as a sentence each; `router` is null in one without. */
+const missingIn = async (router, expected) => {
+  const missing = new Set();
+  for (let i = 0; i < expected.length; i++) {
+    const said = await missingOf(router, expected[i]);
+    if (said !== null) missing.add(said);
+  }
+  return Array.from(missing);
 };
 
 const findHandler = async (host, { target, file, name, isFeed, isBare }) => {
@@ -574,7 +591,7 @@ const pump = async (job, source) => {
 
 /** The host's: runs one handler for a call of another thread. */
 const serveJob = async (host, link, channel, payload) => {
-  const job = new ThreadJob(link, channel);
+  const job = new ThreadJob(host, link, channel);
   const { target, isFeed, isExclusive, isBare, options, trace } = payload;
   const watched = isFeed || isExclusive ? null : host.watching(target);
   try {

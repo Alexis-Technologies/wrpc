@@ -348,7 +348,8 @@ of its own `serveWorker()` options.
 | `worker.blocked` | warn, then debug | Written by the thread itself: calls that share it held its loop for `ms` (`targets`, `group`, `slot`) — one of them computes, and wants [`exclusive: true`](./workers#exclusive) |
 | `worker.operation` | warn | Something a handler of a thread said for its client could not be done (`operation`, `method`, `err`): an event to a client that is gone |
 | `worker.missing` | error | A server made after `start()` means to run what its group does not hold (`target`, `err`). One made before it fails the start instead |
-| `link.listener` | error | Something wRPC runs on a frame of another thread threw (`err`): a defect, worth a report |
+| `link.listener` | error | What runs on a frame of another thread threw (`err`): a function of yours, as the `onAdmitted` of `context.watch()`, or a defect of wRPC's, worth a report |
+| `link.frame` | error | Something wRPC sends to another thread could not be cloned (`err`): the call it was for fails, the others beside it do not. A defect, worth a report |
 | `listener.spawn`, `listener.lost` | error | A listener of yours for that event of a group threw |
 
 ### Client events

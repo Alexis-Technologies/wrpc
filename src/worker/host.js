@@ -70,6 +70,10 @@ class WorkerHost {
   #turnedAt = 0;
   #looking = null;
   #levels = lineLevels();
+  // The streams that handlers of other threads' calls have open, and who
+  // waits for the last of them.
+  #streams = 0;
+  #onStreamed = null;
 
   constructor(given) {
     this.#given = given;
@@ -100,8 +104,7 @@ class WorkerHost {
 
   /** What others mean to run here, and this thread does not hold. */
   check(expected) {
-    if (this.rpc === null) return ['it has no router'];
-    return missingIn(this.rpc.router, expected);
+    return missingIn(this.rpc?.router ?? null, expected);
   }
 
   /** Another thread of the process will ask this one too, over a port of its own. */
@@ -205,12 +208,36 @@ class WorkerHost {
     return typeof address === 'object' ? address : null;
   }
 
+  /** A handler's: it opened a stream of its client's; answers what says that it is over. */
+  streaming() {
+    this.#streams++;
+    return () => {
+      this.#streams--;
+      if (this.#streams === 0) this.#onStreamed?.();
+    };
+  }
+
+  // A call is answered, and what its handler left open goes on: a thread that
+  // was let go of cut the downloads of clients who had not gone anywhere.
+  async #streamed(drain) {
+    if (this.#streams === 0 || drain === 0) return;
+    let timer = null;
+    await new Promise((resolve) => {
+      this.#onStreamed = resolve;
+      timer = setTimeout(resolve, drain);
+    });
+    clearTimeout(timer);
+  }
+
   async stop({ drain = 0 } = {}) {
-    if (this.#server !== null) return void (await this.#server.close({ drain }));
-    if (!this.#isGiven) {
-      await this.rpc.drain(drain);
-      await this.rpc.close();
+    const streamed = this.#streamed(drain);
+    if (this.#server !== null) {
+      await this.#server.close({ drain });
+      return streamed;
     }
+    if (!this.#isGiven) await this.rpc.drain(drain);
+    await streamed;
+    if (!this.#isGiven) await this.rpc.close();
     if (this.#onStop !== null) await this.#onStop();
   }
 }

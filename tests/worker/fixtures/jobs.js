@@ -48,6 +48,8 @@ const router = defineRouter(
         if (how === 'coded') throw new WrpcError('No', { code: 409, details: { left: 0 } });
         if (how === 'returned') return new WrpcError('No', { code: 409 });
         if (how === 'result') return { fn() {} };
+        // As a library does that keeps an object where the text belongs.
+        if (how === 'odd') throw Object.assign(new Error('x'), { message: { fn() {} } });
         throw new TypeError('internal words');
       }),
       wait: work(async ({ signal }, { ms }) => {

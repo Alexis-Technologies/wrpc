@@ -33,12 +33,25 @@ const cloneable = (value) => {
   }
 };
 
+// Texts, whatever the application made of them: a description goes in a batch
+// with the frames of others, and what cannot be cloned there took the thread
+// down with all it was doing.
+const textOf = (value) => {
+  if (typeof value === 'string') return value;
+  try {
+    return String(value);
+  } catch {
+    // Neither is it a text, nor does it make one.
+    return '';
+  }
+};
+
 const describeError = (error, depth = 0) => {
   if (!(error instanceof Error) && typeof error?.message !== 'string') {
-    return { name: 'Error', message: String(error), stack: '' };
+    return { name: 'Error', message: textOf(error), stack: '' };
   }
   const { code, details, expose, statusCode, cause } = error;
-  const said = { name: `${error.name}`, message: error.message, stack: `${error.stack ?? ''}` };
+  const said = { name: textOf(error.name), message: textOf(error.message), stack: textOf(error.stack ?? '') };
   if (typeof code === 'number' || typeof code === 'string') said.code = code;
   if (details !== undefined) said.details = cloneable(details);
   if (typeof expose === 'boolean') said.expose = expose;
@@ -68,11 +81,12 @@ const restoreError = (said) => {
 
 // What a caller is told when no thread can do its work, `reason` in the
 // details for whoever retries: `worker-lost` (the thread died under it),
-// `worker-queue-full`, `worker-feeds-full`, `worker-unavailable` (no thread
-// stays up), `worker-closed`.
+// `worker-queue-full`, `worker-queue-timeout`, `worker-feeds-full`,
+// `worker-unavailable` (no thread stays up), `worker-closed`.
 const REASONS = {
   'worker-lost': 'Worker thread is gone',
   'worker-queue-full': 'Worker queue is full',
+  'worker-queue-timeout': 'No worker thread came free in time',
   'worker-feeds-full': 'Too many subscriptions in the worker group',
   'worker-unavailable': 'No worker thread is available',
   'worker-closed': 'Worker group is closed',

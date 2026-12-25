@@ -338,6 +338,14 @@ describe('the threads behind a call', () => {
     assert.ok(worst < 100, `this thread stood for ${worst.toFixed(0)} ms`);
   });
 
+  it('should fail alone when what it threw cannot be cloned', async (t) => {
+    const { api, pool } = await boot(t);
+    const beside = api.job.wait({ ms: 150 });
+    await assert.rejects(api.job.fail({ how: 'odd' }), { code: 500 });
+    assert.strictEqual(await beside, pool.threads[0].threadId);
+    assert.strictEqual(pool.stats.restarts, 0);
+  });
+
   it('should finish a computation somebody waits for, whoever leaves the thread beside it', async (t) => {
     const { api, pool, url } = await boot(t, { stallTimeout: 100 });
     const other = await connectClient(t, url, { logger: false });
@@ -397,6 +405,7 @@ describe('the threads behind a call', () => {
     await assert.rejects(pool.run('room/join', { room: 'r' }), { name: 'TypeError' });
     await assert.rejects(pool.run('job/echo', { fn() {} }), { code: 500, message: /its arguments cannot be cloned/ });
     await assert.rejects(pool.run(7), { name: 'ArgumentError' });
+    await assert.rejects(pool.run({ file: './handler.js' }), { name: 'ArgumentError', message: /absolute path/ });
     await assert.rejects(pool.run('job/echo', {}, { timeout: -1 }), { name: 'ArgumentError' });
     const bytes = new Uint8Array(8);
     assert.strictEqual((await pool.run('job/echo', transfer({ bytes }, [bytes.buffer]))).bytes.length, 8);
@@ -442,6 +451,11 @@ describe('what a group is held to', () => {
     refused({ group: 7 }, /worker\.group/);
     refused({ group: 'cpu', exclusive: 1 }, /worker\.exclusive/);
     refused({ group: 'cpu', file: '/x.js', name: 7 }, /worker\.name/, {});
+    refused({ group: 'cpu', file: './x.js' }, /a\/b: worker\.file must be an absolute path or a file: URL/, {});
+    refused({ group: 'cpu', exclusive: true }, /a\/b: worker\.exclusive is for a call/, {
+      handler,
+      kind: 'subscription',
+    });
     refused('cpu', /worker must be true or an object/);
     refused({ group: 'cpu', file: '/x.js' }, /requires a handler function, or worker/);
     assert.throws(() => procedure({ worker: { group: 'cpu' } }), { name: 'ConfigError' });

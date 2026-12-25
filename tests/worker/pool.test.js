@@ -100,6 +100,8 @@ describe('createWorkers', () => {
     refused({ cpu: { file, sise: 2 } }, /unknown option 'sise'/);
     refused({ cpu: { file, size: 0 } }, /size must be a positive integer/);
     refused({ cpu: { file, queue: { max: 1 } } }, /unknown option 'max'/);
+    refused({ cpu: { file, queue: { timeout: -1 } } }, /queue\.timeout must be a number of milliseconds/);
+    refused({ cpu: { file: new URL('https://example.com/cpu.js') } }, /absolute path or a file: URL/);
     refused({ cpu: { file, restart: { min: 0 } } }, /restart\.min/);
     refused({ cpu: { file } }, /unknown option 'loger'/, { loger: false });
     assert.throws(() => createWorkers({ cpu: { file } }).pool('gpu'), /no worker group 'gpu': there are cpu/);
@@ -177,6 +179,32 @@ describe('giving work to a group', () => {
     await assert.rejects(pool.claim({ signal: controller.signal }), /changed my mind/);
     held.release();
     assert.strictEqual(pool.stats.calls, 0);
+  });
+
+  it('should keep nobody waiting past the timeout of its queue, its threads up or never started', async (t) => {
+    const { pool } = await boot(t, { size: 1, concurrency: 1, maxFeeds: 1, queue: { timeout: 60 } });
+    const held = await pool.claim();
+    const late = { code: 503, details: { reason: 'worker-queue-timeout' } };
+    const started = Date.now();
+    await Promise.all([
+      assert.rejects(pool.claim(), late),
+      assert.rejects(pool.claim({ exclusive: true }), late),
+      assert.rejects(pool.run('math/add', { a: 1, b: 2 }), late),
+    ]);
+    assert.ok(Date.now() - started >= 55);
+    assert.strictEqual(pool.stats.queued, 0);
+    held.release();
+    // The thread kept for the exclusive one is anybody's again.
+    assert.strictEqual(await pool.run('math/add', { a: 1, b: 2 }), 3);
+    const idle = createWorkers({ cpu: { file: fixture('plain.js'), queue: { timeout: 20 } } }, { logger: false });
+    t.after(() => idle.close());
+    await assert.rejects(idle.pool('cpu').claim({ use: 'session' }), late);
+    const patient = createWorkers({ cpu: { file: fixture('plain.js'), queue: { timeout: 0 } } }, { logger: false });
+    const waiting = assert.rejects(patient.pool('cpu').claim(), { details: { reason: 'worker-closed' } });
+    await sleep(50);
+    assert.strictEqual(patient.pool('cpu').stats.queued, 1);
+    await patient.close();
+    await waiting;
   });
 
   it('should give an exclusive call a thread to itself, and no shared call after it', async (t) => {

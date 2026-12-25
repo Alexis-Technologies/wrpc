@@ -8,6 +8,7 @@ const { Link, Moved, HIGH_WATER_MARK, VALUE_WEIGHT } = require('../../src/worker
 const { describeError, restoreError, unavailable } = require('../../src/worker/errors.js');
 const { WrpcError, ConfigError } = require('../../src/errors.js');
 const { waitFor } = require('../helpers/wait.js');
+const { recorder } = require('../helpers/recorder.js');
 
 const linked = (t, options = {}) => {
   const { port1, port2 } = new MessageChannel();
@@ -106,6 +107,24 @@ describe('Link', () => {
       [1, 3],
     );
     assert.strictEqual(opened.length, 1);
+  });
+
+  it('should post a batch frame by frame where one of its frames cannot be cloned, and say which it was', async (t) => {
+    const log = recorder();
+    const { near, far } = linked(t, { logger: log.writer });
+    const opened = collect(far);
+    const [one, other] = [near.open('call', null), near.open('call', null)];
+    let closed = null;
+    one.onClose = () => (closed = 'closed');
+    one.write(1, 'before');
+    one.write(2, { fn() {} });
+    other.write(3, new Uint8Array([1, 2]));
+    await waitFor(() => opened[1]?.messages.length === 1 && opened[0].closed !== undefined, 'both channels');
+    assert.deepStrictEqual(opened[0].messages, [[1, 'before']]);
+    assert.match(opened[0].closed.message, /cannot be cloned/);
+    assert.strictEqual(closed, 'closed');
+    assert.deepStrictEqual(Array.from(opened[1].messages[0][1]), [1, 2]);
+    assert.strictEqual(log.find('link.frame').err.name, 'DataCloneError');
   });
 
   it('should answer false past the high-water mark and drain once the other end took it', async (t) => {
@@ -249,6 +268,9 @@ describe('the errors between threads', () => {
     assert.strictEqual(depth, 3);
     assert.strictEqual(restoreError(describeError('just text')).message, 'just text');
     assert.strictEqual(restoreError(describeError(Symbol('s'))).message, 'Symbol(s)');
+    const odd = Object.assign(new Error('x'), { message: { __proto__: null }, name: Symbol('n'), stack: undefined });
+    const { name, message } = restoreError(structuredClone(describeError(odd)));
+    assert.deepStrictEqual([name, message], ['Symbol(n)', '']);
   });
 
   it('should say why there is no thread in a 503 the peer may read', () => {
