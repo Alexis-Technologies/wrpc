@@ -963,6 +963,11 @@ export interface ServerOptions extends RpcServerOptions {
   host?: string;
   port?: number;
   protocol?: string;
+  /**
+   * Nagle's algorithm on the sockets of the built-in listener. Default false:
+   * a small message leaves at once. With `true` the second of two waits for
+   * the first one's ACK — about 40 ms on Linux.
+   */
   nagle?: boolean;
   key?: string;
   cert?: string;

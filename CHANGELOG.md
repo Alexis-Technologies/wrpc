@@ -643,6 +643,13 @@ narrower promise — see
   heard the message, and the span of the ask said `ok`. It is `cluster.ask.failed`
   in the log of the node that failed, and an error on the span — as is an ask that
   was refused. In every release that has `cluster.respond`.
+- **A small message right behind another waited 40 ms on Linux.** `Server` turned
+  Nagle's algorithm on, which `node:http` has off, and it holds a packet until the
+  one before it is acknowledged, while Linux holds that acknowledgement back: an
+  event sent after an answer, a feed's next value, the answers of many calls at
+  once. `nagle` is `false` by default now, `true` is how it was. A hundred calls at
+  once over one socket went from 11,000 a second to 190,000 on the same machine,
+  in as many packets. In every release; under fastify and express it never was.
 - **An adapter given an `rpc` took a WebSocket from any origin**, whatever
   `cors.origins` that `RpcServer` was built with: the list held over HTTP alone, so
   a page of another site could open a socket with the cookies of its visitor. The

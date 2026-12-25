@@ -226,8 +226,8 @@ describe('Context#join: an identity no call was admitted as', () => {
       else await timers.setTimeout(30);
       rpc.to('r').emit('x/said', 'after it');
       // One socket keeps its order: what the room said is here before the answer
-      // to a call made after it. A pause said nothing either way — on Linux an
-      // event right behind an answer takes 40 ms (Nagle, a delayed ACK).
+      // to a call made after it. A pause said nothing either way: how long an
+      // event takes is the network's.
       await socket.call('p/open', { room: 'another' });
       assert.deepEqual(socket.said(), verdict === 'yes' ? ['after it'] : []);
       assert.equal(rpc.rooms.count('r'), verdict === 'yes' ? 1 : 0);

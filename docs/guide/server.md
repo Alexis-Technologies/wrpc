@@ -84,7 +84,7 @@ nearest level wins field by field — see [Levels](./router#levels).
 | `host` / `port` | — | Passed to `listen()`. Port `0` binds a free one. |
 | `protocol` | `'https'` | `'http'` uses `node:http`; anything else uses `node:https`. |
 | `key` / `cert` / `SNICallback` | — | TLS material, forwarded to `https.createServer`. |
-| `nagle` | `true` | `false` sets `noDelay` on the listener. |
+| `nagle` | `false` | Nagle's algorithm on the listener's sockets. `true` holds a small message until the one before it is acknowledged, up to 40 ms on Linux. What one turn sends leaves in one write either way, so `true` can save packets only where small messages follow each other faster than a round trip — a feed of ticks to a distant phone — and pays for it in delay. A standalone engine and the adapters' own servers do not read it. |
 | `engine` | `createNodeEngine()` | The WebSocket [engine](../reference/engine). |
 | `ws` | `{}` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, `perMessageDeflate`, … Compression is **off** until you pass `perMessageDeflate` — see [performance](./performance#compression-is-off-by-default). |
 | `maxBodySize` | 10 MiB | Request-body cap in bytes for the built-in HTTP path. |

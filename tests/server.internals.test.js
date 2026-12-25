@@ -12,6 +12,7 @@ const { defineRouter, procedure } = require('../src/rpc/router.js');
 const { handleRpc, handleMessage, handleBinary } = require('../src/rpc/dispatcher.js');
 const { chunkEncode } = require('../src/chunks.js');
 const { WrpcWritable } = require('../src/streams.js');
+const { bootServer } = require('./helpers/server.js');
 
 const noop = () => {};
 const quiet = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
@@ -434,6 +435,43 @@ const createServer = async (options = {}) => {
 };
 
 describe('Server internals', () => {
+  it('should send without Nagle on http and https, unless `nagle: true` asks for it', () => {
+    for (const protocol of ['http', 'https']) {
+      const noDelay = (options) => new Server({ router, protocol, logger: quiet, ...options }).httpServer.noDelay;
+      assert.equal(noDelay({}), true, protocol);
+      assert.equal(noDelay({ nagle: undefined }), true, protocol);
+      assert.equal(noDelay({ nagle: false }), true, protocol);
+      assert.equal(noDelay({ nagle: true }), false, protocol);
+    }
+  });
+
+  // What the option is about, and only Linux shows: it holds an ACK back for
+  // 40 ms, and with Nagle the second of two small messages waited for it.
+  it('should deliver a small message right behind another at once', async (t) => {
+    const join = procedure({ access: 'public', handler: async (context) => context.client.join('r') });
+    const { server, url } = await bootServer(t, { router: defineRouter({ p: { join } }) });
+    const socket = new WebSocket(url);
+    t.after(() => socket.close());
+    await new Promise((resolve) => (socket.onopen = resolve));
+    const waits = [];
+    for (let i = 0; i < 10; i++) {
+      const answered = Promise.withResolvers();
+      const heard = Promise.withResolvers();
+      socket.onmessage = ({ data }) => {
+        for (const { type } of [].concat(JSON.parse(data))) (type === 'event' ? heard : answered).resolve();
+      };
+      socket.send(JSON.stringify({ type: 'call', id: `c${i}`, method: 'p/join', args: {} }));
+      await answered.promise;
+      const sent = performance.now();
+      server.to('r').emit('x/said', i);
+      await heard.promise;
+      waits.push(performance.now() - sent);
+      await timers.setTimeout(5);
+    }
+    // The best of ten: a busy machine makes some of them late, Nagle all.
+    assert.ok(Math.min(...waits) < 20, `${waits.map((ms) => ms.toFixed(1)).join(', ')} ms`);
+  });
+
   it('should serve REST-style RPC via /api/unit/method?params', async (t) => {
     const { server, port } = await createServer();
     t.after(() => server.close());

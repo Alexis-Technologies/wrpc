@@ -147,7 +147,11 @@ class Server extends Emitter {
   }
 
   #init(wsOptions, cors) {
-    const { protocol, nagle = true, key, cert, SNICallback } = this.#options;
+    // Off, as node:http has it: with Nagle the second of two small messages —
+    // an event behind an answer, a feed's next value — waited on Linux for an
+    // ACK its receiver holds back, 40 ms. What one turn sends the engine
+    // corks into one write either way.
+    const { protocol, nagle = false, key, cert, SNICallback } = this.#options;
     const proto = protocol === 'http' ? http : https;
     const opt = { key, cert, noDelay: !nagle, SNICallback };
     this.httpServer = proto.createServer(opt);
