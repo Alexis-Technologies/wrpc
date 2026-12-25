@@ -1,13 +1,8 @@
 'use strict';
 
 // A group of threads wRPC runs itself: started together, given work by how
-// busy each is, replaced when one dies or stops answering, let go of in turn.
-//
-// Work shares a thread, up to `concurrency` calls of it, and an `exclusive`
-// call waits for one with no other call. It gets there because the group
-// stops giving a thread new calls once an exclusive one waits for it: without
-// that a steady stream of shared calls would hold it off for good. Feeds and
-// sessions have no end to wait for, so nothing waits for them.
+// busy each is (queue.js), replaced when one dies or stops answering, let go
+// of in turn.
 
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
@@ -22,6 +17,8 @@ const { checkUse } = require('./port.js');
 const { Link, LINK_VERSION } = require('./link.js');
 const { listeningOf } = require('./listen.js');
 const { WorkerError, unavailable } = require('./errors.js');
+const { Thread } = require('./thread.js');
+const { Queue } = require('./queue.js');
 const { runTarget } = require('./handlers.js');
 const { OFF } = require('./metrics.js');
 
@@ -121,94 +118,6 @@ const normalizeGroup = (name, options) => {
   };
 };
 
-// One thread of a group, from its start to its end; the thread that replaces
-// it is another. `state`: 'starting' → 'loaded' → 'ready' → 'draining' →
-// 'gone'.
-class Thread {
-  state = 'starting';
-  worker = null;
-  link = null;
-  calls = 0;
-  feeds = 0;
-  sessions = 0;
-  // An exclusive call runs here, or waits for the calls of this thread to end.
-  isCaptured = false;
-  isReserved = false;
-  isSuspect = false;
-  readyAt = 0;
-  // Where its server listens, when it said.
-  address = null;
-  // Why it died, when it said so before it did.
-  error = null;
-  // Settled once the thread is really over.
-  exited = null;
-  // Told when the last call of a thread that is let go of ends.
-  onIdle = null;
-  // What it said of itself once it had loaded.
-  facts = null;
-  // The threads that hold a link of their own to this one, by their keys.
-  peers = new Set();
-
-  constructor(group, slot, serial) {
-    this.group = group;
-    this.slot = slot;
-    this.serial = serial;
-    this.key = `${group}-${slot}#${serial}`;
-  }
-
-  get threadId() {
-    return this.worker?.threadId ?? this.facts?.threadId ?? 0;
-  }
-
-  get isIdle() {
-    return this.calls === 0;
-  }
-
-  /**
-   * The way to this thread for `asker`, another one: the key it keeps its
-   * link under, and the port of a new one, or null where it has one.
-   */
-  share(asker) {
-    if (this.peers.has(asker)) return { key: this.key, port: null };
-    const { port1, port2 } = new MessageChannel();
-    this.peers.add(asker);
-    this.link.notify('peer', { port: port2 }, [port2]);
-    return { key: this.key, port: port1 };
-  }
-}
-
-class Ticket {
-  #pool;
-  #thread;
-  #use;
-  #isReleased = false;
-
-  constructor(pool, thread, use) {
-    this.#pool = pool;
-    this.#thread = thread;
-    this.#use = use;
-  }
-
-  get link() {
-    return this.#thread.link;
-  }
-
-  release() {
-    if (this.#isReleased) return;
-    this.#isReleased = true;
-    this.#pool.released(this.#thread, this.#use);
-  }
-
-  overdue() {
-    if (!this.#isReleased) this.#pool.suspect(this.#thread);
-  }
-
-  /** The way to its thread for another one (Thread#share). */
-  share(asker) {
-    return this.#thread.share(asker);
-  }
-}
-
 class WorkerPool extends Emitter {
   #options;
   #log;
@@ -219,13 +128,8 @@ class WorkerPool extends Emitter {
   #timers = new Set();
   #watch = null;
   #serials = 0;
-  #cursor = 0;
   #restarts = 0;
-  // Who waits, in the order they came, by what they wait for.
-  #calls = new Map();
-  #exclusive = new Map();
-  #others = new Map();
-  #sequence = 0;
+  #queue;
   #state = 'idle'; // 'idle' → 'starting' → 'started' → 'closing' → 'closed'
   #closing = null;
   // What the threads are told and may ask: the supervisor's (workers.js).
@@ -239,6 +143,7 @@ class WorkerPool extends Emitter {
     this.#log = createLoggerWriter(logger).child({ component: 'worker', group: name });
     this.#supervisor = supervisor;
     this.#metrics = metrics;
+    this.#queue = new Queue({ threads: this.#threads, limits: this.#options, metrics, owner: this });
   }
 
   get size() {
@@ -259,7 +164,7 @@ class WorkerPool extends Emitter {
       stats.feeds += thread.feeds;
       stats.sessions += thread.sessions;
     }
-    stats.queued = this.#calls.size + this.#exclusive.size + this.#others.size;
+    stats.queued = this.#queue.size;
     return stats;
   }
 
@@ -342,27 +247,13 @@ class WorkerPool extends Emitter {
     if (this.#state === 'closing' || this.#state === 'closed') return this.#refuse('worker-closed');
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.#isDown()) return this.#refuse('worker-unavailable');
-    const queue = this.#queueOf(use, exclusive);
-    const thread = queue.size === 0 ? this.#threadFor(use, exclusive) : null;
-    if (thread !== null) return Promise.resolve(this.#grant(thread, use, exclusive));
+    const ticket = this.#queue.take(use, exclusive);
+    if (ticket !== null) return Promise.resolve(ticket);
     if (use === 'feed' && this.stats.ready > 0) return this.#refuse('worker-feeds-full');
-    if (this.stats.queued >= this.#options.queueSize) return this.#refuse('worker-queue-full');
-    return new Promise((resolve, reject) => {
-      const id = ++this.#sequence;
-      const waiting = { use, exclusive, resolve, reject, signal, onAbort: null, since: performance.now() };
-      if (signal !== null) {
-        waiting.onAbort = () => {
-          queue.delete(id);
-          this.#metrics.queued(-1);
-          reject(signal.reason);
-          this.#pump();
-        };
-        signal.addEventListener('abort', waiting.onAbort, { once: true });
-      }
-      queue.set(id, waiting);
-      this.#metrics.queued(1);
-      this.#pump();
-    });
+    if (this.#queue.size >= this.#options.queueSize) return this.#refuse('worker-queue-full');
+    const waiting = this.#queue.wait(use, exclusive, signal, () => this.#pump());
+    this.#pump();
+    return waiting;
   }
 
   #refuse(reason) {
@@ -375,11 +266,6 @@ class WorkerPool extends Emitter {
     return runTarget(this, target, args, options);
   }
 
-  #queueOf(use, exclusive) {
-    if (use !== 'call') return this.#others;
-    return exclusive ? this.#exclusive : this.#calls;
-  }
-
   // Every thread died twice in a row or more: a call that waited for the next
   // one would wait out its deadline, and one with no deadline for good.
   #isDown() {
@@ -389,51 +275,9 @@ class WorkerPool extends Emitter {
     return false;
   }
 
-  // The least busy thread that may take it, in turn among the equals.
-  #threadFor(use, exclusive) {
-    const threads = Array.from(this.#threads.values());
-    let best = null;
-    this.#cursor++;
-    for (let i = 0; i < threads.length; i++) {
-      const thread = threads[(this.#cursor + i) % threads.length];
-      if (thread.state !== 'ready' || !this.#takes(thread, use, exclusive)) continue;
-      if (best === null || this.#load(thread, use) < this.#load(best, use)) best = thread;
-    }
-    return best;
-  }
-
-  #takes(thread, use, exclusive) {
-    if (use === 'session') return true;
-    if (use === 'feed') return thread.feeds < this.#options.maxFeeds;
-    if (thread.isCaptured) return false;
-    if (exclusive) return thread.isIdle;
-    return !thread.isReserved && thread.calls < this.#options.concurrency;
-  }
-
-  #load(thread, use) {
-    return use === 'call' ? thread.calls : thread.feeds + thread.sessions;
-  }
-
-  #grant(thread, use, exclusive) {
-    if (use === 'call') thread.calls++;
-    else if (use === 'feed') thread.feeds++;
-    else thread.sessions++;
-    if (exclusive && use === 'call') {
-      thread.isCaptured = true;
-      thread.isReserved = false;
-    }
-    this.#metrics.active(use, 1);
-    return new Ticket(this, thread, use);
-  }
-
   /** A ticket's: its work is over. */
   released(thread, use) {
-    this.#metrics.active(use, -1);
-    if (use === 'call') {
-      thread.calls--;
-      if (thread.isIdle) thread.isCaptured = false;
-    } else if (use === 'feed') thread.feeds--;
-    else thread.sessions--;
+    this.#queue.released(thread, use);
     if (thread.state === 'draining' && thread.isIdle) thread.onIdle?.();
     this.#pump();
   }
@@ -441,101 +285,13 @@ class WorkerPool extends Emitter {
   // Gives what came free to whoever waits for it.
   #pump() {
     if (this.#state !== 'started') return;
-    if (this.#isDown()) return this.#refuseAll('worker-unavailable');
-    this.#serveAll(this.#others);
-    do this.#unreserve();
-    while (this.#serveCalls());
-    this.#reserve();
-  }
-
-  #serve(queue, id, waiting, thread) {
-    queue.delete(id);
-    this.#metrics.queued(-1);
-    this.#metrics.waited(waiting.since);
-    waiting.signal?.removeEventListener('abort', waiting.onAbort);
-    waiting.resolve(this.#grant(thread, waiting.use, waiting.exclusive));
-  }
-
-  #serveAll(queue) {
-    for (const entry of queue) {
-      const thread = this.#threadFor(entry[1].use, false);
-      if (thread === null) return;
-      this.#serve(queue, entry[0], entry[1], thread);
-    }
-  }
-
-  // The calls that share and the exclusive ones, by who came first: either
-  // kind served ahead of the other would starve it in a group of one. True
-  // once an exclusive one got its thread, which may leave another reserved
-  // for nobody.
-  #serveCalls() {
-    let isShareable = true;
-    while (this.#calls.size + this.#exclusive.size > 0) {
-      const shared = isShareable ? this.#calls.entries().next().value : undefined;
-      const exclusive = this.#exclusive.entries().next().value;
-      const isShared = shared !== undefined && (exclusive === undefined || shared[0] < exclusive[0]);
-      if (isShared) {
-        const thread = this.#threadFor('call', false);
-        if (thread === null) isShareable = false;
-        else this.#serve(this.#calls, shared[0], shared[1], thread);
-        continue;
-      }
-      const thread = exclusive === undefined ? null : this.#threadFor('call', true);
-      if (thread === null) return void (isShareable && this.#serveAll(this.#calls));
-      this.#serve(this.#exclusive, exclusive[0], exclusive[1], thread);
-      return true;
-    }
-    return false;
-  }
-
-  // A thread for each exclusive call that waits, the least busy first — all
-  // but one of the threads, so that the calls that share still have one. A
-  // group of one gives it up: the calls and the exclusive ones take turns.
-  #reserve() {
-    let wanted = this.#exclusive.size;
-    let taken = 0;
-    let ready = 0;
-    for (const thread of this.#threads.values()) {
-      if (thread.state !== 'ready') continue;
-      ready++;
-      if (thread.isReserved) wanted--;
-      if (thread.isReserved || thread.isCaptured) taken++;
-    }
-    while (wanted > 0 && taken < Math.max(1, ready - 1)) {
-      const thread = this.#threadFor('call', false);
-      if (thread === null) return;
-      thread.isReserved = true;
-      taken++;
-      wanted--;
-    }
-  }
-
-  #unreserve() {
-    let wanted = this.#exclusive.size;
-    for (const thread of this.#threads.values()) {
-      if (!thread.isReserved) continue;
-      if (wanted === 0) thread.isReserved = false;
-      else wanted--;
-    }
+    if (this.#isDown()) return this.#queue.refuseAll('worker-unavailable');
+    this.#queue.pump();
   }
 
   // One that listens and hangs has no work the group would miss.
   #lookAfter() {
     for (const thread of this.#threads.values()) if (thread.state === 'ready') void this.suspect(thread);
-  }
-
-  #refuseAll(reason) {
-    const queues = [this.#calls, this.#exclusive, this.#others];
-    for (let i = 0; i < queues.length; i++) {
-      const waiting = Array.from(queues[i].values());
-      queues[i].clear();
-      for (let j = 0; j < waiting.length; j++) {
-        waiting[j].signal?.removeEventListener('abort', waiting[j].onAbort);
-        this.#metrics.queued(-1);
-        this.#metrics.refused(reason);
-        waiting[j].reject(unavailable(reason));
-      }
-    }
   }
 
   // The life of a thread
@@ -793,7 +549,7 @@ class WorkerPool extends Emitter {
     for (const timer of this.#timers) clearTimeout(timer);
     this.#timers.clear();
     clearInterval(this.#watch);
-    this.#refuseAll('worker-closed');
+    this.#queue.refuseAll('worker-closed');
     const ending = [];
     for (const thread of this.#starts) ending.push(this.#end(thread));
     for (const thread of this.#threads.values()) ending.push(this.#retire(thread, drain));

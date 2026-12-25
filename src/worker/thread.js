@@ -1,0 +1,97 @@
+'use strict';
+
+// One thread of a group as its owner sees it, and the right to it that work
+// is given. Who gets one is queue.js', how it comes and goes pool.js'.
+
+const { MessageChannel } = require('node:worker_threads');
+
+// One thread of a group, from its start to its end; the thread that replaces
+// it is another. `state`: 'starting' → 'loaded' → 'ready' → 'draining' →
+// 'gone'.
+class Thread {
+  state = 'starting';
+  worker = null;
+  link = null;
+  calls = 0;
+  feeds = 0;
+  sessions = 0;
+  // An exclusive call runs here, or waits for the calls of this thread to end.
+  isCaptured = false;
+  isReserved = false;
+  isSuspect = false;
+  readyAt = 0;
+  // Where its server listens, when it said.
+  address = null;
+  // Why it died, when it said so before it did.
+  error = null;
+  // Settled once the thread is really over.
+  exited = null;
+  // Told when the last call of a thread that is let go of ends.
+  onIdle = null;
+  // What it said of itself once it had loaded.
+  facts = null;
+  // The threads that hold a link of their own to this one, by their keys.
+  peers = new Set();
+
+  constructor(group, slot, serial) {
+    this.group = group;
+    this.slot = slot;
+    this.serial = serial;
+    this.key = `${group}-${slot}#${serial}`;
+  }
+
+  get threadId() {
+    return this.worker?.threadId ?? this.facts?.threadId ?? 0;
+  }
+
+  get isIdle() {
+    return this.calls === 0;
+  }
+
+  /**
+   * The way to this thread for `asker`, another one: the key it keeps its
+   * link under, and the port of a new one, or null where it has one.
+   */
+  share(asker) {
+    if (this.peers.has(asker)) return { key: this.key, port: null };
+    const { port1, port2 } = new MessageChannel();
+    this.peers.add(asker);
+    this.link.notify('peer', { port: port2 }, [port2]);
+    return { key: this.key, port: port1 };
+  }
+}
+
+/** The right to `thread` for one piece of work (port.js); `owner` is told what becomes of it. */
+class Ticket {
+  #owner;
+  #thread;
+  #use;
+  #isReleased = false;
+
+  constructor(owner, thread, use) {
+    this.#owner = owner;
+    this.#thread = thread;
+    this.#use = use;
+  }
+
+  get link() {
+    return this.#thread.link;
+  }
+
+  release() {
+    if (this.#isReleased) return;
+    this.#isReleased = true;
+    this.#owner.released(this.#thread, this.#use);
+  }
+
+  overdue() {
+    if (!this.#isReleased) this.#owner.suspect(this.#thread);
+  }
+
+  /** The way to its thread for another one (Thread#share). */
+  share(asker) {
+    return this.#thread.share(asker);
+  }
+}
+
+module.exports = { Thread, Ticket };

@@ -7,7 +7,7 @@ Cross-cutting rules — the protocol revision, no runtime dependencies, commands
 ## Who does what
 
 - `workers.js` — `createWorkers()`: the groups by name, in the thread that made them, the OWNER of every queue. It grants tickets and introduces threads to each other (`Thread#share`: a port for the two); a payload never passes through it. Groups that listen come up last and go first; `#fallback` (the group of a procedure that names none) never counts them.
-- `pool.js` — a group wRPC runs itself; `piscina/index.js` — one over an injected Piscina, whose `links` are a `WorkerPool` with a `spawn` that holds a long task. Both are the contract of `port.js` (`claim() → ticket`), held to it by `runWorkerPoolContract` in `tests/worker/pool-contract.js`: a new kind of group is one more harness there.
+- `pool.js` — a group wRPC runs itself: how its threads (`thread.js`) come, are replaced and go; who gets one and who waits is `queue.js`. `piscina/index.js` — a group over an injected Piscina, whose `links` are a `WorkerPool` with a `spawn` that holds a long task. Both are the contract of `port.js` (`claim() → ticket`), held to it by `runWorkerPoolContract` in `tests/worker/pool-contract.js`: a new kind of group is one more harness there.
 - `link.js` — one `MessagePort` between two threads, many channels over it. `host.js`, `entry.js` — the inside of a thread. `remote.js` — the groups as a thread sees them.
 - `handlers.js` (the caller's half) and `context.js` (the thread's) — a handler away from its call; the codes of what they say are in `job.js`. `transport.js` — a client of a server in a thread. `shared.js`, `listen.js` — several servers as one application. `metrics.js` stays out of `src/telemetry/server.js`, which is in browser bundles.
 
