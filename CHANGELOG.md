@@ -38,6 +38,12 @@ narrower promise — see
   `transfer(value, [buffers])` hands a result over without a copy, and
   `threads.pool('cpu').run('images/resize', args)` runs a procedure for code
   that has no client. A group that lacks what is to run in it fails the start.
+- **A group over your Piscina, `@alexify/wrpc/worker/piscina`**:
+  `createPiscinaPool({ piscina, file, links })` in the place of a group. Each
+  call is a task of the instance you hand over, beside your own; `links`
+  threads are held for subscriptions and sessions. A cancelled call is told so
+  and keeps its thread — Piscina's abort, which ends it, is left for one that
+  does not answer. `piscina` stays yours to install, configure and close.
 - **The `worker` client transport**, registered by that subpath: a client of a
   server in another thread. `connect('worker://cpu', { transport: 'worker',
   workers })` holds a session with one thread of the group — calls, events,

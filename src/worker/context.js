@@ -394,6 +394,11 @@ class ThreadJob {
   }
 
   watch(onAdmitted) {
+    // Between its tasks a thread of Piscina stands still, and hears nothing.
+    if (this.#link.isBrief) {
+      const message = 'context.watch() needs a thread that stays: a task of Piscina ends with its call';
+      throw new WrpcError(message, { code: 500 });
+    }
     const id = ++this.#sequence;
     const controller = new AbortController();
     this.#watches.set(id, { controller, onAdmitted });

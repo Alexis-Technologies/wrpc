@@ -143,7 +143,7 @@ class Thread {
   }
 
   get threadId() {
-    return this.worker?.threadId ?? 0;
+    return this.worker?.threadId ?? this.facts?.threadId ?? 0;
   }
 
   get isIdle() {
@@ -523,11 +523,21 @@ class WorkerPool extends Emitter {
     const given = spawn === null ? new Worker(ENTRY, { ...options, name: `${thread.group}-${thread.slot}` }) : null;
     const worker = given ?? spawn(thread.slot);
     const isPort = worker instanceof MessagePort;
-    if (!isPort && typeof worker?.postMessage !== 'function') {
+    // A thread somebody else runs (piscina/index.js): the port of its link,
+    // and how it is ended and known to be over.
+    const isHeld = worker?.port instanceof MessagePort;
+    if (!isPort && !isHeld && typeof worker?.postMessage !== 'function') {
       throw new ConfigError('spawn must answer a Worker or a MessagePort');
     }
     if (isPort) thread.link = new Link(worker, { isOwner: true, logger: this.#log });
-    else {
+    else if (isHeld) {
+      thread.worker = worker;
+      thread.link = new Link(worker.port, { isOwner: true, logger: this.#log });
+      thread.exited = worker.exited.then((error) => {
+        thread.error ??= error;
+        this.#lost(thread);
+      });
+    } else {
       const { port1, port2 } = new MessageChannel();
       thread.worker = worker;
       this.#follow(thread, worker);

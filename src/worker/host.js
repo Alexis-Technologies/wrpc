@@ -12,7 +12,7 @@
 // do), `stop`; `peer` hands it the port of another thread that will ask too.
 
 const { pathToFileURL } = require('node:url');
-const { isMainThread, parentPort } = require('node:worker_threads');
+const { isMainThread, parentPort, threadId } = require('node:worker_threads');
 
 const { ConfigError, ProtocolError } = require('../errors.js');
 const { NO_KEYS } = require('../options.js');
@@ -79,8 +79,8 @@ class WorkerHost {
       this.#server = built;
       this.rpc = built.rpc ?? null;
     } else this.#serve(built);
-    link.onOpen = (channel, payload) => this.#open(link, channel, payload);
-    return { version: LINK_VERSION, expected: this.workers.expected };
+    if (link !== null) link.onOpen = (channel, payload) => this.open(link, channel, payload);
+    return { version: LINK_VERSION, threadId, expected: this.workers.expected };
   }
 
   /** What others mean to run here, and this thread does not hold. */
@@ -92,10 +92,11 @@ class WorkerHost {
   /** Another thread of the process will ask this one too, over a port of its own. */
   peer({ port }) {
     const link = new Link(port, { logger: this.#log });
-    link.onOpen = (channel, payload) => this.#open(link, channel, payload);
+    link.onOpen = (channel, payload) => this.open(link, channel, payload);
   }
 
-  #open(link, channel, payload) {
+  /** Serves what another thread opened a channel for. */
+  open(link, channel, payload) {
     try {
       const serve = SERVED[channel.kind];
       if (serve === undefined) throw new ProtocolError(`Nobody serves '${channel.kind}' in a thread`);
@@ -247,9 +248,14 @@ const answerOn = (port, entryOf) => {
   return link;
 };
 
+// The file's export is taken from there: serveWorker() listens to nobody.
+const drive = () => {
+  isDriven = true;
+};
+
 /** entry.js': waits for the link of this thread among what else its parent may post. */
 const answerGroup = (parent) => {
-  isDriven = true;
+  drive();
   listenTo(parent, ({ file }) => loadEntry(file));
 };
 
@@ -283,4 +289,4 @@ const serveWorker = (given) => {
   return entry;
 };
 
-module.exports = { isEntry, answerGroup, serveWorker };
+module.exports = { isEntry, loadEntry, answerOn, drive, answerGroup, serveWorker };

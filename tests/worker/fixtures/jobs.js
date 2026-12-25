@@ -10,7 +10,7 @@ const { defineRouter, procedure, tracked, WrpcError } = require('../../../index.
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const work = (handler, options = {}) => procedure({ access: 'public', worker: true, handler, ...options });
-const seen = { ended: [], cancelled: [] };
+const seen = { ended: [], cancelled: [], marks: [] };
 
 const spin = (ms) => {
   const until = Date.now() + ms;
@@ -25,6 +25,7 @@ const router = defineRouter(
       here: procedure({ access: 'public', handler: async () => threadId }),
       where: work(async () => threadId),
       seen: work(async () => seen),
+      mark: work(async (_context, { exclusive }) => void seen.marks.push(exclusive)),
       echo: work(async (_context, args) => args),
       types: work(async (_context, args) => ({ at: args.at, kind: args.at?.constructor?.name })),
       whole: work(async (context) => ({

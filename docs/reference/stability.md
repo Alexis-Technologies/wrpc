@@ -10,7 +10,7 @@ holds for contributors.
 `@alexify/wrpc` and its subpaths (`/ws`, `/engine`, `/uws`, `/fastify`,
 `/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/auth/gate`, `/deflate`, `/webrtc`,
 `/wt`, `/protoarray`, `/encryption`, `/broker`, `/broker/redis`, `/broker/nats`,
-`/broker/amqp`, `/broker/kafka`, `/worker`), as typed by the hand-maintained `.d.ts`
+`/broker/amqp`, `/broker/kafka`, `/worker`, `/worker/piscina`), as typed by the hand-maintained `.d.ts`
 beside each entry, is stable under semver — except where a subpath is listed
 under the carve-outs below. The entries live under `src/` and `exports`
 names them, but a deep import into `src/` is **not** addressable and not
@@ -56,8 +56,8 @@ a **minor** (described in the CHANGELOG):
   formats have been reviewed against real deployments
   ([Encryption](../guide/encryption)). TLS is not in this list: it is the
   platform's;
-- **worker threads**, whole: the `@alexify/wrpc/worker` subpath, the
-  contract of a group of threads, the `worker` option of a procedure and
+- **worker threads**, whole: the `@alexify/wrpc/worker` subpath and
+  its `/piscina` adapter, the contract of a group of threads, the `worker` option of a procedure and
   the `workers` option that runs it, and the `worker` client transport —
   until they have been through real deployments.
 

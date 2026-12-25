@@ -76,6 +76,9 @@ class RemoteWorkers {
     this.#log = log;
   }
 
+  // `link` is null in a task of Piscina, which is gone before an answer to
+  // anything of its own could come.
+
   /** What a router's plan runs in the place of a procedure's handler. */
   runner(proc, label) {
     return createRunner(this, this.#own, proc, label);
@@ -113,6 +116,9 @@ class RemoteWorkers {
 
   async claim(group, { use = 'call', exclusive = false, signal = null } = {}) {
     checkUse(use);
+    if (this.#link === null) {
+      throw new ConfigError(`A task of Piscina gives no work to other groups: '${group}' needs a thread that stays`);
+    }
     signal?.throwIfAborted();
     const id = ++this.#sequence;
     const asked = this.#link.request('claim', { id, group, use, exclusive });

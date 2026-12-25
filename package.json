@@ -83,6 +83,9 @@
       ],
       "worker": [
         "./src/worker/index.d.ts"
+      ],
+      "worker/piscina": [
+        "./src/worker/piscina/index.d.ts"
       ]
     }
   },
@@ -190,6 +193,10 @@
     "./worker": {
       "types": "./src/worker/index.d.ts",
       "default": "./src/worker/index.js"
+    },
+    "./worker/piscina": {
+      "types": "./src/worker/piscina/index.d.ts",
+      "default": "./src/worker/piscina/index.js"
     },
     "./package.json": "./package.json"
   },

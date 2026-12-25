@@ -69,12 +69,15 @@ class Workers extends Emitter {
     if (!NAME.test(name)) {
       throw new ConfigError(`createWorkers: '${name}' is no name for a group: letters, digits, '-' and '_'`);
     }
-    if (isWorkerPool(given)) return void this.#groups.set(name, given);
     const supervisor = {
       init: () => ({ groups: this.groups, fallback: this.#fallback() }),
       serve: (thread) => this.#serve(thread),
       gone: (thread) => this.#gone(thread),
     };
+    if (isWorkerPool(given)) {
+      given.bind?.({ name, supervisor, logger });
+      return void this.#groups.set(name, given);
+    }
     const pool = new WorkerPool(name, isEntry(given) ? inThisThread(given) : given, { logger, supervisor });
     pool.on('spawn', (thread) => this.emit('spawn', thread));
     pool.on('lost', (thread) => this.emit('lost', thread));

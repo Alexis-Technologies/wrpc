@@ -15,6 +15,8 @@
 // that the refusal is thrown to whoever sent it; in a batch it would take the
 // frames of everybody else with it.
 
+const { receiveMessageOnPort } = require('node:worker_threads');
+
 const { createLoggerWriter } = require('../logging.js');
 const { ClosedError, ProtocolError } = require('../errors.js');
 const { describeError, restoreError } = require('./errors.js');
@@ -179,10 +181,19 @@ class Link {
     this.flush();
   };
   closed = false;
+  // What it was closed for: the word on whatever is asked of it after that.
+  #failure = null;
+  // Set in a thread that is there for one call and stands still after it
+  // (piscina/thread.js): what would outlive the call is refused.
+  isBrief = false;
   /** Asked for every channel the other end opens: `(channel, payload)`. */
   onOpen = null;
   /** Told once, when the port or the thread behind it is gone. */
   onClose = noop;
+  /** The port closed under the link; what that means is the owner's to say. */
+  onGone = () => this.fail(new ClosedError('The thread is gone'));
+  /** Told whenever the last channel of the link is over. */
+  onIdle = noop;
   /** What the other end may ask and tell, by name: `(payload) => answer`. */
   serve = { __proto__: null };
 
@@ -194,12 +205,12 @@ class Link {
     port.on('messageerror', (error) =>
       this.fail(new ClosedError('A message between threads is lost', { cause: error })),
     );
-    port.on('close', () => this.fail(new ClosedError('The thread is gone')));
+    port.on('close', () => this.onGone());
   }
 
   /** Opens a channel. `payload` is the application's: a DataCloneError is thrown here. */
   open(kind, payload, transfer = undefined) {
-    if (this.closed) throw new ClosedError('The link between the threads is closed');
+    if (this.closed) throw this.#failure;
     const id = this.#nextChannel;
     this.#nextChannel += 2;
     this.postValue(OPEN, id, kind, payload, 0, transfer);
@@ -210,7 +221,7 @@ class Link {
 
   /** Asks the other end; `timeout` in ms, 0 for none. */
   request(name, payload = null, { timeout = 0, transfer = undefined } = {}) {
-    if (this.closed) return Promise.reject(new ClosedError('The link between the threads is closed'));
+    if (this.closed) return Promise.reject(this.#failure);
     const id = ++this.#sequence;
     return new Promise((resolve, reject) => {
       const asked = { resolve, reject, timer: null };
@@ -281,6 +292,18 @@ class Link {
     this.#moved = [];
     this.#weight = 0;
     this.#port.postMessage(batch, moved);
+  }
+
+  /**
+   * Takes what the port holds already, in front of what is learnt another
+   * way: a thread's last words are in it before anybody can know it is gone.
+   */
+  drain() {
+    while (!this.closed) {
+      const held = receiveMessageOnPort(this.#port);
+      if (held === undefined) return;
+      this.#receive(held.message);
+    }
   }
 
   #receive(batch) {
@@ -360,7 +383,7 @@ class Link {
 
   /** A channel's: it is over. */
   forget(id) {
-    this.#channels.delete(id);
+    if (this.#channels.delete(id) && this.#channels.size === 0) this.onIdle();
   }
 
   /** Whether this link keeps its thread alive. */
@@ -383,6 +406,7 @@ class Link {
   fail(error) {
     if (this.closed) return;
     this.closed = true;
+    this.#failure = error;
     this.#queue = [];
     this.#moved = [];
     this.#port.close();

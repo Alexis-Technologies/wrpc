@@ -23,6 +23,9 @@ const WORKER_KEYS = new Set(['group', 'exclusive', 'file', 'name']);
 
 const noop = () => {};
 
+// A group that knows better than its port why there is no thread said so.
+const goneFor = (error) => (error.code === 503 ? error : unavailable('worker-lost', error));
+
 // How a procedure's `worker` option reads: true, or an object.
 const normalizeWorker = (value, label) => {
   const said = value === true ? {} : value;
@@ -257,7 +260,7 @@ class Job {
       this.#channel = openJob(link, payload, moved);
     } catch (error) {
       this.#ticket.release();
-      throw error.name === 'DataCloneError' ? uncloneable(payload, target, error) : unavailable('worker-lost', error);
+      throw error.name === 'DataCloneError' ? uncloneable(payload, target, error) : goneFor(error);
     }
     const { id } = this.#channel;
     jobs.set(id, this);
@@ -266,7 +269,7 @@ class Job {
     this.#channel.onClose = (error) => {
       jobs.delete(id);
       this.#release();
-      if (error !== null) this.onFailure(unavailable('worker-lost', error));
+      if (error !== null) this.onFailure(goneFor(error));
       for (const release of this.#watches.values()) release();
     };
   }

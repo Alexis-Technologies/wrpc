@@ -60,6 +60,12 @@ does in every thread.
 | `exclusive` | The call has its thread [to itself](#exclusive); default `false` |
 | `file`, `name` | In the place of a `handler`: the export of a file only the threads load. `name` defaults to the default export |
 
+Sending a handler away costs the thread of the connection some 10 µs a call
+(`bench/worker-pool.js`): worth it for one that computes for longer than
+that, and for nothing else. What it buys, for forty jobs of 20 ms: the timers
+of that thread were up to 801 ms late with the handlers in it, 1.7 ms with
+them in a group.
+
 A group that lacks a procedure somebody means to run in it, or holds it as a
 subscription where a call is meant, fails `start()` — not the first call.
 
@@ -171,6 +177,44 @@ cannot be is found there and not in production:
 ```js
 createWorkers({ main: serveWorker({ rpc: server.rpc }), cpu: { file } });
 ```
+
+## Over Piscina {#piscina}
+
+If your application has a [Piscina](https://github.com/piscinajs/piscina)
+already, a group can run on it. The instance is yours — created by you, sized
+by its own options, closed by you — and wRPC is one more user of it:
+
+```js
+const { Piscina } = require('piscina');
+const { createPiscinaPool } = require('@alexify/wrpc/worker/piscina');
+
+const piscina = new Piscina({ filename: ownTasks, minThreads: 4, maxThreads: 4, maxQueue: 1024 });
+const threads = createWorkers({
+  reports: createPiscinaPool({ piscina, file: require.resolve('./reports.js'), links: 1 }),
+});
+
+await threads.close();   // lets go of its threads
+await piscina.close();   // and only then
+```
+
+Every call is a task: Piscina gives it a thread, queues it, counts it. What
+has no end of its own cannot be one, so subscriptions and `'session'` clients
+run on `links` threads, each held for as long as the group is up. Leave at
+least one thread that is not a link where there are calls to run.
+
+| | A group of wRPC's | Over Piscina |
+| --- | --- | --- |
+| Queue, size, limits | the group's options | Piscina's |
+| Calls that share a thread | `concurrency`, 64 | `concurrentTasksPerWorker`, 1 |
+| `exclusive: true` | waits for a thread with no other call | a task with a signal: Piscina gives it a thread alone |
+| A cancelled call | the handler hears it; its thread stays | the same — Piscina's own abort, which ends the thread, is kept for one that does not answer |
+| A full queue, a dead thread | `503` | `503` |
+| `context.watch()`, `host.workers` in a handler | yes | on links only: between two tasks a thread of Piscina stands still |
+| Listening for connections | yes | no |
+
+Set `minThreads`: by default Piscina ends an idle thread above it at once, and
+the next call pays for loading your router again. And close the group first:
+Piscina waits for its tasks to end, and a link ends when the group does.
 
 ## The life of a group {#life}
 
