@@ -31,6 +31,16 @@ export interface WorkerGroupOptions {
   spawn?: (slot: number) => Worker | MessagePort;
   /** How many threads; default one less than the machine runs in parallel, one at least. */
   size?: number;
+  /**
+   * Its threads listen for connections: the function given to
+   * `serveWorker()` answers a server built with `...host.listen`. One `port`
+   * for all of them where the kernel shares it out (Linux, Node.js 22.12 or
+   * later) or the group has `size: 1`; else `ports`, one for each thread.
+   * They listen once every group can work, and stop first.
+   */
+  listen?:
+    | { port: number; ports?: undefined; host?: string }
+    | { ports: Array<number>; port?: undefined; host?: string };
   /** How many calls share a thread; default 64. An `exclusive` call shares it with none. */
   concurrency?: number;
   /** How many may wait for a thread before the next is refused with a 503; default 1024. */
@@ -39,7 +49,11 @@ export interface WorkerGroupOptions {
   maxFeeds?: number;
   /** How long a thread may take to load and, once more, to be ready, in ms; default 10 000. */
   readyTimeout?: number;
-  /** How long a thread whose work is overdue may stay silent before it is replaced, in ms; default 10 000. */
+  /**
+   * How long a thread whose work is overdue may stay silent before it is
+   * replaced, in ms; default 10 000. One that listens is asked all the time,
+   * overdue or not; default 30 000.
+   */
   stallTimeout?: number;
   /**
    * The pause before a dead thread is replaced, in ms: none after its first
@@ -73,6 +87,8 @@ export interface WorkerThreadInfo {
   calls: number;
   feeds: number;
   sessions: number;
+  /** Where the thread's server listens, when it has an `address()` that says. */
+  address: { address: string; family: string; port: number } | null;
 }
 
 export interface WorkerClaim {
@@ -131,6 +147,8 @@ export interface WorkerPoolLike {
 export interface WorkerPool extends WorkerPoolLike, WorkerRun {
   readonly name: string;
   readonly size: number;
+  /** Whether its threads listen for connections. */
+  readonly listens: boolean;
   readonly stats: WorkerPoolStats;
   readonly threads: Array<WorkerThreadInfo>;
   readonly healthy: boolean;
@@ -205,12 +223,22 @@ export declare function createWorkers(
   options?: WorkersOptions,
 ): Workers;
 
+/** Where the server of a thread is to listen: options of a `Server`, or of `listen()` of a `node:http` one or fastify. */
+export interface WorkerListen {
+  port: number;
+  /** True where the threads of the group share the port. */
+  reusePort: boolean;
+  host?: string;
+}
+
 /** Where a thread is, for the function given to `serveWorker()`. */
 export interface WorkerHost {
   readonly group: string;
   readonly slot: number;
   /** The groups of the process, for this thread to give work to. */
   readonly workers: RemoteWorkers;
+  /** `null` in a group without `listen`. */
+  readonly listen: WorkerListen | null;
   /** What makes the servers of the threads one application; `null` in a task of Piscina, no place for a server. */
   readonly shared: WorkerShared | null;
 }
@@ -227,6 +255,13 @@ export interface RemoteWorkerPool extends WorkerPoolLike, WorkerRun {
 
 /** Anything a thread runs instead of a bare router: a `Server`, a framework's instance behind two functions. */
 export interface WorkerServer {
+  /**
+   * The core behind it, for a server that has one under another name
+   * (fastify's `app.wrpc`): what other threads reach this one by.
+   */
+  rpc?: RpcServer;
+  /** Asked once it listens: whether that is where the group meant. */
+  address?(): unknown;
   /** Called once every group of the process has loaded. */
   listen(): unknown;
   close(options?: { drain?: number }): unknown;

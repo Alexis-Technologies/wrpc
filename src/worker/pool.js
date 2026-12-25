@@ -20,6 +20,7 @@ const { ConfigError, ClosedError } = require('../errors.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { checkUse } = require('./port.js');
 const { Link, LINK_VERSION } = require('./link.js');
+const { listeningOf } = require('./listen.js');
 const { WorkerError, unavailable } = require('./errors.js');
 const { runTarget } = require('./handlers.js');
 
@@ -29,6 +30,7 @@ const GROUP_KEYS = new Set([
   'file',
   'spawn',
   'size',
+  'listen',
   'concurrency',
   'queue',
   'maxFeeds',
@@ -48,6 +50,9 @@ const DEFAULT_QUEUE_SIZE = 1024;
 const DEFAULT_MAX_FEEDS = 256;
 const DEFAULT_READY_TIMEOUT = 10_000;
 const DEFAULT_STALL_TIMEOUT = 10_000;
+// A thread that listens is asked whether it is alive with no work of the
+// group's to be late: a connection waits for it that nobody here knows of.
+const DEFAULT_LISTEN_STALL_TIMEOUT = 30_000;
 const DEFAULT_RESTART = { min: 100, max: 30_000 };
 // How long a thread that said it is done may take to end by itself before it
 // is ended: enough for what it printed to come through.
@@ -64,6 +69,8 @@ const positive = (name, key, value) => {
   if (Number.isInteger(value) && value > 0 && value < 2 ** 31) return value;
   throw new ConfigError(`Worker group '${name}': ${key} must be a positive integer`);
 };
+
+const defaultSize = () => Math.max(1, availableParallelism() - 1);
 
 const fileOf = (name, file) => {
   if (file instanceof URL) return fileURLToPath(file);
@@ -88,15 +95,18 @@ const normalizeGroup = (name, options) => {
   }
   const label = `Worker group '${name}'`;
   const restart = { ...DEFAULT_RESTART, ...options.restart };
+  const { listening, size } = listeningOf(label, options.listen, options.size, defaultSize());
+  const stallTimeout = listening === null ? DEFAULT_STALL_TIMEOUT : DEFAULT_LISTEN_STALL_TIMEOUT;
   return {
     file: file === undefined ? null : fileOf(name, file),
     spawn: spawn ?? null,
-    size: positive(name, 'size', options.size ?? Math.max(1, availableParallelism() - 1)),
+    size: positive(name, 'size', size),
+    listening,
     concurrency: positive(name, 'concurrency', options.concurrency ?? DEFAULT_CONCURRENCY),
     queueSize: checkLimit(label, 'queue.size', options.queue?.size ?? DEFAULT_QUEUE_SIZE),
     maxFeeds: checkLimit(label, 'maxFeeds', options.maxFeeds ?? DEFAULT_MAX_FEEDS),
     readyTimeout: positive(name, 'readyTimeout', options.readyTimeout ?? DEFAULT_READY_TIMEOUT),
-    stallTimeout: positive(name, 'stallTimeout', options.stallTimeout ?? DEFAULT_STALL_TIMEOUT),
+    stallTimeout: positive(name, 'stallTimeout', options.stallTimeout ?? stallTimeout),
     restart: {
       min: positive(name, 'restart.min', restart.min),
       max: positive(name, 'restart.max', restart.max),
@@ -125,6 +135,8 @@ class Thread {
   isReserved = false;
   isSuspect = false;
   readyAt = 0;
+  // Where its server listens, when it said.
+  address = null;
   // Why it died, when it said so before it did.
   error = null;
   // Settled once the thread is really over.
@@ -204,6 +216,7 @@ class WorkerPool extends Emitter {
   #starts = new Set();
   #failures = new Map(); // slot -> deaths in a row
   #timers = new Set();
+  #watch = null;
   #serials = 0;
   #cursor = 0;
   #restarts = 0;
@@ -229,6 +242,11 @@ class WorkerPool extends Emitter {
     return this.#options.size;
   }
 
+  /** Whether its threads listen for connections: a group that does so does no work it was not named for. */
+  get listens() {
+    return this.#options.listening !== null;
+  }
+
   /** What the group is doing now. */
   get stats() {
     const stats = { size: this.size, ready: 0, calls: 0, feeds: 0, sessions: 0, queued: 0, restarts: this.#restarts };
@@ -242,11 +260,11 @@ class WorkerPool extends Emitter {
     return stats;
   }
 
-  /** The threads as they are now: `{ slot, threadId, state, calls, feeds, sessions }` each. */
+  /** The threads as they are now: `{ slot, threadId, state, calls, feeds, sessions, address }` each. */
   get threads() {
     const threads = [];
-    for (const { slot, threadId, state, calls, feeds, sessions } of this.#threads.values()) {
-      threads.push({ slot, threadId, state, calls, feeds, sessions });
+    for (const { slot, threadId, state, calls, feeds, sessions, address } of this.#threads.values()) {
+      threads.push({ slot, threadId, state, calls, feeds, sessions, address });
     }
     return threads;
   }
@@ -265,9 +283,11 @@ class WorkerPool extends Emitter {
   async load() {
     if (this.#state !== 'idle') throw new ConfigError(`Worker group '${this.name}' was started already`);
     this.#state = 'starting';
-    const starting = [];
-    for (let slot = 0; slot < this.size; slot++) starting.push(this.#start(slot));
     try {
+      await this.#options.listening?.prepare();
+      if (this.#state !== 'starting') throw new ClosedError(`Worker group '${this.name}' was closed as it started`);
+      const starting = [];
+      for (let slot = 0; slot < this.size; slot++) starting.push(this.#start(slot));
       const threads = await Promise.all(starting);
       const facts = [];
       for (let i = 0; i < threads.length; i++) {
@@ -293,6 +313,11 @@ class WorkerPool extends Emitter {
       throw error;
     }
     this.#state = 'started';
+    if (this.listens) {
+      await this.#options.listening.settle();
+      this.#watch = setInterval(() => this.#lookAfter(), this.#options.stallTimeout / 2);
+      this.#watch.unref();
+    }
     this.#pump();
   }
 
@@ -480,6 +505,11 @@ class WorkerPool extends Emitter {
     }
   }
 
+  // One that listens and hangs has no work the group would miss.
+  #lookAfter() {
+    for (const thread of this.#threads.values()) if (thread.state === 'ready') void this.suspect(thread);
+  }
+
   #refuseAll(error) {
     const queues = [this.#calls, this.#exclusive, this.#others];
     for (let i = 0; i < queues.length; i++) {
@@ -520,7 +550,9 @@ class WorkerPool extends Emitter {
 
   #initOf(thread) {
     const { group, slot } = thread;
-    return { group, slot, file: this.#options.file, ...this.#supervisor.init?.(thread) };
+    const { file, listening } = this.#options;
+    const listen = listening?.optionsFor(slot) ?? null;
+    return { group, slot, file, listen, ...this.#supervisor.init?.(thread) };
   }
 
   #spawn(thread) {
@@ -572,7 +604,8 @@ class WorkerPool extends Emitter {
 
   // The thread takes work — and, in a group that listens, connections.
   async #admit(thread) {
-    await thread.link.request('ready', null, { timeout: this.#options.readyTimeout });
+    thread.address = await thread.link.request('ready', null, { timeout: this.#options.readyTimeout });
+    this.#options.listening?.accept(thread.slot, thread.address);
     if (thread.state !== 'loaded') throw new ClosedError(`Worker group '${this.name}': the thread is gone`);
     thread.state = 'ready';
     thread.readyAt = Date.now();
@@ -634,7 +667,12 @@ class WorkerPool extends Emitter {
       await this.#end(thread);
       throw unavailable('worker-closed');
     }
-    await this.#admit(thread);
+    try {
+      await this.#admit(thread);
+    } catch (error) {
+      await this.#end(thread);
+      throw error;
+    }
     this.#threads.set(thread.slot, thread);
     this.#pump();
   }
@@ -663,22 +701,27 @@ class WorkerPool extends Emitter {
     await thread.exited;
   }
 
+  #idle(thread, drain) {
+    const idle = new Promise((resolve) => {
+      thread.onIdle = resolve;
+    });
+    return Promise.race([idle, wait(drain)]);
+  }
+
   // Lets a thread finish: no new work, `drain` ms for the calls it has, its
   // own stop, and its end.
   async #retire(thread, drain) {
     if (thread.state === 'gone') return this.#end(thread);
     thread.state = 'draining';
-    if (!thread.isIdle && drain > 0) {
-      const idle = new Promise((resolve) => {
-        thread.onIdle = resolve;
-      });
-      await Promise.race([idle, wait(drain)]);
-    }
+    const finished = thread.isIdle || drain === 0 ? null : this.#idle(thread, drain);
+    // One that listens is told at once: what it takes in is its own to end.
+    if (!this.listens) await finished;
     try {
       await thread.link.request('stop', { drain }, { timeout: drain + STOP_GRACE });
     } catch (error) {
       this.#log.warn({ err: error, event: 'worker.stop', slot: thread.slot });
     }
+    await finished;
     // Its place is another's, or nobody's: this is no death.
     if (this.#threads.get(thread.slot) === thread) this.#threads.delete(thread.slot);
     thread.link.close();
@@ -689,6 +732,8 @@ class WorkerPool extends Emitter {
   /**
    * Replaces the threads one by one, each only once the one that takes its
    * place is ready: new code, or memory given back, with nobody turned away.
+   * Where a thread has its port to itself the next one, loaded, waits for the
+   * old one to be done with it.
    */
   async restart({ drain = 0 } = {}) {
     if (this.#state !== 'started') throw new ConfigError(`Worker group '${this.name}' is not started`);
@@ -696,9 +741,25 @@ class WorkerPool extends Emitter {
       const old = this.#threads.get(slot);
       // One that just died is being replaced anyway.
       if (old === undefined || old.state !== 'ready') continue;
-      await this.#place(await this.#start(slot));
-      this.#failures.delete(slot);
-      await this.#retire(old, drain);
+      const next = await this.#start(slot);
+      if (this.listens && !this.#options.listening.isShared) await this.#swap(old, next, drain);
+      else {
+        await this.#place(next);
+        this.#failures.delete(slot);
+        await this.#retire(old, drain);
+      }
+    }
+  }
+
+  async #swap(old, next, drain) {
+    await this.#retire(old, drain);
+    try {
+      await this.#place(next);
+      this.#failures.delete(old.slot);
+    } catch (error) {
+      // Its place is nobody's now.
+      if (this.#state === 'started') this.#replace(old.slot, error);
+      throw error;
     }
   }
 
@@ -711,11 +772,13 @@ class WorkerPool extends Emitter {
     this.#state = 'closing';
     for (const timer of this.#timers) clearTimeout(timer);
     this.#timers.clear();
+    clearInterval(this.#watch);
     this.#refuseAll(unavailable('worker-closed'));
     const ending = [];
     for (const thread of this.#starts) ending.push(this.#end(thread));
     for (const thread of this.#threads.values()) ending.push(this.#retire(thread, drain));
     await Promise.all(ending);
+    await this.#options.listening?.settle();
     this.#threads.clear();
     this.#state = 'closed';
   }

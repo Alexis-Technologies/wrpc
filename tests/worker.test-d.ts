@@ -10,6 +10,8 @@ import {
   transfer,
   WorkerError,
 } from '../src/worker/index.js';
+import { fastify } from 'fastify';
+import { wrpcFastify } from '../src/adapters/fastify.js';
 import { MemoryBackplane } from '../src/scaling/index.js';
 import type {
   WorkerContext,
@@ -18,6 +20,7 @@ import type {
   WorkerPoolLike,
   RemoteWorkerPool,
   Workers,
+  WorkerListen,
   WorkerPoolStats,
   WorkerShared,
   WorkerTicket,
@@ -52,8 +55,21 @@ createWorkers(
 expectError(createWorkers({ web: { file: '/web.js' } }, { session: null }));
 serveWorker((host) => {
   expectType<WorkerShared | null>(host.shared);
-  return new Server({ router, port: 0, ...host.shared });
+  expectType<WorkerListen | null>(host.listen);
+  return new Server({ router, workers: host.workers, ...host.listen, ...host.shared });
 });
+serveWorker(async (host) => {
+  const app = fastify();
+  await app.register(wrpcFastify, { router, workers: host.workers, ...host.shared });
+  const { wrpc: rpc } = app as unknown as { wrpc: RpcServer };
+  return { rpc, listen: () => app.listen({ ...host.listen }), close: () => app.close() };
+});
+createWorkers({ web: { file: '/web.js', listen: { port: 8000, host: '::' } }, more: { file: '/', listen: { ports: [1] } } });
+expectError(createWorkers({ web: { file: '/web.js', listen: { port: 1, ports: [1] } } }));
+expectError(createWorkers({ web: { file: '/web.js', listen: {} } }));
+expectType<boolean>(threads.pool('cpu').listens);
+expectType<number | undefined>(threads.pool('cpu').threads[0]?.address?.port);
+new Server({ router, port: 8000, reusePort: true });
 expectType<WorkerPool>(threads.pool('cpu'));
 expectType<WorkerPoolStats>(threads.pool('cpu').stats);
 expectType<Promise<WorkerTicket>>(threads.pool('cpu').claim({ use: 'feed', signal: new AbortController().signal }));

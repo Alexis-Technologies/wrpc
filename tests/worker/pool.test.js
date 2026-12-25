@@ -247,6 +247,7 @@ describe('giving work to a group', () => {
       calls: 1,
       feeds: 2,
       sessions: 1,
+      address: null,
     });
     for (const ticket of [...feeds, session, call]) ticket.release();
     assert.throws(() => pool.claim({ use: 'lunch' }), { name: 'ConfigError' });

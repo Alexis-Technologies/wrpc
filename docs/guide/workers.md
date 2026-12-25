@@ -55,7 +55,7 @@ does in every thread.
 
 | `worker` | |
 | --- | --- |
-| `true` | In the one group there is |
+| `true` | In the one group there is, those that [listen](#network) not counted |
 | `group` | In that group; needed where there are several |
 | `exclusive` | The call has its thread [to itself](#exclusive); default `false` |
 | `file`, `name` | In the place of a `handler`: the export of a file only the threads load. `name` defaults to the default export |
@@ -178,16 +178,82 @@ cannot be is found there and not in production:
 createWorkers({ main: serveWorker({ rpc: server.rpc }), cpu: { file } });
 ```
 
+## The network in every thread {#network}
+
+A group with `listen` serves connections: every thread has a server of its
+own, the thread that created them only watches over them, and the rest of the
+machine's cores are put to use without a second process.
+
+```js
+// main.js
+const threads = createWorkers({
+  web: { file: require.resolve('./web.js'), size: 4, listen: { port: 8000 } },
+  cpu: { file: require.resolve('./cpu.js'), size: 3 },
+});
+await threads.start();
+process.once('SIGTERM', () => threads.close({ drain: 10_000 }));
+```
+
+```js
+// web.js
+module.exports = serveWorker((host) =>
+  new Server({ router, workers: host.workers, ...host.listen, ...host.shared }));
+```
+
+The function answers anything with `listen()` and `close({ drain })`. A
+framework goes in as it is:
+
+```js
+module.exports = serveWorker(async (host) => {
+  const app = fastify();
+  await app.register(wrpcFastify, { router, workers: host.workers, ...host.shared });
+  await app.ready();
+  return { rpc: app.wrpc, listen: () => app.listen(host.listen), close: () => app.close() };
+});
+```
+
+A socket cannot be handed to another thread, so each has a listener, and where
+several listen depends on the system:
+
+| `listen` | | Where |
+| --- | --- | --- |
+| `{ port }` | One port: the kernel gives each connection to one of the threads (`SO_REUSEPORT`) | Linux, Node.js 22.12 or later |
+| `{ ports: [8001, 8002] }` | One for each thread, behind a balancer of yours | Everywhere |
+| `{ port }` with `size: 1` | One thread | Everywhere: a developer's macOS, WebTransport |
+
+Whether a port can be shared is found out by trying, as the groups start: a
+`ConfigError` says so where it cannot. `host` is the address, as ever.
+
+- **Nobody is let in early.** The threads listen once every group has loaded
+  and can work. `close()` ends the groups that listen first, then the others.
+- **`restart('web')`** has a new thread listen before the old one stops, and
+  calls that run are given `drain` ms. With a port to itself a thread has to
+  let go of it first: the next one is loaded by then, and the port is closed
+  for a moment.
+- **A thread that dies** takes its connections with it; clients reconnect, to
+  another one, and find their session there. One that hangs is found without
+  any work being late: it is asked every few seconds, and replaced after
+  `stallTimeout`, 30 s for a group that listens.
+- **Computing stays out.** `worker: true` never means a group that listens, so
+  a handler that computes goes to `cpu`, and one that names no group where
+  there are several fails the start.
+
+What to know before you count on it:
+
+- The kernel deals connections out by a hash, not by load. Many short requests
+  come out even; a few long WebSockets may not.
+- Limits are each server's own: `maxChannelsPerAddress`, a procedure's
+  `queue`, a limiter in memory allow as much in **each** thread.
+- With `reusePort` a second copy of your application, started by mistake on
+  the same port, starts too, and takes some of the connections.
+- uWebSockets.js: a thread that dies with an open app ends the **process**, not
+  the thread. Give it a process of its own instead.
+
 ## One application in several threads {#shared}
 
 Two servers in two threads are two instances: a session signed in at one is
 unknown to the other, and a room of one ends there. `host.shared` is what
 makes them one application — options for the server each thread builds:
-
-```js
-module.exports = serveWorker((host) =>
-  new Server({ router, port: 8000 + host.slot, workers: host.workers, ...host.shared }));
-```
 
 | `host.shared` | |
 | --- | --- |
@@ -255,7 +321,7 @@ least one thread that is not a link where there are calls to run.
 | A cancelled call | the handler hears it; its thread stays | the same — Piscina's own abort, which ends the thread, is kept for one that does not answer |
 | A full queue, a dead thread | `503` | `503` |
 | `context.watch()`, `host.workers` in a handler | yes | on links only: between two tasks a thread of Piscina stands still |
-| Listening for connections | yes | no |
+| [Listening](#network) for connections | yes | no |
 
 Set `minThreads`: by default Piscina ends an idle thread above it at once, and
 the next call pays for loading your router again. And close the group first:
@@ -283,11 +349,12 @@ Piscina waits for its tasks to end, and a link ends when the group does.
 | `file` | — | An absolute path or a `file:` URL, CommonJS or an ES module |
 | `spawn` | — | Instead of `file`: `(slot) => Worker \| MessagePort`, asked again for every replacement |
 | `size` | cores − 1 | How many threads |
+| `listen` | — | Its threads [serve connections](#network): `{ port }` or `{ ports }`, and `host` |
 | `concurrency` | `64` | How many calls share a thread |
 | `queue.size` | `1024` | How many may wait for a thread before the next is a `503` |
 | `maxFeeds` | `256` | How many subscriptions one thread runs, counted apart from its calls |
 | `readyTimeout` | `10000` | How long a thread may take to load, in ms |
-| `stallTimeout` | `10000` | How long an overdue thread may stay silent, in ms |
+| `stallTimeout` | `10000` | How long an overdue thread may stay silent, in ms; `30000` for one that listens, overdue or not |
 | `restart` | `{ min: 100, max: 30000 }` | The pauses between deaths in a row, in ms |
 | `workerData`, `env`, `execArgv`, `resourceLimits` | — | Handed to the `Worker` as they are |
 

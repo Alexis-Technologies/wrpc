@@ -25,6 +25,7 @@ const DEFAULT_BIND_TIMEOUT = 2000;
 const SERVER_KEYS = new Set([
   'host',
   'port',
+  'reusePort',
   'protocol',
   'nagle',
   'key',
@@ -219,7 +220,8 @@ class Server extends Emitter {
       };
       this.httpServer.once('listening', onListening);
       this.httpServer.once('error', onError);
-      this.httpServer.listen(port, host);
+      if (this.#options.reusePort === true) this.httpServer.listen({ port, host, reusePort: true });
+      else this.httpServer.listen(port, host);
     });
   }
 

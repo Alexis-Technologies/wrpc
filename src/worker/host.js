@@ -57,6 +57,8 @@ class WorkerHost {
   rpc = null;
   group = '';
   slot = 0;
+  /** Where the server of this thread is to listen — options of it — or null in a group that does not. */
+  listen = null;
   /** The groups of the process, this one's among them. */
   workers = null;
   /** What a server here has in common with those of the other threads: options of it. */
@@ -75,6 +77,7 @@ class WorkerHost {
   async load(link, init) {
     this.group = init.group;
     this.slot = init.slot;
+    this.listen = init.listen ?? null;
     this.workers = new RemoteWorkers(link, init, this.#log);
     // A task of Piscina is no place for a server.
     if (link !== null) this.shared = sharedOf(link, init, this);
@@ -83,7 +86,8 @@ class WorkerHost {
     if (hasMethod(built, 'listen')) {
       this.#server = built;
       this.rpc = built.rpc ?? null;
-    } else this.#serve(built);
+    } else if (this.listen === null) this.#serve(built);
+    else throw new ConfigError('a group with listen needs a function that answers a server: listen() and close()');
     if (link !== null && this.rpc !== null) this.rpc.streamHost = new StreamHost(link, this.workers);
     if (link !== null) link.onOpen = (channel, payload) => this.open(link, channel, payload);
     return { version: LINK_VERSION, threadId, expected: this.workers.expected };
@@ -189,8 +193,12 @@ class WorkerHost {
     this.#log[level]({ event: 'worker.blocked', group: this.group, slot: this.slot, ms, targets });
   }
 
+  /** Has the server listen, and answers where it does, if it says. */
   async ready() {
-    if (this.#server !== null) await this.#server.listen();
+    if (this.#server === null) return null;
+    await this.#server.listen();
+    const address = this.#server.address?.();
+    return typeof address === 'object' ? address : null;
   }
 
   async stop({ drain = 0 } = {}) {

@@ -44,6 +44,13 @@ narrower promise — see
   threads are held for subscriptions and sessions. A cancelled call is told so
   and keeps its thread — Piscina's abort, which ends it, is left for one that
   does not answer. `piscina` stays yours to install, configure and close.
+- **The network in every thread**: a group with `listen: { port }` has a server
+  in each of its threads, `serveWorker((host) => new Server({ router,
+  ...host.listen, ...host.shared }))` — or fastify, or express. They share one
+  port where the kernel deals connections out (Linux, Node.js 22.12 or later)
+  and take `ports`, one for each, elsewhere. They listen once every group can
+  work, stop first, are replaced without a gap by `restart()`, and are asked
+  all the time whether they are alive. `Server` takes `reusePort` for it.
 - **One application in several threads**: `host.shared` gives the server each
   thread builds one session store, one backplane and an `instanceId` of its
   own, so that a cookie, a room, an ask and a `cluster.revoke()` are good in

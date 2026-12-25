@@ -158,9 +158,16 @@ class Workers extends Emitter {
     }
   }
 
-  // The group of a procedure that names none: the only one, if it is.
+  // The group of a procedure that names none: the only one there is for work,
+  // if it is. The threads that listen are kept from it.
   #fallback() {
-    return this.#groups.size === 1 ? this.#groups.keys().next().value : null;
+    let only = null;
+    for (const group of this.#groups) {
+      if (group[1].listens === true) continue;
+      if (only !== null) return null;
+      only = group[0];
+    }
+    return only;
   }
 
   /** What a router's plan runs in the place of a procedure's handler (`workers` of an RpcServer). */
@@ -237,7 +244,9 @@ class Workers extends Emitter {
         for (let j = 0; j < expected.length; j++) this.#expected.push(expected[j]);
       }
       await this.#check(this.#expected);
-      await this.#each((pool) => pool.ready?.());
+      // Nobody is let in before there is somebody to do the work.
+      await this.#each((pool) => pool.ready?.(), false);
+      await this.#each((pool) => pool.ready(), true);
     } catch (error) {
       await this.close();
       throw error;
@@ -247,10 +256,18 @@ class Workers extends Emitter {
     return this;
   }
 
-  async #each(work) {
+  // Of every group, or of those that listen, or of those that do not.
+  #each(work, isListening = null) {
     const working = [];
-    for (const pool of this.#groups.values()) working.push(work(pool));
+    for (const pool of this.#groups.values()) {
+      if (isListening === null || (pool.listens === true) === isListening) working.push(work(pool));
+    }
     return Promise.all(working);
+  }
+
+  #isListening() {
+    for (const pool of this.#groups.values()) if (pool.listens === true) return true;
+    return false;
   }
 
   /** Replaces the threads of one group, or of each in turn, one at a time. */
@@ -265,7 +282,7 @@ class Workers extends Emitter {
     await pool.restart(options);
   }
 
-  /** Ends every group; `drain` ms for what they are doing. */
+  /** Ends every group, those that listen first; `drain` ms for what they are doing. */
   close(options = {}) {
     this.#closing ??= this.#close(options);
     return this.#closing;
@@ -273,7 +290,9 @@ class Workers extends Emitter {
 
   async #close(options) {
     this.#state = 'closed';
-    await this.#each((pool) => pool.close(options));
+    // What came in is done with before whoever does it goes.
+    if (this.#isListening()) await this.#each((pool) => pool.close(options), true);
+    await this.#each((pool) => pool.close(options), false);
   }
 }
 

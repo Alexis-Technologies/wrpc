@@ -981,6 +981,13 @@ export declare class RpcServer extends Emitter {
 export interface ServerOptions extends RpcServerOptions {
   host?: string;
   port?: number;
+  /**
+   * Shares the port with other listeners that say the same — of other
+   * threads, or processes — and the kernel gives each connection to one of
+   * them. Default false. Linux, Node.js 22.12 or later; elsewhere listening
+   * fails. The built-in listener's.
+   */
+  reusePort?: boolean;
   protocol?: string;
   /**
    * Nagle's algorithm on the sockets of the built-in listener. Default false:

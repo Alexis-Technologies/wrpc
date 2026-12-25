@@ -60,6 +60,7 @@ class RemoteWorkers {
   #own;
   #names;
   #fallback;
+  #isListening;
   #log;
   // What the routers of this thread mean to run in other groups: what the
   // start of the process holds those to.
@@ -68,11 +69,12 @@ class RemoteWorkers {
   #links = new Map(); // a thread's key -> the Link to it
   #sequence = 0;
 
-  constructor(link, { group, groups, fallback }, log) {
+  constructor(link, { group, groups, fallback, listen = null }, log) {
     this.#link = link;
     this.#own = group;
     this.#names = groups;
     this.#fallback = fallback;
+    this.#isListening = listen !== null;
     this.#log = log;
   }
 
@@ -85,9 +87,11 @@ class RemoteWorkers {
   }
 
   // In a thread of a group the routers are the group's: what they leave
-  // unsaid is it.
-  defaultGroup() {
-    return this.#fallback ?? this.#own;
+  // unsaid is it. A thread that listens is what the work is kept from.
+  defaultGroup(label) {
+    if (this.#fallback !== null) return this.#fallback;
+    if (!this.#isListening) return this.#own;
+    throw new ConfigError(`${label}: worker needs a group that does not listen: there are ${this.#names.join(', ')}`);
   }
 
   expect(group, call) {
