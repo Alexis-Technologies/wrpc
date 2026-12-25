@@ -5,12 +5,12 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { MessageChannel } = require('node:worker_threads');
 
-const { createWorkers } = require('../../src/worker/index.js');
+const { createWorkers, serveWorker } = require('../../src/worker/index.js');
 const { Shared, sharedOf } = require('../../src/worker/shared.js');
 const { Link } = require('../../src/worker/link.js');
 const { MemoryBackplane } = require('../../src/scaling/index.js');
 const { MemorySessionStore } = require('../../src/rpc/sessions.js');
-const { connect } = require('../../index.js');
+const { connect, defineRouter } = require('../../index.js');
 const { runBackplaneContract } = require('../broker/backplane-contract.js');
 const { quiet } = require('../broker/support.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
@@ -149,10 +149,37 @@ describe('the sessions of the threads', () => {
       { backplane: {} },
       { instanceId: 'a.b' },
       { instanceId: '' },
+      { generateId: 'ulid' },
+      { generateId: () => 7 },
+      { generateId: () => 'a.b' },
       { store: 1 },
     ]) {
       assert.throws(() => createWorkers(groups, options), { name: 'ConfigError' }, JSON.stringify(options));
     }
+  });
+});
+
+describe('the id of an instance', () => {
+  // What the threads of a group are told theirs is.
+  const instancesOf = async (t, options) => {
+    const seen = [];
+    const listener = (host) => {
+      seen.push(host.shared.instanceId);
+      return { router: defineRouter({}), logger: false };
+    };
+    const workers = createWorkers({ web: serveWorker(listener) }, { logger: false, ...options });
+    t.after(() => workers.close());
+    await workers.start();
+    await workers.restart('web');
+    return seen;
+  };
+
+  it('should be made by the generator of the application, another for every thread', async (t) => {
+    let count = 0;
+    const generateId = () => `ulid${++count}`;
+    assert.deepStrictEqual(await instancesOf(t, { generateId }), ['ulid1-web0-1', 'ulid1-web0-2']);
+    assert.deepStrictEqual(await instancesOf(t, { generateId, instanceId: 'pod-7' }), ['pod-7-web0-1', 'pod-7-web0-2']);
+    assert.match((await instancesOf(t))[0], /^[0-9a-f]{8}-[0-9a-f-]{27}-web0-1$/);
   });
 });
 

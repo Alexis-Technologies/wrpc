@@ -17,6 +17,8 @@ const { loadEntry, answerOn, drive, serveWorker } = require('../host.js');
 const { defineRouter } = require('../../rpc/router.js');
 const { CANCEL } = require('../job.js');
 
+const noop = () => {};
+
 drive();
 
 // The host of the group's file, made by the first task that needs it. A task
@@ -53,7 +55,7 @@ const job = async ({ port, init }) => {
   const links = new Set();
   // Loaded while the port fills up: whoever waits for it is told why not.
   const loading = hostOf(init);
-  loading.catch(() => {});
+  loading.catch(noop);
   let isOpened = false;
   let finish = null;
   const finished = new Promise((resolve) => {
@@ -62,6 +64,7 @@ const job = async ({ port, init }) => {
   const serve = (served) => {
     links.add(served);
     served.isBrief = true;
+    void loading.then((host) => (served.log = host.log), noop);
     served.onOpen = (channel, payload) => {
       isOpened = true;
       // A call that was taken back while it waited for a thread has that said
@@ -81,10 +84,10 @@ const job = async ({ port, init }) => {
     };
     served.onClose = finish;
   };
-  const control = new Link(port);
+  const control = new Link(port, { logger: globalThis.console });
   control.serve = {
     __proto__: null,
-    peer: (given) => serve(new Link(given.port)),
+    peer: (given) => serve(new Link(given.port, { logger: globalThis.console })),
     // Let go of by somebody who never used it.
     released: () => {
       if (!isOpened) finish();

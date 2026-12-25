@@ -52,6 +52,8 @@ createWorkers(
   { web: { file: '/web.js' } },
   { sessions: new MemorySessionStore(), backplane: new MemoryBackplane(), instanceId: 'app', telemetry: { api: {} } },
 );
+createWorkers({ web: { file: '/web.js' } }, { generateId: () => 'ulid' });
+expectError(createWorkers({ web: { file: '/web.js' } }, { generateId: () => 7 }));
 expectError(createWorkers({ web: { file: '/web.js' } }, { session: null }));
 serveWorker((host) => {
   expectType<WorkerShared | null>(host.shared);

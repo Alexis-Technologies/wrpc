@@ -1153,6 +1153,7 @@ export type AttachOptions = {
   hostRequest?: import('./src/rpc.js').HostRequest | null;
 } & (
   | { session?: null; request?: null }
+  /** Vouched for by the host. Without a `token` it goes by the client's id, one for each connection. */
   | { session: { token?: string; state?: Record<string, unknown>; [key: string]: unknown }; request?: null }
   | {
       session?: null;

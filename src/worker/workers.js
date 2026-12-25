@@ -16,8 +16,7 @@
 
 const { MessageChannel } = require('node:worker_threads');
 
-const { Emitter } = require('../utils.js');
-const { generateUUID } = require('../runtime/node.js');
+const { Emitter, resolveGenerateId } = require('../utils.js');
 const { ConfigError, ClosedError } = require('../errors.js');
 const { checkKeys } = require('../options.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
@@ -29,7 +28,7 @@ const { createRunner } = require('./handlers.js');
 const { Shared } = require('./shared.js');
 const { createWorkerMetrics } = require('./metrics.js');
 
-const WORKERS_KEYS = new Set(['logger', 'telemetry', 'sessions', 'backplane', 'instanceId']);
+const WORKERS_KEYS = new Set(['logger', 'telemetry', 'sessions', 'backplane', 'instanceId', 'generateId']);
 // The name is part of a thread's address (`worker://<group>`) and of its
 // instance's id, where a dot separates.
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
@@ -68,11 +67,15 @@ class Workers extends Emitter {
     if (typeof groups !== 'object' || groups === null || Array.isArray(groups)) {
       throw new ConfigError('createWorkers: groups must be an object, a group by its name');
     }
-    const { sessions, backplane, instanceId = null } = options;
+    const { sessions, backplane, instanceId = null, generateId = null } = options;
     if (instanceId !== null && (typeof instanceId !== 'string' || instanceId === '' || instanceId.includes('.'))) {
       throw new ConfigError('createWorkers: options.instanceId must be a non-empty string without "."');
     }
-    this.#instanceId = instanceId ?? generateUUID();
+    const { first } = resolveGenerateId(generateId, 'createWorkers');
+    if (instanceId === null && first.includes('.')) {
+      throw new ConfigError('createWorkers: generateId must not return "."');
+    }
+    this.#instanceId = instanceId ?? first;
     this.#shared = new Shared({ sessions, backplane, logger: this.#log });
     const metrics = createWorkerMetrics(options.telemetry);
     const names = Object.keys(groups);

@@ -210,8 +210,14 @@ export interface WorkersOptions {
    * to close.
    */
   backplane?: Backplane;
-  /** What the `instanceId` of each thread's server begins with; default a UUID. No `.` in it. */
+  /** What the `instanceId` of each thread's server begins with; default one of `generateId`'s. No `.` in it. */
   instanceId?: string;
+  /**
+   * What makes that id: uuid v4 unless the app brings its own (cuid, ulid).
+   * A function stays in its thread, so the server of each thread is given
+   * its own: `new Server({ router, generateId, ...host.shared })`.
+   */
+  generateId?: () => string;
 }
 
 /** What the servers in the threads have in common: options for each (`new Server({ router, ...host.shared })`). */

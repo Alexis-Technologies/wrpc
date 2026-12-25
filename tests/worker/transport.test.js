@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 const { createWorkers, serveWorker, ClientWorkerTransport } = require('../../src/worker/index.js');
-const { RpcServer, connect } = require('../../index.js');
+const { RpcServer, connect, defineRouter, procedure } = require('../../index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { routerOf } = require('./fixtures/service.js');
 const { runTransportContract } = require('../client/transport-contract.js');
@@ -138,6 +138,47 @@ describe('a session with a thread', () => {
     const known = await dial(t, workers, { session: { id: 'main' }, meta: { region: 'eu' } });
     assert.deepStrictEqual(await known.call('info/who', {}), { id: 'main' });
     assert.deepStrictEqual((await known.call('info/meta', {})).data, { region: 'eu' });
+  });
+
+  it('should be somebody else for every connection, though vouched for alike', async (t) => {
+    let count = 0;
+    const router = defineRouter({
+      own: {
+        who: procedure({ handler: async ({ client, session }) => [session.token === client.id, session.token] }),
+        leave: procedure({ handler: async ({ client }) => client.finalizeSession() }),
+        feed: procedure({
+          kind: 'subscription',
+          handler: async function* (_context, _args, { signal }) {
+            yield 1;
+            await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+          },
+        }),
+      },
+    });
+    const options = { router, logger: false, auth: {}, instanceId: 'web-1', generateId: () => `ulid${count++}` };
+    const workers = await boot(t, { cpu: serveWorker(options) });
+    const [ada, bob] = [
+      await dial(t, workers, { session: { id: 'ada' } }),
+      await dial(t, workers, { session: { id: 'bob' } }),
+    ];
+    const tokens = [await ada.call('own/who', {}), await bob.call('own/who', {})];
+    for (const [isClient, token] of tokens) {
+      assert.ok(isClient);
+      assert.match(token, /^web-1\.ulid\d+$/, 'made by the generator of the application');
+    }
+    assert.notStrictEqual(tokens[0][1], tokens[1][1]);
+    await bob.load('own');
+    const seen = [];
+    bob.api.own.feed.subscribe(
+      {},
+      { onData: (n) => seen.push(n), onEnd: () => seen.push('end'), onError: (e) => seen.push(e) },
+    );
+    await waitFor(() => seen.length === 1, 'the feed');
+    // Signed out by a gate that ends whoever holds the token.
+    assert.strictEqual(await ada.call('own/leave', {}), true);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepStrictEqual(seen, [1]);
+    await assert.rejects(ada.call('own/who', {}), { code: 401 });
   });
 
   it('should agree on a codec, and speak JSON where the thread has none', async (t) => {

@@ -165,7 +165,8 @@ class Channel {
 
 class Link {
   #port;
-  #log;
+  /** Where a listener that threw is said: set again by whoever learns of a logger later. */
+  log = null;
   #channels = new Map();
   #requests = new Map();
   #pings = new Map();
@@ -199,7 +200,7 @@ class Link {
 
   constructor(port, { isOwner = false, logger = false } = {}) {
     this.#port = port;
-    this.#log = createLoggerWriter(logger);
+    this.log = createLoggerWriter(logger);
     this.#nextChannel = isOwner ? 1 : 2;
     port.on('message', (batch) => this.#receive(batch));
     port.on('messageerror', (error) =>
@@ -313,7 +314,7 @@ class Link {
         this.#take(batch[i], batch[i + 1], batch[i + 2], batch[i + 3], batch[i + 4]);
       } catch (error) {
         // A listener that threw is its own: the frames behind it are others'.
-        this.#log.error({ err: error, event: 'link.listener' });
+        this.log.error({ err: error, event: 'link.listener' });
       }
     }
   }
@@ -421,7 +422,7 @@ class Link {
     try {
       channel.finish(error);
     } catch (thrown) {
-      this.#log.error({ err: thrown, event: 'link.listener' });
+      this.log.error({ err: thrown, event: 'link.listener' });
     }
   }
 }

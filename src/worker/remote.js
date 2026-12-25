@@ -62,7 +62,7 @@ class RemoteWorkers {
   #names;
   #fallback;
   #isListening;
-  #log;
+  #host;
   // What the routers of this thread mean to run in other groups: what the
   // start of the process holds those to.
   expected = [];
@@ -70,13 +70,13 @@ class RemoteWorkers {
   #links = new Map(); // a thread's key -> the Link to it
   #sequence = 0;
 
-  constructor(link, { group, groups, fallback, listen = null }, log) {
+  constructor(link, { group, groups, fallback, listen = null }, host) {
     this.#link = link;
     this.#own = group;
     this.#names = groups;
     this.#fallback = fallback;
     this.#isListening = listen !== null;
-    this.#log = log;
+    this.#host = host;
   }
 
   // `link` is null in a task of Piscina, which is gone before an answer to
@@ -164,7 +164,7 @@ class RemoteWorkers {
       if (held === undefined) throw unavailable('worker-lost');
       return held;
     }
-    const link = new Link(port, { isOwner: true, logger: this.#log });
+    const link = new Link(port, { isOwner: true, logger: this.#host.log });
     link.onClose = () => this.#links.delete(key);
     this.#links.set(key, link);
     return link;

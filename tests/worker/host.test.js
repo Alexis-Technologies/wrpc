@@ -17,9 +17,12 @@ const { W3CTraceContextPropagator } = require('@opentelemetry/core');
 const { createWorkers, serveWorker } = require('../../src/worker/index.js');
 const { RemoteWorkers } = require('../../src/worker/remote.js');
 const { Link, Moved } = require('../../src/worker/link.js');
+const JOB = require('../../src/worker/job.js');
 const { connect, defineRouter, procedure, RpcServer } = require('../../index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { waitFor } = require('../helpers/wait.js');
+const { recorder } = require('../helpers/recorder.js');
+const { quiet } = require('../broker/support.js');
 
 const EXPORTS = path.join(__dirname, 'fixtures', 'exports.js');
 const work = (handler, options = {}) => procedure({ access: 'public', worker: true, handler, ...options });
@@ -92,6 +95,75 @@ describe('what a thread is told to serve', () => {
       link.open('lunch', null).onClose = resolve;
     });
     assert.match((await closed).message, /Nobody serves 'lunch'/);
+  });
+});
+
+describe('what a thread writes', () => {
+  const logged = defineRouter({
+    a: {
+      say: procedure({ access: 'public', handler: async (context) => context.log.info({ event: 'mine' }) }),
+      hold: procedure({
+        access: 'public',
+        handler: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          const until = Date.now() + 300;
+          while (Date.now() < until);
+        },
+      }),
+      watch: procedure({
+        access: 'public',
+        worker: { group: 'here' },
+        handler: async (context) => {
+          context.watch(() => {
+            throw new Error('not taken well');
+          });
+        },
+      }),
+    },
+  });
+
+  it('should go to the logger of its server, whichever way that was given', async (t) => {
+    const ways = [
+      (logger) => ({ router: logged, logger }),
+      (logger) => ({ rpc: new RpcServer({ router: logged, logger, workers: { runner: () => null } }) }),
+      (logger) => () => {
+        const rpc = new RpcServer({ router: logged, logger, workers: { runner: () => null } });
+        return { rpc, listen: () => {}, close: () => rpc.close() };
+      },
+    ];
+    for (const way of ways) {
+      const log = recorder();
+      const workers = await start(t, way(log.writer));
+      await workers.pool('here').run('a/say');
+      assert.strictEqual(log.all('mine').length, 1);
+      await workers.pool('here').run('a/hold');
+      await waitFor(() => log.find('worker.blocked') !== undefined, 'the line of the thread');
+      assert.deepStrictEqual(log.find('worker.blocked').targets, ['a/hold']);
+      await workers.close();
+    }
+  });
+
+  it('should have a listener of the application that threw', async (t) => {
+    const log = recorder();
+    const { port1, port2 } = new MessageChannel();
+    serveWorker({ router: logged, logger: log.writer }).attach(port2);
+    const link = new Link(port1, { isOwner: true, logger: false });
+    t.after(() => link.close());
+    await link.request('load', {
+      group: 'here',
+      slot: 0,
+      groups: ['here'],
+      fallback: 'here',
+      instanceId: 'x',
+      store: {},
+    });
+    const call = { target: 'a/watch', file: null, name: 'default', isFeed: false, isExclusive: false, isBare: true };
+    const channel = link.open('job', { ...call, options: null, args: {}, trace: null, context: null });
+    channel.onMessage = (type, value) => {
+      if (type === JOB.SAY && value[0] === 'watch') channel.send(JOB.WATCHED, [value[1][0], { id: 1 }]);
+    };
+    await waitFor(() => log.find('link.listener') !== undefined, 'the line');
+    assert.strictEqual(log.find('link.listener').err.message, 'not taken well');
   });
 });
 
@@ -264,7 +336,11 @@ describe('the groups as a thread sees them', () => {
     owner.serve = { __proto__: null, claim, release: say('release'), unclaim: say('unclaim'), overdue: say('overdue') };
     const link = new Link(port2, { logger: false });
     t.after(() => link.close());
-    const workers = new RemoteWorkers(link, { group: 'web', groups: ['web', 'cpu'], fallback: null, ...init }, null);
+    const workers = new RemoteWorkers(
+      link,
+      { group: 'web', groups: ['web', 'cpu'], fallback: null, ...init },
+      { log: quiet },
+    );
     return { workers, told, link };
   };
   const way = (t, key) => {

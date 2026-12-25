@@ -2036,7 +2036,8 @@ class RpcServer extends Emitter {
    * Two ways to give the client an identity, mutually exclusive:
    * - `session`: a pseudo-session object the host vouches for (a broker
    *   binding's service identity, the PeerHost `trust` pattern). Assigned
-   *   before the onConnect hooks run, so a hook already sees it.
+   *   before the onConnect hooks run, so a hook already sees it. Its
+   *   `token` is the client's id unless it brings one.
    * - `request: { headers, url, remoteAddress }`: what the peer presented,
    *   restored through the configured token carrier exactly as
    *   attachSocket does — a bearer token riding a broker header restores a
@@ -2085,7 +2086,10 @@ class RpcServer extends Emitter {
     let restore = null;
     if (session !== null) {
       restore = (client) => {
-        client.session = session;
+        // Vouched for without a token, it goes by the connection: a sign-out
+        // and a revocation look sessions up by theirs, and one that several
+        // peers share is the end of all of them.
+        client.session = session.token === undefined ? { ...session, token: client.id } : session;
         return Promise.resolve(true);
       };
     } else if (request !== null) {

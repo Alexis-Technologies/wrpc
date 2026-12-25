@@ -47,7 +47,8 @@ const hasMethod = (value, name) => typeof value?.[name] === 'function';
 
 class WorkerHost {
   #given;
-  #log = createLoggerWriter(false);
+  // The console until the core of the thread has a word on it.
+  #log = createLoggerWriter(globalThis.console);
   // What the factory answered — anything with listen() and close() — or null.
   #server = null;
   #onStop = null;
@@ -78,7 +79,7 @@ class WorkerHost {
     this.group = init.group;
     this.slot = init.slot;
     this.listen = init.listen ?? null;
-    this.workers = new RemoteWorkers(link, init, this.#log);
+    this.workers = new RemoteWorkers(link, init, this);
     // A task of Piscina is no place for a server.
     if (link !== null) this.shared = sharedOf(link, init, this);
     const given = this.#given;
@@ -88,6 +89,10 @@ class WorkerHost {
       this.rpc = built.rpc ?? null;
     } else if (this.listen === null) this.#serve(built);
     else throw new ConfigError('a group with listen needs a function that answers a server: listen() and close()');
+    // What the application told its server to write to is where all of this
+    // thread's is written: a handler's `context.log`, the lines of wRPC.
+    if (this.rpc?.log !== undefined) this.#log = createLoggerWriter(this.rpc.log);
+    if (link !== null) link.log = this.#log;
     if (link !== null && this.rpc !== null) this.rpc.streamHost = new StreamHost(link, this.workers);
     if (link !== null) link.onOpen = (channel, payload) => this.open(link, channel, payload);
     return { version: LINK_VERSION, threadId, expected: this.workers.expected };
@@ -132,7 +137,6 @@ class WorkerHost {
     this.#isGiven = rpc !== null;
     const own = this.#isGiven ? options : { workers: this.workers, ...options };
     this.rpc = rpcOf(own, OWN_KEYS, NO_KEYS, 'serveWorker: options');
-    this.#log = createLoggerWriter(options.logger ?? globalThis.console);
   }
 
   get log() {
@@ -245,7 +249,7 @@ const loadEntry = async (file) => {
 };
 
 const answerOn = (port, entryOf) => {
-  const link = new Link(port);
+  const link = new Link(port, { logger: globalThis.console });
   let host = null;
   link.serve = {
     __proto__: null,

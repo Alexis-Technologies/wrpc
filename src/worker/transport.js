@@ -225,7 +225,7 @@ const serveSession = ({ rpc }, _link, channel, { headers, meta, session, v, code
   const options = { encrypted: true };
   if (session === null) options.request = { headers, url: '', remoteAddress: 'worker' };
   else {
-    options.session = { token: 'worker', data: session, state: session };
+    options.session = { data: session, state: session };
     options.meta = { headers, data: meta ?? {}, remoteAddress: 'worker' };
   }
   rpc.attach(transport, options);

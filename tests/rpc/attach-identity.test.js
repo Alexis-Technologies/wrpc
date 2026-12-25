@@ -94,6 +94,20 @@ describe('attach', () => {
     await rpc.close();
   });
 
+  it('should tell the sessions it vouches for apart by their clients, unless they bring a token', async () => {
+    const rpc = new RpcServer({ router: routerOf([]), logger: quiet, sse: false });
+    const session = { state: { service: 'billing' } };
+    const attached = [rpc.attach(new CaptureTransport(), { session }), rpc.attach(new CaptureTransport(), { session })];
+    assert.deepStrictEqual(
+      attached.map((client) => client.session.token),
+      attached.map((client) => client.id),
+    );
+    assert.deepStrictEqual(session, { state: { service: 'billing' } }, 'what it was given is left as it was');
+    const named = rpc.attach(new CaptureTransport(), { session: { token: 'svc', ...session } });
+    assert.strictEqual(named.session.token, 'svc');
+    await rpc.close();
+  });
+
   it('should restore a real session for a request through the token carrier', async () => {
     const seen = [];
     const rpc = new RpcServer({
