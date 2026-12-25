@@ -30,7 +30,13 @@ const router = defineRouter({ math: { add: procedure({ access: 'public', handler
 
 const threads = createWorkers(
   {
-    cpu: { file: new URL('file:///cpu.js'), size: 3, concurrency: 8, queue: { size: 10, timeout: 5000 }, restart: { min: 1 } },
+    cpu: {
+      file: new URL('file:///cpu.js'),
+      size: 3,
+      concurrency: 8,
+      queue: { size: 10, timeout: 5000 },
+      restart: { min: 1 },
+    },
     own: { spawn: (slot) => new Worker(`/thread-${slot}.js`) },
     here: serveWorker({ rpc: new RpcServer({ router }) }),
     mine: {

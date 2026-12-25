@@ -77,14 +77,13 @@ describe('the threads a group answers for', () => {
 
   it('should have a new one that dies replaced while the old one still finishes', async (t) => {
     const group = await boot(t);
-    const finishing = group.pool.run('job/wait', { ms: 1500 });
-    await waitFor(() => group.pool.stats.calls === 1, 'the call');
-    const restarted = group.threads.restart('cpu', { drain: 5000 });
+    const held = await group.pool.claim();
+    const restarted = group.threads.restart('cpu', { drain: 60_000 });
     await waitFor(() => isPlaced(group, 1), 'the next one');
     leave(group.spawned[1]);
     await waitFor(() => group.spawned.length === 3 && group.pool.stats.ready === 1, 'the one after it');
     assert.ok(group.alive.has(group.spawned[0]), 'the first is still at its call');
-    await finishing;
+    held.release();
     await restarted;
     await assertOwned(group);
   });
