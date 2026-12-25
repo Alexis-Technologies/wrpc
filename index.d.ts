@@ -598,6 +598,13 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLev
    * declared REST routes, which answer either way. Default true.
    */
   acceptRpc?: boolean | (() => boolean);
+  /**
+   * The threads that run the procedures with `worker`: `createWorkers()` of
+   * `@alexify/wrpc/worker`, or `host.workers` in a thread. A router with
+   * such a procedure is refused without them.
+   * @experimental
+   */
+  workers?: import('./src/rpc.js').ProcedureWorkers | null;
   /** SSE channel options, or `false` to remove the events endpoint. */
   sse?: import('./src/sse/index.js').SseOptions | false;
   /**

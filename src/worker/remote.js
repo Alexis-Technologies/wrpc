@@ -9,6 +9,7 @@
 const { ConfigError } = require('../errors.js');
 const { checkUse } = require('./port.js');
 const { Link } = require('./link.js');
+const { createRunner, runTarget } = require('./handlers.js');
 
 class RemoteTicket {
   #workers;
@@ -44,6 +45,10 @@ class RemotePool {
     return this.#workers.claim(this.name, options);
   }
 
+  run(target, args, options) {
+    return runTarget(this, target, args, options);
+  }
+
   // The thread that created the group starts it and ends it.
   async start() {}
 
@@ -52,16 +57,38 @@ class RemotePool {
 
 class RemoteWorkers {
   #link;
+  #own;
   #names;
+  #fallback;
   #log;
+  // What the routers of this thread mean to run in other groups: what the
+  // start of the process holds those to.
+  expected = [];
   #pools = new Map();
   #links = new Map(); // a thread's key -> the Link to it
   #sequence = 0;
 
-  constructor(link, names, log) {
+  constructor(link, { group, groups, fallback }, log) {
     this.#link = link;
-    this.#names = names;
+    this.#own = group;
+    this.#names = groups;
+    this.#fallback = fallback;
     this.#log = log;
+  }
+
+  /** What a router's plan runs in the place of a procedure's handler. */
+  runner(proc, label) {
+    return createRunner(this, this.#own, proc, label);
+  }
+
+  // In a thread of a group the routers are the group's: what they leave
+  // unsaid is it.
+  defaultGroup() {
+    return this.#fallback ?? this.#own;
+  }
+
+  expect(group, call) {
+    this.expected.push({ group, ...call });
   }
 
   get groups() {

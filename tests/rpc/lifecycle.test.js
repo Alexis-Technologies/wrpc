@@ -147,6 +147,22 @@ const carriers = {
       return { call, broken };
     },
   },
+  // Every handler in a group of threads, the rest of the call where it was. A
+  // group of one, this very thread: the contract's handlers are closures.
+  'a WebSocket, its handlers in a worker': {
+    async open(t, options) {
+      const { router } = options;
+      for (const name of Object.keys(router.introspect().life)) {
+        router.getProcedure('life', '*', name).worker = { group: 'life' };
+      }
+      const workers = createWorkers({ life: serveWorker({ router, logger: false }) }, { logger: false });
+      t.after(() => workers.close());
+      const { url } = await bootServer(t, { ...options, workers });
+      await workers.start();
+      const client = await connectClient(t, url);
+      return { ...overClient(client), broken: (name) => exchange(t, url, callText(name, BROKEN)) };
+    },
+  },
   WebTransport: {
     async open(t, options) {
       const { server, url } = await bootServer(t, options);

@@ -345,6 +345,9 @@ of its own `serveWorker()` options.
 | `worker.ready` | info | A thread took the place of one that died (`slot`, `threadId`) |
 | `worker.stalled` | error | A thread whose work was overdue did not answer for `stallTimeout` (`slot`, `ms`) and is ended: a loop that no signal reaches |
 | `worker.stop` | warn | A thread asked to stop did not say it had, or failed to (`slot`, `err`): it is ended all the same |
+| `worker.blocked` | warn, then debug | Written by the thread itself: calls that share it held its loop for `ms` (`targets`, `group`, `slot`) — one of them computes, and wants [`exclusive: true`](./workers#exclusive) |
+| `worker.operation` | warn | Something a handler of a thread said for its client could not be done (`operation`, `method`, `err`): an event to a client that is gone |
+| `worker.missing` | error | A server made after `start()` means to run what its group does not hold (`target`, `err`). One made before it fails the start instead |
 | `link.listener` | error | Something wRPC runs on a frame of another thread threw (`err`): a defect, worth a report |
 | `listener.spawn`, `listener.lost` | error | A listener of yours for that event of a group threw |
 

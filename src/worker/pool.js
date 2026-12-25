@@ -21,6 +21,7 @@ const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { checkUse } = require('./port.js');
 const { Link, LINK_VERSION } = require('./link.js');
 const { WorkerError, unavailable } = require('./errors.js');
+const { runTarget } = require('./handlers.js');
 
 const ENTRY = path.join(__dirname, 'entry.js');
 
@@ -327,6 +328,11 @@ class WorkerPool extends Emitter {
       queue.set(id, waiting);
       this.#pump();
     });
+  }
+
+  /** Runs a procedure of the group, or the export of a file, for the code of this thread. */
+  run(target, args, options) {
+    return runTarget(this, target, args, options);
   }
 
   #queueOf(use, exclusive) {

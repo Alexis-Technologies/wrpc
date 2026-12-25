@@ -24,6 +24,98 @@ module.exports = serveWorker({ router: require('./router.js') });
 
 `node:worker_threads` is part of Node.js, so there is nothing to install.
 
+## A handler in a group {#handlers}
+
+Mark the procedure, give the server the threads, and its handler runs in one
+of them. Nothing changes for the client.
+
+```js
+// router.js: loaded by the server and by the threads alike
+module.exports = defineRouter({
+  images: {
+    resize: procedure({
+      access: 'session',
+      worker: { exclusive: true },
+      handler: async (context, { id, width }) => resizeSync(await read(id), width),
+    }),
+  },
+});
+
+// main.js
+const server = new Server({ router, workers: threads, port: 8000 });
+await threads.start();
+await server.listen();
+```
+
+Everything but the handler stays where the connection is: the session, the
+hooks, rights, validation, the procedure's `queue` and `timeout`,
+serialization. The thread is asked for one thing, and a file that is loaded
+twice is the price: what a module does as it loads — opening a database — it
+does in every thread.
+
+| `worker` | |
+| --- | --- |
+| `true` | In the one group there is |
+| `group` | In that group; needed where there are several |
+| `exclusive` | The call has its thread [to itself](#exclusive); default `false` |
+| `file`, `name` | In the place of a `handler`: the export of a file only the threads load. `name` defaults to the default export |
+
+A group that lacks a procedure somebody means to run in it, or holds it as a
+subscription where a call is meant, fails `start()` — not the first call.
+
+### Shared or exclusive {#exclusive}
+
+Calls share a thread, sixty-four at a time by default, as they share any event
+loop: right for a handler that waits for a database. One that **computes**
+holds up whatever shares the thread with it, and says `exclusive: true`: it
+waits for a thread with no other call, and no other call joins it. Forgetting
+it is not silent — a thread held for more than 200 ms by calls that share it
+logs `worker.blocked` with their names.
+
+Subscriptions are not waited for, since they have no end: keep feeds and
+exclusive calls in different groups.
+
+### What a handler finds there {#context}
+
+The context is the call's, as copies: structured clone keeps a `Date`, a
+`Map`, a `BigInt` and bytes, and refuses a function. A value that cannot be
+cloned fails the call with a `500` that names it in your log.
+
+| `context` in a thread | |
+| --- | --- |
+| `args`, `callMeta`, `meta`, `principal`, `state`, `method` | Copies |
+| `signal`, `log`, `uuid` | As ever; the call's trace goes on in the thread's span |
+| `session.state` | A copy. What you set on it — a key of it, not something inside one — is set on the session before the call is answered |
+| `client.sendEvent()`, `http.setHeader()`, `http.status()` | Done where the client is, in order, before the answer |
+| `client.ask()`, `join()`, `leave()`, `startSession()`, …, `context.join()`, `server.to(room).emit()`, `server.sendTo()` | The same, and they answer a **promise** |
+| `client.createStream()`, `getStream()` | A promise of the stream; the rest is as ever, backpressure included |
+| `client.data` | A frozen copy, without what cannot be cloned |
+| `client.on()`, `server.clients`, `request` | Not there: they are the other thread's |
+
+Once a call is answered nothing more can be said for its client, unless a
+stream is still open or `context.watch()` holds on to it.
+
+A large result need not be copied. `transfer(value, [buffers])` hands the
+buffers over, and they are gone in the thread that made them:
+
+```js
+return transfer({ pixels }, [pixels.buffer]);
+```
+
+### From code {#run}
+
+A job that no client asked for — a hook, a timer, another handler — runs the
+same way:
+
+```js
+const report = await threads.pool('cpu').run('reports/build', { year: 2026 }, { timeout: 30_000, exclusive: true });
+```
+
+The arguments are checked by the procedure's input, and no hook, right or
+queue stands in front of it: `context.client` and `context.session` are
+`null`. `run({ file, name }, args)` runs the export of a file. A `signal` or a
+`timeout` rejects at once, and the handler hears it.
+
 ## A service in a thread {#service}
 
 A thread with a router is a wRPC server like any other, and a client reaches

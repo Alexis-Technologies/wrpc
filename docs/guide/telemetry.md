@@ -75,6 +75,7 @@ span and a duration sample exactly as a slow handler does.
 | `wrpc.subscription.terminal` | `complete`, `error`, `unsubscribed` |
 | `wrpc.subscription.resumed` | whether the subscribe carried a `lastEventId` — a resume, not a first open |
 | `network.peer.address` | the peer's address — see below |
+| `wrpc.worker.group` | the span of a handler that ran in a [worker thread](./workers): a child of its call's, from the thread's own SDK |
 | `messaging.system`, `messaging.destination.name`, `messaging.operation.type` | a [broker](./brokers) span: the broker's name, the queue or topic, `process` (a consumed message) or `send` (a published one) |
 | `messaging.consumer.group.name` | a consumed message's span: the consumer group |
 | `wrpc.event.name` | a published message's span: the `unit/event` it carries |

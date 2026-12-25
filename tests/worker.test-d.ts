@@ -2,8 +2,16 @@ import { expectAssignable, expectError, expectType } from 'tsd';
 import { MessagePort, Worker } from 'node:worker_threads';
 
 import { RpcServer, Server, connect, defineRouter, procedure } from '../index.js';
-import { ClientWorkerTransport, createWorkers, isWorkerPool, serveWorker, WorkerError } from '../src/worker/index.js';
+import {
+  ClientWorkerTransport,
+  createWorkers,
+  isWorkerPool,
+  serveWorker,
+  transfer,
+  WorkerError,
+} from '../src/worker/index.js';
 import type {
+  WorkerContext,
   WorkerEntry,
   WorkerPool,
   WorkerPoolLike,
@@ -66,3 +74,28 @@ serveWorker((host) => {
   return { router };
 });
 void new ClientWorkerTransport('worker://cpu').open({ workers: threads });
+
+procedure({
+  worker: { group: 'cpu', exclusive: true },
+  handler: async (context, { id }) => {
+    expectType<WorkerContext>(context);
+    expectType<Promise<boolean>>(context.join('r'));
+    if (context.client === null || context.server === null) return null;
+    expectType<Promise<number>>(context.server.to('r').except(context.client).emit('a/b', id));
+    const stream = await context.client.createStream('x', 1);
+    expectType<string>(stream.id);
+    const bytes = new Uint8Array(8);
+    return transfer({ bytes }, [bytes.buffer]);
+  },
+});
+procedure({ worker: true, handler: async (context) => context.session?.state });
+procedure({ worker: { file: '/resize.js', name: 'resize' }, access: 'public', timeout: 100 });
+procedure.subscription({ worker: { file: '/feed.js' } });
+procedure({ handler: async (context) => expectType<boolean>(context.join('r')) });
+expectError(procedure({ worker: { group: 'cpu' } }));
+expectError(procedure({ worker: { file: '/x.js' }, handler: async () => 1 }));
+void new Server({ router, workers: threads });
+expectError(new Server({ router, workers: {} }));
+expectType<Promise<number>>(threads.pool('cpu').run<number>('math/add', { a: 1 }, { timeout: 100, exclusive: true }));
+void threads.pool('cpu').run({ file: '/x.js', name: 'y' });
+expectError(threads.pool('cpu').run(7));

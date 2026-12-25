@@ -17,17 +17,26 @@ const { isMainThread, parentPort } = require('node:worker_threads');
 const { ConfigError, ProtocolError } = require('../errors.js');
 const { NO_KEYS } = require('../options.js');
 const { rpcOf } = require('../rpc/core.js');
+const { codeOf, lineLevels } = require('../rpc/errors.js');
 const { createLoggerWriter } = require('../logging.js');
 const { Link, LINK_VERSION } = require('./link.js');
 const { RemoteWorkers } = require('./remote.js');
 const { serveSession, serveRequest } = require('./transport.js');
+const { missingIn, serveJob } = require('./context.js');
 
 const ENTRY = Symbol.for('wrpc.workerEntry');
 const THREAD_MESSAGE = 'wrpc:thread';
 // What serveWorker() reads itself; the rest are options of the RpcServer.
 const OWN_KEYS = new Set(['onStop', 'rpc']);
 // What another thread may open a channel for.
-const SERVED = { __proto__: null, session: serveSession, request: serveRequest };
+const SERVED = { __proto__: null, session: serveSession, request: serveRequest, job: serveJob };
+
+// How long a thread may be held by one call that shares it before that is
+// said, and how often it is looked at while such calls run.
+const BLOCKED_MS = 200;
+const LOOK_MS = 50;
+// The kind of a handler's span: INTERNAL, the call's own is the server's.
+const SPAN_KIND_INTERNAL = 0;
 
 // Set in a thread that entry.js started: the file's export is taken from
 // there, and serveWorker() has nobody to listen to by itself.
@@ -49,6 +58,12 @@ class WorkerHost {
   slot = 0;
   /** The groups of the process, this one's among them. */
   workers = null;
+  // The calls that share the thread now, by their targets, and when its loop
+  // last turned.
+  #sharing = new Map();
+  #turnedAt = 0;
+  #looking = null;
+  #levels = lineLevels();
 
   constructor(given) {
     this.#given = given;
@@ -57,31 +72,38 @@ class WorkerHost {
   async load(link, init) {
     this.group = init.group;
     this.slot = init.slot;
-    this.workers = new RemoteWorkers(link, init.groups, this.#log);
+    this.workers = new RemoteWorkers(link, init, this.#log);
     const given = this.#given;
     const built = typeof given === 'function' ? await given(this) : given;
     if (hasMethod(built, 'listen')) {
       this.#server = built;
       this.rpc = built.rpc ?? null;
     } else this.#serve(built);
-    link.onOpen = (channel, payload) => this.#open(channel, payload);
-    return { version: LINK_VERSION };
+    link.onOpen = (channel, payload) => this.#open(link, channel, payload);
+    return { version: LINK_VERSION, expected: this.workers.expected };
+  }
+
+  /** What others mean to run here, and this thread does not hold. */
+  check(expected) {
+    if (this.rpc === null) return ['it has no router'];
+    return missingIn(this.rpc.router, expected);
   }
 
   /** Another thread of the process will ask this one too, over a port of its own. */
   peer({ port }) {
     const link = new Link(port, { logger: this.#log });
-    link.onOpen = (channel, payload) => this.#open(channel, payload);
+    link.onOpen = (channel, payload) => this.#open(link, channel, payload);
   }
 
-  #open(channel, payload) {
+  #open(link, channel, payload) {
     try {
       const serve = SERVED[channel.kind];
       if (serve === undefined) throw new ProtocolError(`Nobody serves '${channel.kind}' in a thread`);
-      if (this.rpc === null) {
+      // A handler of a file needs no router; everything else is the core's.
+      if (this.rpc === null && channel.kind !== 'job') {
         throw new ConfigError(`The worker group '${this.group}' has no router: its function answered no wRPC server`);
       }
-      serve(this.rpc, channel, payload);
+      void serve(this, link, channel, payload);
     } catch (error) {
       channel.close(error);
     }
@@ -97,8 +119,67 @@ class WorkerHost {
     }
     this.#onStop = onStop;
     this.#isGiven = rpc !== null;
-    this.rpc = rpcOf(options, OWN_KEYS, NO_KEYS, 'serveWorker: options');
+    const own = this.#isGiven ? options : { workers: this.workers, ...options };
+    this.rpc = rpcOf(own, OWN_KEYS, NO_KEYS, 'serveWorker: options');
     this.#log = createLoggerWriter(options.logger ?? globalThis.console);
+  }
+
+  get log() {
+    return this.#log;
+  }
+
+  /** Runs a handler in a span of its own, a child of the call's in the other thread. */
+  traced(target, trace, run) {
+    const otel = this.rpc?.otel;
+    if (trace === null || !otel?.enabled) return run();
+    const span = {
+      name: target,
+      kind: SPAN_KIND_INTERNAL,
+      attributes: { 'wrpc.worker.group': this.group },
+      carrier: trace,
+    };
+    return otel.withMessagingSpan(span, async (handle) => {
+      try {
+        return await run();
+      } catch (error) {
+        otel.recordError(handle, error, codeOf(error));
+        throw error;
+      } finally {
+        otel.endSpan(handle);
+      }
+    });
+  }
+
+  /**
+   * A call that shares this thread begins; answers what ends it. One that
+   * holds the thread instead held every other one up, and says so: it wants
+   * `exclusive: true`.
+   */
+  watching(target) {
+    const id = Symbol(target);
+    if (this.#sharing.size === 0) {
+      this.#turnedAt = performance.now();
+      this.#looking = setInterval(() => this.#look(), LOOK_MS);
+      this.#looking.unref();
+    }
+    this.#sharing.set(id, target);
+    return () => {
+      this.#look();
+      this.#sharing.delete(id);
+      if (this.#sharing.size === 0) clearInterval(this.#looking);
+    };
+  }
+
+  // As a call ends as well as by the timer: what held the loop up has often
+  // ended by the time it turns.
+  #look() {
+    const now = performance.now();
+    const ms = Math.round(now - this.#turnedAt) - LOOK_MS;
+    this.#turnedAt = now;
+    if (ms < BLOCKED_MS) return;
+    const targets = Array.from(new Set(this.#sharing.values()));
+    const level = this.#levels(targets.join());
+    this.#log[level]({ event: 'worker.blocked', group: this.group, slot: this.slot, ms, targets });
   }
 
   async ready() {
@@ -161,6 +242,7 @@ const answerOn = (port, entryOf) => {
     ready: () => host.ready(),
     stop: (options) => host?.stop(options),
     peer: (given) => host.peer(given),
+    check: (expected) => host.check(expected),
   };
   return link;
 };

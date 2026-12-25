@@ -173,6 +173,7 @@ const HEAD_READS = {
     'this.#outbox.shift();': 'a Deque',
   },
   'src/websocket/deflate-context.js': { 'ops.shift();': 'at most 33 operations wait on one context' },
+  'src/worker/handlers.js': { 'while (values.length > 0 && !state.isLeft) yield values.shift();': 'a Deque' },
 };
 
 const CALL_SPREADS = {
@@ -217,6 +218,17 @@ const CALL_SPREADS = {
     'return this.#target().except(...clients);': 'its own rest parameter',
   },
   'src/webrtc/peer-link.js': { 'return this.#remote.load(...units);': 'its own rest parameter' },
+  'src/worker/context.js': {
+    'return new WorkerBroadcast(this.#job, EVERYONE).to(...rooms);':
+      "the handler's own list, as to() of a server takes it",
+    'return new WorkerBroadcast(this.#job, EVERYONE).except(...clients);': 'the same, of clients',
+  },
+  'src/worker/handlers.js': {
+    'OPERATIONS[name](this, ...args);': 'the five arguments at most of one operation, written by context.js',
+    'answer[2] = await OPERATIONS[name](this, ...args);': 'the same',
+    'let target = rooms === null ? server.except(...excluded) : server.to(...rooms).except(...excluded);':
+      "the handler's own lists of rooms and clients",
+  },
 };
 
 // The CLAUDE.md files are binding instructions for an agent — the root one in

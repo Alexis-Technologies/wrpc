@@ -226,6 +226,7 @@ const RPC_OPTION_KEYS = new Set([
   'queueBefore',
   'eventOrder',
   'acceptRpc',
+  'workers',
 ]);
 
 // The transport a socket attached with `meta.kind` gets: a registered
@@ -639,6 +640,7 @@ class RpcServer extends Emitter {
       queueBefore,
       eventOrder,
       acceptRpc = true,
+      workers = null,
     } = options;
     // The host's level of the validator and serializer settings and of the
     // hooks (src/rpc/settings.js): under every router, unit and procedure.
@@ -653,6 +655,9 @@ class RpcServer extends Emitter {
       throw new ConfigError('RpcServer: options.acceptRpc must be a boolean or a function that answers one');
     }
     this.#acceptRpc = acceptRpc;
+    if (workers !== null && typeof workers.runner !== 'function') {
+      throw new ConfigError('RpcServer: options.workers must come from createWorkers(), or be host.workers');
+    }
     // The cap on peer-declared metadata (the ws wrpc_h query parameter and
     // the per-packet meta field), measured on the encoded input.
     this.#metaMax = Number.isInteger(metaMaxBytes) && metaMaxBytes > 0 ? metaMaxBytes : DEFAULT_META_MAX;
@@ -787,7 +792,7 @@ class RpcServer extends Emitter {
     };
     this.#maxMessage = maxMessageOf(maxMessage, 'RpcServer');
     this.#router = this.#withIntrospection(router, introspection).bindHost(
-      { settings: hostSettings, hooks },
+      { settings: hostSettings, hooks, workers },
       'RpcServer: options.hooks',
     );
     const disabled = this.#router.disabledHooks();

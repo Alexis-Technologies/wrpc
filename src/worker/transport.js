@@ -213,8 +213,8 @@ class WorkerSessionTransport extends ServerTransport {
   }
 }
 
-/** The host's: a client of another thread connects to `rpc`. */
-const serveSession = (rpc, channel, { headers, meta, session, v, codecs }) => {
+/** The host's: a client of another thread connects to its core. */
+const serveSession = ({ rpc }, _link, channel, { headers, meta, session, v, codecs }) => {
   const transport = new WorkerSessionTransport(channel);
   const revision = rpc.revision === 2 && v === 2 ? 2 : 1;
   if (revision === 1) transport.setRevision(1);
@@ -232,7 +232,7 @@ const serveSession = (rpc, channel, { headers, meta, session, v, codecs }) => {
 };
 
 /** The host's: one request of another thread, answered once. */
-const serveRequest = (rpc, channel, { headers, codec, body }) => {
+const serveRequest = ({ rpc }, _link, channel, { headers, codec, body }) => {
   const isText = typeof body === 'string';
   const type = codec ?? (isText ? 'application/json' : 'application/octet-stream');
   void rpc.handleHttpCall({

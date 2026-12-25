@@ -27,6 +27,17 @@ narrower promise — see
   time, after a pause that doubles when it goes on dying. One whose work is
   overdue and that does not even answer is replaced as well. `restart()`
   replaces the threads one by one, each once the next is ready.
+- **A handler in a group of threads**: `procedure({ worker: true })`, or
+  `worker: { group, exclusive }`, and `workers: threads` on the server. The
+  whole lifecycle stays with the connection and the handler alone is sent
+  away, with a `WorkerContext`: copies of what it reads, and events, rooms,
+  asks, streams, subscriptions, the session's state and an endpoint's headers
+  done where the client is. Calls share a thread; `exclusive: true` is for
+  one that computes, and one that should have been is named by
+  `worker.blocked`. `worker: { file, name }` runs the export of a file,
+  `transfer(value, [buffers])` hands a result over without a copy, and
+  `threads.pool('cpu').run('images/resize', args)` runs a procedure for code
+  that has no client. A group that lacks what is to run in it fails the start.
 - **The `worker` client transport**, registered by that subpath: a client of a
   server in another thread. `connect('worker://cpu', { transport: 'worker',
   workers })` holds a session with one thread of the group — calls, events,

@@ -582,6 +582,119 @@ export interface ProcedureOptions extends SettingsLevel, UnitHooks {
    * @experimental
    */
   consume?: ConsumePolicy;
+  /**
+   * Runs the handler in a group of threads of the host's `workers`; the rest
+   * of the lifecycle stays where the connection is. See
+   * {@link WorkerProcedureOptions} and `@alexify/wrpc/worker`.
+   * @experimental
+   */
+  worker?: false | null;
+}
+
+/** Which group of threads runs a handler, and how. */
+export interface ProcedureWorker {
+  /** The name of the group; may be left out where there is one. */
+  group?: string;
+  /**
+   * The call has its thread to itself: for a handler that computes, which
+   * would hold up whatever shares the thread with it. Default false.
+   */
+  exclusive?: boolean;
+}
+
+/** A procedure whose handler runs in a group of threads: its context is a {@link WorkerContext}. */
+export interface WorkerProcedureOptions extends Omit<ProcedureOptions, 'handler' | 'worker'> {
+  worker: true | ProcedureWorker;
+  handler: (context: WorkerContext, args: any, subscription: SubscriptionOptions) => unknown;
+}
+
+/** A procedure whose handler is the export of a file, loaded by the threads that run it. */
+export interface WorkerFileProcedureOptions extends Omit<ProcedureOptions, 'handler' | 'worker'> {
+  /** `name`: the export; default the default one (`module.exports` of a CommonJS file). */
+  worker: ProcedureWorker & { file: string; name?: string };
+  handler?: undefined;
+}
+
+/**
+ * The context of a handler that runs in a worker thread. What it holds are
+ * copies, by structured clone; what it does is done where the client is, so
+ * what answers at once in {@link Context} answers a promise here. The
+ * client's own events, `context.request` and the `Client` of anybody else
+ * stay in the other thread.
+ */
+export interface WorkerContext {
+  /** Null for a call of `run()`, which no client made. */
+  readonly client: WorkerContextClient | null;
+  readonly server: WorkerContextServer | null;
+  readonly session: { readonly token: string; state: Record<string, any> } | null;
+  readonly uuid: string | null;
+  readonly role: 'handler';
+  readonly state: Record<string, unknown>;
+  readonly signal: AbortSignal;
+  readonly http: HttpReply | null;
+  readonly log: WrpcLogWriter;
+  readonly method: string;
+  /** This thread's own, null for the handler of a file. */
+  readonly procedure: Procedure | null;
+  readonly meta: ClientMeta;
+  readonly callMeta: Readonly<Record<string, unknown>>;
+  readonly principal: Principal | null;
+  readonly request: null;
+  /** What outlives the call: without one, nothing more can be said for its client once it was answered. */
+  watch(onAdmitted?: ((principal: Principal) => unknown) | null): IdentityWatch;
+  join(room: string): Promise<boolean>;
+}
+
+export interface WorkerContextClient {
+  readonly id: string;
+  readonly source: string;
+  /** A frozen copy, without what cannot be cloned. */
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly persistent: boolean;
+  readonly binary: boolean;
+  readonly transportKind: string;
+  readonly session: WorkerContext['session'];
+  readonly rooms: Set<string>;
+  in(room: string): boolean;
+  join(room: string): Promise<boolean>;
+  leave(room: string): Promise<boolean>;
+  sendEvent(name: string, data?: unknown, options?: ServerSendOptions | null): void;
+  ask(name: string, data?: unknown, options?: AskOptions): Promise<unknown>;
+  createStream(name: string, size: number): Promise<WrpcWritable>;
+  getStream(id: string): Promise<WrpcReadable>;
+  startSession(token?: string, data?: Record<string, unknown>): Promise<boolean>;
+  initializeSession(token?: string, data?: Record<string, unknown>): Promise<boolean>;
+  finalizeSession(): Promise<boolean>;
+  restoreSession(token: string): Promise<boolean>;
+  close(): void;
+}
+
+export interface WorkerContextServer {
+  readonly instanceId: string;
+  to(...rooms: Array<string>): WorkerBroadcast;
+  except(...clients: Array<WorkerContextClient>): WorkerBroadcast;
+  /** How many received it where the client is. */
+  broadcast(name: string, data?: unknown): Promise<number>;
+  sendTo(
+    clientId: string,
+    name: string,
+    data?: unknown,
+    options?: ServerSendOptions & { room?: string },
+  ): Promise<boolean>;
+}
+
+export interface WorkerBroadcast {
+  to(...rooms: Array<string>): WorkerBroadcast;
+  except(...clients: Array<WorkerContextClient>): WorkerBroadcast;
+  local(): WorkerBroadcast;
+  emit(name: string, data?: unknown, options?: ServerSendOptions | null): Promise<number>;
+  ask(name: string, data?: unknown, options?: AskOptions): Promise<AskResult>;
+}
+
+/** What `workers` of a host is: `createWorkers()`, or `host.workers` inside a thread. */
+export interface ProcedureWorkers {
+  /** What a router's plan runs in the place of a procedure's handler; null for the handler itself. */
+  runner(proc: Procedure, label: string): ((context: Context, args: unknown, options?: unknown) => unknown) | null;
 }
 
 /**
@@ -646,7 +759,9 @@ export declare class Procedure {
   readonly subscription: boolean;
   /** The consumer policy, frozen; null outside a `consumes` block. */
   readonly consume: Readonly<ConsumePolicy> | null;
-  constructor(options: ProcedureOptions);
+  /** Its `worker` option as it was written; null for a handler that runs where its call came to. */
+  readonly worker: true | (ProcedureWorker & { file?: string; name?: string }) | null;
+  constructor(options: ProcedureOptions | WorkerProcedureOptions | WorkerFileProcedureOptions);
   /** Milliseconds one call has: `timeout`, or the caller's own `budget` where that is shorter; 0 for no deadline. */
   limitOf(budget: number): number;
   invoke(context: Context, args: unknown, hooks?: Readonly<Record<string, ReadonlyArray<Hook>>>): Promise<unknown>;
@@ -661,16 +776,27 @@ export declare class Procedure {
 
 export interface ProcedureFactory {
   (options: ProcedureOptions | ProcedureHandler): Procedure;
+  // Signatures of their own and not one union: the parameters of a handler
+  // written in place would have no types in it.
+  /** @experimental */
+  (options: WorkerProcedureOptions): Procedure;
+  /** @experimental */
+  (options: WorkerFileProcedureOptions): Procedure;
   /**
    * Explicit spelling for a subscription — redundant when the handler is an
    * async generator (which is detected), required when it is a plain
    * function returning an async iterable.
    */
   subscription(options: SubscriptionProcedureOptions | SubscriptionHandler): Procedure;
+  /** @experimental */
+  subscription(options: Omit<WorkerProcedureOptions, 'queue' | 'timeout' | 'http'>): Procedure;
+  /** @experimental */
+  subscription(options: Omit<WorkerFileProcedureOptions, 'queue' | 'timeout' | 'http'>): Procedure;
 }
 
 export declare const procedure: ProcedureFactory;
 
+/** A procedure with `worker` is written with `procedure()`. */
 export type MethodDefinition = Procedure | ProcedureHandler | ProcedureOptions;
 
 /**
@@ -792,6 +918,8 @@ export interface CompiledArtifacts {
   output: Validator | null;
   serialize: ((value: unknown) => string) | null;
   settings: ResolvedSettings;
+  /** What runs in the place of the handler (`worker`), or null for the handler itself. */
+  run: ((context: Context, args: unknown, options?: unknown) => unknown) | null;
 }
 
 /** defineRouter's options: the router's level of the settings, its hooks, REST and auth. */

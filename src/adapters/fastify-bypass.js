@@ -316,6 +316,11 @@ class Bypass {
       const route = routes[i];
       const label = `${route.unit}/${route.method}`;
       const { procedure } = route;
+      if (procedure.worker !== null) {
+        throw new ConfigError(
+          `wrpcFastify: ${label} runs in a group of threads (worker), which rest.lifecycle 'fastify' cannot reach`,
+        );
+      }
       if (procedure.access !== 'public' && !isGuarded(hooksOf(this.#rest.hooks, route))) open.push(label);
       if (this.#rightsOf(procedure) !== null) asked.push(label);
       const parts = idleOf(this.#rpc.router, procedure);

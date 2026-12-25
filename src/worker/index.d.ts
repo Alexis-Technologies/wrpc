@@ -6,6 +6,16 @@
  */
 
 import type { ResourceLimits, Worker, MessagePort } from 'node:worker_threads';
+import type { ProcedureWorkers } from '../rpc.js';
+
+export type {
+  ProcedureWorker,
+  ProcedureWorkers,
+  WorkerBroadcast,
+  WorkerContext,
+  WorkerContextClient,
+  WorkerContextServer,
+} from '../rpc.js';
 import type { ClientTransport, Emitter, RpcServer, RpcServerOptions, WrpcLogger } from '../../index.js';
 
 /** A group of threads wRPC runs itself. Give it a `file` or a `spawn`. */
@@ -88,6 +98,27 @@ export interface WorkerTicket {
 }
 
 /** What a group of threads is to whoever gives it work: structural, so an application may bring its own. */
+/** What `run()` runs: a procedure of the group's router, or the export of a file. */
+export type WorkerTarget = string | { file: string; name?: string };
+
+export interface WorkerRunOptions {
+  /** Taken back: rejects at once with the signal's reason; the handler hears it. */
+  signal?: AbortSignal | null;
+  /** Milliseconds, rejected with a 408 past them; none by default. */
+  timeout?: number;
+  /** Whether it has its thread to itself; the procedure's own `worker` is not asked. Default false. */
+  exclusive?: boolean;
+}
+
+/**
+ * Runs `target` in the group for this code and not for a client: its
+ * arguments are checked by its input, and no hook, right or queue stands in
+ * front of it. Values keep their types, as structured clone does.
+ */
+export interface WorkerRun {
+  run<T = any>(target: WorkerTarget, args?: unknown, options?: WorkerRunOptions): Promise<T>;
+}
+
 export interface WorkerPoolLike {
   claim(options?: WorkerClaim): Promise<WorkerTicket>;
   start(): Promise<unknown>;
@@ -96,7 +127,7 @@ export interface WorkerPoolLike {
 }
 
 /** One group of `createWorkers()`. */
-export interface WorkerPool extends WorkerPoolLike {
+export interface WorkerPool extends WorkerPoolLike, WorkerRun {
   readonly name: string;
   readonly size: number;
   readonly stats: WorkerPoolStats;
@@ -120,7 +151,7 @@ export interface WorkerLostEvent {
 }
 
 /** The threads of a process, a group by its name. */
-export interface Workers extends Emitter {
+export interface Workers extends Emitter, ProcedureWorkers {
   readonly groups: Array<string>;
   /** False before `start()`, after `close()`, and while a group has no thread that stays up. */
   readonly healthy: boolean;
@@ -154,12 +185,12 @@ export interface WorkerHost {
 }
 
 /** The groups as a thread sees them: it uses them, and neither starts nor ends any. */
-export interface RemoteWorkers {
+export interface RemoteWorkers extends ProcedureWorkers {
   readonly groups: Array<string>;
   pool(name: string): RemoteWorkerPool;
 }
 
-export interface RemoteWorkerPool extends WorkerPoolLike {
+export interface RemoteWorkerPool extends WorkerPoolLike, WorkerRun {
   readonly name: string;
 }
 
@@ -193,6 +224,13 @@ export interface WorkerEntry {
 export declare function serveWorker(
   serve: ServeWorkerOptions | ServeWorkerCore | ((host: WorkerHost) => WorkerServes | Promise<WorkerServes>),
 ): WorkerEntry;
+
+/**
+ * Marks `value` — a result, a feed's value, the arguments of `run()` — to
+ * hand over the buffers and ports of `list` instead of copying them. They
+ * are gone where it is called once it is sent.
+ */
+export declare function transfer<T>(value: T, list: Array<ArrayBuffer | MessagePort>): T;
 
 /** Structural check of a group of threads. */
 export declare function isWorkerPool(value: unknown): value is WorkerPoolLike;

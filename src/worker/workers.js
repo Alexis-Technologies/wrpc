@@ -19,11 +19,12 @@ const { MessageChannel } = require('node:worker_threads');
 const { Emitter } = require('../utils.js');
 const { ConfigError, ClosedError } = require('../errors.js');
 const { checkKeys } = require('../options.js');
-const { emitterWarning } = require('../logging.js');
+const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { isWorkerPool } = require('./port.js');
 const { WorkerPool } = require('./pool.js');
 const { Moved } = require('./link.js');
 const { isEntry } = require('./host.js');
+const { createRunner } = require('./handlers.js');
 
 const WORKERS_KEYS = new Set(['logger']);
 // The name is part of a thread's address (`worker://<group>`) and of its
@@ -43,15 +44,19 @@ const inThisThread = (entry) => ({
 
 class Workers extends Emitter {
   #groups = new Map();
+  #log;
   #state = 'idle';
   #closing = null;
   // What the threads hold of the groups, or wait for, by who asked and the id
   // it asked under: `{ controller, ticket }`.
   #held = new Map();
+  // What the routers of this thread mean to run in the groups.
+  #expected = [];
 
   constructor(groups, options = {}) {
     super({ warn: emitterWarning(options.logger) });
     checkKeys(options, WORKERS_KEYS, 'createWorkers: options');
+    this.#log = createLoggerWriter(options.logger ?? globalThis.console).child({ component: 'worker' });
     if (typeof groups !== 'object' || groups === null || Array.isArray(groups)) {
       throw new ConfigError('createWorkers: groups must be an object, a group by its name');
     }
@@ -66,7 +71,7 @@ class Workers extends Emitter {
     }
     if (isWorkerPool(given)) return void this.#groups.set(name, given);
     const supervisor = {
-      init: () => ({ groups: this.groups }),
+      init: () => ({ groups: this.groups, fallback: this.#fallback() }),
       serve: (thread) => this.#serve(thread),
       gone: (thread) => this.#gone(thread),
     };
@@ -125,6 +130,43 @@ class Workers extends Emitter {
     }
   }
 
+  // The group of a procedure that names none: the only one, if it is.
+  #fallback() {
+    return this.#groups.size === 1 ? this.#groups.keys().next().value : null;
+  }
+
+  /** What a router's plan runs in the place of a procedure's handler (`workers` of an RpcServer). */
+  runner(proc, label) {
+    return createRunner(this, null, proc, label);
+  }
+
+  /** A runner's: the group of a procedure that names none. */
+  defaultGroup(label) {
+    const fallback = this.#fallback();
+    if (fallback !== null) return fallback;
+    throw new ConfigError(`${label}: worker needs a group: there are ${this.groups.join(', ')}`);
+  }
+
+  /** A runner's: a group has to hold what is to run in it. One made after the start is asked at once. */
+  expect(group, call) {
+    if (this.#state !== 'started') return void this.#expected.push({ group, ...call });
+    this.#check([{ group, ...call }]).catch((error) => {
+      this.#log.error({ err: error, event: 'worker.missing', group, target: call.target });
+    });
+  }
+
+  // Found as the process starts and not by the first call that needs it.
+  async #check(expected) {
+    const byGroup = Map.groupBy(expected, ({ group }) => group);
+    for (const entry of byGroup) {
+      const pool = this.pool(entry[0]);
+      if (typeof pool.ask !== 'function') continue;
+      const missing = await pool.ask('check', entry[1]);
+      if (missing.length === 0) continue;
+      throw new ConfigError(`The worker group '${entry[0]}' cannot run what is meant for it: ${missing.join(', ')}`);
+    }
+  }
+
   /** The names of the groups, as they were given. */
   get groups() {
     return Array.from(this.#groups.keys());
@@ -151,7 +193,13 @@ class Workers extends Emitter {
     if (this.#state !== 'idle') throw new ConfigError('The worker groups were started already');
     this.#state = 'starting';
     try {
-      await this.#each((pool) => (pool.load ?? pool.start).call(pool));
+      const loaded = await this.#each((pool) => (pool.load ?? pool.start).call(pool));
+      for (let i = 0; i < loaded.length; i++) {
+        // The threads of a group are alike: one speaks for them.
+        const expected = Array.isArray(loaded[i]) ? loaded[i][0].expected : [];
+        for (let j = 0; j < expected.length; j++) this.#expected.push(expected[j]);
+      }
+      await this.#check(this.#expected);
       await this.#each((pool) => pool.ready?.());
     } catch (error) {
       await this.close();
