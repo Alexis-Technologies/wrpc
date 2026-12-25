@@ -1584,7 +1584,7 @@ export interface WrpcClientOptions {
    * takes over ('transport-fallback' fires) and only the last exhausting
    * emits 'reconnect-failed'. No default order — the list is yours.
    */
-  transport?: 'ws' | 'http' | 'sse' | 'webrtc' | 'wt' | 'broker' | string | Array<string>;
+  transport?: 'ws' | 'http' | 'sse' | 'webrtc' | 'wt' | 'broker' | 'worker' | string | Array<string>;
   reconnect?: ReconnectOptions | false;
   /**
    * Presents this connection's credential. Awaited inside `open()` on the
@@ -1899,11 +1899,31 @@ export interface WrpcClientOptions {
    * subpath; `Broker` in `@alexify/wrpc/broker` is the precise type.
    */
   broker?: { direct?: object; inbox?: () => string } | object;
-  /** With `transport: 'broker'`: request/response (default) or a full-protocol session. */
+  /**
+   * @experimental The `worker` transport (`@alexify/wrpc/worker`, Node): the
+   * groups of threads the `worker://<group>` of the url is one of —
+   * `createWorkers()`, or `host.workers` inside a thread. Not to be mistaken
+   * for `worker`, a browser's. Typed structurally here, as `broker` is.
+   */
+  workers?: { pool(name: string): object } | object;
+  /**
+   * With `transport: 'worker'` and `mode: 'session'`: who this client is to
+   * the thread, vouched for by the caller — the state of its session.
+   */
+  session?: Record<string, unknown>;
+  /**
+   * With `transport: 'broker'` or `'worker'`: request/response or a
+   * full-protocol session. A broker's default is `'stateless'`, a thread's
+   * `'session'`.
+   */
   mode?: 'stateless' | 'session';
   /** With `transport: 'broker'`: the service address; default `wrpc.<host of broker://host>`. */
   address?: string;
-  /** With `transport: 'broker'`: how long the broker may hold a request nobody took (ms). */
+  /**
+   * With `transport: 'broker'`: how long the broker may hold a request nobody
+   * took (ms). With `transport: 'worker'` and `mode: 'stateless'`: how long
+   * one request may take; default 30 000.
+   */
   requestTimeout?: number;
   /**
    * @experimental With `transport: 'broker'`: the largest inflated frame

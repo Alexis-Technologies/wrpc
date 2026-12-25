@@ -15,6 +15,7 @@ const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { attachConsumers } = require('../../src/broker/index.js');
+const { createWorkers, serveWorker } = require('../../src/worker/index.js');
 const { createAuthGate } = require('../../src/auth/gate.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
@@ -46,6 +47,16 @@ const exchange = async (t, url, text) => {
 const posted = async (url, body, init = {}) => {
   const res = await fetch(url, { method: 'POST', headers: JSON_TYPE, body, ...init });
   return { status: res.status, body: await res.json() };
+};
+
+// A server behind a group of one, this very thread: the options hold hooks,
+// which no thread could be sent, and everything passes as from another.
+const overThreads = async (t, options, mode) => {
+  const { server } = await bootServer(t, options);
+  const workers = createWorkers({ life: serveWorker({ rpc: server.rpc }) }, { logger: false });
+  t.after(() => workers.close());
+  await workers.start();
+  return connectClient(t, 'worker://life', { transport: 'worker', workers, mode });
 };
 
 const carriers = {
@@ -123,6 +134,17 @@ const carriers = {
         },
       };
       return overClient(await connectClient(t, 'local:bridge', { transport: 'event', worker }));
+    },
+  },
+  'another thread, a session': {
+    async open(t, options) {
+      return overClient(await overThreads(t, options, 'session'));
+    },
+  },
+  'another thread, a request at a time': {
+    async open(t, options) {
+      const { call, broken } = overClient(await overThreads(t, options, 'stateless'));
+      return { call, broken };
     },
   },
   WebTransport: {

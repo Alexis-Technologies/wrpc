@@ -1,12 +1,13 @@
 import { expectAssignable, expectError, expectType } from 'tsd';
 import { MessagePort, Worker } from 'node:worker_threads';
 
-import { Server, defineRouter, procedure } from '../index.js';
-import { createWorkers, isWorkerPool, serveWorker, WorkerError } from '../src/worker/index.js';
+import { RpcServer, Server, connect, defineRouter, procedure } from '../index.js';
+import { ClientWorkerTransport, createWorkers, isWorkerPool, serveWorker, WorkerError } from '../src/worker/index.js';
 import type {
   WorkerEntry,
   WorkerPool,
   WorkerPoolLike,
+  RemoteWorkerPool,
   Workers,
   WorkerPoolStats,
   WorkerTicket,
@@ -18,6 +19,7 @@ const threads = createWorkers(
   {
     cpu: { file: new URL('file:///cpu.js'), size: 3, concurrency: 8, queue: { size: 10 }, restart: { min: 1 } },
     own: { spawn: (slot) => new Worker(`/thread-${slot}.js`) },
+    here: serveWorker({ rpc: new RpcServer({ router }) }),
     mine: {
       claim: async () => ({ link: null, release() {}, overdue() {} }),
       start: async () => {},
@@ -56,3 +58,11 @@ const value: unknown = null;
 if (isWorkerPool(value)) expectType<WorkerPoolLike>(value);
 expectAssignable<Error>(new WorkerError('x', { cause: new Error('y') }));
 expectType<'ALX_ERR_WORKER_START'>(new WorkerError('x').code);
+
+void connect('worker://cpu', { transport: 'worker', workers: threads, mode: 'stateless', requestTimeout: 100 });
+serveWorker((host) => {
+  void connect('worker://cpu', { transport: 'worker', workers: host.workers, session: { id: 'web' } });
+  expectType<RemoteWorkerPool>(host.workers.pool('cpu'));
+  return { router };
+});
+void new ClientWorkerTransport('worker://cpu').open({ workers: threads });

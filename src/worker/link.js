@@ -99,10 +99,10 @@ class Channel {
     return this.#count(VALUE_WEIGHT);
   }
 
-  /** A text or bytes, which are copied. Answers false above the high-water mark. */
+  /** A text, bytes — which are copied — or a small record of wRPC's own. Answers false above the high-water mark. */
   write(type, data) {
     if (this.closed) return false;
-    const weight = data.length + FRAME_WEIGHT;
+    const weight = (data.length ?? 0) + FRAME_WEIGHT;
     this.#link.post(DATA, this.id, type, data, weight);
     return this.#count(weight);
   }
@@ -237,10 +237,12 @@ class Link {
     if (this.closed) return Promise.resolve(false);
     const id = ++this.#sequence;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.#pings.delete(id);
-        resolve(false);
-      }, timeout);
+      // A loop that was held up runs its timers before it reads what came
+      // meanwhile: the pong may be in, and is looked for before it is missed.
+      const giveUp = () => {
+        if (this.#pings.delete(id)) resolve(false);
+      };
+      const timer = setTimeout(() => setImmediate(() => setImmediate(giveUp)), timeout);
       timer.unref();
       this.#pings.set(id, { resolve, timer });
       this.post(PING, id, 0, null, 0);

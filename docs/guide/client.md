@@ -40,6 +40,8 @@ transport, or an ordered fallback list.
 | `event` | `worker` | ✅ | ✅ | ✅ | ✅ | — | — |
 | `broker`, stateless | `transport: 'broker'` | ✅ | ❌ (code 400) | ❌ | ❌ | ✅ | sealed |
 | `broker`, session | `transport: 'broker'`, `mode: 'session'` | ✅ | ✅ | ✅ | ✅ | ✅ | sealed |
+| `worker`, session | `transport: 'worker'` | ✅ | ✅ | ✅ | ✅ | — | — |
+| `worker`, stateless | `transport: 'worker'`, `mode: 'stateless'` | ✅ | ❌ (code 400) | ❌ | ✅ | — | — |
 
 - **Bytes in a packet** are [binary attachments](./streams#attachments): a
   `Uint8Array` in arguments, a result or an event arrives as bytes. Where the
@@ -131,8 +133,10 @@ await WrpcClient.connect(url, {
 | `ws` | `{ highWaterMark: 1 MiB, lowWaterMark: 256 KiB, maxHighWaterMark: 16 MiB }` | The marks the `ws` transport [paces its writers](./streams#backpressure) by, in bytes the socket holds unsent: a stream's `write()` answers `false` above `highWaterMark`, and `'drain'` follows at `lowWaterMark`. `maxHighWaterMark` is how far the mark may grow in a tab whose timers are throttled — it comes back once they are not; equal to `highWaterMark`, it never grows. A value that is no positive integer, a low mark above the high one or a ceiling below it is a `ConfigError` from `connect()`. |
 | `batch` | off | `true` takes the defaults. |
 | `retry` | off | Opt-in per-call retry: `{ attempts, on: [503], minDelay, maxDelay, factor, jitter }`, `true` for the defaults. Coded failures re-issue with a fresh packet id after a jittered backoff — never a silent offline buffer. |
-| `transport` | from the URL | `'ws'`, `'http'`, `'sse'`, `'wt'`, `'webrtc'`, `'broker'` or anything registered — or an ordered fallback list such as `['wt', 'ws']`. See [Transports](#transports). |
+| `transport` | from the URL | `'ws'`, `'http'`, `'sse'`, `'wt'`, `'webrtc'`, `'broker'`, `'worker'` or anything registered — or an ordered fallback list such as `['wt', 'ws']`. See [Transports](#transports). |
 | `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
+| `workers` | — | With `transport: 'worker'`: the groups of threads the `worker://<group>` of the URL is one of — see [Worker threads](./workers#service). |
+| `session` | — | With `transport: 'worker'`: the session you vouch for — see [Worker threads](./workers#service). |
 | `authenticate` | — | Presents the connection's credential; awaited before the reconnect restore — see [Authenticating](#authenticating). |
 | `refresh` | — | Single-flight credential refresh with a one-shot retry — see [Refreshing a credential](#refreshing-a-credential). |
 | `credential` | — | A function whose answer rides every call, subscribe and event packet — and, on the REST leg, `Authorization: Bearer` — for a server that checks it per call — see [A credential on every packet](#per-packet-credential). |

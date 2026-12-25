@@ -14,22 +14,40 @@
 // another is only let through here (claim, below); what it carries goes from
 // one to the other.
 
+const { MessageChannel } = require('node:worker_threads');
+
 const { Emitter } = require('../utils.js');
-const { ConfigError } = require('../errors.js');
+const { ConfigError, ClosedError } = require('../errors.js');
 const { checkKeys } = require('../options.js');
 const { emitterWarning } = require('../logging.js');
 const { isWorkerPool } = require('./port.js');
 const { WorkerPool } = require('./pool.js');
+const { Moved } = require('./link.js');
+const { isEntry } = require('./host.js');
 
 const WORKERS_KEYS = new Set(['logger']);
 // The name is part of a thread's address (`worker://<group>`) and of its
 // instance's id, where a dot separates.
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
+// A group of one that is this very thread: its calls and connections pass the
+// same way as another thread's, values cloned and all.
+const inThisThread = (entry) => ({
+  spawn: () => {
+    const { port1, port2 } = new MessageChannel();
+    entry.attach(port2);
+    return port1;
+  },
+  size: 1,
+});
+
 class Workers extends Emitter {
   #groups = new Map();
   #state = 'idle';
   #closing = null;
+  // What the threads hold of the groups, or wait for, by who asked and the id
+  // it asked under: `{ controller, ticket }`.
+  #held = new Map();
 
   constructor(groups, options = {}) {
     super({ warn: emitterWarning(options.logger) });
@@ -47,10 +65,64 @@ class Workers extends Emitter {
       throw new ConfigError(`createWorkers: '${name}' is no name for a group: letters, digits, '-' and '_'`);
     }
     if (isWorkerPool(given)) return void this.#groups.set(name, given);
-    const pool = new WorkerPool(name, given, { logger });
+    const supervisor = {
+      init: () => ({ groups: this.groups }),
+      serve: (thread) => this.#serve(thread),
+      gone: (thread) => this.#gone(thread),
+    };
+    const pool = new WorkerPool(name, isEntry(given) ? inThisThread(given) : given, { logger, supervisor });
     pool.on('spawn', (thread) => this.emit('spawn', thread));
     pool.on('lost', (thread) => this.emit('lost', thread));
     this.#groups.set(name, pool);
+  }
+
+  // What a thread may ask for (remote.js).
+  #serve(thread) {
+    const held = new Map();
+    this.#held.set(thread.key, held);
+    return {
+      claim: (asked) => this.#claim(thread.key, held, asked),
+      unclaim: (id) => held.get(id)?.controller.abort(new ClosedError('Taken back')),
+      overdue: (id) => held.get(id)?.ticket?.overdue(),
+      release: (id) => {
+        held.get(id)?.ticket?.release();
+        held.delete(id);
+      },
+    };
+  }
+
+  async #claim(asker, held, { id, group, use, exclusive }) {
+    const claim = { controller: new AbortController(), ticket: null };
+    held.set(id, claim);
+    try {
+      const { signal } = claim.controller;
+      const ticket = await this.pool(group).claim({ use, exclusive, signal });
+      if (typeof ticket.share !== 'function') {
+        ticket.release();
+        throw new ConfigError(`The worker group '${group}' works only for the thread that created it`);
+      }
+      // Its asker died while it waited: nobody will let go of it.
+      if (this.#held.get(asker) !== held) {
+        ticket.release();
+        throw new ClosedError('The thread is gone');
+      }
+      claim.ticket = ticket;
+      const way = ticket.share(asker);
+      return new Moved(way, way.port === null ? [] : [way.port]);
+    } catch (error) {
+      held.delete(id);
+      throw error;
+    }
+  }
+
+  #gone(thread) {
+    const held = this.#held.get(thread.key);
+    if (held === undefined) return;
+    this.#held.delete(thread.key);
+    for (const { controller, ticket } of held.values()) {
+      if (ticket === null) controller.abort(new ClosedError('The thread is gone'));
+      else ticket.release();
+    }
   }
 
   /** The names of the groups, as they were given. */

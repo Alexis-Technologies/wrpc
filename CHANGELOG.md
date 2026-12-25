@@ -27,6 +27,15 @@ narrower promise — see
   time, after a pause that doubles when it goes on dying. One whose work is
   overdue and that does not even answer is replaced as well. `restart()`
   replaces the threads one by one, each once the next is ready.
+- **The `worker` client transport**, registered by that subpath: a client of a
+  server in another thread. `connect('worker://cpu', { transport: 'worker',
+  workers })` holds a session with one thread of the group — calls, events,
+  subscriptions, streams, a negotiated codec — and finds another when that
+  one dies; `mode: 'stateless'` sends every request to the least busy one.
+  A thread reaches the other groups through `host.workers`, over a port the
+  two are given to themselves, and `serveWorker(...)` in the place of a group
+  makes one of the thread that created them. Who a client is comes from its
+  `headers`, or from a `session` its caller vouches for.
 
 ## [4.0.0] - 2026-12-25
 

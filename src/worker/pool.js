@@ -625,7 +625,8 @@ class WorkerPool extends Emitter {
    * out of it.
    */
   async suspect(thread) {
-    if (thread.isSuspect || thread.state === 'gone') return;
+    // One that is no Worker of the group's cannot be ended by it.
+    if (thread.isSuspect || thread.state === 'gone' || thread.worker === null) return;
     thread.isSuspect = true;
     const isAlive = await thread.link.ping(this.#options.stallTimeout);
     thread.isSuspect = false;

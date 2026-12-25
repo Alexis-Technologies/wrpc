@@ -6,7 +6,7 @@
  */
 
 import type { ResourceLimits, Worker, MessagePort } from 'node:worker_threads';
-import type { Emitter, RpcServerOptions, WrpcLogger } from '../../index.js';
+import type { ClientTransport, Emitter, RpcServer, RpcServerOptions, WrpcLogger } from '../../index.js';
 
 /** A group of threads wRPC runs itself. Give it a `file` or a `spawn`. */
 export interface WorkerGroupOptions {
@@ -76,6 +76,11 @@ export interface WorkerClaim {
 export interface WorkerTicket {
   /** wRPC's own link to the thread; opaque. */
   readonly link: unknown;
+  /**
+   * Optional: what lets a thread of another group use this one — the way to
+   * the ticket's thread for `asker`, under a key it keeps the link by.
+   */
+  share?(asker: string): { key: string; port: MessagePort | null };
   /** The work is over; more than once is once. */
   release(): void;
   /** The work is past its deadline and goes on: a thread that does not even answer is replaced. */
@@ -130,8 +135,13 @@ export interface Workers extends Emitter {
   on(event: string, listener: (value: any) => unknown): void;
 }
 
+/**
+ * Describes the threads of this process. A group is its options, a pool of
+ * the application's own, or — `serveWorker(...)` itself — this very thread:
+ * a group of one that others can call, and a test runs without threads.
+ */
 export declare function createWorkers(
-  groups: Record<string, WorkerGroupOptions | WorkerPoolLike>,
+  groups: Record<string, WorkerGroupOptions | WorkerPoolLike | WorkerEntry>,
   options?: { logger?: WrpcLogger | boolean },
 ): Workers;
 
@@ -139,6 +149,18 @@ export declare function createWorkers(
 export interface WorkerHost {
   readonly group: string;
   readonly slot: number;
+  /** The groups of the process, for this thread to give work to. */
+  readonly workers: RemoteWorkers;
+}
+
+/** The groups as a thread sees them: it uses them, and neither starts nor ends any. */
+export interface RemoteWorkers {
+  readonly groups: Array<string>;
+  pool(name: string): RemoteWorkerPool;
+}
+
+export interface RemoteWorkerPool extends WorkerPoolLike {
+  readonly name: string;
 }
 
 /** Anything a thread runs instead of a bare router: a `Server`, a framework's instance behind two functions. */
@@ -153,6 +175,14 @@ export interface ServeWorkerOptions extends RpcServerOptions {
   onStop?: () => unknown;
 }
 
+/** A thread that answers with a core it has already, whose options are its own. */
+export interface ServeWorkerCore {
+  rpc: RpcServer;
+  onStop?: () => unknown;
+}
+
+export type WorkerServes = ServeWorkerOptions | ServeWorkerCore | WorkerServer;
+
 /** What the file of a group exports. */
 export interface WorkerEntry {
   /** Answers a group over `port` from this very thread. */
@@ -161,9 +191,7 @@ export interface WorkerEntry {
 
 /** Describes what a thread serves: `module.exports = serveWorker({ router })`. */
 export declare function serveWorker(
-  serve:
-    | ServeWorkerOptions
-    | ((host: WorkerHost) => ServeWorkerOptions | WorkerServer | Promise<ServeWorkerOptions | WorkerServer>),
+  serve: ServeWorkerOptions | ServeWorkerCore | ((host: WorkerHost) => WorkerServes | Promise<WorkerServes>),
 ): WorkerEntry;
 
 /** Structural check of a group of threads. */
@@ -174,4 +202,23 @@ export declare class WorkerError extends Error {
   readonly name: 'WorkerError';
   readonly code: 'ALX_ERR_WORKER_START';
   constructor(message: string, options?: ErrorOptions);
+}
+
+/**
+ * `WrpcClient.transport.worker`, registered by requiring this subpath: a
+ * client of a server in another thread — `connect('worker://cpu', {
+ * transport: 'worker', workers })`.
+ */
+export declare class ClientWorkerTransport extends ClientTransport {
+  readonly mode: 'session' | 'stateless';
+  open(options?: {
+    workers: Workers | RemoteWorkers | WorkerPoolLike;
+    mode?: 'session' | 'stateless';
+    headers?: Record<string, string>;
+    meta?: Record<string, unknown>;
+    session?: Record<string, unknown>;
+    requestTimeout?: number;
+  }): Promise<void>;
+  write(data: string | Uint8Array): boolean;
+  close(): void;
 }

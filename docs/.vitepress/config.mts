@@ -212,6 +212,7 @@ export default withMermaid({
               { text: 'Binary streams', link: '/guide/streams' },
               { text: 'Scaling', link: '/guide/scaling' },
               { text: 'Cluster', link: '/guide/cluster' },
+              { text: 'Worker threads', link: '/guide/workers' },
             ],
           },
           {

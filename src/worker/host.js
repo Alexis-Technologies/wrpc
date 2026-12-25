@@ -14,14 +14,20 @@
 const { pathToFileURL } = require('node:url');
 const { isMainThread, parentPort } = require('node:worker_threads');
 
-const { ConfigError } = require('../errors.js');
+const { ConfigError, ProtocolError } = require('../errors.js');
+const { NO_KEYS } = require('../options.js');
+const { rpcOf } = require('../rpc/core.js');
 const { createLoggerWriter } = require('../logging.js');
 const { Link, LINK_VERSION } = require('./link.js');
+const { RemoteWorkers } = require('./remote.js');
+const { serveSession, serveRequest } = require('./transport.js');
 
 const ENTRY = Symbol.for('wrpc.workerEntry');
 const THREAD_MESSAGE = 'wrpc:thread';
 // What serveWorker() reads itself; the rest are options of the RpcServer.
-const OWN_KEYS = new Set(['onStop']);
+const OWN_KEYS = new Set(['onStop', 'rpc']);
+// What another thread may open a channel for.
+const SERVED = { __proto__: null, session: serveSession, request: serveRequest };
 
 // Set in a thread that entry.js started: the file's export is taken from
 // there, and serveWorker() has nobody to listen to by itself.
@@ -35,10 +41,14 @@ class WorkerHost {
   // What the factory answered — anything with listen() and close() — or null.
   #server = null;
   #onStop = null;
+  // Whether the core is the application's own, and so not this host's to close.
+  #isGiven = false;
   /** The core that answers what is asked of this thread, or null. */
   rpc = null;
   group = '';
   slot = 0;
+  /** The groups of the process, this one's among them. */
+  workers = null;
 
   constructor(given) {
     this.#given = given;
@@ -47,26 +57,47 @@ class WorkerHost {
   async load(link, init) {
     this.group = init.group;
     this.slot = init.slot;
+    this.workers = new RemoteWorkers(link, init.groups, this.#log);
     const given = this.#given;
     const built = typeof given === 'function' ? await given(this) : given;
     if (hasMethod(built, 'listen')) {
       this.#server = built;
       this.rpc = built.rpc ?? null;
     } else this.#serve(built);
+    link.onOpen = (channel, payload) => this.#open(channel, payload);
     return { version: LINK_VERSION };
+  }
+
+  /** Another thread of the process will ask this one too, over a port of its own. */
+  peer({ port }) {
+    const link = new Link(port, { logger: this.#log });
+    link.onOpen = (channel, payload) => this.#open(channel, payload);
+  }
+
+  #open(channel, payload) {
+    try {
+      const serve = SERVED[channel.kind];
+      if (serve === undefined) throw new ProtocolError(`Nobody serves '${channel.kind}' in a thread`);
+      if (this.rpc === null) {
+        throw new ConfigError(`The worker group '${this.group}' has no router: its function answered no wRPC server`);
+      }
+      serve(this.rpc, channel, payload);
+    } catch (error) {
+      channel.close(error);
+    }
   }
 
   #serve(options) {
     if (typeof options !== 'object' || options === null) {
       throw new ConfigError('serveWorker: options, or something with listen() and close(), are required');
     }
-    const { RpcServer, rpcOptions } = require('../rpc/core.js');
-    const { onStop = null } = options;
+    const { onStop = null, rpc = null } = options;
     if (onStop !== null && typeof onStop !== 'function') {
       throw new ConfigError('serveWorker: onStop must be a function');
     }
     this.#onStop = onStop;
-    this.rpc = new RpcServer(rpcOptions(options, OWN_KEYS, 'serveWorker: options'));
+    this.#isGiven = rpc !== null;
+    this.rpc = rpcOf(options, OWN_KEYS, NO_KEYS, 'serveWorker: options');
     this.#log = createLoggerWriter(options.logger ?? globalThis.console);
   }
 
@@ -76,12 +107,11 @@ class WorkerHost {
 
   async stop({ drain = 0 } = {}) {
     if (this.#server !== null) return void (await this.#server.close({ drain }));
-    if (this.rpc !== null) await this.rpc.close();
+    if (!this.#isGiven) {
+      await this.rpc.drain(drain);
+      await this.rpc.close();
+    }
     if (this.#onStop !== null) await this.#onStop();
-  }
-
-  get log() {
-    return this.#log;
   }
 }
 
@@ -130,6 +160,7 @@ const answerOn = (port, entryOf) => {
     },
     ready: () => host.ready(),
     stop: (options) => host?.stop(options),
+    peer: (given) => host.peer(given),
   };
   return link;
 };
@@ -151,9 +182,10 @@ const listenTo = (parent, entryOf) => {
 
 const checkGiven = (given) => {
   if (typeof given === 'function') return;
-  if (typeof given !== 'object' || given === null || !hasMethod(given.router, 'getProcedure')) {
-    throw new ConfigError('serveWorker: give it { router } or a function that answers a server');
+  if (typeof given === 'object' && given !== null) {
+    if (hasMethod(given.router, 'getProcedure') || hasMethod(given.rpc, 'attach')) return;
   }
+  throw new ConfigError('serveWorker: give it { router }, { rpc } or a function that answers a server');
 };
 
 /**
@@ -169,4 +201,4 @@ const serveWorker = (given) => {
   return entry;
 };
 
-module.exports = { answerGroup, serveWorker };
+module.exports = { isEntry, answerGroup, serveWorker };

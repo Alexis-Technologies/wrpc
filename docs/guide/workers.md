@@ -1,0 +1,119 @@
+# Worker threads <Badge type="warning" text="experimental" />
+
+A Node.js process runs JavaScript on one thread: a handler that computes for
+300 ms holds every other connection for 300 ms. `@alexify/wrpc/worker` gives
+a server more threads — described in one place, a group by its name — and the
+protocol you already use between them.
+
+```js
+// main.js
+const { createWorkers } = require('@alexify/wrpc/worker');
+
+const threads = createWorkers({
+  cpu: { file: require.resolve('./cpu.js'), size: 3 },
+});
+await threads.start();
+```
+
+```js
+// cpu.js: what a thread of the group is
+const { serveWorker } = require('@alexify/wrpc/worker');
+
+module.exports = serveWorker({ router: require('./router.js') });
+```
+
+`node:worker_threads` is part of Node.js, so there is nothing to install.
+
+## A service in a thread {#service}
+
+A thread with a router is a wRPC server like any other, and a client reaches
+it by the name of its group:
+
+```js
+const images = await connect('worker://cpu', { transport: 'worker', workers: threads });
+await images.load('images');
+await images.api.images.resize({ id: 7, width: 320 });
+```
+
+| `mode` | Like | Carries | Which thread |
+| --- | --- | --- | --- |
+| `'session'` (default) | a WebSocket | the whole protocol: calls, events, subscriptions, streams, cancel | one, until the connection ends; a reconnect finds another |
+| `'stateless'` | plain HTTP | calls, batches | the least busy one, for every request |
+
+Nobody is trusted for being in the same process. The thread restores a
+session from `headers`, as from any client's, and an `access: 'session'`
+procedure refuses a caller without one. A caller you trust is vouched for, in
+`'session'` mode, with the state its session is to have:
+
+```js
+connect('worker://cpu', { transport: 'worker', workers: threads, session: { id: 'main' } });
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `workers` | — | What `createWorkers()` answered, or `host.workers` inside a thread |
+| `mode` | `'session'` | See above |
+| `session` | — | The state of the session you vouch for; `'session'` mode only |
+| `requestTimeout` | `30000` | How long one `'stateless'` request may take, in ms |
+
+### From one thread to another
+
+A function given to `serveWorker()` is handed its `host`, and `host.workers`
+are the groups of the process — for any thread, not only the one that made
+them. Two threads that talk are given a port between them; what they say does
+not pass through a third.
+
+```js
+module.exports = serveWorker((host) => ({
+  router: routerWith({
+    connectToCpu: () => connect('worker://cpu', { transport: 'worker', workers: host.workers }),
+  }),
+}));
+```
+
+`serveWorker(...)` in the place of a group is a group of one: the thread that
+created them all. Others call it by its name, and a test runs a service that
+way without starting a thread — values are cloned all the same, so one that
+cannot be is found there and not in production:
+
+```js
+createWorkers({ main: serveWorker({ rpc: server.rpc }), cpu: { file } });
+```
+
+## The life of a group {#life}
+
+- **`start()`** brings every group up, or none: a file that does not load is a
+  `WorkerError` whose `cause` is what the thread said.
+- **A thread that dies** fails what it was doing at once — a `503` with
+  `details.reason: 'worker-lost'`, never a wait for a timeout. Nothing is
+  tried again for you: a handler may have written something already. Another
+  thread takes its place: immediately the first time, 100 ms after the second
+  death in a row, then twice as long after each next, up to 30 s.
+- **A thread that hangs** in a loop hears no signal. Once work it holds is
+  overdue or cancelled *and* it has not answered for `stallTimeout`, it is
+  ended and replaced. A long computation nobody gave up on is left alone.
+- **`restart(name)`** replaces the threads one by one, each only once the next
+  is ready: new code, or memory given back.
+- **`close({ drain })`** gives the calls `drain` ms, runs each thread's
+  `onStop`, and ends them.
+
+| Option of a group | Default | |
+| --- | --- | --- |
+| `file` | — | An absolute path or a `file:` URL, CommonJS or an ES module |
+| `spawn` | — | Instead of `file`: `(slot) => Worker \| MessagePort`, asked again for every replacement |
+| `size` | cores − 1 | How many threads |
+| `concurrency` | `64` | How many calls share a thread |
+| `queue.size` | `1024` | How many may wait for a thread before the next is a `503` |
+| `maxFeeds` | `256` | How many subscriptions one thread runs, counted apart from its calls |
+| `readyTimeout` | `10000` | How long a thread may take to load, in ms |
+| `stallTimeout` | `10000` | How long an overdue thread may stay silent, in ms |
+| `restart` | `{ min: 100, max: 30000 }` | The pauses between deaths in a row, in ms |
+| `workerData`, `env`, `execArgv`, `resourceLimits` | — | Handed to the `Worker` as they are |
+
+`threads.healthy` is `false` while a group has no thread that stays up — what
+a readiness probe asks. `threads.pool('cpu').stats` counts its calls, queue
+and restarts, and the events `'spawn'` and `'lost'` tell of each thread. A
+thread's `parentPort` is yours: wRPC talks over a port of its own.
+
+What `serveWorker()` takes besides a `router` are the options of an
+[`RpcServer`](./server), and `onStop` — where a thread closes what it opened.

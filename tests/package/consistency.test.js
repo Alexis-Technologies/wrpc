@@ -634,6 +634,8 @@ describe('the docs', () => {
       'Worker port': '`event`',
       'Broker, stateless': '`broker`, stateless',
       'Broker, session': '`broker`, session',
+      'Worker thread, session': '`worker`, session',
+      'Worker thread, stateless': '`worker`, stateless',
     };
     const COLUMNS = {
       Calls: 'Calls',
