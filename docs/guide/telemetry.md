@@ -75,7 +75,7 @@ span and a duration sample exactly as a slow handler does.
 | `wrpc.subscription.terminal` | `complete`, `error`, `unsubscribed` |
 | `wrpc.subscription.resumed` | whether the subscribe carried a `lastEventId` — a resume, not a first open |
 | `network.peer.address` | the peer's address — see below |
-| `wrpc.worker.group` | the span of a handler that ran in a [worker thread](./workers): a child of its call's, from the thread's own SDK |
+| `wrpc.worker.group` | the span of a handler that ran in a [worker thread](./workers): a child of its call's or its subscription's — of whatever is active for a `run()` — from the thread's own SDK |
 | `messaging.system`, `messaging.destination.name`, `messaging.operation.type` | a [broker](./brokers) span: the broker's name, the queue or topic, `process` (a consumed message) or `send` (a published one) |
 | `messaging.consumer.group.name` | a consumed message's span: the consumer group |
 | `wrpc.event.name` | a published message's span: the `unit/event` it carries |
@@ -117,8 +117,8 @@ credential, not an identity, and the two do not share a switch.
 | `wrpc.worker.active` | UpDownCounter | `{call}` — what the threads of a group have now, by `wrpc.worker.group` and `wrpc.worker.use` (`call`, `feed`, `session`) |
 | `wrpc.worker.queue.depth` | UpDownCounter | `{call}` — work that waits for a thread, by `wrpc.worker.group` |
 | `wrpc.worker.queue.wait` | Histogram | `ms` — how long what waited did so; what found a thread at once is not in it |
-| `wrpc.worker.deaths` | Counter | `{thread}` — threads that died and were replaced, by `wrpc.worker.group`. Alert on it: every one of them failed what it was doing |
-| `wrpc.worker.refused` | Counter | `{call}` — work answered `503` for want of a thread, by `wrpc.worker.group` and `wrpc.worker.reason` (`worker-queue-full`, `worker-feeds-full`, `worker-unavailable`, `worker-closed`) |
+| `wrpc.worker.deaths` | Counter | `{thread}` — threads that died and were replaced, by `wrpc.worker.group` and `wrpc.worker.reason`: `stalled` (it hung, and its group ended it), `memory`, `error` (nobody caught one), `exit`. Alert on it: every one of them failed what it was doing |
+| `wrpc.worker.refused` | Counter | `{call}` — work answered `503` for want of a thread, by `wrpc.worker.group` and `wrpc.worker.reason` (`worker-queue-full`, `worker-queue-timeout`, `worker-feeds-full`, `worker-unavailable`, `worker-closed`) |
 | `wrpc.cluster.messages` | Counter | `{message}` |
 | `wrpc.cluster.requests` | Counter | `{request}` |
 | `wrpc.cluster.instances` | UpDownCounter | `{instance}` |
@@ -292,6 +292,36 @@ problem; the reverse is a handler problem.
 
 Both are recorded only when telemetry is on — with no meter there is not even
 a clock read on the path.
+
+## How busy a worker thread is {#worker-utilization}
+
+What a group of [worker threads](./workers) needs next — more threads, or
+fewer — is told by how much of its time each one's event loop is at work.
+`threads.pool(name).threads` answers that for each of them as `eventLoop`,
+counted since the thread started; the share of an interval is the difference
+of two readings:
+
+```js
+const { performance } = require('node:perf_hooks');
+
+let before = new Map();
+meter.createObservableGauge('app.worker.utilization').addCallback((result) => {
+  const read = new Map();
+  for (const { slot, threadId, eventLoop } of threads.pool('cpu').threads) {
+    if (eventLoop === null) continue;
+    read.set(threadId, eventLoop);
+    const last = before.get(threadId);
+    const share = last === undefined ? eventLoop : performance.eventLoopUtilization(eventLoop, last);
+    result.observe(share.utilization, { slot });
+  }
+  before = read;
+});
+```
+
+Above 0.7 for minutes a thread is full: calls that share it wait for each
+other, and exclusive ones in the queue (`wrpc.worker.queue.wait`). `null` is a
+thread that is no `Worker` of the group's: one over Piscina, whose own
+`threads` say it, or the very thread that created the groups.
 
 ## Units
 

@@ -57,8 +57,8 @@ does in every thread.
 | --- | --- |
 | `true` | In the one group there is, those that [listen](#network) not counted |
 | `group` | In that group; needed where there are several |
-| `exclusive` | The call has its thread [to itself](#exclusive); default `false` |
-| `file`, `name` | In the place of a `handler`: the export of a file only the threads load. `name` defaults to the default export |
+| `exclusive` | The call has its thread [to itself](#exclusive); default `false`, and refused on a subscription |
+| `file`, `name` | In the place of a `handler`: the export of a file only the threads load, by its absolute path or `file:` URL. `name` defaults to the default export |
 
 Sending a handler away costs the thread of the connection some 10 µs a call
 (`bench/worker-pool.js`): worth it for one that computes for longer than
@@ -66,8 +66,9 @@ that, and for nothing else. What it buys, for forty jobs of 20 ms: the timers
 of that thread were up to 801 ms late with the handlers in it, 1.7 ms with
 them in a group.
 
-A group that lacks a procedure somebody means to run in it, or holds it as a
-subscription where a call is meant, fails `start()` — not the first call.
+A group that lacks a procedure somebody means to run in it, holds it as a
+subscription where a call is meant, or cannot load the `file` of one, fails
+`start()` — not the first call.
 
 ### Shared or exclusive {#exclusive}
 
@@ -78,8 +79,10 @@ waits for a thread with no other call, and no other call joins it. Forgetting
 it is not silent — a thread held for more than 200 ms by calls that share it
 logs `worker.blocked` with their names.
 
-Subscriptions are not waited for, since they have no end: keep feeds and
-exclusive calls in different groups.
+Subscriptions are not waited for, since they have no end: a feed stands
+still for as long as an exclusive call computes beside it, so keep the two in
+different groups. Leaving a feed, or a client that goes, never ends the
+computation of another one.
 
 ### What a handler finds there {#context}
 
@@ -120,7 +123,9 @@ const report = await threads.pool('cpu').run('reports/build', { year: 2026 }, { 
 The arguments are checked by the procedure's input, and no hook, right or
 queue stands in front of it: `context.client` and `context.session` are
 `null`. `run({ file, name }, args)` runs the export of a file. A `signal` or a
-`timeout` rejects at once, and the handler hears it.
+`timeout` rejects at once, and the handler hears it. With
+[telemetry](./telemetry) its span is part of the trace that is active where
+`run()` is called.
 
 ## A service in a thread {#service}
 
@@ -146,6 +151,13 @@ procedure refuses a caller without one. A caller you trust is vouched for, in
 ```js
 connect('worker://cpu', { transport: 'worker', workers: threads, session: { id: 'main' } });
 ```
+
+Such a session goes by its connection: `context.session.token` is the client's
+id, another for each client, made by the `generateId` of the thread's server.
+It is a name and no credential. What a `'session'` client calls is between it
+and its thread, and the group does not see it: work that computes for longer
+than `stallTimeout` belongs in a [handler](#handlers) or in [`run()`](#run),
+where a group knows better than to take it for a thread that hangs.
 
 | Option | Default | |
 | --- | --- | --- |
@@ -231,9 +243,11 @@ Whether a port can be shared is found out by trying, as the groups start: a
 - **Nobody is let in early.** The threads listen once every group has loaded
   and can work. `close()` ends the groups that listen first, then the others.
 - **`restart('web')`** has a new thread listen before the old one stops, and
-  calls that run are given `drain` ms. With a port to itself a thread has to
-  let go of it first: the next one is loaded by then, and the port is closed
-  for a moment.
+  calls that run are given `drain` ms. A connection the kernel had given to
+  the old listener, and that it had not taken yet as it closed, is reset
+  (`ECONNRESET`): no handler has seen it, and a client connects again. With a port
+  to itself a thread has to let go of it first: the next one is loaded by
+  then, and the port is closed for a moment.
 - **A thread that dies** takes its connections with it; clients reconnect, to
   another one, and find their session there. One that hangs is found without
   any work being late: it is asked again and again whether it is there, and
@@ -272,6 +286,33 @@ the channel's secret and the cookie itself. A handler finds `context.request`
 `null` for one that was handed over: a host's request does not leave its
 thread.
 
+A stream that broke is another matter: the `GET` that would take it up again
+is answered by the thread it comes to, and one that does not hold the channel
+says `409`. The client opens a new channel and subscribes again, a feed of
+[tracked](./subscriptions) values from its `lastEventId`; what else waited in
+the old channel's replay buffer is not sent. Where that matters, give each
+thread a port of its own and have the balancer stick to one.
+
+**The first thread keeps all of it**, so keep that thread free: no handler
+that computes, no traffic of its own. It answers some 440,000 session reads a
+second, whether for one thread or for eight (`bench/worker-listen.js`, M3
+Max), and is full with that. Past it, or where the first thread has work of
+its own, put Redis there.
+
+**Identifiers** are made by the `generateId` of yours (cuid, ulid) wherever a
+server takes one. A function does not travel between threads, so each gives
+its own to the server it builds, and `createWorkers()` takes one for the ids
+of the instances:
+
+```js
+const { generateId } = require('./ids.js');
+
+// main.js
+createWorkers(groups, { generateId });
+// web.js
+serveWorker((host) => new Server({ router, generateId, ...host.listen, ...host.shared }));
+```
+
 Several processes are joined the same way as ever, at one place — where the
 groups are described — and once for each process:
 
@@ -287,12 +328,14 @@ const threads = createWorkers(groups, {
 | --- | --- | --- |
 | `sessions` | memory | The session store of every thread's server |
 | `backplane` | these threads | What their rooms span; yours to close |
-| `instanceId` | a UUID | What the id of each thread's instance begins with; no `.` in it |
+| `instanceId` | one of `generateId`'s | What the id of each thread's instance begins with; no `.` in it |
+| `generateId` | uuid v4 | What makes it. Bring your own (cuid, ulid); see [Identifiers](./production#identifiers) |
 | `logger` | the console | `false` silences the groups |
 | `telemetry` | — | `{ api }` or `{ meter }`: the [metrics](./telemetry#metrics) of the groups, `wrpc.worker.*` — threads, work, who waits, deaths, refusals |
 
-The options of a session beside its store — the cookie's name, `secure` — are
-the server's: `sessions: { ...host.shared.sessions, secure: true }`. A server
+The options of a session beside its store — the cookie's name, `secure`, a
+`generateToken` — are the server's: `sessions: { ...host.shared.sessions,
+secure: true }`. A server
 of the first thread itself joins the others with `...threads.shared`.
 
 ## Over Piscina {#piscina}
@@ -321,7 +364,7 @@ least one thread that is not a link where there are calls to run.
 
 | | A group of wRPC's | Over Piscina |
 | --- | --- | --- |
-| Queue, size, limits | the group's options | Piscina's |
+| Queue, size, limits | the group's options | Piscina's: `maxQueue`, and no limit to how long a call waits in it |
 | Calls that share a thread | `concurrency`, 64 | `concurrentTasksPerWorker`, 1 |
 | `exclusive: true` | waits for a thread with no other call | a task with a signal: Piscina gives it a thread alone |
 | A cancelled call | the handler hears it; its thread stays | the same — Piscina's own abort, which ends the thread, is kept for one that does not answer |
@@ -358,8 +401,10 @@ Piscina waits for its tasks to end, and a link ends when the group does.
   ended and replaced. A long computation nobody gave up on is left alone.
 - **`restart(name)`** replaces the threads one by one, each only once the next
   is ready: new code, or memory given back.
-- **`close({ drain })`** gives the calls `drain` ms, runs each thread's
-  `onStop`, and ends them.
+- **`close({ drain })`** gives the calls, and the streams they left open,
+  `drain` ms, runs each thread's `onStop`, and ends them. No thread is left
+  once it has answered, one on its way up or out included. `restart()` takes
+  the same `drain`; neither waits for subscriptions.
 
 | Option of a group | Default | |
 | --- | --- | --- |
@@ -368,7 +413,8 @@ Piscina waits for its tasks to end, and a link ends when the group does.
 | `size` | cores − 1 | How many threads |
 | `listen` | — | Its threads [serve connections](#network): `{ port }` or `{ ports }`, and `host` |
 | `concurrency` | `64` | How many calls share a thread |
-| `queue.size` | `1024` | How many may wait for a thread before the next is a `503` |
+| `queue.size` | `1024` | How many may wait for a thread before the next is a `503` (`worker-queue-full`) |
+| `queue.timeout` | `30000` | How long each of them may, in ms, before it is a `503` (`worker-queue-timeout`) — `start()` never called included; `0` for no limit. Longer where exclusive calls queue up behind long ones |
 | `maxFeeds` | `256` | How many subscriptions one thread runs, counted apart from its calls |
 | `readyTimeout` | `10000` | How long a thread may take to load, in ms |
 | `stallTimeout` | `10000` | How long an overdue thread may stay silent, in ms; `30000` for one that listens, overdue or not |
@@ -376,9 +422,12 @@ Piscina waits for its tasks to end, and a link ends when the group does.
 | `workerData`, `env`, `execArgv`, `resourceLimits` | — | Handed to the `Worker` as they are |
 
 `threads.healthy` is `false` while a group has no thread that stays up — what
-a readiness probe asks. `threads.pool('cpu').stats` counts its calls, queue
-and restarts, and the events `'spawn'` and `'lost'` tell of each thread. A
-thread's `parentPort` is yours: wRPC talks over a port of its own.
+a readiness probe asks. A thread that died twice in a row makes it `false`,
+until its replacement has worked for `restart.max`. `threads.pool('cpu').stats`
+counts its calls, queue and restarts, `threads.pool('cpu').threads` says of
+each thread [how busy](./telemetry#worker-utilization) it is, and the events
+`'spawn'` and `'lost'` tell of each. A thread's `parentPort` is yours: wRPC
+talks over a port of its own.
 
 What `serveWorker()` takes besides a `router` are the options of an
 [`RpcServer`](./server), and `onStop` — where a thread closes what it opened.

@@ -302,8 +302,9 @@ nothing.
 
 Threads of one process are instances like any others, and find each other
 without a broker: `host.shared` gives them [one store and one
-backplane](./workers#shared), and between them even an event stream needs no
-sticky routing.
+backplane](./workers#shared), and a POST for an event stream finds the thread
+that holds it. Only a stream that broke and is taken up again at another
+thread starts over, as at another instance.
 
 Share: the session store, the backplane. Keep local: event logs, SSE
 channels. Never pin on anything wRPC emits — the client id is a routing

@@ -2,7 +2,9 @@
 
 // The network in every thread (`listen` of a group) against one thread:
 // whole calls over WebSockets, a handler that does nothing and one that
-// computes for a millisecond.
+// computes for a millisecond. Then what the threads have in common: how often
+// they read the sessions the first thread keeps for them, and how busy that
+// one is with it.
 //
 //   node bench/worker-listen.js
 //
@@ -56,6 +58,20 @@ const measure = async (listen, size, target, args) => {
   return rates.reduce((sum, rate) => sum + rate, 0);
 };
 
+// Every thread reads at once, thirty-two reads on their way.
+const shared = async (size) => {
+  const ports = Array.from({ length: size }, () => 0);
+  const threads = createWorkers({ web: { file: FILE, listen: { host: HOST, ports } } }, { logger: false });
+  await threads.start();
+  const ms = 1500;
+  const before = performance.eventLoopUtilization();
+  const reading = Array.from({ length: size }, () => threads.pool('web').run('bench/sessions', { ms }));
+  const counts = await Promise.all(reading);
+  const { utilization } = performance.eventLoopUtilization(before);
+  await threads.close();
+  return { rate: counts.reduce((sum, count) => sum + count, 0) / (ms / 1000), utilization };
+};
+
 const main = async () => {
   const isShared = await canShare();
   console.log(isShared ? 'one port, shared out by the kernel' : 'a port for each thread');
@@ -73,6 +89,12 @@ const main = async () => {
       const times = `${(rate / base).toFixed(1)}×`;
       console.log(`${label.padEnd(28)} ${Math.round(rate).toLocaleString('en-US').padStart(9)} calls/s  ${times}`);
     }
+  }
+  for (const size of [1, 4, 8]) {
+    const { rate, utilization } = await shared(size);
+    const label = `sessions, ${size} thread${size === 1 ? '' : 's'}`;
+    const busy = `the first thread ${Math.round(utilization * 100)}% busy`;
+    console.log(`${label.padEnd(28)} ${Math.round(rate).toLocaleString('en-US').padStart(9)} reads/s  ${busy}`);
   }
 };
 

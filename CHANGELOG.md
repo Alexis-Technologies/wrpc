@@ -37,7 +37,9 @@ narrower promise — see
   `worker.blocked`. `worker: { file, name }` runs the export of a file,
   `transfer(value, [buffers])` hands a result over without a copy, and
   `threads.pool('cpu').run('images/resize', args)` runs a procedure for code
-  that has no client. A group that lacks what is to run in it fails the start.
+  that has no client. A group that lacks what is to run in it, a file that
+  does not load included, fails the start. Who waits for a thread does so for
+  `queue: { timeout }`, 30 s, and is a `503` past it.
 - **A group over your Piscina, `@alexify/wrpc/worker/piscina`**:
   `createPiscinaPool({ piscina, file, links })` in the place of a group. Each
   call is a task of the instance you hand over, beside your own; `links`
@@ -49,18 +51,22 @@ narrower promise — see
   ...host.listen, ...host.shared }))` — or fastify, or express. They share one
   port where the kernel deals connections out (Linux, Node.js 22.12 or later)
   and take `ports`, one for each, elsewhere. They listen once every group can
-  work, stop first, are replaced without a gap by `restart()`, and are asked
-  all the time whether they are alive. `Server` takes `reusePort` for it.
+  work, stop first, are replaced by `restart()` each once the next one
+  listens, and are asked all the time whether they are alive. `Server` takes
+  `reusePort` for it.
 - **One application in several threads**: `host.shared` gives the server each
   thread builds one session store, one backplane and an `instanceId` of its
   own, so that a cookie, a room, an ask and a `cluster.revoke()` are good in
   all of them. Both live in the thread that created the groups, and
   `createWorkers(groups, { sessions, backplane })` puts Redis there — one
-  connection for a process, not for a thread. A POST for an event stream that
-  another thread holds is answered there (`rpc.streamHost`).
+  connection for a process, not for a thread. `generateId` makes the ids of
+  the instances. A POST for an event stream that another thread holds is
+  answered there (`rpc.streamHost`).
 - **Metrics of the groups**: `createWorkers(groups, { telemetry })` counts
-  their threads, the work they have, who waits and for how long, deaths and
-  refusals (`wrpc.worker.*`).
+  their threads, the work they have, who waits and for how long, deaths — and
+  of what — and refusals (`wrpc.worker.*`). `pool.threads` says how busy the
+  loop of each is, and a handler, a feed and a `run()` have a span in their
+  thread, part of the trace they were asked for in.
 - **The `worker` client transport**, registered by that subpath: a client of a
   server in another thread. `connect('worker://cpu', { transport: 'worker',
   workers })` holds a session with one thread of the group — calls, events,
@@ -70,6 +76,9 @@ narrower promise — see
   two are given to themselves, and `serveWorker(...)` in the place of a group
   makes one of the thread that created them. Who a client is comes from its
   `headers`, or from a `session` its caller vouches for.
+- **`RpcServer.attach(transport, { session })`** gives a session that comes
+  without a `token` the client's id for one, so that no two connections share
+  it: a sign-out, or a revocation, is the end of whoever has the token.
 
 ## [4.0.0] - 2026-12-25
 

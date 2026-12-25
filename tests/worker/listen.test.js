@@ -381,13 +381,14 @@ describe('a group on one port', async () => {
     await replaced(workers);
   });
 
-  it('should be replaced under load with nobody turned away', { skip }, async (t) => {
+  it('should be replaced under load, and answer every call that came in', { skip }, async (t) => {
     const workers = await start(t, { web: { file: WEB, size: 2, listen: { port: 0, host: HOST } } });
     const [port] = portsOf(workers);
     const before = new Set(workers.pool('web').threads.map(({ threadId }) => threadId));
     const load = { isOver: false };
     const failures = [];
     const served = new Set();
+    let reset = 0;
     const caller = async () => {
       while (!load.isOver) {
         try {
@@ -395,8 +396,10 @@ describe('a group on one port', async () => {
           if (status !== 200) failures.push(status);
           served.add(result);
         } catch (error) {
-          // Taken by the kernel for a listener that closed: it never came in.
-          if (error.code !== 'ECONNRESET') failures.push(error);
+          // Given by the kernel to a listener that closed before it took it:
+          // a connection that never came in, and the client's to make again.
+          if (error.code === 'ECONNRESET') reset++;
+          else failures.push(error);
         }
       }
     };
@@ -405,6 +408,8 @@ describe('a group on one port', async () => {
     load.isOver = true;
     await Promise.all(callers);
     assert.deepStrictEqual(failures, []);
+    // Two listeners closed, with eight callers: no more than one each at a time.
+    assert.ok(reset <= 16, `${reset} connections reset`);
     assert.ok([...served].some((threadId) => !before.has(threadId)));
   });
 
