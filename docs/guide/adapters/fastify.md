@@ -62,7 +62,7 @@ Everything [`RpcServer`](../server#rpc-options) takes, plus:
 
 | Option | Meaning |
 | --- | --- |
-| `rpc` | Reuse an existing `RpcServer` instead of building one from `router`. |
+| `rpc` | Reuse an existing `RpcServer` instead of building one from `router`. What it was built with holds, its `cors.origins` on the WebSocket upgrade included; an option of the server's beside it is a `ConfigError`, but for `cors` (the upgrade) and `querystring` (a [mirrored route](#mirroring-existing-routes)). |
 | `engine` | Skip backend detection. |
 | `ws` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, … `ws.path` is the one address that takes a WebSocket; without it, `basePath`. |
 | `wt` | `{ path }`: the route whose hooks a [WebTransport](../wt) session passes; without it, the WebSocket's. |

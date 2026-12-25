@@ -175,7 +175,7 @@ export interface ClusterOptions {
    * node". Room events travel unsigned; ACL the broker for those. A signed
    * envelope also carries the sender's counter, channel and clock, so a
    * copy replayed later or moved to another channel is refused too (see
-   * `replay`).
+   * `replay`). Not empty: a value that is no secret is a `ConfigError`.
    */
   secret?: string;
   /**
@@ -774,6 +774,8 @@ export declare class RpcServer extends Emitter {
   ): Promise<void>;
   /** Whether RPC is on (`acceptRpc`). */
   readonly acceptsRpc: boolean;
+  /** The `cors` it was built with. An adapter given this core as `rpc` keeps its origins on the WebSocket upgrade. */
+  readonly cors: CorsOptions | null;
   /**
    * The seams of a host framework with requests of its own — the fastify
    * plugin sets both, null elsewhere. `viewRequest`: what `context.request`

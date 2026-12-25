@@ -78,7 +78,7 @@ from "same process, merge them".
 | `requestTimeout` | `2000` ms | Backstop for `fetchClients`/`ask`; resolves `incomplete`, never rejects. |
 | `rooms` | all | Which rooms replicate: an array, predicate or RegExp. See the cardinality note below. |
 | `maxFetch` | `1000` | Per-node ceiling on one `fetchClients` reply; a node over it answers its first `maxFetch` descriptors and the result carries `truncated: true` (never silent). `0` disables. |
-| `secret` | — | Opt-in HMAC-SHA256 envelope authentication, with replay protection — see [Trusting the backplane](#trusting-the-backplane). |
+| `secret` | — | Opt-in HMAC-SHA256 envelope authentication, with replay protection — see [Trusting the backplane](#trusting-the-backplane). A non-empty string; anything else but `undefined` or `null` is a `ConfigError`. |
 | `identity` | `'node'` | Who an `ask` runs as on the node that answers it: `'node'` trusts the node that asked, `'principal'` checks the caller it asks for — see [On behalf of a caller](#on-behalf-of-a-caller). Needs `secret`; a responder may say otherwise. |
 | `replay` | `'strict'` | Under `secret`: what to do with a signed envelope that carries no counter, which is what a 1.x node sends. `'strict'` refuses it; `'accept'` lets it through during a rolling upgrade from 1.x. |
 | `maxSkew` | `30000` ms | Under `secret`: how far an envelope's clock may sit from this node's, both ways. |

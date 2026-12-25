@@ -97,7 +97,12 @@ export interface RestOptions {
 }
 
 export interface WrpcFastifyOptions extends Partial<RpcServerOptions> {
-  /** Reuse an existing core instead of constructing one from `router`. */
+  /**
+   * Reuse an existing core instead of constructing one from `router`. Its
+   * options are said to it: one beside it is a `ConfigError`, but for `cors`
+   * (the origins of an upgrade; the core's own hold without it) and
+   * `querystring`.
+   */
   rpc?: RpcServer;
   /** Skips backend detection. */
   engine?: Engine;

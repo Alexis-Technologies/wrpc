@@ -51,7 +51,10 @@ const onResponseOver = (raw, listener) => {
 // The one upgrade gate every host shares. With an explicit ws.path the
 // engine already gates the pathname, and the default RPC-path gate would
 // 403 every upgrade to a custom path — keep only the origin check then.
-// A ws.verifyClient supplied by the app replaces the gate entirely.
+// A ws.verifyClient supplied by the app replaces the gate entirely. The
+// origins are the host's `cors`, else the core's: a core built with an
+// allowlist and handed to an adapter as `rpc` kept it over HTTP, while a page
+// of any origin could open a WebSocket.
 // Before either: a host whose RPC is switched off (`acceptRpc`) takes no
 // connection, and says so in a status a client tries again after.
 const createUpgradeGate = (options) => {
@@ -59,15 +62,16 @@ const createUpgradeGate = (options) => {
   return (info) => (options.rpc.acceptsRpc === false ? 503 : gate(info));
 };
 
-const gateOf = ({ rpc, cors = null, ws = {} }) => {
+const gateOf = ({ rpc, cors, ws = {} }) => {
   if (ws.verifyClient) return ws.verifyClient;
+  const allowed = cors?.origins ? cors : (rpc.cors ?? null);
   const checkPath = ws.path === undefined;
   return ({ req }) => {
     if (checkPath) {
       const pathname = getPathname(req.url);
       if (pathname !== '/' && rpc.matchPath(pathname) === null) return false;
     }
-    return isOriginAllowed(cors, req.headers.origin);
+    return isOriginAllowed(allowed, req.headers.origin);
   };
 };
 

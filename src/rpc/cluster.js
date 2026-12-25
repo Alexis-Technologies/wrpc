@@ -264,7 +264,14 @@ class Cluster extends Emitter {
     // anyone to any room. The HMAC turns "can publish" into "can publish
     // AND holds the shared secret". Node-only by construction (node:crypto)
     // — this file never ships to a browser.
-    this.#secret = typeof options.secret === 'string' && options.secret.length > 0 ? options.secret : null;
+    // One that is no secret is refused: a Buffer, or the '' of a variable
+    // nobody set, used to leave the cluster unsigned without a word.
+    const { secret } = options;
+    const isGiven = secret !== undefined && secret !== null;
+    if (isGiven && (typeof secret !== 'string' || secret.length === 0)) {
+      throw new ConfigError('RpcServer: options.cluster.secret must be a non-empty string');
+    }
+    this.#secret = isGiven ? secret : null;
     // Who an ask runs as on the node that answers it: 'node' (the default,
     // 3.1's) — the asking node is trusted, and nothing else is said; or
     // 'principal' — the caller it asks for, checked by the answering node's

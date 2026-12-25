@@ -299,6 +299,26 @@ const normalizeBasePath = (basePath) => {
   return path;
 };
 
+/**
+ * The core an adapter stands on: the `rpc` it was given, or one made of its
+ * options. Beside an `rpc` an option of the core's is refused — `auth` said
+ * there guarded nothing — but for the ones the adapter reads itself, `reads`.
+ */
+const rpcOf = (options, own, reads, label) => {
+  const picked = rpcOptions(options, own, label);
+  const rpc = options.rpc ?? null;
+  if (rpc === null) return new RpcServer(picked);
+  // Read by the adapter alone, so checked here: a misspelled allowlist is an
+  // open door.
+  checkCors(picked.cors ?? null);
+  const keys = Object.keys(picked);
+  for (let i = 0; i < keys.length; i++) {
+    if (reads.has(keys[i])) continue;
+    throw new ConfigError(`${label}: '${keys[i]}' is an option of the RpcServer given as 'rpc': say it there`);
+  }
+  return rpc;
+};
+
 // `context.http` on a REST call: what the handler may read about the
 // request and set on the response before it is written — the path's params
 // and the query among it, for a hook that runs before the args are parsed.
@@ -2633,6 +2653,11 @@ class RpcServer extends Emitter {
     return site === 'same-origin' || site === 'none';
   }
 
+  /** The `cors` it was built with: the origins a host's upgrade gate asks about as well. */
+  get cors() {
+    return this.#cors;
+  }
+
   /**
    * Whether RPC is on (`acceptRpc`): off, packets, `/unit/method` calls and
    * new connections are answered 503, and a live connection is once more
@@ -2762,5 +2787,6 @@ module.exports = {
   DEFAULT_MAX_CALLS,
   copyTraceHeaders,
   rpcOptions,
+  rpcOf,
   RpcServer,
 };

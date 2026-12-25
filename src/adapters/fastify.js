@@ -1,6 +1,6 @@
 'use strict';
 
-const { RpcServer, rpcOptions } = require('../rpc/core.js');
+const { rpcOf } = require('../rpc/core.js');
 const { createNodeEngine, isEngine } = require('../engine/index.js');
 const { createUwsEngine } = require('./uws.js');
 const {
@@ -96,15 +96,19 @@ const PLUGIN_KEYS = new Set([
   'logSerializers',
 ]);
 
+// The core's options the plugin reads too: the origins of an upgrade, and what
+// a mirrored route's query is written with.
+const READS = new Set(['cors', 'querystring']);
+
 const wrpcFastify = async (fastify, options = {}) => {
-  const { cors = null, ws = {}, maxBodySize } = options;
+  const { cors, ws = {}, maxBodySize } = options;
   // Checked up front, routes or not: a typo is a ConfigError at register.
   routeCompilerModes(options.routeCompilers);
   // fastify's logger IS a pino, so it goes straight in: the core detects the
   // structured shape and calls child()/info(entry, message) natively.
-  const logger = options.logger ?? fastify.log;
-  const picked = rpcOptions({ ...options, cors, logger }, PLUGIN_KEYS, 'wrpcFastify: options');
-  const rpc = options.rpc ?? new RpcServer(picked);
+  const isGiven = (options.rpc ?? null) !== null;
+  const own = isGiven ? options : { ...options, logger: options.logger ?? fastify.log };
+  const rpc = rpcOf(own, PLUGIN_KEYS, READS, 'wrpcFastify: options');
   const base = rpc.basePath;
   const engine = resolveEngine(fastify, options);
   rpc.viewRequest = viewRequest;

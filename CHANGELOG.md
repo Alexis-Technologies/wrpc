@@ -488,7 +488,11 @@ narrower promise — see
   a router, a server, an adapter or a peer — or of `cors`, `rooms`, `cluster`,
   `sessions`, `sse`, `http` and `introspection` — is a `ConfigError` where it is
   given, with the place it belongs to. A key set to `undefined` says nothing, as
-  before. The `cors.option` and `rooms.option` warnings are gone with it.
+  before. The `cors.option` and `rooms.option` warnings are gone with it. So is an
+  option of the server's beside a server: `wrpcFastify` and `createWrpc` with
+  `{ rpc, auth }` dropped the `auth`; say it to the `RpcServer` given as `rpc`.
+- **Breaking: `cluster.secret` is a non-empty string or nothing.** A `Buffer`, or
+  the `''` of a variable nobody set, left the cluster unsigned without a word.
 - **Breaking: fastify — the `statusCode` of a handler's error counts where it is
   meant for the caller**: with `expose: true`, as `http-errors` and
   `@fastify/sensible` set it, or a `FST_…` code. A declared route answered with any,
@@ -639,6 +643,12 @@ narrower promise — see
   heard the message, and the span of the ask said `ok`. It is `cluster.ask.failed`
   in the log of the node that failed, and an error on the span — as is an ask that
   was refused. In every release that has `cluster.respond`.
+- **An adapter given an `rpc` took a WebSocket from any origin**, whatever
+  `cors.origins` that `RpcServer` was built with: the list held over HTTP alone, so
+  a page of another site could open a socket with the cookies of its visitor. The
+  upgrade asks the core's list now, under fastify and express; a `cors` with
+  `origins` beside `rpc` still says it for the upgrade. In every release that takes
+  `rpc`.
 - **A slot of a `queue` was lost to a hook that never settled.** Its caller had its
   `408`, or had cancelled or left, and the slot stayed taken: with `concurrency: 1`
   every later call was a `408` until a restart. While no handler has started, the

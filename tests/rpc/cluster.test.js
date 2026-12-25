@@ -941,6 +941,17 @@ describe('cluster replay', () => {
     make({ replay: 'accept', maxSkew: 5_000 })().close();
   });
 
+  it('should refuse a secret that is none: the cluster ran unsigned, and nothing said so', () => {
+    const make = (cluster) => () => new RpcServer({ router: router(), logger: quiet, cluster });
+    for (const secret of ['', Buffer.from('s3cr3t'), 42, true, ['s3cr3t'], { key: 's3cr3t' }]) {
+      assert.throws(make({ secret }), {
+        code: 'ALX_ERR_CONFIG',
+        message: /cluster\.secret must be a non-empty string/,
+      });
+    }
+    for (const secret of ['s3cr3t', undefined, null]) make({ secret })().close();
+  });
+
   it('should drop the guard of a silent sender once the clock refuses what it remembers', async (t) => {
     const backplane = new MemoryBackplane();
     const log = recorder();
