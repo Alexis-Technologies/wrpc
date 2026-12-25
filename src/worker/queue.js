@@ -68,7 +68,7 @@ class Queue {
     this.#metrics.active(use, -1);
     if (use === 'call') {
       thread.calls--;
-      if (thread.isIdle) thread.isCaptured = false;
+      if (thread.isIdle) thread.captor = null;
     } else if (use === 'feed') thread.feeds--;
     else thread.sessions--;
   }
@@ -130,12 +130,13 @@ class Queue {
     if (use === 'call') thread.calls++;
     else if (use === 'feed') thread.feeds++;
     else thread.sessions++;
+    const ticket = new Ticket(this.#owner, thread, use);
     if (exclusive && use === 'call') {
-      thread.isCaptured = true;
+      thread.captor = ticket;
       thread.isReserved = false;
     }
     this.#metrics.active(use, 1);
-    return new Ticket(this.#owner, thread, use);
+    return ticket;
   }
 
   #serve(queue, id, waiting, thread) {

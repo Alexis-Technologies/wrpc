@@ -338,6 +338,21 @@ describe('the threads behind a call', () => {
     assert.ok(worst < 100, `this thread stood for ${worst.toFixed(0)} ms`);
   });
 
+  it('should finish a computation somebody waits for, whoever leaves the thread beside it', async (t) => {
+    const { api, pool, url } = await boot(t, { stallTimeout: 100 });
+    const other = await connectClient(t, url, { logger: false });
+    await other.load('job');
+    const [{ threadId }] = pool.threads;
+    const { values, handle } = follow(api.feed.forever, {});
+    await waitFor(() => values.length > 0, 'values');
+    const computing = other.api.job.spin({ ms: 700 });
+    await waitFor(() => pool.stats.calls === 1, 'the computation');
+    handle.unsubscribe();
+    assert.strictEqual(await computing, threadId);
+    assert.strictEqual(pool.stats.restarts, 0);
+    await waitFor(() => pool.stats.feeds === 0, 'the feed to end');
+  });
+
   it('should answer 503 at once for the work of a thread that died, and replace one that is stuck', async (t) => {
     const { api, pool } = await boot(t, { stallTimeout: 80 });
     const started = Date.now();

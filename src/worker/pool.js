@@ -58,6 +58,8 @@ const EXIT_GRACE = 100;
 // And one that was asked to stop, past the drain it was given, to say so.
 const STOP_GRACE = 1000;
 
+const noop = () => {};
+
 const wait = (ms) =>
   new Promise((resolve) => {
     setTimeout(resolve, ms).unref();
@@ -122,8 +124,12 @@ class WorkerPool extends Emitter {
   #options;
   #log;
   #threads = new Map(); // slot -> Thread
-  // The ones on their way up: in no slot, so given no work, until they are.
-  #starts = new Set();
+  // Every thread from its start to its end, in a slot or not: one on its way
+  // up, or on its way out behind the one that took its place. What is not in
+  // here is nobody's to end, and holds the process.
+  #alive = new Set();
+  // Whose turn it is with a slot: slot -> the promise of the last one's end.
+  #turns = new Map();
   #failures = new Map(); // slot -> deaths in a row
   #timers = new Set();
   #watch = null;
@@ -180,8 +186,16 @@ class WorkerPool extends Emitter {
   /** False while no thread is up, or one of them dies again and again. */
   get healthy() {
     if (this.#state !== 'started') return false;
-    for (const failures of this.#failures.values()) if (failures > 1) return false;
+    for (const entry of this.#failures) {
+      if (entry[1] > 1 && !this.#isStable(this.#threads.get(entry[0]))) return false;
+    }
     return this.stats.ready > 0;
+  }
+
+  // It has worked for as long as the longest pause: its deaths are history.
+  #isStable(thread) {
+    if (thread === undefined || thread.readyAt === 0) return false;
+    return performance.now() - thread.readyAt >= this.#options.restart.max;
   }
 
   /**
@@ -216,6 +230,9 @@ class WorkerPool extends Emitter {
     for (const thread of this.#threads.values()) admitting.push(this.#admit(thread));
     try {
       await Promise.all(admitting);
+      // Up, and gone again before the last of them was: nobody replaces a
+      // thread of a group that has not started, and this one has not.
+      for (const thread of this.#threads.values()) if (thread.state !== 'ready') await this.#failed(thread);
     } catch (error) {
       await this.close();
       throw error;
@@ -279,6 +296,7 @@ class WorkerPool extends Emitter {
   released(thread, use) {
     this.#queue.released(thread, use);
     if (thread.state === 'draining' && thread.isIdle) thread.onIdle?.();
+    if (thread.isDoubted && !thread.isComputing) this.suspect(thread);
     this.#pump();
   }
 
@@ -291,15 +309,16 @@ class WorkerPool extends Emitter {
 
   // One that listens and hangs has no work the group would miss.
   #lookAfter() {
-    for (const thread of this.#threads.values()) if (thread.state === 'ready') void this.suspect(thread);
+    for (const thread of this.#threads.values()) if (thread.state === 'ready') void this.#question(thread, false);
   }
 
   // The life of a thread
 
   // A thread that has loaded, in no slot yet.
   async #start(slot) {
+    if (this.#state === 'closing' || this.#state === 'closed') throw unavailable('worker-closed');
     const thread = new Thread(this.name, slot, ++this.#serials);
-    this.#starts.add(thread);
+    this.#alive.add(thread);
     try {
       this.#spawn(thread);
       const options = { timeout: this.#options.readyTimeout };
@@ -315,9 +334,14 @@ class WorkerPool extends Emitter {
       // What the thread said as it died says more than that it is gone.
       const cause = thread.error ?? error;
       throw new WorkerError(`Worker group '${this.name}': thread ${slot} did not start: ${cause.message}`, { cause });
-    } finally {
-      this.#starts.delete(thread);
     }
+  }
+
+  async #failed(thread) {
+    await this.#end(thread);
+    const cause = thread.error ?? new ClosedError('The thread is gone');
+    const label = `Worker group '${this.name}': thread ${thread.slot}`;
+    throw new WorkerError(`${label} died as the group started: ${cause.message}`, { cause });
   }
 
   #initOf(thread) {
@@ -376,12 +400,18 @@ class WorkerPool extends Emitter {
 
   // The thread takes work — and, in a group that listens, connections.
   async #admit(thread) {
+    this.#checkLoaded(thread);
     thread.address = await thread.link.request('ready', null, { timeout: this.#options.readyTimeout });
+    this.#checkLoaded(thread);
     this.#options.listening?.accept(thread.slot, thread.address);
-    if (thread.state !== 'loaded') throw new ClosedError(`Worker group '${this.name}': the thread is gone`);
     thread.state = 'ready';
     this.#metrics.threads(1);
-    thread.readyAt = Date.now();
+    thread.readyAt = performance.now();
+  }
+
+  // It died, or the group is closing and lets go of it.
+  #checkLoaded(thread) {
+    if (thread.state !== 'loaded') throw new ClosedError(`Worker group '${this.name}': the thread is gone`);
   }
 
   // Everything the thread was doing fails with its link (link.js): what is
@@ -394,13 +424,13 @@ class WorkerPool extends Emitter {
     thread.link.close();
     this.#supervisor.gone?.(thread);
     thread.onIdle?.();
+    void thread.exited.then(() => this.#alive.delete(thread));
     // One that dies on its way up fails its start, which knows what to do.
     if (this.#state !== 'started' || state !== 'ready' || this.#threads.get(slot) !== thread) return;
     this.#threads.delete(slot);
     this.#restarts++;
     this.#metrics.died();
-    const isStable = thread.readyAt > 0 && Date.now() - thread.readyAt >= this.#options.restart.max;
-    if (isStable) this.#failures.delete(slot);
+    if (this.#isStable(thread)) this.#failures.delete(slot);
     this.#replace(slot, thread.error);
     this.#pump();
   }
@@ -427,25 +457,37 @@ class WorkerPool extends Emitter {
 
   async #revive(slot) {
     try {
-      const thread = await this.#start(slot);
-      await this.#place(thread);
-      this.#log.info({ event: 'worker.ready', slot, threadId: thread.threadId });
+      await this.#turn(slot, () => this.#fill(slot));
     } catch (error) {
       if (this.#state === 'started') this.#replace(slot, error);
     }
     this.#pump();
   }
 
+  async #fill(slot) {
+    // A restart was at it as the thread died, and has put its own there.
+    if (this.#state !== 'started' || this.#threads.has(slot)) return;
+    const thread = await this.#start(slot);
+    await this.#place(thread);
+    this.#log.info({ event: 'worker.ready', slot, threadId: thread.threadId });
+  }
+
+  // One hand at a time on a slot. Two restarts, or a restart and a
+  // replacement, each put a thread of its own in it: the slot kept the last,
+  // and the other one nobody ever ended.
+  #turn(slot, work) {
+    const before = this.#turns.get(slot) ?? Promise.resolve();
+    const turn = before.then(work);
+    this.#turns.set(slot, turn.catch(noop));
+    return turn;
+  }
+
   // Admitted, and in its slot from then on.
   async #place(thread) {
-    if (this.#state !== 'started') {
-      await this.#end(thread);
-      throw unavailable('worker-closed');
-    }
     try {
       await this.#admit(thread);
     } catch (error) {
-      await this.#end(thread);
+      await (thread.retired ?? this.#end(thread));
       throw error;
     }
     this.#threads.set(thread.slot, thread);
@@ -454,17 +496,25 @@ class WorkerPool extends Emitter {
 
   /**
    * A ticket's: work in this thread is past its deadline, or was taken back,
-   * and goes on. A handler that waits for something is let be. A thread that
-   * does not even answer is in a loop no signal reaches, and there is one way
-   * out of it.
+   * and goes on.
    */
-  async suspect(thread) {
+  suspect(thread) {
+    void this.#question(thread, true);
+  }
+
+  // A handler that waits for something is let be. A thread that does not even
+  // answer is in a loop no signal reaches, and there is one way out of it —
+  // unless the loop is a computation somebody waits for (`isSparing`): a feed
+  // that was left beside it ended the work of another client with a 503.
+  async #question(thread, isSparing) {
     // One that is no Worker of the group's cannot be ended by it.
     if (thread.isSuspect || thread.state === 'gone' || thread.worker === null) return;
     thread.isSuspect = true;
+    thread.isDoubted = false;
     const isAlive = await thread.link.ping(this.#options.stallTimeout);
     thread.isSuspect = false;
     if (isAlive || thread.state === 'gone') return;
+    if (isSparing && thread.isComputing) return void (thread.isDoubted = true);
     this.#log.error({ event: 'worker.stalled', slot: thread.slot, ms: this.#options.stallTimeout });
     void this.#end(thread);
   }
@@ -474,6 +524,7 @@ class WorkerPool extends Emitter {
     thread.link?.close();
     if (thread.worker !== null) await thread.worker.terminate();
     await thread.exited;
+    this.#alive.delete(thread);
   }
 
   #idle(thread, drain) {
@@ -485,7 +536,12 @@ class WorkerPool extends Emitter {
 
   // Lets a thread finish: no new work, `drain` ms for the calls it has, its
   // own stop, and its end.
-  async #retire(thread, drain) {
+  #retire(thread, drain) {
+    thread.retired ??= this.#letGo(thread, drain);
+    return thread.retired;
+  }
+
+  async #letGo(thread, drain) {
     if (thread.state === 'gone') return this.#end(thread);
     if (thread.state === 'ready') this.#metrics.threads(-1);
     thread.state = 'draining';
@@ -514,17 +570,24 @@ class WorkerPool extends Emitter {
   async restart({ drain = 0 } = {}) {
     if (this.#state !== 'started') throw new ConfigError(`Worker group '${this.name}' is not started`);
     for (let slot = 0; slot < this.size && this.#state === 'started'; slot++) {
-      const old = this.#threads.get(slot);
-      // One that just died is being replaced anyway.
-      if (old === undefined || old.state !== 'ready') continue;
-      const next = await this.#start(slot);
-      if (this.listens && !this.#options.listening.isShared) await this.#swap(old, next, drain);
-      else {
-        await this.#place(next);
-        this.#failures.delete(slot);
-        await this.#retire(old, drain);
-      }
+      const old = await this.#turn(slot, () => this.#renew(slot, drain));
+      // Out of the turn: the one in its place may die while this one finishes.
+      if (old !== null) await this.#retire(old, drain);
     }
+  }
+
+  // Another thread in the slot; answers the one that was there, or null.
+  async #renew(slot, drain) {
+    const old = this.#threads.get(slot);
+    // One that just died is being replaced anyway.
+    if (this.#state !== 'started' || old === undefined || old.state !== 'ready') return null;
+    const next = await this.#start(slot);
+    if (this.listens && !this.#options.listening.isShared) await this.#swap(old, next, drain);
+    else {
+      await this.#place(next);
+      this.#failures.delete(slot);
+    }
+    return old;
   }
 
   async #swap(old, next, drain) {
@@ -544,6 +607,15 @@ class WorkerPool extends Emitter {
     return this.#closing;
   }
 
+  // As the group closes. One a restart lets go of already has what that gave
+  // it, and no more than `drain` from here.
+  async #dismiss(thread, drain) {
+    if (thread.state === 'starting' || thread.state === 'gone') return this.#end(thread);
+    if (thread.retired === null) return this.#retire(thread, drain);
+    await Promise.race([thread.retired, wait(drain)]);
+    await this.#end(thread);
+  }
+
   async #close(drain) {
     this.#state = 'closing';
     for (const timer of this.#timers) clearTimeout(timer);
@@ -551,8 +623,7 @@ class WorkerPool extends Emitter {
     clearInterval(this.#watch);
     this.#queue.refuseAll('worker-closed');
     const ending = [];
-    for (const thread of this.#starts) ending.push(this.#end(thread));
-    for (const thread of this.#threads.values()) ending.push(this.#retire(thread, drain));
+    for (const thread of this.#alive) ending.push(this.#dismiss(thread, drain));
     await Promise.all(ending);
     await this.#options.listening?.settle();
     this.#threads.clear();

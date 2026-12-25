@@ -15,10 +15,14 @@ class Thread {
   calls = 0;
   feeds = 0;
   sessions = 0;
-  // An exclusive call runs here, or waits for the calls of this thread to end.
-  isCaptured = false;
+  // The ticket of the exclusive call that has the thread to itself, or null.
+  captor = null;
+  // An exclusive call waits for the calls of this thread to end.
   isReserved = false;
+  // Asked whether it is alive, and not answered for yet.
   isSuspect = false;
+  // Silent, but for a computation nobody gave up on: asked again after it.
+  isDoubted = false;
   readyAt = 0;
   // Where its server listens, when it said.
   address = null;
@@ -26,6 +30,8 @@ class Thread {
   error = null;
   // Settled once the thread is really over.
   exited = null;
+  // The promise of its end, once it is being let go of.
+  retired = null;
   // Told when the last call of a thread that is let go of ends.
   onIdle = null;
   // What it said of itself once it had loaded.
@@ -48,6 +54,15 @@ class Thread {
     return this.calls === 0;
   }
 
+  get isCaptured() {
+    return this.captor !== null;
+  }
+
+  /** Whether it is silent for a reason: an exclusive call that somebody waits for. */
+  get isComputing() {
+    return this.captor !== null && !this.captor.isOverdue;
+  }
+
   /**
    * The way to this thread for `asker`, another one: the key it keeps its
    * link under, and the port of a new one, or null where it has one.
@@ -67,6 +82,8 @@ class Ticket {
   #thread;
   #use;
   #isReleased = false;
+  /** Whoever it was given to waits for its work no more. */
+  isOverdue = false;
 
   constructor(owner, thread, use) {
     this.#owner = owner;
@@ -85,7 +102,9 @@ class Ticket {
   }
 
   overdue() {
-    if (!this.#isReleased) this.#owner.suspect(this.#thread);
+    if (this.#isReleased) return;
+    this.isOverdue = true;
+    this.#owner.suspect(this.#thread);
   }
 
   /** The way to its thread for another one (Thread#share). */
