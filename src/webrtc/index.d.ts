@@ -1,4 +1,4 @@
-import type { Client, ClientMeta, Context, RouterDefinition, ConnectionHook } from '../rpc.js';
+import type { Client, ClientMeta, Context, HostRequest, RouterDefinition, ConnectionHook } from '../rpc.js';
 import type { RtcDataChannelLike, RtcPeerTransport, RtcTransportOptions } from './browser.js';
 
 /**
@@ -156,6 +156,8 @@ export interface AttachChannelOptions extends Pick<
    * clear — refused by such a server.
    */
   encrypted?: boolean;
+  /** What `context.request` shows the calls of the channel — the request it was signalled over. */
+  hostRequest?: HostRequest | null;
 }
 
 /** What attachChannel needs of a server: RpcServer's `attach`. */

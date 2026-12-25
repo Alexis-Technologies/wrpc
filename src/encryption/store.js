@@ -29,6 +29,8 @@ const { createLoggerWriter } = require('../logging.js');
 const { ConfigError } = require('../errors.js');
 const CREATE = Object.freeze({ create: true });
 const UPDATE = Object.freeze({ create: false });
+// What tells a subject's slot from a token's under the same index key.
+const SUBJECT = '\0subject\0';
 
 const isFunction = (value) => typeof value === 'function';
 
@@ -84,6 +86,16 @@ const sealedStore = (store, options = {}) => {
     return crypto.createHmac('sha256', indexKey).update(String(token)).digest('base64url');
   };
 
+  // The subject of a state (its `id`), for a store that deletes by one: the
+  // rows beneath are sealed, so it is told — as an HMAC, like a token.
+  const bySubject = isFunction(store.deleteBySubject);
+  const subjectOf = (data) => (bySubject && typeof data?.id === 'string' && data.id.length > 0 ? data.id : undefined);
+  const subjectSlot = (kid, subject) => (subject === undefined ? undefined : slot(kid, SUBJECT + subject));
+  const writeOptions = (create, subject) => {
+    if (subject === undefined || subject === null) return create ? CREATE : UPDATE;
+    return { create, subject };
+  };
+
   const sealedKeys = (token) => {
     const current = keys.current;
     const found = [[current, slot(current, token)]];
@@ -104,7 +116,7 @@ const sealedStore = (store, options = {}) => {
     // rollback finds every session where it always was. The token's sealed
     // slots go, best effort: one row per token.
     if (!seal) {
-      if ((await store.set(token, data, create ? CREATE : UPDATE)) === false) return false;
+      if ((await store.set(token, data, writeOptions(create, subjectOf(data)))) === false) return false;
       const slots = sealedKeys(token);
       for (let i = 0; i < slots.length; i++) {
         if (slots[i][1] === null) continue;
@@ -124,7 +136,8 @@ const sealedStore = (store, options = {}) => {
       });
     }
     const { sealed } = sealer.seal(Buffer.from(JSON.stringify(data)), key);
-    let mode = create ? CREATE : UPDATE;
+    const subject = subjectSlot(kid, subjectOf(data));
+    let mode = writeOptions(create, subject);
     if (!create) {
       // An update that finds no row under the current kid: the row may
       // still live under an older kid (or, adopting, in plaintext) — then
@@ -135,7 +148,7 @@ const sealedStore = (store, options = {}) => {
         found = slots[i][1] !== null && isPresent(await store.get(slots[i][1]));
       }
       if (!found && acceptPlaintext) found = isPresent(await store.get(token));
-      if (found) mode = CREATE;
+      if (found) mode = writeOptions(true, subject);
     }
     if ((await store.set(key, { v: 1, kid, s: sealed.toString('base64') }, mode)) === false) return false;
     if (!prune) return true;
@@ -241,18 +254,43 @@ const sealedStore = (store, options = {}) => {
     // before the store is reached, and a SessionStore's set() answers a
     // rejection, never a throw — the session manager's flush counts on it.
     set: async (token, data, setOptions) => write(token, data, true, setOptions?.create !== false),
-    async delete(token) {
+    async delete(token, { subject } = {}) {
       const slots = sealedKeys(token);
-      for (let i = 0; i < slots.length; i++) if (slots[i][1] !== null) await store.delete(slots[i][1]);
-      if (acceptPlaintext || !seal) await store.delete(token);
+      for (let i = 0; i < slots.length; i++) {
+        const key = slots[i][1];
+        if (key === null) continue;
+        if (subject === undefined) await store.delete(key);
+        else await store.delete(key, { subject: subjectSlot(slots[i][0], subject) });
+      }
+      if (!acceptPlaintext && seal) return;
+      if (subject === undefined) await store.delete(token);
+      else await store.delete(token, { subject });
     },
   };
   if (isFunction(store.touch)) {
-    wrapped.touch = async (token) => {
-      const key = slot(keys.current, token);
-      if (key !== null) await store.touch(key);
+    wrapped.touch = async (token, { subject } = {}) => {
+      const kid = keys.current;
+      const key = slot(kid, token);
+      if (key !== null && subject === undefined) await store.touch(key);
+      else if (key !== null) await store.touch(key, { subject: subjectSlot(kid, subject) });
       // The row may still be plaintext, on either side of the rollout.
-      if (acceptPlaintext || !seal) await store.touch(token);
+      if (!acceptPlaintext && seal) return;
+      if (subject === undefined) await store.touch(token);
+      else await store.touch(token, { subject });
+    };
+  }
+  if (bySubject) {
+    // Under every kid a row may rest under, like any read.
+    wrapped.deleteBySubject = async (subject, exceptToken) => {
+      let rows = 0;
+      const slots = sealedKeys(SUBJECT + subject);
+      for (let i = 0; i < slots.length; i++) {
+        if (slots[i][1] === null) continue;
+        const except = exceptToken === undefined ? undefined : slot(slots[i][0], exceptToken);
+        rows += (await store.deleteBySubject(slots[i][1], except)) ?? 0;
+      }
+      if (acceptPlaintext || !seal) rows += (await store.deleteBySubject(subject, exceptToken)) ?? 0;
+      return rows;
     };
   }
   return wrapped;

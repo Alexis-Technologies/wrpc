@@ -66,6 +66,54 @@ const normalizeHeaders = (headers) => {
   return Object.keys(result).length > 0 ? result : null;
 };
 
+// What an endpoint answers need not be JSON — a CSV, an image, a file. A
+// string leaves as it is under a Content-Type of its own that is no JSON
+// (under any other it is a JSON string, as on every carrier), and so do
+// bytes. A host that answers through a framework's reply (`isHosted`) takes
+// bytes without a type as well, and streams, which its reply knows to send.
+const JSON_TYPE = /^[^;]*[/+]json\s*(?:;|$)/i;
+
+const isJsonType = (type) => type === undefined || JSON_TYPE.test(type);
+
+// A node stream, a web one, a fetch Response — by what a reply does with it.
+const isStream = (value) =>
+  typeof value.pipe === 'function' || typeof value.getReader === 'function' || typeof value.arrayBuffer === 'function';
+
+/** 'text', 'bytes', 'stream' — or null for a result that can only be JSON, which is nearly every one. */
+const kindOf = (result) => {
+  if (typeof result === 'string') return 'text';
+  if (typeof result !== 'object' || result === null) return null;
+  if (result instanceof Uint8Array) return 'bytes';
+  return isStream(result) ? 'stream' : null;
+};
+
+/** The result itself where it is a stream, or null. */
+const streamOf = (result) => (kindOf(result) === 'stream' ? result : null);
+
+const noop = () => {};
+
+// A stream nobody is going to read, closed: it is this side's from the
+// moment a handler answered it, and one let go of kept its descriptor for
+// good. What fails while it closes is nobody's error — unheard, it would
+// end the process.
+const discard = (stream) => {
+  if (stream === null) return;
+  if (typeof stream.destroy === 'function') {
+    stream.on?.('error', noop);
+    return void stream.destroy();
+  }
+  // Of the web, or the body of a fetch Response; one that is being read
+  // already refuses, and is its reader's to end.
+  const body = typeof stream.getReader === 'function' ? stream : stream.body;
+  Promise.resolve(body?.cancel?.()).catch(noop);
+};
+
+const leavesAsIs = (kind, type, isHosted) => {
+  if (kind === null) return false;
+  if (kind === 'stream') return isHosted;
+  return (isHosted && kind === 'bytes') || !isJsonType(type);
+};
+
 // `http.cache` — how a shared cache (a CDN, a browser) may treat the
 // route's successful responses. Only a safe method can be cacheable.
 const normalizeCache = (cache, method) => {
@@ -327,6 +375,11 @@ const collectRestRoutes = (units, restOptions) => {
 module.exports = {
   RESERVED_HEADERS,
   checkHeader,
+  isJsonType,
+  kindOf,
+  streamOf,
+  discard,
+  leavesAsIs,
   cacheHeadersFor,
   normalizeHttp,
   normalizeRestOptions,

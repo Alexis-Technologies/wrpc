@@ -6,6 +6,7 @@
 
 import type { Encryption, EncryptionInfo } from './encryption/browser.js';
 import type { WrpcError } from './errors.js';
+import type { EventOrderLimits, EventOrderMode, HookExtra, Principal, RequestHead } from './rpc.js';
 
 /**
  * Structural view of a node Writable — what finalize()/pipe() need. Typed
@@ -66,6 +67,103 @@ export type WrpcCodec = WrpcPacketCodec | { rest: WrpcRestCodec };
  * a narrowing predicate, like every isX guard in the package.
  */
 export declare function isCodec(value: unknown): value is WrpcCodec;
+
+/** The carriers a negotiated codec is offered on (protocol.md#packet-codecs). */
+export type WrpcCodecCarrier = 'ws' | 'http' | 'sse' | 'port' | 'wt' | 'webrtc' | 'broker';
+
+/**
+ * The codec of one connection that agreed on a token: what its transport
+ * writes and reads every packet with.
+ */
+export interface WrpcConnectionCodec {
+  readonly negotiated: true;
+  /** The token the two ends agreed on, as `pa.t.<id>`. */
+  readonly token: string;
+  readonly form: 'text' | 'binary';
+  /** The Content-Type of a packet-mode HTTP body in this form. */
+  readonly contentType: string;
+  /**
+   * A packet or a batch as this connection writes it: `serialized` is what
+   * the Serialization stage made of the payload, `frames` whether a packet
+   * holding bytes leaves as an attachments frame.
+   */
+  encode(value: unknown, serialized?: unknown, frames?: boolean): string | Uint8Array;
+  /** The packet or batch of a message; throws for one this codec did not write. */
+  decode(data: string | Uint8Array): unknown;
+  /**
+   * The typed payloads this connection reads and writes
+   * (protocol.md#typed-payloads). A host puts the table of an agreement
+   * here — one it shares with the connections that made the same offer.
+   */
+  payloads?: WrpcPayloadTable | null;
+}
+
+/** A payload's schema as a negotiated codec compiled it. */
+export interface WrpcCompiledPayload {
+  readonly id: string;
+  readonly keys: ReadonlyArray<string>;
+  encode(value: unknown): unknown;
+  decode(wire: unknown): unknown;
+  toBinary: ((value: unknown) => Uint8Array) | null;
+  fromBinary: ((bytes: Uint8Array) => unknown) | null;
+}
+
+/** The typed payloads of one connection: offered keys read, agreed ones written. */
+export interface WrpcPayloadTable {
+  readonly form: 'text' | 'binary';
+  readonly size: number;
+  offer(key: string, compiled: WrpcCompiledPayload): void;
+  agree(key: string): void;
+  has(key: string): boolean;
+  write(key: string, value: unknown): unknown;
+  read(key: string, raw: unknown): unknown;
+  /**
+   * Whether this table is shared and takes no further key: a host hands the
+   * connections that make one offer one table. A table without `seal` and
+   * `fork` is simply never shared.
+   */
+  readonly sealed?: boolean;
+  /** The table of a request/response carrier: it agrees on nothing. */
+  readonly stateless?: boolean;
+  /** This table, shared from here on. */
+  seal?(): WrpcPayloadTable;
+  /** A table of its own with the same keys, for a connection that offers more. */
+  fork?(): WrpcPayloadTable;
+}
+
+/**
+ * A packet codec the two ends negotiate per connection — `protoarrayCodec()`
+ * of `@alexify/wrpc/protoarray`, or anything shaped like it: each end
+ * offers its tokens, the server selects one, and a connection with nothing
+ * in common speaks JSON.
+ */
+export interface WrpcNegotiatedCodec {
+  /** The tokens this end offers on `carrier`, preferred first. */
+  offers(carrier?: WrpcCodecCarrier): string[];
+  /** The token a server answers an offer with, or null for JSON. */
+  select(offered: ReadonlyArray<string>, carrier?: WrpcCodecCarrier): string | null;
+  /** Whether this end speaks `token`. */
+  speaks(token: string): boolean;
+  /**
+   * The codec of one connection that agreed on `token`. `payloads: null` is
+   * a request/response carrier's: it agrees on no payload, so a codec may
+   * hand every such request the same one.
+   */
+  open(token: string, payloads?: WrpcPayloadTable | null): WrpcConnectionCodec;
+  /** REST bodies, as a static codec's `rest` section. */
+  readonly rest?: WrpcRestCodec;
+  /** A payload's schema, compiled, or null (protocol.md#typed-payloads). */
+  compile?(source: object): WrpcCompiledPayload | null;
+  /** Why `compile` answered null for a source — an error, or words — or null. */
+  why?(source: object): unknown;
+  /** A client's schemas of the payloads it may type, by key. */
+  contract?(): Map<string, WrpcCompiledPayload | null>;
+  /** The host's level of the `codec` setting. */
+  readonly settings?: object;
+}
+
+/** Whether `value` is a negotiated codec: `offers`, `select` and `open`. */
+export declare function isNegotiatedCodec(value: unknown): value is WrpcNegotiatedCodec;
 
 /**
  * A per-message compression codec for the transports that have nothing
@@ -536,8 +634,14 @@ declare class ClientTransport extends Emitter {
   persistent: boolean;
   /** Opts into the client's app-level ping/pong; the client owns the timers. */
   heartbeat: boolean;
-  /** The packet codec the client binds the transport with, or null for JSON. */
-  codec: WrpcCodec | null;
+  /**
+   * The packet codec the client binds the transport with — a static one, or
+   * the connection's own of a negotiated one once the server answered — or
+   * null for JSON.
+   */
+  codec: WrpcCodec | WrpcConnectionCodec | null;
+  /** The negotiated codec this transport offers on every open, or null. */
+  negotiated?: WrpcNegotiatedCodec | null;
   /** False while a packet holding bytes leaves as JSON — the client's `attachments: false`, or a packet codec. */
   attachments: boolean;
   constructor(url: string);
@@ -665,6 +769,13 @@ declare class ClientWtTransport extends ClientTransport {
 export type { ClientWtTransport };
 
 export class WrpcClient<Api = UntypedApi> extends Emitter {
+  /**
+   * `'rooms-left'`: the server took the connection out of rooms a call joined
+   * for an identity that is over (see {@link RoomsLeft}). Without a listener
+   * the event is an `'unhandled-event'`, as an older client sees it.
+   */
+  on(eventName: 'rooms-left', listener: (left: RoomsLeft) => void): void;
+  on(eventName: PropertyKey, listener: (value: any) => void): void;
   static connections: Set<WrpcClient>;
   static isOnline: boolean;
   static online(): void;
@@ -712,6 +823,14 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    */
   api: TypedApi<Api>;
   readonly active: boolean;
+  /** True once a refused credential signed this client out, until a sign-in. */
+  readonly signedOut: boolean;
+  /**
+   * Signs in again on the live connection — the `authenticate` hook, the
+   * credential read again — leaving the signed-out state and re-opening the
+   * feeds a refresh still owed.
+   */
+  reauthenticate(): Promise<void>;
   /** @experimental The facts of this connection's encrypted session, or null when it is not one. */
   readonly encryption: EncryptionInfo | null;
   /**
@@ -723,6 +842,12 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    */
   readonly revision: 1 | 2;
   /**
+   * The packet codec of the current connection: a static one, the codec a
+   * negotiated one opened for this connection (`token`, `form`), or null for
+   * JSON — what the server picked, or nothing in common.
+   */
+  readonly codec: WrpcCodec | WrpcConnectionCodec | null;
+  /**
    * Whether the connection carries a stream's limit: a stream this client
    * sends asks to be told one (`pace` on its announcement) and one it
    * receives is told one only where this is true. False behind a worker of
@@ -733,6 +858,11 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
   constructor(url: string, transport: ClientTransport, options?: WrpcClientOptions);
   /** Reconnect attempts made since the last successful open. */
   readonly attempt: number;
+  /** Adds a hook, for what starts from here on. */
+  addHook<Phase extends keyof ClientHooks>(
+    phase: Phase,
+    hook: Exclude<ClientHooks[Phase], ReadonlyArray<any> | undefined>,
+  ): this;
 
   open(): Promise<void>;
   close(): void;
@@ -788,16 +918,55 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
   write(data: string | ArrayBufferView): boolean | void;
 }
 
+/** The object form of the `refresh` option. */
+export interface RefreshOptions {
+  handler: RefreshHook;
+  /** The refusal codes that run it; default `[401]`. */
+  on?: Array<number>;
+  /** The codes of the refresh's own failure that sign out; default `[401, 403]`. */
+  fatal?: Array<number>;
+  /** Attempts of a run and their growing wait; `false` is one attempt. Default 5, 500 ms to 30 s. */
+  retry?: false | { attempts?: number; minDelay?: number; maxDelay?: number; factor?: number; jitter?: boolean };
+  /** How long the breaker rests the refresh after a run that failed for now; default 60000, 0 none. */
+  cooldown?: number;
+  /** What a run that failed for now ends in: `'wait'` (default) or `'signOut'`. */
+  onExhausted?: 'wait' | 'signOut';
+}
+
 /**
- * Truncated exponential backoff with full jitter:
- * `delay = random(0, min(maxDelay, minDelay * factor ** attempt))`.
+ * What `'rooms-left'` hands its listener (the `system/rooms-left` event): the
+ * rooms the server took this connection out of — rooms a call joined for an
+ * identity that is over (`context.join`) — and the refusal that ended it.
+ * Starts no refresh and no sign-out: joining again is the application's.
  */
+export interface RoomsLeft {
+  rooms: Array<string>;
+  /** `401` — `reason` `revoked`, `expired` or `invalid` — or `403` `forbidden`. */
+  code: number;
+  reason?: string;
+}
+
+/** Why a client signed out. */
+export interface SignOutInfo {
+  /**
+   * `'revoked'` (the server ended the session), `'refresh'` (it refused the
+   * credential), `'authenticate'` (a reconnect's `authenticate` was refused),
+   * `'refresh-unavailable'` (`onExhausted: 'signOut'`).
+   */
+  reason: 'revoked' | 'refresh' | 'authenticate' | 'refresh-unavailable';
+  error: unknown;
+}
+
 /**
  * Runs once for all concurrent refusals; receives the FIRST refusal's error.
  * A throw makes every waiting call surface its own original refusal.
  */
 export type RefreshHook = (client: WrpcClient<any>, error: unknown) => unknown;
 
+/**
+ * Truncated exponential backoff with full jitter:
+ * `delay = random(0, min(maxDelay, minDelay * factor ** attempt))`.
+ */
 export interface ReconnectOptions {
   /** First retry window in ms; default 2000. */
   minDelay?: number;
@@ -1220,7 +1389,119 @@ export type InferResult<T> =
  */
 export declare function connect<Api = UntypedApi>(url: string, options?: WrpcClientOptions): Promise<WrpcClient<Api>>;
 
+/**
+ * What the hooks of one attempt share — a call, a feed, an event or an ask,
+ * tried once: a retry, a call after a refresh and a feed opened again are
+ * each another. The client's half of a server's `Context`: a function that
+ * serves both ends reads `role`, `method`, `callMeta`, `signal`, `state`,
+ * `log` on either.
+ */
+export interface ClientHookContext {
+  readonly client: WrpcClient<any>;
+  /** `'caller'` for what this client calls and sends, `'handler'` for an ask it answers and an event it hears. */
+  readonly role: 'caller' | 'handler';
+  /** 1 for the first try. */
+  readonly attempt: number;
+  readonly method: string;
+  readonly callMeta: Readonly<Record<string, unknown>>;
+  /** The call's own `signal`, where its caller gave one. */
+  readonly signal: AbortSignal | null;
+  /** The attempt's own: what one phase leaves for the next. */
+  state: Record<string, any>;
+  /** Who the `principal` option says the user is; null without one. */
+  principal: Principal | null;
+  readonly log: Record<'debug' | 'info' | 'warn' | 'error', (entry: object, message?: string) => void>;
+  /** A server's, inside a host framework. */
+  readonly request: null;
+}
+
+/** Which packet this is: what is sent, in `onSend`; what an attempt came to, in the last phases. */
+export interface ClientAnswerHead {
+  readonly type: 'call' | 'subscribe' | 'event' | 'callback' | 'end';
+  readonly id: string | null;
+  readonly error?: { readonly code: number };
+}
+
+/** One phase of a client's lifecycle: `Payload` in, and what it may answer in its place. */
+export type ClientHook<Payload, Answer = unknown> = (
+  context: ClientHookContext,
+  payload: Payload,
+  extra: HookExtra,
+) => Answer | undefined | void | Promise<Answer | undefined | void>;
+
+/** The phases of a client's invocations, with the arguments a server's have. */
+export interface ClientInvocationHooks {
+  /** An attempt begins, or a message arrived. */
+  onRequest?: ClientHook<RequestHead> | Array<ClientHook<RequestHead>>;
+  /** A feed is opened; `onUnsubscribe` follows it, whatever ended the attempt. */
+  onSubscribe?: ClientHook<RequestHead> | Array<ClientHook<RequestHead>>;
+  onUnsubscribe?:
+    | ClientHook<{ type: 'end'; id: string; error?: { message: string; code: number } }>
+    | Array<ClientHook<{ type: 'end'; id: string; error?: { message: string; code: number } }>>;
+  /** What came in, before it is parsed: a result, a value, an error; for a handler, the data. */
+  preParsing?:
+    | ClientHook<string | Uint8Array | null, string | Uint8Array | null>
+    | Array<ClientHook<string | Uint8Array | null, string | Uint8Array | null>>;
+  /** Before the args are checked by `validatorCompiler`; a caller's args are a copy of its own. */
+  preValidation?: ClientHook<any> | Array<ClientHook<any>>;
+  /** Before the request is written, or the responder or the listeners run. */
+  preHandler?: ClientHook<any> | Array<ClientHook<any>>;
+  /** The args, or a responder's result; returning a value replaces it. */
+  preSerialization?: ClientHook<any> | Array<ClientHook<any>>;
+  /** The text that leaves — a frame where it holds bytes; returning another replaces it. */
+  onSend?: SendingHook | Array<SendingHook>;
+  onResponse?: ClientHook<ClientAnswerHead> | Array<ClientHook<ClientAnswerHead>>;
+  /** In its place, where the caller took the call back or the connection closed. */
+  onRequestAbort?: ClientHook<ClientAnswerHead> | Array<ClientHook<ClientAnswerHead>>;
+  /** Any failure, before its caller hears of it. */
+  onError?: ClientHook<any> | Array<ClientHook<any>>;
+  /** This client's own deadline (a local 408), before `onError`. */
+  onTimeout?: ClientHook<any> | Array<ClientHook<any>>;
+}
+
+export type SendingHook = (
+  context: ClientHookContext,
+  head: ClientAnswerHead,
+  payload: string | Uint8Array | null | undefined,
+  extra: HookExtra,
+) => string | Uint8Array | null | undefined | void | Promise<string | Uint8Array | null | undefined | void>;
+
+/**
+ * The connection is there: awaited by `connect()`, and by the feeds and
+ * units a reconnect restores. Bounded by `connectTimeout`; one that fails is
+ * a `hook.error` line, and the connection stays.
+ */
+export type ClientConnectHook = (
+  client: WrpcClient<any>,
+  info: { reconnected: boolean; attempts: number },
+) => unknown | Promise<unknown>;
+
+/** The connection is gone; `reconnecting`: the client goes on trying. Observational. */
+export type ClientDisconnectHook = (
+  client: WrpcClient<any>,
+  info: { reconnecting: boolean },
+) => unknown | Promise<unknown>;
+
+export interface ClientHooks extends ClientInvocationHooks {
+  onConnect?: ClientConnectHook | Array<ClientConnectHook>;
+  onDisconnect?: ClientDisconnectHook | Array<ClientDisconnectHook>;
+}
+
 export interface WrpcClientOptions {
+  /**
+   * Lifecycle hooks: the phases a server's invocations have, for what this
+   * client calls and what it answers. An error one of them throws fails the
+   * call it was run for, and is neither retried nor refreshed for.
+   */
+  hooks?: ClientHooks;
+  /**
+   * How events wait for the hooks of the ones before them, where there are
+   * hooks: `'all'` (default) one queue a direction, `'event'` one per event
+   * name, `'none'`, or a function answering the queue's key (null: none).
+   * `in`/`out` set the directions apart; `limit` (1024) bounds what waits,
+   * and `drop` says which event goes past it.
+   */
+  eventOrder?: EventOrderMode | ({ in?: EventOrderMode; out?: EventOrderMode } & EventOrderLimits);
   /**
    * Milliseconds a call may await its answer before rejecting with a coded
    * 408 `WrpcError` ('Request timeout'); default 7000.
@@ -1244,6 +1525,13 @@ export interface WrpcClientOptions {
    * Default 300000; `Infinity` turns it off.
    */
   streamHoldTimeout?: number;
+  /**
+   * Milliseconds the observers of a failure — its `onTimeout` and `onError`
+   * hooks, all of them together — may keep whoever called from hearing of
+   * it; the call is rejected then, and the hook works on. Default 1000; 0
+   * waits for none, `Infinity` for as long as they take.
+   */
+  observerTimeout?: number;
   /**
    * Streams the server may have open on this client at once — announced and
    * not yet ended. Past it an announcement is refused: answered `429` on the
@@ -1312,6 +1600,16 @@ export interface WrpcClientOptions {
    */
   authenticate?: (client: WrpcClient<any>, info: { reconnected: boolean; attempts: number }) => unknown;
   /**
+   * The per-packet credential: what it answers rides every call, subscribe
+   * and event packet as `auth`, for a server whose `auth` gate checks it on
+   * every call (it wins over the connection's session for that call). Read
+   * on every open — after `authenticate` — and after every refresh, held to
+   * `connectTimeout`; `null` or `''` sends none. Not on the REST leg, whose
+   * requests present the connection's `headers` each time. A server older
+   * than 4.0 ignores the field — and its hooks see it.
+   */
+  credential?: (client: WrpcClient<any>) => string | null | undefined | Promise<string | null | undefined>;
+  /**
    * Single-flight credential refresh for a LIVE connection (`authenticate`
    * heals a NEW one). When a call is refused with a listed code (default
    * `[401]`), the handler runs once for ALL concurrent refusals and each
@@ -1319,9 +1617,64 @@ export interface WrpcClientOptions {
    * the packet and the REST leg. If the refresh itself fails — or the retry
    * is refused again — the ORIGINAL error surfaces. Never fires for calls
    * made inside the `authenticate` hook. Note: wrpc's own "no session"
-   * refusal is 403; list it via `on` to cover it.
+   * refusal is 403 on a server without `auth`; list it via `on` to cover it.
+   * A 403 with `details.reason: 'forbidden'` (a right the caller lacks) is
+   * never refreshed, and a 401 `revoked` signs out instead.
+   *
+   * A refresh that fails is told apart: a code of `fatal` (default
+   * `[401, 403]`) — or an error with `signOut: true` — is a refused
+   * credential, and signs the user out; anything else (408, 429, 5xx, a
+   * closed socket, an error without a code) is the server's moment, tried
+   * again `retry.attempts` times a growing wait apart while the connection
+   * is up, then rested by a breaker for `cooldown` ms (0: no breaker), after
+   * which one attempt goes through; `onExhausted: 'signOut'` signs out
+   * instead of waiting. A refused caller waits no longer than its own
+   * deadline (`timeout`, `callTimeout`), and then gets its refusal back with
+   * `details.refresh: 'pending'`.
    */
-  refresh?: RefreshHook | { on?: Array<number>; handler: RefreshHook };
+  refresh?: RefreshHook | RefreshOptions;
+  /**
+   * What a sign-out does — a refused credential, a revoked session:
+   * `'anonymous'` (default) keeps the connection for public methods and
+   * refreshes nothing until a sign-in (`reauthenticate()`, a reconnect whose
+   * `authenticate` succeeds); `'close'` closes the client.
+   */
+  signOut?: 'anonymous' | 'close';
+  /**
+   * Called once per sign-out, and done — for no longer than `callTimeout` —
+   * before `'signed-out'` is emitted: where a token store is cleared.
+   */
+  onSignOut?: (client: WrpcClient<any>, info: SignOutInfo) => unknown;
+  /**
+   * The advisory rights of a method, by the `authz` introspection carries of
+   * it (under the server's `introspection: { authz: true }`): the functions
+   * of a server's policy, at the same stages — `preAuthorize` before the
+   * args are checked and `authorize` behind it, with the args that leave —
+   * and with the same arguments. Anything but `true` refuses locally — a 403
+   * with `details: { reason: 'forbidden', local: true }`, nothing on the
+   * wire — but for `undefined`: this end does not know, and the server,
+   * which asks its own in any case, says. The principal is what the
+   * `principal` option says, null without one.
+   */
+  preAuthorize?: (
+    context: ClientHookContext,
+    principal: any,
+    authz: any,
+    extra: HookExtra,
+  ) => boolean | undefined | Promise<boolean | undefined>;
+  /** See `preAuthorize`. */
+  authorize?: (
+    context: ClientHookContext,
+    principal: any,
+    authz: any,
+    args: any,
+    extra: HookExtra,
+  ) => boolean | undefined | Promise<boolean | undefined>;
+  /**
+   * Who the user is, for the rights above and for `context.principal` of
+   * every hook: a value, or a function asked for every attempt.
+   */
+  principal?: Principal | null | (() => Principal | null | Promise<Principal | null>);
   /**
    * Connection-phase headers, re-evaluated on every open (function form
    * included) so a reconnect presents fresh values. They ride as REAL
@@ -1407,11 +1760,38 @@ export interface WrpcClientOptions {
    */
   fetch?: typeof globalThis.fetch;
   /**
-   * Client-side pre-validation: an injected ajv-shaped compiler applied to
-   * the introspected input schema parts, so a doomed call rejects locally
-   * (WrpcError 400 + details) without the round trip.
+   * Client-side pre-validation: fastify's `validatorCompiler`, `({ schema,
+   * httpPart }) => validate`, or anything with compile(schema) — ajv —
+   * applied to the introspected input schema parts, so a doomed call rejects
+   * locally (WrpcError 400 + details) without the round trip. A client's
+   * validator answers synchronously: one that answers a promise refuses
+   * every value and says so (the server, which checks whatever a client
+   * sends, waits for its own). Named `validation: { ajv }` before 4.0,
+   * which is now a ConfigError.
    */
-  validation?: { ajv: { compile(schema: object): (value: unknown) => boolean } };
+  validatorCompiler?:
+    | ((input: {
+        schema: object;
+        httpPart: 'params' | 'querystring' | 'body' | 'response';
+      }) => (value: unknown) => unknown)
+    | { compile(schema: object): (value: unknown) => unknown };
+  /**
+   * fastify's `serializerCompiler`, `({ schema }) => serialize`, or anything
+   * with compile(schema): writes an ask's answer by its `emits` entry's
+   * `schema.returns` (carried by introspection) — the fields the schema does
+   * not name are not sent.
+   */
+  serializerCompiler?:
+    | ((input: { schema: object }) => (value: unknown) => string)
+    | { compile(schema: object): (value: unknown) => string };
+  /**
+   * Which checks this client runs with its `validatorCompiler`: `input` (on)
+   * — a call against the introspected input schemas, before it is sent;
+   * `output` (off) — an ask's answer against `schema.returns`, a 500 to the
+   * server for one that does not hold. `validation: { ajv }` before 4.0 is a
+   * ConfigError.
+   */
+  validation?: { input?: boolean; output?: boolean };
   /**
    * The client half of the server's wire codec — same structural shape.
    * The packet half (single-line text) frames ws/http/sse packet paths;
@@ -1427,6 +1807,7 @@ export interface WrpcClientOptions {
    */
   attachments?: boolean;
   codec?:
+    | WrpcNegotiatedCodec
     | {
         encode(packet: unknown): string;
         decode(text: string): unknown;

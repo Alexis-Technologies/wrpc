@@ -100,6 +100,13 @@ const closeQuietly = (session, info) => {
   }
 };
 
+// Whether two lists of codec tokens hold one in common.
+const shared = (mine, theirs) => {
+  if (mine === null) return false;
+  for (let i = 0; i < theirs.length; i++) if (mine.includes(theirs[i])) return true;
+  return false;
+};
+
 class WtChannel {
   #session;
   #writer;
@@ -127,6 +134,8 @@ class WtChannel {
   // Whether this end reads framed messages — announced as `f` — and what
   // to tell once the peer's capabilities said whether IT reads them.
   #frames;
+  #codecs;
+  #onCodecs;
   #onFrames;
   // Order around a codec that may answer asynchronously, one per direction.
   #outbound;
@@ -164,6 +173,8 @@ class WtChannel {
       onDatagramDrop = null,
       frames = false,
       onFrames = null,
+      codecs = null,
+      onCodecs = null,
     } = options;
     const { highWaterMark, lowWaterMark, maxBackpressure, maxMessage, closeTimeout } = options;
     this.#session = session;
@@ -189,6 +200,8 @@ class WtChannel {
     this.#onDatagramDrop = onDatagramDrop;
     this.#frames = frames;
     this.#onFrames = onFrames;
+    this.#codecs = codecs;
+    this.#onCodecs = onCodecs;
     this.#outbound = new Sequencer(onError);
     this.#inbound = new Sequencer((error) => this.#violation(error));
     this.#writer = stream.writable.getWriter();
@@ -222,8 +235,12 @@ class WtChannel {
       maxMessage: this.#maxMessage,
       onMessage: (kind, data) => {
         if (kind !== KIND_CAPS) return void this.#receive(kind, data);
-        this.#mux?.peerCaps(data);
         const caps = parseCaps(data);
+        const peerCodecs = Array.isArray(caps?.codec) ? caps.codec : [];
+        // A packet codec the two ends agreed on writes the stream packets the
+        // mux reads off the wire as JSON: its chunks stay on the control
+        // stream — at both ends, which see the same two lists.
+        if (!shared(this.#codecs, peerCodecs)) this.#mux?.peerCaps(data);
         // What the two lists share: this side compresses with the first
         // codec of ITS list the peer announced, and reads the peer's.
         this.#active = negotiate(this.#compression, caps?.enc);
@@ -233,6 +250,10 @@ class WtChannel {
         // `attachments` disagree used to meet a frame the other refused —
         // an id-less error, and a call that timed out.
         this.#onFrames?.(caps?.f === 1);
+        // A negotiated packet codec's tokens (protocol.md#packet-codecs): each
+        // end announces its own, and both pick the first of the SERVER's list
+        // the client's holds — the one rule both can apply.
+        this.#onCodecs?.(peerCodecs);
       },
     });
     this.#parser = parser;
@@ -287,10 +308,11 @@ class WtChannel {
   // this, with the first of ITS list found here.
   #caps() {
     const text = this.#mux === null ? '{}' : StreamMux.caps(this.#session);
-    if (this.#compression === null && !this.#frames) return text;
+    if (this.#compression === null && !this.#frames && this.#codecs === null) return text;
     const caps = parseCaps(text) ?? {};
     if (this.#compression !== null) caps.enc = this.#compression.ids;
     if (this.#frames) caps.f = 1;
+    if (this.#codecs !== null) caps.codec = this.#codecs;
     return JSON.stringify(caps);
   }
 

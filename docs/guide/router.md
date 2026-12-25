@@ -36,7 +36,7 @@ sequenceDiagram
   D->>R: getProcedure(unit, name)
   R-->>D: procedure + its flattened hook chain
   D->>P: invoke(context, args)
-  Note over P: queue slot → access → input →<br>handler → output, under a timeout
+  Note over P: access → input → queue slot →<br>handler → output, under a timeout
   P-->>D: result
   D-->>C: callback { id, result }
 ```
@@ -57,7 +57,7 @@ happens over [HTTP](./server), [SSE](./sse) and a worker port.
 | `input` | — | Validates/coerces the arguments. Failure is code `400`. |
 | `output` | — | Validates/coerces the result. Failure is code `500`. |
 | `timeout` | `0` | Milliseconds; exceeding it fails the call with code `408`. |
-| `queue` | — | `{ concurrency, size, timeout }`; overflow fails with code `503`. |
+| `queue` | — | `{ concurrency, size, timeout, before }`; overflow fails with code `503`. |
 | `meta` | `{}` | Free-form; surfaced by introspection. `meta.description` becomes a doc comment in generated types. |
 | `signature` | — | A descriptor for [codegen](./cli), not validation. |
 | `kind` | inferred | `'call'` or `'subscription'`; an async generator handler is detected. |
@@ -81,10 +81,10 @@ deliberate: forgetting to declare access should close a procedure, not open it.
 ### Access
 
 The dispatcher's rule is exactly one line: a client with no session may call
-`access: 'public'` and nothing else. Any other string — `'admin'`,
-`'internal'` — behaves like `'session'` at that gate and is carried through
-introspection for your own layer to interpret. Fine-grained authorization is
-not wRPC's job; do it in the handler, or with a policy engine.
+`access: 'public'` and nothing else. There is no third value: `access: 'admin'` is
+a `ConfigError`, because a level that looks enforced and is not would be a hole.
+What a session may do is the [`auth` policy](./auth#rights)'s to ask —
+`preAuthorize` and `authorize`, with a policy engine of yours behind them.
 
 ### Validators
 
@@ -102,20 +102,20 @@ procedure({
 });
 ```
 
+### Compilers {#compilers}
+
 The third spelling is **declarative**: a fastify-shaped `schema` object plus
-an injected compiler. wRPC imports no schema library — you pass your own
-ajv (and, optionally, a fast-json-stringify) and the router compiles every
-declared part **once**, when it is built:
+injected compilers, with fastify's names and shapes. wRPC imports no schema
+library — you pass your own — and every declared part compiles **once**, when
+the router is built and bound to its server:
 
 ```js
 const Ajv = require('ajv');
 const fjs = require('fast-json-stringify');
 
 const router = defineRouter(units, {
-  validation: {
-    ajv: new Ajv({ coerceTypes: true }),          // anything with compile(schema)
-    serializer: { compile: (schema) => fjs(schema) },
-  },
+  validatorCompiler: new Ajv({ coerceTypes: true }),            // or ({ schema, httpPart }) => validate
+  serializerCompiler: ({ schema }) => fjs(schema),              // or { compile: (schema) => fjs(schema) }
 });
 
 procedure({
@@ -129,24 +129,83 @@ procedure({
 });
 ```
 
+- A compiler is fastify's — `validatorCompiler({ schema, httpPart, httpStatus,
+  method, url, target })` answers a validate function, `serializerCompiler({
+  schema, httpStatus, method, url, target })` a serialize function — or an
+  object with `compile(schema)`, taken as it is: ajv itself,
+  fast-json-stringify behind `{ compile }`. A validate function answers
+  ajv's way (a boolean, the issues on `.errors`) or fastify's other one
+  (`{ error }` when it fails, `{ value }` with what it made of the value) —
+  now, or as a promise the call waits for (a client's own validator answers
+  synchronously). A serialize function answers the payload's JSON text:
+  anything else — nothing, an object, a promise — answers the call `500`
+  rather than send what the schema leaves out.
 - `params`/`querystring` (or `query`)/`body` compile into ONE input
   validator; a failure answers 400 with part-prefixed issue paths in
   [`error.details`](../reference/errors#the-error-shape).
-- `schema.response[status]` (the mapped status, else the first 2xx) becomes
-  the output validator — and, with a `serializer` injected, a compiled
-  serializer the dispatcher feeds straight to the wire
-  (`bench/serialize-callback.js` is the measurement).
-- A schema with validation parts in a router **without** `validation.ajv`
-  throws at build: a declaration nothing enforces would be an authorization
-  bug in waiting. Under the [fastify adapter](./adapters/fastify) fastify
-  validates the delegated HTTP routes itself, but the same procedures over a
-  WebSocket, or any other transport, are wRPC's to validate — inject the ajv either way.
+- `schema.response[status]` (the mapped status, else the first 2xx) is what
+  the result is **serialized** by: the serializer is the projection of the
+  schema — the fields it does not name are not sent — on every path, one
+  call, an HTTP batch, a REST body, a feed's values (see
+  [Hooks](./hooks#the-pipeline)). Checking a result against it is off unless a
+  level asks (`validation: { output: true }`), as in fastify.
+- A schema whose checks no level can compile is refused when the server
+  binds the router: a declaration nothing enforces would be an authorization
+  bug in waiting. `defineRouter(units, { strict: true })` refuses it at once,
+  for a router that keeps its compilers at its own levels rather than the
+  server's. Under the [fastify adapter](./adapters/fastify) the
+  procedure's compilers are its native route's too.
 - `schema` and `input`/`output` are mutually exclusive on one procedure.
+- A result that holds bytes cannot go through a serializer — it would have
+  to skip them, and the projection with them: such a call answers 500, and
+  `serializer: false` on the procedure is the way out.
 - The input parts travel through introspection, so a browser client with
-  its own injected ajv (`WrpcClient.connect(url, { validation: { ajv } })`)
-  **pre-validates locally** and rejects a doomed call with the same
+  its own `validatorCompiler` (`WrpcClient.connect(url, { validatorCompiler:
+  ajv })`) **pre-validates locally** and rejects a doomed call with the same
   400 + details, without the round trip. Strip them with
   `introspection: { schemas: false }` if the payload matters.
+
+### Levels {#levels}
+
+The compilers and the switches are set wherever they apply — on the server
+(`RpcServer`, `Server`, the adapters, `PeerHost`), on a router, on a unit
+(reserved keys, like `hooks`) and on a procedure — and each **field** comes
+from the nearest level that sets it, as a route's options win over a plugin's
+in fastify:
+
+```js
+new Server({ router, validatorCompiler: ajv, serializerCompiler: ({ schema }) => fjs(schema) });
+
+defineRouter({
+  reports: {
+    validation: { output: true },              // this unit's results are checked
+    export: procedure({
+      serializer: false,                       // this one is written whole: it holds bytes
+      schema: { response: { 200: reportSchema } },
+      handler: async () => ({ pdf: bytes }),
+    }),
+  },
+});
+```
+
+A router merged into another keeps its own levels beneath the merged
+router's, and `validatorCompiler: null` takes a compiler back for a level and
+the ones below it. The levels resolve once, when the server binds the router —
+a call reads the outcome, never the levels.
+
+### Switches {#switches}
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `validation.input` | `true` | Run the input check (`schema` parts, or `input`). |
+| `validation.output` | `false` | Check a result (and each value of a feed) against `schema.response` or `output` — a 500 when it fails. |
+| `serializer` | `true` | Serialize by `schema.response` where a `serializerCompiler` is given; `false` writes the result whole with `JSON.stringify`. |
+| `codec` | nothing typed | What a negotiated packet codec does from this level down — the payloads it writes by their schemas, on which carriers, REST bodies, the backplane: [The protoarray codec](./protoarray#typed-payloads). |
+
+`validation` was where 3.x took the compilers (`validation: { ajv,
+serializer }`); that spelling is a `ConfigError` that names the new one. An
+`emits` entry is a level too — `schema: { data }` beside its declaration
+serializes the event's data wherever it is sent.
 
 A function validator returns the (possibly coerced) value, or throws.
 Returning `undefined` keeps the original — so a pure assertion needs no
@@ -161,9 +220,10 @@ procedure({
 });
 ```
 
-On a subscription, `output` validates **each yielded value**, and it sees the
-payload rather than the [`tracked()`](./subscriptions#resuming) wrapper: a
-schema describes what the client receives, not how it is labelled.
+On a subscription, `output` — where `validation: { output: true }` turns it on
+— validates **each yielded value**, and it sees the payload rather than the
+[`tracked()`](./subscriptions#resuming) wrapper: a schema describes what the
+client receives, not how it is labelled.
 
 ### Timeouts and queues
 
@@ -177,13 +237,49 @@ procedure({
 
 `timeout` rejects the **caller** with code `408`. It does not cancel the
 handler — nothing in JavaScript can — so a handler that should stop when
-nobody is listening must watch `context.signal`.
+nobody is listening must watch `context.signal`. It holds the call from
+`preValidation` to the answer's `onSend`, hooks and validators included: one that
+never settles is a `408` too, and a handler is not started for a caller that has
+its `408` already. What runs before — `onRequest`, `preParsing`, the access check —
+is not in it: a hook that waits for something there needs a deadline of its own
+(`AbortSignal.timeout`).
 
 `queue` is a semaphore: `concurrency` run at once, up to `size` wait, and a
 waiter gives up after `timeout`. Both overflow and starvation fail with code
 `503`. The slot is held until the handler settles, not until the caller is
 answered, so a timed-out call still occupies its slot — anything else would
 break the concurrency guarantee it exists to provide.
+
+**Where the queue stands** is `queue.before` — or `queueBefore` of the router or
+the server, for every procedure that does not say:
+
+| `before` | Who waits in it | What a waiting call holds |
+| --- | --- | --- |
+| `'preValidation'` | every call, invalid ones too | nothing |
+| `'authorize'` | valid calls, with the right to run or not: the queue bounds what [`authorize`](./auth#rights) asks as well | nothing |
+| `'preHandler'` (default) | valid calls with the right to run | nothing; [`afterQueue`](./auth#after-queue) says whether that right is asked again |
+| `'handler'` | valid calls, after their `preHandler` hooks | whatever those hooks took |
+
+```js
+procedure({ queue: { concurrency: 5, before: 'handler' }, handler });
+new Server({ router, queueBefore: 'preValidation' }); // where it stood before 4.0
+```
+
+`timeout` counts from `preValidation` in all four, the wait included. A slot is
+given back the moment a call fails before its handler ran — and, while none has
+started, at the call's `timeout`, its cancel and its caller's disconnect: a right
+or a hook that hangs in front of the handler does not keep it.
+
+::: tip Give a procedure with a queue a `timeout`
+Nothing else ends a call whose `authorize`, or a hook behind the queue, never
+answers and whose caller stays: `concurrency` of those and the queue is shut.
+:::
+
+::: warning `'handler'` waits with its hands full
+A `preHandler` hook that opened a transaction or took a connection holds it for
+as long as the call then waits in the queue — and a full queue holds as many of
+them as it is long.
+:::
 
 Neither is available on a subscription: a feed lives until it is cancelled, so
 both would have to mean something else, and quietly meaning something else is
@@ -201,6 +297,9 @@ Every handler's first argument:
 | `context.signal` | Aborted on cancel, unsubscribe or disconnect. |
 | `context.state` | A per-call scratch object. |
 | `context.uuid` | The call id. |
+| `context.request` | The host framework's request — [fastify's](./adapters/fastify#request-user) — or `null`. |
+| `context.http` | On a REST call: its `params`, `query`, `headers`, and `status()`/`setHeader()` for the answer. |
+| `context.role` | `'handler'`. A [client's hooks](./hooks#client-hooks) see `'caller'` too. |
 
 Use `context.server` rather than closing over the server you created: the
 router is usually defined before the server that serves it exists.

@@ -4,7 +4,11 @@ import type { Engine, EngineAttachOptions, EngineConnectionSource } from '../eng
 import type { RpcServer, RpcServerOptions } from '../../index.js';
 
 export interface CreateWrpcOptions extends Partial<RpcServerOptions> {
-  /** Reuse an existing core instead of constructing one from `router`. */
+  /**
+   * Reuse an existing core instead of constructing one from `router`. Its
+   * options are said to it: one beside it is a `ConfigError`, but for `cors`
+   * (the origins of an upgrade; the core's own hold without it).
+   */
   rpc?: RpcServer;
   /** Must be a hosted engine — standalone engines own their own listener. */
   engine?: Engine;

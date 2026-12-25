@@ -25,14 +25,20 @@
 // access 'public' procedures answer, and authorization is the
 // application's, in hooks, from `context.meta.data.peer`.
 
-const { Emitter, isCodec, resolveGenerateId, checkLimit } = require('../utils.js');
+const { agreePayloads } = require('../rpc/payloads.js');
+const { Emitter, isCodec, isNegotiatedCodec, resolveGenerateId, checkLimit } = require('../utils.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
-const { defineRouter, procedure, runHooksSafe } = require('../rpc/router.js');
+const { defineRouter, procedure } = require('../rpc/router.js');
+const { OBSERVER_TIMEOUT, runHooksSafe } = require('../lifecycle.js');
+const { normalizeEventOrder } = require('../event-order.js');
+const { settingsOf } = require('../rpc/settings.js');
+const { NO_KEYS, checkKeys } = require('../options.js');
 const { RoomRegistry, Broadcast } = require('../rpc/rooms.js');
 const {
   Client,
   DEFAULT_MAX_SUBSCRIPTIONS,
+  DEFAULT_MAX_HELD_ARGS,
   DEFAULT_MAX_CALLS,
   DEFAULT_MAX_STREAMS,
   DEFAULT_MAX_STREAM_BUFFER,
@@ -46,12 +52,25 @@ const { isInboundTransport } = require('../rpc/server-transport.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
 
 const TRUST = ['link', 'assertion', 'none'];
+
+// A per-call auth gate, checked structurally: it comes from
+// `createAuthGate` of `@alexify/wrpc/auth/gate`, which this file must not require
+// — a page that never sets `auth` does not pay for the checking.
+const isGate = (value) =>
+  Boolean(value) &&
+  typeof value.check === 'function' &&
+  typeof value.authorize === 'function' &&
+  typeof value.policyFor === 'function' &&
+  typeof value.prepare === 'function';
 const ONCONNECT_STALL_MS = 5000;
 
 class PeerHost extends Emitter {
   #otel;
   #router;
+  #gate = null;
   #codec;
+  // A codec the two ends of a link negotiate (@alexify/wrpc/protoarray), or null.
+  #negotiated = null;
   #log;
   #roomsLog;
   #rooms = new RoomRegistry();
@@ -78,19 +97,33 @@ class PeerHost extends Emitter {
     maxStreamBuffer = DEFAULT_MAX_STREAM_BUFFER,
     streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT,
     streamHoldTimeout = DEFAULT_STREAM_HOLD_TIMEOUT,
+    observerTimeout = OBSERVER_TIMEOUT,
+    maxHeldArgs = DEFAULT_MAX_HELD_ARGS,
     metaMaxBytes = DEFAULT_META_MAX,
     trust = 'link',
     instanceId = null,
     telemetry = null,
     attachments = true,
+    auth = null,
+    hooks = null,
+    validatorCompiler,
+    serializerCompiler,
+    validation,
+    serializer,
+    queueBefore,
+    eventOrder,
+    ...rest
   } = {}) {
     // `logger` is false unless given, so a host's listener warning is too.
     super({ warn: emitterWarning(logger) });
+    checkKeys(rest, NO_KEYS, 'PeerHost: options');
     if (!router || typeof router.getProcedure !== 'function') {
       throw new ConfigError('PeerHost: options.router (a Router from defineRouter) is required');
     }
-    if (codec !== null && !isCodec(codec)) {
-      throw new ConfigError('PeerHost: options.codec must provide encode(packet)/decode(text)');
+    if (codec !== null && !isCodec(codec) && !isNegotiatedCodec(codec)) {
+      throw new ConfigError(
+        'PeerHost: options.codec must provide encode(packet)/decode(text), or be a negotiated codec',
+      );
     }
     if (!TRUST.includes(trust)) throw new ConfigError(`PeerHost: options.trust must be one of ${TRUST.join(', ')}`);
     if (instanceId !== null && (typeof instanceId !== 'string' || instanceId.includes('.') || instanceId === '')) {
@@ -101,6 +134,7 @@ class PeerHost extends Emitter {
     // peer answers, the connection gauge, and the rtc instruments.
     this.#otel = createServerTelemetry(telemetry);
     this.#roomsLog = this.#log.child({ component: 'rooms' });
+    this.#negotiated = isNegotiatedCodec(codec) ? codec : null;
     this.#codec = codec && typeof codec.encode === 'function' && typeof codec.decode === 'function' ? codec : null;
     const ids = resolveGenerateId(generateId, 'PeerHost');
     this.#generateId = ids.generate;
@@ -117,7 +151,10 @@ class PeerHost extends Emitter {
       maxStreamBuffer: checkLimit('PeerHost', 'maxStreamBuffer', maxStreamBuffer),
       streamIdleTimeout: checkLimit('PeerHost', 'streamIdleTimeout', streamIdleTimeout),
       streamHoldTimeout: checkLimit('PeerHost', 'streamHoldTimeout', streamHoldTimeout),
+      observerTimeout: checkLimit('PeerHost', 'observerTimeout', observerTimeout),
+      maxHeldArgs: checkLimit('PeerHost', 'maxHeldArgs', maxHeldArgs),
       attachments: this.#attachments,
+      eventOrder: normalizeEventOrder(eventOrder, 'PeerHost: options', { out: false }),
     };
     this.#trust = trust;
     // The prefix of every client id here; a uuid has no '.', so the id
@@ -131,10 +168,31 @@ class PeerHost extends Emitter {
           : 'options.instanceId must not contain';
       throw new ConfigError(`PeerHost: ${source} "."`);
     }
-    this.#router = this.#withIntrospection(router, introspection);
-    if (this.#codec && this.#router.hasSerializers) {
-      throw new ConfigError('PeerHost: options.codec and compiled response serializers are mutually exclusive');
+    // The host's level of the validator and serializer settings and of the
+    // hooks, under every router, unit and procedure (src/rpc/settings.js).
+    const settings = settingsOf(
+      { validatorCompiler, serializerCompiler, validation, serializer, queueBefore },
+      'PeerHost: options',
+      { codec: false },
+    );
+    this.#router = this.#withIntrospection(router, introspection).bindHost(
+      { settings, hooks },
+      'PeerHost: options.hooks',
+    );
+    const disabled = this.#router.disabledHooks();
+    if (disabled.length > 0) this.#log.info({ event: 'hooks.disabled', procedures: disabled });
+    // The per-call auth gate: injected, never built here. A router that
+    // declares `auth` with none would be checked as 3.1 did — refused
+    // instead, rather than looking enforced and not being.
+    if (auth !== null && !isGate(auth)) {
+      throw new ConfigError(
+        'PeerHost: options.auth must be a gate — createAuthGate(policy) of @alexify/wrpc/auth/gate',
+      );
     }
+    if (auth === null && this.#router.hasAuth) {
+      throw new ConfigError('PeerHost: the router declares auth — pass options.auth: createAuthGate(...)');
+    }
+    this.#gate = auth === null ? null : auth.prepare(this.#router);
   }
 
   get router() {
@@ -220,11 +278,16 @@ class PeerHost extends Emitter {
       maxStreamBuffer: this.#limits.maxStreamBuffer,
       streamIdleTimeout: this.#limits.streamIdleTimeout,
       streamHoldTimeout: this.#limits.streamHoldTimeout,
+      observerTimeout: this.#limits.observerTimeout,
+      maxHeldArgs: this.#limits.maxHeldArgs,
       generateId: this.#generateId,
       meta: buildMeta({ data: about, remoteAddress: peer }),
       metaMax: this.#metaMax,
+      gate: this.#gate,
     });
-    if (this.#trust !== 'none') client.session = Object.freeze({ token: peer, data: about });
+    // `state` is what a per-call gate takes for the principal: the link's
+    // facts — the peer, the room, an assertion's claims.
+    if (this.#trust !== 'none') client.session = Object.freeze({ token: peer, data: about, state: about });
     this.#clients.add(client);
     this.#byId.set(client.id, client);
     this.#otel.recordConnection(1, transport.kind, transport.revision);
@@ -232,7 +295,7 @@ class PeerHost extends Emitter {
     // RpcServer does it: client.ready gates the access check.
     const { onConnect, onDisconnect } = this.#router.connectionHooks;
     if (onConnect.length > 0) {
-      const hooks = runHooksSafe(onConnect, client, null, this.#log, 'onConnect');
+      const hooks = runHooksSafe(onConnect, client, null, client, 'onConnect');
       client.ready = client.sessionReady.then(() => hooks);
       const stall = setTimeout(() => {
         this.#log.warn({ event: 'onConnect.stalled', peer, ms: ONCONNECT_STALL_MS });
@@ -251,7 +314,7 @@ class PeerHost extends Emitter {
       this.#clients.delete(client);
       this.#byId.delete(client.id);
       this.#otel.recordConnection(-1, transport.kind, transport.revision);
-      if (onDisconnect.length > 0) void runHooksSafe(onDisconnect, client, payload, this.#log, 'onDisconnect');
+      if (onDisconnect.length > 0) void runHooksSafe(onDisconnect, client, payload, client, 'onDisconnect');
       void this.emit('detach', client).catch((error) => this.#log.error({ err: error, event: 'listener.detach' }));
     });
     void this.emit('attach', client).catch((error) => this.#log.error({ err: error, event: 'listener.attach' }));
@@ -268,12 +331,23 @@ class PeerHost extends Emitter {
       otel: this.#otel,
       codec: this.#codec,
       attachments: this.#attachments,
+      serializer: (name) => this.#router.eventSerializer(name),
     });
   }
 
   /** The newest protocol revision this host speaks: 1 under `attachments: false` or a packet codec. */
   get revision() {
     return this.#attachments ? 2 : 1;
+  }
+
+  /** The negotiated packet codec (protocol.md#packet-codecs), or null. */
+  get negotiatedCodec() {
+    return this.#negotiated;
+  }
+
+  /** The payloads of a client's offer this link types from now on (protocol.md#typed-payloads). */
+  agreePayloads(client, offer) {
+    return agreePayloads(this.#negotiated, this.#router, client, offer);
   }
 
   /** Everyone in any of `rooms`, each client once. */
@@ -301,14 +375,15 @@ class PeerHost extends Emitter {
   // brings its own; `introspection` is true | 'session' | false | { access, schemas }.
   #withIntrospection(router, mode) {
     const config = mode !== null && typeof mode === 'object' ? mode : { access: mode };
-    const { access = true, schemas = true } = config;
+    const { access = true, schemas = true, snapshots = false } = config;
     if (access === false || mode === false) return router;
     if (router.getProcedure('system', '*', 'introspect')) return router;
     const system = defineRouter({
       system: {
         introspect: procedure({
           access: access === 'session' ? 'session' : 'public',
-          handler: async (_context, units) => this.#router.introspect(units, { schemas }),
+          handler: async (_context, units) =>
+            this.#router.introspect(units, { schemas, snapshots: snapshots === true }),
         }),
       },
     });

@@ -26,6 +26,11 @@ const VALID_CLOSE_CODES = new Set([
   CLOSE_CODES.MESSAGE_TOO_BIG,
   CLOSE_CODES.MANDATORY_EXTENSION,
   CLOSE_CODES.INTERNAL_SERVER_ERROR,
+  // Registered since RFC 6455: service restart, try again later, bad
+  // gateway. A peer echoes the code it was closed with.
+  1012,
+  1013,
+  1014,
 ]);
 
 const PARSE_ERR_CODES = {

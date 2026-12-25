@@ -66,9 +66,13 @@ export interface UwsEngineOptions {
 export interface UwsAttachOptions {
   /** uws route pattern for upgrades. Default '/*'. */
   path?: string;
-  verifyClient?: (info: { req: UpgradeRequest; socket: null; head: null }) => boolean;
+  verifyClient?: (info: { req: UpgradeRequest; socket: null; head: null }) => boolean | number;
   protocols?: Array<string>;
   handleProtocols?: (offered: Array<string>, req: UpgradeRequest) => string | false;
+  /** After `verifyClient`: null for a handshake its host lets through, or the answer it is refused with. */
+  admit?: (
+    req: UpgradeRequest,
+  ) => Promise<{ status: number; headers?: Record<string, string>; body?: string | Buffer } | null>;
   /** When present, the engine also owns HTTP and routes calls here. */
   onHttpCall?: (call: HttpCall) => unknown;
 }

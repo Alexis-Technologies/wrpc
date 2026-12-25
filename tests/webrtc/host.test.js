@@ -7,6 +7,7 @@ const timers = require('node:timers/promises');
 const { Emitter } = require('../../src/utils.js');
 const { defineRouter, procedure } = require('../../src/rpc/router.js');
 const { PeerHost, isInboundTransport } = require('../../src/webrtc/host.js');
+const { packetText } = require('../../src/rpc/server-transport.js');
 const { chunkEncode } = require('../../src/chunks.js');
 const { waitFor } = require('../helpers/wait.js');
 
@@ -34,9 +35,10 @@ class FakePeerTransport extends Emitter {
     this.source = peer;
     this.connection = this;
   }
-  send(obj, _code, text) {
-    if (this.codec) return this.write(this.codec.encode(obj));
-    return this.write(text ?? JSON.stringify(obj));
+  // A transport built by hand: what the Serialization stage wrote is turned
+  // into the packet's text by packetText, as the upgrade note says.
+  send(obj, _code, serialized) {
+    return this.write(packetText(this, obj, serialized));
   }
   error(code, { id = '', error = null } = {}) {
     return this.send({ type: 'callback', id, error: { message: error?.message ?? String(code), code } });
@@ -349,7 +351,7 @@ describe('peer host', () => {
     assert.deepStrictEqual(events[1], ['disconnect', 'them', ['joined-by-hook']]);
   });
 
-  it('should re-frame the wire with a packet codec and refuse codec + serializers', async () => {
+  it('should re-frame the wire with a packet codec, compiled serializers beside it', async () => {
     const codec = {
       encode: (packet) => `C:${JSON.stringify(packet)}`,
       decode: (text) => JSON.parse(text.slice(2)),
@@ -377,13 +379,83 @@ describe('peer host', () => {
         },
       },
       {
-        validation: {
-          ajv: { compile: () => () => true },
-          serializer: { compile: () => (value) => JSON.stringify(value) },
-        },
+        validatorCompiler: { compile: () => () => true },
+        serializerCompiler: { compile: () => (value) => JSON.stringify(value) },
       },
     );
     assert.strictEqual(serializing.hasSerializers, true);
-    assert.throws(() => new PeerHost({ router: serializing, codec, logger: quiet }), /mutually exclusive/);
+    assert.doesNotThrow(() => new PeerHost({ router: serializing, codec, logger: quiet }));
+  });
+});
+
+describe('PeerHost: per-call auth', () => {
+  const { createAuthGate } = require('../../src/auth/gate.js');
+
+  const guarded = () =>
+    defineRouter({
+      doc: {
+        read: procedure({ auth: { authz: { action: 'read' } }, handler: async (context) => context.principal.peer }),
+        write: procedure({ auth: { authz: { action: 'write' } }, handler: async () => 'written' }),
+      },
+    });
+
+  it('should refuse a router that declares auth without a gate, and a gate that is none', () => {
+    assert.throws(() => new PeerHost({ router: guarded(), logger: quiet }), /declares auth/);
+    assert.throws(() => new PeerHost({ router: guarded(), logger: quiet, auth: {} }), /must be a gate/);
+  });
+
+  it("should check every call with the injected gate, the link's facts for the principal", async () => {
+    const preAuthorize = async (context, principal, authz) => authz.action === 'read' || principal.room === 'editors';
+    const host = new PeerHost({
+      router: guarded(),
+      logger: quiet,
+      auth: createAuthGate({ preAuthorize }, { level: 'host', label: 'PeerHost' }),
+    });
+    const transport = new FakePeerTransport('them');
+    host.attach(transport, { peer: 'them', room: 'readers' });
+    transport.packet({ type: 'call', id: 'r1', method: 'doc/read', args: {} });
+    transport.packet({ type: 'call', id: 'w1', method: 'doc/write', args: {} });
+    await waitFor(() => transport.sent.length === 2, 'both answered');
+    const byId = Object.fromEntries(transport.sent.map((packet) => [packet.id, packet]));
+    assert.equal(byId.r1.result, 'them');
+    assert.equal(byId.w1.error.code, 403);
+  });
+
+  it('should end a watch of a call with its link', async () => {
+    const ended = [];
+    const router = defineRouter({
+      doc: {
+        hold: procedure({
+          auth: true,
+          handler: async (context) => {
+            const { signal } = context.watch();
+            signal.addEventListener('abort', () => ended.push(signal.reason.name));
+          },
+        }),
+      },
+    });
+    const host = new PeerHost({ router, logger: quiet, auth: createAuthGate(true, { level: 'host' }) });
+    const transport = new FakePeerTransport('them');
+    host.attach(transport, { peer: 'them' });
+    transport.packet({ type: 'call', id: 'h1', method: 'doc/hold', args: {} });
+    await waitFor(() => transport.sent.length === 1, 'answered');
+    assert.deepEqual(ended, []);
+    transport.close();
+    await waitFor(() => ended.length === 1, 'the watch ended');
+    assert.deepEqual(ended, ['ClosedError']);
+  });
+
+  it("should answer 401 on a link without a session under trust: 'none'", async () => {
+    const host = new PeerHost({
+      router: guarded(),
+      logger: quiet,
+      trust: 'none',
+      auth: createAuthGate(true, { level: 'host' }),
+    });
+    const transport = new FakePeerTransport('them');
+    host.attach(transport, { peer: 'them' });
+    transport.packet({ type: 'call', id: 'r1', method: 'doc/read', args: {} });
+    await waitFor(() => transport.sent.length === 1, 'answered');
+    assert.equal(transport.sent[0].error.code, 401);
   });
 });

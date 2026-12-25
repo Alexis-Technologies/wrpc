@@ -1,6 +1,6 @@
 {
   "name": "@alexify/wrpc",
-  "version": "3.1.0",
+  "version": "4.0.0",
   "description": "wRPC (Web RPC): a fast, zero-dependency RPC protocol for Node.js and browsers - one router over WebSocket, HTTP, SSE, REST, WebTransport and WebRTC, plus message brokers - typed client, subscriptions, rooms, cluster, binary streams, compression and encryption",
   "type": "commonjs",
   "main": "index.js",
@@ -63,6 +63,9 @@
       "auth": [
         "./src/auth/index.d.ts"
       ],
+      "auth/gate": [
+        "./src/auth/gate.d.ts"
+      ],
       "deflate": [
         "./src/deflate/index.d.ts"
       ],
@@ -74,6 +77,9 @@
       ],
       "wt": [
         "./src/webtransport/index.d.ts"
+      ],
+      "protoarray": [
+        "./src/protoarray/index.d.ts"
       ]
     }
   },
@@ -146,6 +152,10 @@
       "types": "./src/auth/index.d.ts",
       "default": "./src/auth/index.js"
     },
+    "./auth/gate": {
+      "types": "./src/auth/gate.d.ts",
+      "default": "./src/auth/gate.js"
+    },
     "./deflate": {
       "types": "./src/deflate/index.d.ts",
       "default": "./src/deflate/index.js"
@@ -169,6 +179,10 @@
     "./wt": {
       "types": "./src/webtransport/index.d.ts",
       "default": "./src/webtransport/index.js"
+    },
+    "./protoarray": {
+      "types": "./src/protoarray/index.d.ts",
+      "default": "./src/protoarray/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -266,7 +280,9 @@
   },
   "homepage": "https://wrpc.vercel.app",
   "devDependencies": {
+    "@alexify/metaschema": "^4.0.0",
     "@alexify/metaskills": "^1.2.0",
+    "@alexify/protoarray": "^3.1.0",
     "@confluentinc/kafka-javascript": "^1.10.1",
     "@fails-components/webtransport": "^1.6.8",
     "@fails-components/webtransport-transport-http3-quiche": "^1.6.8",
@@ -297,7 +313,7 @@
     "kafkajs": "^2.2.4",
     "mermaid": "^11.16.0",
     "node-datachannel": "^0.33.4",
-    "oxfmt": "^0.62.0",
+    "oxfmt": "^0.84.0",
     "oxlint": "^1.77.0",
     "pino": "^10.3.1",
     "playwright-core": "^1.63.0",
@@ -305,7 +321,7 @@
     "socket.io": "^4.8.3",
     "socket.io-client": "^4.8.3",
     "tsd": "^0.33.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.69.0",
     "vitepress": "^1.6.4",
     "vitepress-plugin-mermaid": "^2.0.17",

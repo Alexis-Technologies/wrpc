@@ -3,7 +3,9 @@
 const { describe, it, before } = require('node:test');
 const assert = require('node:assert/strict');
 
+const { defineRouter, procedure } = require('../../index.js');
 const { RoomRegistry, Broadcast } = require('../../src/rpc/rooms.js');
+const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
 const noop = () => {};
 const quiet = { log: noop, info: noop, warn: noop, error: noop, debug: noop };
@@ -256,5 +258,50 @@ describe('Broadcast.emit', () => {
       target(registry, [claimer, grace]).to('shared').emit('once', null);
       assert.strictEqual(grace.shared.frames, 'claimed');
     });
+  });
+});
+
+describe('a client that left', () => {
+  it('should join no room from a handler that wakes after the disconnect', async (t) => {
+    let wake = null;
+    const asleep = new Promise((resolve) => (wake = resolve));
+    const joined = [];
+    const router = defineRouter({
+      chat: {
+        enter: procedure({
+          access: 'public',
+          handler: async (context) => {
+            await asleep;
+            joined.push(context.client.join('late'));
+          },
+        }),
+      },
+    });
+    const { server, url } = await bootServer(t, { router });
+    const client = await connectClient(t, url);
+    client.call('chat/enter').catch(() => {});
+    await waitFor(() => server.rpc.clients.size === 1);
+    await client.close();
+    await waitFor(() => server.rpc.clients.size === 0, 'the server let the client go');
+    wake();
+    await waitFor(() => joined.length === 1);
+    assert.deepEqual(joined, [false]);
+    assert.equal(server.rpc.rooms.count('late'), 0, 'no member that nothing can reach or remove');
+  });
+
+  it('should take no member into the registry once its client is gone', async (t) => {
+    let held = null;
+    const router = defineRouter({
+      chat: { hold: procedure({ access: 'public', handler: async (context) => void (held = context.client) }) },
+    });
+    const { server, url } = await bootServer(t, { router });
+    const client = await connectClient(t, url);
+    await client.call('chat/hold');
+    assert.equal(held.gone, false);
+    await client.close();
+    await waitFor(() => server.rpc.clients.size === 0, 'the server let the client go');
+    assert.equal(held.gone, true);
+    assert.equal(server.rpc.rooms.join(held, 'late'), false);
+    assert.equal(server.rpc.rooms.count('late'), 0, 'no member that nothing can reach or remove');
   });
 });

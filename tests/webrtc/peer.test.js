@@ -443,11 +443,13 @@ describe('peer', () => {
 
   it('should restart ICE on a heartbeat timeout over a silently dead path, then hand over to the redial cycle', async (t) => {
     const { peer, hub } = world(t);
+    // The restart is given many heartbeats: on a busy machine two of them did
+    // not fit in the 40 ms there were.
     const a = peer('a', {
       client: { heartbeat: { interval: 15, timeout: 15 }, reconnect: { minDelay: 5, maxDelay: 20, jitter: false } },
-      restartTimeout: 40,
+      restartTimeout: 400,
     });
-    const b = peer('b', { restartTimeout: 40 });
+    const b = peer('b', { restartTimeout: 400 });
     const ab = await within(a.connect('b'), 'open');
     const ba = await within(b.link('a').ready(), 'open');
     let timeouts = 0;
@@ -459,12 +461,12 @@ describe('peer', () => {
     const pc = ab.link.pc;
     pc.blackhole();
     await waitFor(() => timeouts >= 1, 'the heartbeat noticed');
-    assert.ok(pc.restarts >= 1, 'the transport asked the link for an ICE restart');
+    await waitFor(() => pc.restarts >= 1, 'the transport asked the link for an ICE restart');
     // Until the restart fails the client keeps re-opening on the dead link
     // (it still reads 'connected') and timing out again — bounded by
     // restartTimeout, after which the redial cycle owns the recovery.
+    await waitFor(() => timeouts >= 2, 'the heartbeat kept timing out on the dead path');
     await waitFor(() => ab.link.state === 'failed', 'the restart failed');
-    assert.ok(timeouts >= 2, 'the heartbeat kept timing out on the dead path');
     assert.strictEqual(ab.state, 'reconnecting');
     const reconnected = onceEvent(ab, 'reconnect');
     hub.unmute('a');

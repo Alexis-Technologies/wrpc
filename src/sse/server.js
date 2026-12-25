@@ -336,7 +336,7 @@ class SseChannels {
    * `headers` are RESPONSE headers (CORS and the rest); the REQUEST headers a
    * new channel's client is built from come off `call` itself.
    */
-  open(call, { channelId = null, secret = '', lastEventId = null, headers = {} } = {}) {
+  open(call, { channelId = null, secret = '', lastEventId = null, headers = {}, codec = null } = {}) {
     if (typeof call.stream !== 'function') {
       return void call.respond({
         status: 501,
@@ -361,7 +361,7 @@ class SseChannels {
       const refusal = this.#capacity(this.#clientAddress(call));
       if (refusal) return void this.#refuse(call, headers, refusal.code, refusal.message);
     }
-    const channel = existing ?? this.#create(call);
+    const channel = existing ?? this.#create(call, codec);
     if (existing && channel.timer) {
       clearTimeout(channel.timer);
       channel.timer = null;
@@ -408,7 +408,11 @@ class SseChannels {
     // the credential costs no revision of the protocol.
     writer.write(`retry: ${this.#options.retry}\n\n`);
     const ref = joinChannelRef(channel.id, channel.secret);
-    writer.write(`event: ready\ndata: ${JSON.stringify({ channel: ref })}\n\n`);
+    // The codec a new channel was opened with (protocol.md#packet-codecs):
+    // named on every ready frame, a re-attach's included — it is the channel's.
+    const token = channel.transport.codec?.negotiated === true ? channel.transport.codec.token : null;
+    const ready = token === null ? { channel: ref } : { channel: ref, codec: token };
+    writer.write(`event: ready\ndata: ${JSON.stringify(ready)}\n\n`);
     this.#otel?.recordSseEvent(existing ? 'reattach' : 'open');
     if (existing && lastEventId !== null) {
       const outcome = channel.resume(lastEventId);
@@ -443,13 +447,15 @@ class SseChannels {
   // here; holding the secret is what proves a later request is the
   // channel's, and the cookie's token is captured as the key it must
   // present again on top.
-  #create(call) {
+  #create(call, codec = null) {
     const channelId = this.#generateId();
     const secret = randomBytes(SECRET_BYTES).toString('base64url');
     // The capacity key comes from the seam; the transport keeps the raw
     // TCP peer, which is what client.meta reports.
     const address = this.#clientAddress(call);
     const transport = new ServerSseTransport(channelId, call.remoteAddress ?? '');
+    // Set before the client exists: an onConnect hook may already send.
+    if (codec !== null) transport.codec = codec;
     // The whole call, not just its headers: the injected addClient builds
     // the client's meta (headers, url, remoteAddress) from it too.
     const client = this.#addClient(transport, call);
@@ -467,6 +473,18 @@ class SseChannels {
       if (held <= 1) this.#byAddress.delete(address);
       else this.#byAddress.set(address, held - 1);
       this.#otel?.recordSseChannel(-1);
+      if (channel.timer) clearTimeout(channel.timer);
+      // End the response too, whoever closed the client: a stream left open
+      // tells its client nothing, and holds the socket — a host waiting on
+      // `server.close()` would wait forever.
+      const { writer } = channel;
+      channel.writer = null;
+      transport.detach();
+      try {
+        writer?.end();
+      } catch (error) {
+        this.#log.error({ err: error, event: 'sse.close', channel: channelId });
+      }
     });
     return channel;
   }
@@ -508,14 +526,8 @@ class SseChannels {
   /** Ends every channel; used when the server itself closes. */
   close() {
     for (const channel of Array.from(this.#channels.values())) {
-      if (channel.timer) clearTimeout(channel.timer);
       this.#channels.delete(channel.id);
       try {
-        // End the response too: a stream left open holds the socket, and a
-        // host waiting on `server.close()` would wait forever.
-        channel.writer?.end();
-        channel.writer = null;
-        channel.transport.detach();
         channel.transport.close();
       } catch (error) {
         this.#log.error({ err: error, event: 'sse.close', channel: channel.id });

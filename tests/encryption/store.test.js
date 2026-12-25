@@ -525,3 +525,46 @@ describe('sealedStore', () => {
     assert.deepStrictEqual(await adopting.get('legacy'), { ...STATE, n: 3 });
   });
 });
+
+describe('sealedStore: deleteBySubject', () => {
+  const ring = (current, kids) => ({ current, ring: kids });
+
+  it('should tell the store beneath an HMAC of the subject, never the subject', async () => {
+    const seen = [];
+    const inner = new MemorySessionStore();
+    const set = inner.set.bind(inner);
+    inner.set = (token, data, options) => {
+      seen.push(options.subject);
+      return set(token, data, options);
+    };
+    const store = sealedStore(inner, { keys: ring('k1', { k1: generateKey() }), logger: false });
+    const sessions = new SessionManager({ store }, false);
+    sessions.create('x', { id: 'user-1' });
+    sessions.create('y', { id: 'user-1' });
+    sessions.create('z', { id: 'user-2' });
+    await settle();
+    assert.strictEqual(seen[0], seen[1]);
+    assert.notStrictEqual(seen[0], seen[2]);
+    assert.ok(!seen.includes('user-1'));
+    assert.strictEqual(await sessions.destroySubject('user-1', 'y'), 1);
+    assert.strictEqual(await store.get('x'), null);
+    assert.deepStrictEqual(await store.get('y'), { id: 'user-1' });
+    assert.deepStrictEqual(await store.get('z'), { id: 'user-2' });
+  });
+
+  it('should find the rows an older key still holds', async () => {
+    const inner = new MemorySessionStore();
+    const k1 = generateKey();
+    const before = sealedStore(inner, { keys: ring('k1', { k1 }), logger: false });
+    await before.set('x', { id: 'u1' });
+    const after = sealedStore(inner, { keys: ring('k2', { k1, k2: generateKey() }), logger: false });
+    await after.set('y', { id: 'u1' });
+    assert.strictEqual(await after.deleteBySubject('u1'), 2);
+    assert.strictEqual(inner.size, 0);
+  });
+
+  it('should not offer it over a store that cannot', () => {
+    const store = sealedStore(mapStore(), { keys: ring('k1', { k1: generateKey() }), logger: false });
+    assert.strictEqual(store.deleteBySubject, undefined);
+  });
+});

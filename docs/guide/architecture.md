@@ -58,16 +58,17 @@ sequenceDiagram
   WC->>W: { type: "call", id, method: "chat/send", args }
   W->>CL: text frame → socket "message"
   CL->>D: handleMessage → handleRpc
-  Note over D: onRequest hooks · await client.ready<br>(session restored) · access check
-  Note over D: procedure.invoke: queue slot ·<br>input · handler · output
+  Note over D: await client.ready (session restored) ·<br>onRequest hooks · access check
+  Note over D: parsing · input · queue slot ·<br>handler · serialization · onSend
   D->>CL: client.send({ type: "callback", id, result })
   CL-->>W: ServerTransport.write → text frame
   W-->>WC: "message"
   WC-->>App: the pending promise for id resolves
 ```
 
-The hook phases at steps 5 and 6 are on [Hooks](./hooks#the-pipeline),
-and the deadline and the queue slot on
+Steps 5 and 6 are one lifecycle on every carrier, and its hook phases are on
+[Hooks](./hooks#the-pipeline). A client with [hooks of its own](./hooks#client-hooks) runs
+the same phases around steps 1 and 9. The deadline and the queue slot are on
 [Router › Timeouts and queues](./router#timeouts-and-queues). What a timeout
 or a `cancel` does to a call in flight is in the
 [protocol reference](../reference/protocol#packets).
@@ -223,13 +224,17 @@ in the [protocol reference](../reference/protocol#binary-chunks).
 ## The send path {#send}
 
 A packet is encoded **once**, in exactly one of four ways, and handed to its
-transport. Everything below that is the carrier's business:
+transport. Everything below that is the carrier's business. A call's answer
+reaches this point after its Serialization stage and `onSend` (see
+[Hooks](./hooks#the-pipeline)): what a serializer wrote — or a hook replaced —
+is the payload the envelope is assembled around, and a codec that encodes
+objects is handed the projected value:
 
 ```mermaid
 flowchart TD
   P["a callback, an event,<br>a subscription value"] --> E{"encode once"}
-  E -- "a packet codec is set" --> E1["codec.encode"]
-  E -- "a compiled serializer" --> E2["envelope around the<br>serialized result"]
+  E -- "a packet codec is set" --> E1["codec.encode<br>(the projected payload)"]
+  E -- "a serializer wrote the payload" --> E2["envelope around the<br>serialized payload"]
   E -- "bytes, revision 2" --> E3["attachments frame"]
   E -- "otherwise" --> E4["JSON.stringify"]
   E1 & E2 & E3 & E4 --> W["ServerTransport.write"]

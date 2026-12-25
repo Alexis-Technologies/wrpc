@@ -4,11 +4,14 @@
 // moment it is registered. Whatever goes wrong between that and the code
 // that answers it has to give the slot back and answer.
 
+const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { defineRouter, procedure } = require('../../index.js');
-const { bootServer, waitFor } = require('../helpers/server.js');
+const { bearerTransport } = require('../../src/auth/index.js');
+const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { RemoteStore } = require('../helpers/store.js');
 
 const deep = (depth) => '['.repeat(depth) + ']'.repeat(depth);
 // 20,000 levels: JSON.parse reads them, JSON.stringify overflows the stack.
@@ -19,7 +22,6 @@ const router = defineRouter({
     echo: procedure({ access: 'public', handler: async (context) => ({ meta: context.meta?.call ?? null }) }),
     feed: procedure({
       access: 'public',
-      subscription: true,
       async *handler() {
         yield 1;
       },
@@ -133,5 +135,125 @@ describe('procedure timeout', () => {
     }
     assert.doesNotThrow(() => procedure({ timeout: 0, handler: async () => 1 }));
     assert.doesNotThrow(() => procedure({ timeout: 2 ** 31 - 1, handler: async () => 1 }));
+  });
+});
+
+describe('the slot of a queue', () => {
+  const boot = async (t, options, auth = {}) => {
+    const store = new RemoteStore();
+    store.rows.set('t', { id: 'u1' });
+    const own = defineRouter({ q: { work: procedure({ handler: async () => 'ran', ...options }) } });
+    const { url } = await bootServer(t, { router: own, sessions: { store, transport: bearerTransport() }, auth });
+    const headers = { authorization: 'Bearer t' };
+    return () => connectClient(t, url, { headers });
+  };
+  const outcomeOf = (promise) =>
+    promise.then(
+      (value) => value,
+      ({ code }) => code,
+    );
+
+  // What may hang in front of a handler that has a slot, by where the queue
+  // stands. `hang()` never settles while the outage lasts.
+  const stages = {
+    'an authorize': (hang) => [{ queue: { before: 'authorize' } }, { authorize: hang }],
+    'an authorize behind preValidation': (hang) => [{ queue: { before: 'preValidation' } }, { authorize: hang }],
+    'a validator': (hang) => [{ queue: { before: 'preValidation' }, input: hang }, {}],
+    'a preValidation hook': (hang) => [{ queue: { before: 'preValidation' }, preValidation: hang }, {}],
+    'a preHandler hook': (hang) => [{ queue: {}, preHandler: hang }, {}],
+  };
+  for (const [what, make] of Object.entries(stages)) {
+    for (const end of ['its deadline', 'a cancel', 'a disconnect']) {
+      it(`should come back from ${what} that hangs, with ${end}`, async (t) => {
+        let isDown = true;
+        const hanging = Promise.withResolvers();
+        const hang = () => {
+          if (!isDown) return true;
+          hanging.resolve();
+          return new Promise(() => {});
+        };
+        const [{ queue, ...options }, auth] = make(hang);
+        const timeout = end === 'its deadline' ? 60 : 0;
+        const connect = await boot(
+          t,
+          { queue: { concurrency: 1, size: 5, timeout: 1000, ...queue }, timeout, ...options },
+          auth,
+        );
+        const first = await connect();
+        const controller = new AbortController();
+        const outcome = outcomeOf(first.call('q/work', {}, { signal: controller.signal }));
+        await hanging.promise;
+        if (end === 'a cancel') controller.abort();
+        if (end === 'a disconnect') first.close();
+        if (end === 'its deadline') assert.equal(await outcome, 408);
+        isDown = false;
+        const second = await connect();
+        assert.equal(await outcomeOf(second.call('q/work', {})), 'ran');
+      });
+    }
+  }
+
+  it('should stay with a handler to its end, whatever the caller was told', async (t) => {
+    const work = Promise.withResolvers();
+    let running = 0;
+    const handler = async () => {
+      running++;
+      await work.promise;
+      running--;
+      return 'ran';
+    };
+    const connect = await boot(t, { handler, timeout: 60, queue: { concurrency: 1, size: 5 } });
+    const client = await connect();
+    assert.equal(await outcomeOf(client.call('q/work', {})), 408);
+    assert.equal(await outcomeOf(client.call('q/work', {})), 408);
+    assert.equal(running, 1, 'the second never started beside the first');
+    work.resolve();
+    assert.equal(await outcomeOf(client.call('q/work', {})), 'ran');
+  });
+
+  it('should never be given back twice: no more handlers at once than concurrency', async (t) => {
+    let running = 0;
+    let most = 0;
+    let ran = 0;
+    const jitter = (ms) => timers.setTimeout(Math.random() * ms);
+    // Once the storm is over: three calls that wait for one another.
+    let arrived = -1;
+    const together = Promise.withResolvers();
+    const handler = async () => {
+      if (arrived >= 0) {
+        if (++arrived === 3) together.resolve();
+        await together.promise;
+        return 'together';
+      }
+      most = Math.max(most, ++running);
+      await jitter(6);
+      running--;
+      ran++;
+      return 'ran';
+    };
+    const authorize = async () => {
+      if (arrived >= 0) return true;
+      await jitter(12);
+      return Math.random() > 0.2;
+    };
+    const queue = { concurrency: 3, size: 1000, before: 'authorize' };
+    const connect = await boot(t, { handler, timeout: 10, queue }, { authorize });
+    const client = await connect();
+    const outcomes = [];
+    for (let round = 0; round < 40; round++) {
+      const calls = Array.from({ length: 10 }, () => {
+        const controller = new AbortController();
+        if (Math.random() < 0.3) setTimeout(() => controller.abort(), Math.random() * 10);
+        return outcomeOf(client.call('q/work', {}, { signal: controller.signal }));
+      });
+      outcomes.push(...(await Promise.all(calls)));
+    }
+    assert.ok(most <= 3, `${most} at once`);
+    assert.ok(ran > 0 && outcomes.includes(408) && outcomes.includes(403), 'every way out was taken');
+    await waitFor(() => running === 0);
+    await timers.setTimeout(20);
+    arrived = 0;
+    const last = await Promise.all([1, 2, 3].map(() => outcomeOf(client.call('q/work', {}))));
+    assert.deepEqual(last, ['together', 'together', 'together'], 'all three slots are back');
   });
 });

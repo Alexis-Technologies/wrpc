@@ -60,9 +60,14 @@ handler: async (context, { id }) => {
 
 `options` takes `code` (500 when left out), `details` — the same exposure
 rule as the message applies, a 4xx's details travel and a 5xx's stay in the
-log — `expose` and `cause`, which stays in the log too. Any other error with
-a numeric `code` is answered the same way, so code that sets `error.code`
-by hand keeps working.
+log — `expose` and `cause`, which stays in the log too.
+
+Any other error is answered by its `code` where that is a whole number from
+400 to 599, so code that sets `error.code = 403` by hand keeps working. Every
+other number is a `500` without its text: libraries number their failures by
+tables of their own — gRPC's `14`, MongoDB's `11000`, the `23` of the
+`DOMException` that `AbortSignal.timeout()` rejects with — and their messages
+name hosts, queries and the data in them.
 
 ::: warning 5xx messages do not travel
 A 4xx is part of the protocol conversation and its message reaches the peer. A
@@ -72,19 +77,22 @@ text on the wire and the real one goes to the log. Opt out per error with
 traces and causes never travel.
 :::
 
-A code above `599` is reported as `500`.
+A `WrpcError` may carry any number — `4001`, say, for a client that knows it —
+and the packet says it as it is. HTTP has no such status, so the answer of an
+endpoint is a `500` there with your number in its body.
 
 ## Codes the library itself sends
 
 | Code | Meaning | Where it comes from |
 | --- | --- | --- |
 | `400` | Malformed packet, unparseable frame, duplicate in-flight call id, invalid arguments, `{type:'call'}` against a subscription; a [binary stream](../guide/streams#size) that went past its announced size or ended short of it — answered on the stream's id, and thrown to its reader | dispatcher, [validators](../guide/router#validators), streams |
-| `403` | No [session](../guide/sessions) for `access: 'session'`; an SSE channel presented without its cookie identity; a cross-site `GET` | core, [SSE](../guide/sse) |
+| `401` | Under [`auth`](../guide/auth#per-call-checks) only: who the caller is does not hold. `details.reason` says why — `missing`, `invalid`, `expired`, `revoked` — and is what a client acts on: a `revoked` signs out, the others are worth a refresh | the per-call gate, on a call, a feed's `end`, a [cluster ask](../guide/cluster#on-behalf-of-a-caller) |
+| `403` | No [session](../guide/sessions) for `access: 'session'` on a server without `auth`; with it, a right the caller lacks — `details.reason: 'forbidden'`, never helped by a refresh (and `local: true` when the client's own `preAuthorize` or `authorize` said so); an SSE channel presented without its cookie identity; a cross-site `GET` | core, the per-call gate, [SSE](../guide/sse) |
 | `404` | No such unit, version or procedure | router lookup |
 | `408` | Procedure `timeout` elapsed, or an [ask](../guide/rooms#asking-a-room) went unanswered; a [binary stream nobody read](../guide/streams#limits) within `streamIdleTimeout`, or one whose reader took nothing of what waited for it for that long while its sender was [held back](../guide/streams#limit) — said to its sender, and thrown to its reader; a stream this end was sending to a receiver that held it back and went silent, or held it at one limit past `streamHoldTimeout` — the `error` of its writable | router, `expectAnswer`, dispatcher, client |
 | `409` | Unknown SSE channel — the server no longer holds that id | SSE |
 | `413` | A chunk for a [stream nobody reads yet](../guide/streams#limits) that takes what the connection's streams hold — read or not, where its socket can be paused — past `maxStreamBuffer`, or — where the carrier cannot pause, for a sender that asked for no [limit](../guide/streams#limit) or wrote past it — a stream too far ahead of its reader; answered on the id of the stream that went past it, and thrown to its reader | dispatcher, client |
-| `429` | `maxCalls` in flight on this connection, `maxStreams` open on it — or, thrown by `createStream()` and answered to the call whose handler asked, [`maxOutboundStreams`](../guide/streams#limits) open towards it — or `maxChannelsPerAddress` for SSE | dispatcher, `createStream()` on both ends, SSE |
+| `429` | `maxCalls` in flight on this connection, `maxStreams` open on it — or, thrown by `createStream()` and answered to the call whose handler asked, [`maxOutboundStreams`](../guide/streams#limits) open towards it — or `maxChannelsPerAddress` for SSE; a connection that presented 32 [credentials](../guide/auth#codes-and-reasons) in ten seconds that were nobody's | dispatcher, the per-call gate, `createStream()` on both ends, SSE |
 | `499` | Cancelled by the caller — `{type:'cancel'}`, or an aborted `signal`; a [binary stream its reader let go of](../guide/streams#ended-by-the-receiver) — said to the stream's sender, on the stream's id, and found on `writable.error`; a stream its **sender** terminated — thrown to its reader, which was promised more | dispatcher, client, streams |
 | `500` | Handler threw without a code; a subscription handler returned a non-iterable; an `output` validator rejected the result | router |
 | `501` | No responder registered for an [ask](../guide/rooms#asking-a-room); a binary stream attempted over [SSE](../guide/sse#what-it-cannot-do) | client, SSE |
@@ -102,6 +110,7 @@ already-rejected call silently rather than surfacing it twice — you see the
 | Code | Retry? | Broker consumer | Why |
 | --- | --- | --- | --- |
 | `400`, `403`, `404`, `501` | **No** | dead letter | The same request will fail identically. |
+| `401` | After a refresh | dead letter | The client's `refresh` renews the credential and asks again, once; `revoked` needs a sign-in. |
 | `408` | Careful | retry | Only if the operation is idempotent — it may have completed. |
 | `409` | Automatic | — | The SSE transport starts a fresh channel itself. |
 | `429`, `503` | **Yes, with backoff** | retry | Load or a rolling deploy; both are temporary by construction. |
@@ -215,6 +224,12 @@ status set after the response was written (`ERR_HTTP_HEADERS_SENT`, what a
 `ServerResponse` throws), and an `'error'` emitted with no listener
 (`ERR_UNHANDLED_ERROR`, what an `EventEmitter` throws).
 
+An error thrown by your own code is answered by its numeric `code`
+([which numbers count](#throwing-from-a-handler)); without one it is a `500`, its
+message kept on the server. Inside the
+[fastify plugin](../guide/adapters/fastify#error-status) the `statusCode` of an error a
+hook threw counts too, and a handler's where it is meant for the caller.
+
 ## WebSocket close codes
 
 Close codes are a different vocabulary — RFC 6455's, not HTTP's — and they end
@@ -233,9 +248,10 @@ violation — as its `closeCode`.
 | `1008` | Policy violation | With reason `encryption`: the session handshake was refused by policy — plaintext where encryption is required, an unlisted protocol or key id, `authorize` said no, the handshake timed out, the server had too much to say before it finished, or the peer sent more than the handshake holds (4,096 frames, 4 MiB) while it was still running. |
 | `1009` | Message too big | An inbound message over `maxBuffer` — or, under permessage-deflate, one that inflates past `maxPayload`. |
 | `1011` | Internal error | The engine could not continue. |
+| `1013` | Try again later | RPC is switched off (`acceptRpc`): the next message of a live connection is answered `503`, and it is closed. |
 
-Codes `3000`–`4999` are yours to use; the parser accepts them and rejects
-everything else outside the table above.
+Codes `3000`–`4999` are yours to use; the parser accepts them, `1012` and `1014`,
+and rejects everything else outside the table above.
 
 A client that sees `1001` reconnects with backoff, reloads its units and
 re-opens its subscriptions. A client that sees `1009` will do the same, and

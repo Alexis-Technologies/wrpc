@@ -164,7 +164,41 @@ const ENTRIES = [
   // worker, a pacing pong that says so, and a ws mark that comes back once
   // the page's timers are on time, each move said at debug. Measured
   // 34,890 B against 34,816.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 35 },
+  // 35 -> 37 for the client's half of per-call auth (2026-12-17): the
+  // per-packet `credential`, a refusal's reason read (a 403 `forbidden` is
+  // never refreshed, a 401 `revoked` signs out), a refresh that failed told
+  // apart — a refused credential signs the user out, a server restarting is
+  // tried again a growing wait apart and rested by a breaker, a caller waits
+  // no longer than its own deadline — `signOut`, `onSignOut`,
+  // `reauthenticate()`, the feeds a refresh still owes, and the advisory
+  // `authorize` pre-check of an introspected `authz`. Measured 37,138 B
+  // against 35,840.
+  // 37 -> 38 for what review 7 found in it (2026-12-16): a refusal of the
+  // credential before is asked again and not refreshed again, the feeds of a
+  // client that makes no call are tried for, a wait for a refresh ends with
+  // its caller and its connection, and a reconnect refused its credential
+  // signs out. Measured 38,017 B against 37,888.
+  // 38 -> 39 for the seam of a negotiated packet codec (4.0): the client
+  // offers a codec's tokens, opens the one the server picked and reads its
+  // frames — measured 39,086 B against 38,912. 39 -> 40 for typed payloads:
+  // the client's offer of the schemas it holds (a contract, or the snapshots
+  // introspection carries), and its payloads written and read by them —
+  // 40,486 B against 39,936.
+  // 40 -> 41 for review 8 on the client: an HTTP call under the codec sent
+  // again only on a server's word that it read none, a gateway's JSON error
+  // told from wRPC's answer, a typed payload that does not fit sent as JSON,
+  // and typed payloads in a module of their own (src/client/payloads.js —
+  // the class and the host it is handed are most of it): 41,151 B against
+  // 40,960.
+  // 41 -> 49 for the hooks of a client (4.0): the lifecycle both ends share
+  // (src/lifecycle.js), the order of events (src/event-order.js), messages
+  // read with their payload left as text (src/raw.js), and the attempts of
+  // the client itself (src/client/hooks.js and what drives them in core.js)
+  // — 41,472 B without them, 49,392 B with.
+  // 49 -> 50 for hooks that never settle: `observerTimeout`, and the hooks
+  // of an answer and of a feed's values held to the time of a call —
+  // 50,198 B against 50,176.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 50 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -252,7 +286,22 @@ const ENTRIES = [
   // and a page that follows a ServiceWorker that was replaced — it dialled
   // the dead worker at every reconnect, for good. Measured 37,038 B against
   // 36,864; the main entry stands at 35,666 B of its 35,840.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 37 },
+  // 37 -> 38 for the client's half of per-call auth (2026-12-17), what the
+  // main entry's 35 -> 37 lists. Measured 38,526 B against 37,888.
+  // 38 -> 39 for what the main entry's 37 -> 38 lists (2026-12-16). Measured
+  // 39,395 B against 38,912.
+  // 39 -> 40 for the client's half of 4.0's lifecycle (2026-12-17): its
+  // `validatorCompiler` of either spelling and its switches, and an ask's
+  // answer written by the `schema.returns` introspection carries — through
+  // a `serializerCompiler`, checked under `validation: { output: true }`.
+  // Measured 39,999 B against 39,936 (the main entry stands at 37.7 KB of
+  // its 38). 40 -> 41 for the seam of a negotiated packet codec, on every
+  // carrier of the base entry and on SSE's query and ready frame: 41,274 B
+  // against 40,960. 41 -> 42: the client's half of typed payloads, as the
+  // main entry's — 42,020 B against 41,984. 42 -> 51: the client's hooks,
+  // as the main entry's — 50,990 B. 51 -> 52: the client's `authorize` and
+  // its `principal`, over by 41 (the main entry stands at 49.5 KB of 50).
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 52 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -263,6 +312,27 @@ const ENTRIES = [
   // which this entry loads for its one ConfigError. Measured 2,083 B against
   // 2,048 — 35 B over a budget that had 11 B left.
   { label: 'auth strategies (@alexify/wrpc/auth)', entry: 'src/auth/index.js', platform: 'browser', budget: 3 },
+  // The per-call auth gate (src/auth/gate.js + its policy), a subpath of its
+  // own: a host that is handed one — a WebRTC PeerHost in a page — imports
+  // it, and the token stores of `./auth` do not carry its 4 KB. 5 -> 6 for
+  // what review 7 found missing: a feed takes a call's admission again at each
+  // `revalidate`, its watch goes by controller and survives a renewed token,
+  // and a connection that presents made-up credentials is held off. Measured
+  // 5,596 B against 5,120. 6 -> 7 for what outlives a call: a call's watch
+  // (`Context#watch`) and the state it was admitted as, a credential renewed
+  // before the one it replaces ran out handing its feeds over (`#finish`),
+  // and `recheck` with its read that must begin after it. Measured 6,210 B
+  // against 6,144. 7 -> 8 for review 9: a JWT no function had judged is
+  // judged at once, a recheck owes an answer and ends 403 after three that
+  // said nothing, and settles in time (6,848 B), and the gate's 1,135 lines
+  // were cut in three — the states and refusals (src/auth/states.js), what
+  // outlives an admission (src/auth/watches.js), the admission itself — for
+  // two module wrappers and the host between them: measured 7,298 B against
+  // 7,168.
+  // 8 -> 9: the second right (`authorize`), asked again with the args of its
+  // call, what a call that waited in a queue is asked (`afterQueue`), and a
+  // connection's looks taken eight at a time — 8,264 B, over by 72.
+  { label: 'auth gate (@alexify/wrpc/auth/gate)', entry: 'src/auth/gate.js', platform: 'browser', budget: 9 },
   // The pure-JS DEFLATE codec: inflate (stored, fixed, dynamic) and a
   // fixed-Huffman encoder against a preset dictionary — browser-reachable
   // by design, and deliberately OUTSIDE every other entry so only a page
@@ -285,6 +355,24 @@ const ENTRIES = [
   // EncryptionError (handshake, key, frame, state) where ~20 bare Errors were,
   // a handshake timeout and a closed connection that say so, and the classes
   // src/errors.js gained. Measured 12,479 B against 12,288.
+  // The protoarray packet codec: the envelope's standalone module (the
+  // closed kernels of protoarray's `inline` runtime, the text and binary
+  // codecs of every envelope version) and the two forms over it. Outside
+  // every other entry: only a page that injects the codec pays for it.
+  // Measured 17.1 KB when the row landed (17,542 B), the module alone 12.2.
+  // 18 -> 20 for typed payloads (contracts, compilation, the table) and the
+  // backplane's envelope, a third schema of the module: 19,702 B.
+  // 20 -> 21: one form a token, shared by its connections, and a payload
+  // table a host can seal and hand to every connection that makes the same
+  // offer (58 KiB a connection became 0.15) — 20,488 B against 20,480.
+  // 21 -> 22: a packet read with its payload left as it arrived, in both
+  // forms, for a host with a preParsing hook — 21,702 B against 21,504.
+  {
+    label: 'protoarray codec (@alexify/wrpc/protoarray)',
+    entry: 'src/protoarray/index.js',
+    platform: 'browser',
+    budget: 22,
+  },
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',
     entry: 'src/encryption/browser.js',
@@ -417,7 +505,66 @@ const ENTRIES = [
   // counted, backlog and all), and `maxOutboundStreams`, the cap on what a
   // handler opens. Measured 67,704 B against 67,584: the first two fitted,
   // the third is 120 B over.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 67 },
+  // 67 -> 68 for per-call auth (2026-12-17), which both ends of a link
+  // carry: the router keeps each level of `auth` as written (the checking
+  // stays out, in src/auth/gate.js — inside the router it cost 2.1 KB), the
+  // dispatcher takes a packet's `auth` credential off it and asks the gate,
+  // and the client reads its `credential` and puts it on every packet.
+  // Measured 68,820 B against 68,608 (3.1 stood at 67,704).
+  // 68 -> 69 for the rest of per-call auth on both ends (2026-12-17): a feed
+  // the gate ends at once (the dispatcher's watch, the pump's race) and the
+  // client's half the main entry's 35 -> 37 lists. Measured 70,349 B against
+  // 69,632.
+  // 69 -> 70 for what review 7 found in the feed and session paths a peer
+  // host shares (2026-12-16): a feed opened again under one id keeps its
+  // `end` and its watch to itself, a renewed token is not a logout, and a
+  // refused feed says why at a level a peer cannot flood. Measured 70,780 B
+  // against 70,656.
+  // 70 -> 74 for 4.0's lifecycle (2026-12-17), which a peer host runs like
+  // a server: the levels of the validator and serializer settings —
+  // src/rpc/settings.js (1.2 KB: the compilers of either spelling, the
+  // switches, the 3.x names refused by name) and the router's half (1.0 KB:
+  // each procedure's levels kept through a merge, a host bound beneath
+  // them, its hooks in front) — then the Serialization stage before onSend,
+  // a feed's values and an outbound event through their serializers.
+  // Measured 74,762 B against 71,680 (the entry stood at 70.0 KB before).
+  // 74 -> 75: the same seam, on both halves of a peer — 76,110 B against 75,776.
+  // 75 -> 78 for typed payloads on both halves: the client's, and the host's
+  // agreement, the router's `codec` settings at every level (their checks
+  // say what is wrong by name) and its snapshots — 79,165 B against 76,800.
+  // 78 -> 79 for review 8's fixes on the host's half: a validator's promise
+  // waited for, a serializer's word checked, an onSend hook handed the
+  // answer without its result, a typed payload that does not fit sent as
+  // JSON — 79,909 B against 79,872.
+  // 79 -> 80 for the rest of that review: one table for the connections
+  // that make one offer, what an offer came to said in the host's log, and
+  // the client's typed payloads in a module of their own — 80,907 B
+  // against 80,896.
+  // 80 -> 81 for review 9 on the host's half: a session restored on a
+  // connection ends what another user's admitted, a client that is gone
+  // joins no room through the registry either, a room under a JWT nobody
+  // judged yet waits for its first word (81,880 B, 40 B left), and the two
+  // instruments that make what outlives a call visible —
+  // `wrpc.server.watches` and `wrpc.server.identity.ends` in
+  // src/telemetry/server.js, which a peer host bundles. Measured 82,171 B
+  // against 81,920.
+  // 81 -> 86 for one lifecycle on every carrier (4.0): src/lifecycle.js,
+  // src/raw.js and src/event-order.js, and the phases of a refusal, a feed
+  // and an event a peer host now runs — 87,668 B.
+  // 86 -> 87 for a client that falls back to plain requests: REST chosen per
+  // call, its credential as a Bearer, a list in a query — 86.1 KB. 87 -> 92 for its hooks, whose lifecycle
+  // the peer host brought already — 92,936 B.
+  // 92 -> 93 for a call that always ends: an error that cannot be written
+  // answered without its details, hooks and all under the procedure's
+  // timeout, a stream nobody sends closed — 94,311 B against 94,208.
+  // 93 -> 94 for `observerTimeout`, `eventOrder.bytes` and the counters of
+  // hooks that failed — 95,195 B, 37 short of 95,232: another zlib would be over.
+  // 94 -> 95: the rights of a call past its admission (`Rights` in
+  // src/rpc/dispatcher.js), a room held by the call that joined it, and the
+  // client's own two — 96,276 B, over by 20.
+  // 95 -> 96: a slot of a queue with one owner, the args a room keeps counted
+  // (`maxHeldArgs`), and an option nobody reads refused — 97,678 B against 97,280.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 96 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The server half of WebTransport (session contract, socket shim, host
   // adapters); the client transport is in the main entry, so this never

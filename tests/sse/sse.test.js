@@ -715,6 +715,19 @@ describe('sse transport', () => {
     });
   });
 
+  it('should end the stream of a client the server closes, and hold no listener open for it', async (t) => {
+    const { server, port } = await createServer();
+    t.after(() => server.close());
+    const stream = await readStream(`http://127.0.0.1:${port}/api/events`);
+    t.after(() => stream.controller.abort());
+    await waitFor(() => stream.events.length === 1);
+    const [client] = server.rpc.clients;
+    client.close();
+    // Ended by the server: nothing here aborts it.
+    await stream.pump;
+    assert.equal(server.rpc.clients.size, 0);
+  });
+
   it('should say so on a host that cannot stream', async (t) => {
     const { server } = await createServer();
     t.after(() => server.close());

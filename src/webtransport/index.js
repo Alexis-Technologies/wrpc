@@ -174,6 +174,15 @@ const attachSession = async (server, session, options = {}) => {
     return null;
   };
   let stream = null;
+  // The request behind the session, where the server's host has one to show.
+  let hostRequest = options.hostRequest ?? null;
+  // A host whose RPC is switched off (`acceptRpc`) takes no session.
+  if (rpc.acceptsRpc === false) {
+    clear();
+    log.debug({ event: 'wt.refused', status: 503, reason: 'off' });
+    closeQuietly(session, { closeCode: 503, reason: 'Service Unavailable' });
+    return null;
+  }
   try {
     if (verify) {
       const { value, why } = await race(verify({ headers, url, remoteAddress, session }));
@@ -183,6 +192,17 @@ const attachSession = async (server, session, options = {}) => {
         closeQuietly(session, { closeCode: 403, reason: 'Forbidden' });
         return null;
       }
+    }
+    // The host's own hooks on the CONNECT, as they run on an upgrade.
+    if (typeof rpc.handshake === 'function') {
+      const { value, why } = await race(rpc.handshake({ headers, url, remoteAddress, kind }));
+      if (why) return refuse(why);
+      if (value.hostRequest === undefined) {
+        log.warn({ event: 'wt.refused', status: value.status, reason: 'host' });
+        closeQuietly(session, { closeCode: value.status, reason: value.reason });
+        return null;
+      }
+      hostRequest = value.hostRequest;
     }
     if (session.ready) {
       const { why } = await race(session.ready);
@@ -208,13 +228,14 @@ const attachSession = async (server, session, options = {}) => {
     log,
     onCodecError: (codec, error) => rpc.compressionFailed?.('wt', 'encode', codec, error),
     frames: rpc.revision === 2,
+    codecs: rpc.negotiatedCodec && rpc.revision === 2 ? rpc.negotiatedCodec.offers('wt') : null,
   });
   // A stream the peer opened for an id it never named, past the cap or
   // without announcing streams at all: cancelled unread, and a line here.
   socket.on('stream-refused', ({ reason, id }) => {
     log.warn({ event: 'wt.mux.refused', reason, id });
   });
-  const client = rpc.attachSocket(socket, { headers, url, remoteAddress, kind });
+  const client = rpc.attachSocket(socket, { headers, url, remoteAddress, kind, hostRequest });
   // Stopped while the handshake was finishing: the client is not kept.
   if (signal?.aborted) {
     client.close();

@@ -86,7 +86,7 @@ Everything [`RpcServer`](../server#rpc-options) takes, plus:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `rpc` | — | Reuse an existing core instead of building one from `router`. |
+| `rpc` | — | Reuse an existing core instead of building one from `router`. What it was built with holds, its `cors.origins` on the WebSocket upgrade included; an option of the server's beside it is a `ConfigError`, but for `cors` (the upgrade). |
 | `engine` | `createNodeEngine(ws)` | Must be a **hosted** engine. |
 | `ws` | `{}` | Forwarded to the engine's `attach()`. |
 | `maxBodySize` | 10 MiB | Cap for bodies this adapter reads itself. |

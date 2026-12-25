@@ -468,8 +468,10 @@ const createSignalingUnit = (options = {}) => {
         // rooms).
         const joining = (rtc.joining ??= new Set());
         if (limits.maxRooms !== false && rtc.rooms[room] === undefined && !joining.has(room)) {
-          let count = joining.size;
+          // One joined twice at once is in both for a moment, and is one room.
+          let count = 0;
           for (const key in rtc.rooms) if (key) count++;
+          for (const other of joining) if (rtc.rooms[other] === undefined) count++;
           if (count >= limits.maxRooms) throw new WrpcError(`${name}: too many rooms`, { code: 429 });
         }
         joining.add(room);

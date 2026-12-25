@@ -1,4 +1,4 @@
-import type { Client, RpcServer, Server, ServerTransport } from '../../index.js';
+import type { Client, HostRequest, RpcServer, Server, ServerTransport } from '../../index.js';
 
 /**
  * `@alexify/wrpc/wt` — the server half of WebTransport (HTTP/3).
@@ -134,6 +134,8 @@ export interface WtSocketOptions {
 export interface AttachSessionOptions extends SessionMeta, Omit<WtSocketOptions, 'onCodecError'> {
   /** Refuses the session (closed 403) when it answers false. */
   verify?: (info: SessionMeta & { session: WtSession }) => boolean | Promise<boolean>;
+  /** What `context.request` shows the calls of the session; a host with hooks of its own (fastify) gives its own. */
+  hostRequest?: HostRequest | null;
   /**
    * How long the whole accept path — `verify`, the session's `ready`, the
    * first stream — may take (default 10 s; closed 408 past it).

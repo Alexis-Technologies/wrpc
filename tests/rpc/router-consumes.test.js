@@ -54,7 +54,7 @@ describe('consumes', () => {
           consumes: { run: procedure({ handler, schema: { body: { type: 'object' } } }) },
         },
       },
-      { hooks: { onRequest: () => seen.push('router') }, validation: { ajv } },
+      { hooks: { onRequest: () => seen.push('router') }, validatorCompiler: ajv },
     );
     const proc = router.getConsumer('jobs', undefined, 'run');
     const chain = router.hooksFor(proc);
@@ -65,9 +65,9 @@ describe('consumes', () => {
     const merged = router.merge(defineRouter({ other: { x: handler } }));
     assert.ok(merged.getConsumer('jobs', undefined, 'run'));
     assert.strictEqual(merged.consumers().length, 1);
-    // A schema without an injected ajv names the consumer in the error.
+    // A schema no level can compile names the consumer when a host binds it.
     assert.throws(
-      () => defineRouter({ jobs: { consumes: { run: procedure({ handler, schema: { body: {} } }) } } }),
+      () => defineRouter({ jobs: { consumes: { run: procedure({ handler, schema: { body: {} } }) } } }).bindHost(),
       /jobs\/consumes\.run declares schema validation/,
     );
   });

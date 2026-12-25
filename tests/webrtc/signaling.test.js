@@ -841,6 +841,25 @@ describe('signaling', () => {
     assert.ok(twice.every((result) => result.status === 'fulfilled'));
   });
 
+  it('should count a room once while it is joined again', async (t) => {
+    // The second join of a room waits in its `authorize` hook when another comes.
+    let release = null;
+    let joins = 0;
+    const authorize = (_context, { action, room }) => {
+      if (action !== 'join' || room !== 'same' || ++joins !== 2) return true;
+      return new Promise((resolve) => (release = () => resolve(true)));
+    };
+    const boot = await bootServer(t, { router: signalingRouter({ limits: { maxRooms: 2 }, authorize }) });
+    const a = await peer(t, boot);
+    await a.signaler.join('same');
+    const again = a.signaler.join('same');
+    await waitFor(() => release !== null);
+    await a.signaler.join('other');
+    release();
+    await again;
+    await assert.rejects(a.signaler.join('third'), { code: 429 });
+  });
+
   it('should hold the limits — rooms, join data and signal size are ceilings; lookups are one per room', async (t) => {
     const boot = await bootServer(t, {
       router: signalingRouter({ limits: { maxRooms: 2, maxDataBytes: 64, maxSignalBytes: 256, maxResolves: 1 } }),

@@ -941,6 +941,17 @@ describe('cluster replay', () => {
     make({ replay: 'accept', maxSkew: 5_000 })().close();
   });
 
+  it('should refuse a secret that is none: the cluster ran unsigned, and nothing said so', () => {
+    const make = (cluster) => () => new RpcServer({ router: router(), logger: quiet, cluster });
+    for (const secret of ['', Buffer.from('s3cr3t'), 42, true, ['s3cr3t'], { key: 's3cr3t' }]) {
+      assert.throws(make({ secret }), {
+        code: 'ALX_ERR_CONFIG',
+        message: /cluster\.secret must be a non-empty string/,
+      });
+    }
+    for (const secret of ['s3cr3t', undefined, null]) make({ secret })().close();
+  });
+
   it('should drop the guard of a silent sender once the clock refuses what it remembers', async (t) => {
     const backplane = new MemoryBackplane();
     const log = recorder();
@@ -962,6 +973,23 @@ describe('cluster replay', () => {
 });
 
 describe('cluster: commands, events and bytes', () => {
+  it('should run a recheck that names a subject, and drop one that names none', async (t) => {
+    const backplane = new MemoryBackplane();
+    const log = recorder();
+    boot(t, backplane, { instanceId: 'a' });
+    boot(t, backplane, { instanceId: 'b', logger: log.writer });
+    await settle(20);
+    const post = (body) => backplane.publish('cluster', JSON.stringify({ v: 1, from: 'a', epoch: 'e', ...body }));
+    post({ t: 'cmd', op: 'recheck', sel: {} });
+    post({ t: 'cmd', op: 'recheck', sel: {}, subject: { id: 'u1' } });
+    post({ t: 'cmd', op: 'recheck', sel: {}, subject: 'u1' });
+    await settle(20);
+    assert.deepEqual(
+      log.all('session.rechecked').map((entry) => entry.subject),
+      ['u1'],
+    );
+  });
+
   it('should drop malformed cmd shapes before they run', async (t) => {
     const backplane = new MemoryBackplane();
     const a = boot(t, backplane, { instanceId: 'a' });
@@ -974,6 +1002,8 @@ describe('cluster: commands, events and bytes', () => {
     post({ t: 'cmd', op: 'disconnect', sel: 'everyone' }); // non-object sel
     post({ t: 'cmd', op: 'leave', sel: {}, rooms: 'news' }); // rooms not an array
     post({ t: 'cmd', op: 'leave', sel: {}, rooms: [7] }); // rooms not strings
+    post({ t: 'cmd', op: 'recheck', sel: {} }); // a recheck of nobody
+    post({ t: 'cmd', op: 'recheck', sel: {}, subject: 7 }); // a subject that is no string
     await settle(20);
     assert.strictEqual(b.clients.size, 1, 'the client survived every malformed command');
     assert.strictEqual(a.cluster.count('news') + b.cluster.count('news') > 0, true, 'the room membership survived');
@@ -1316,5 +1346,250 @@ describe('cluster: commands, events and bytes', () => {
     for (let i = 0; i < 4; i++) attach(a).client.join('chat:1');
     await settle();
     assert.strictEqual(b.cluster.count('chat:1'), 4);
+  });
+});
+
+describe('cluster: asks on behalf of a caller', () => {
+  const pair = async (t, { b: bOptions = {}, secret = 's3cr3t' } = {}) => {
+    const backplane = new MemoryBackplane();
+    t.after(() => backplane.close());
+    const a = boot(t, backplane, { instanceId: 'a', cluster: { secret } });
+    const b = boot(t, backplane, { instanceId: 'b', cluster: { secret }, ...bOptions });
+    await settle();
+    return { a, b };
+  };
+
+  it("should keep identity 'node' by default: the principal rides along and is not read", async (t) => {
+    const { a, b } = await pair(t);
+    const seen = [];
+    b.cluster.respond('report', async (data, from, { principal }) => {
+      seen.push(principal);
+      return 'ok';
+    });
+    const { answers } = await a.cluster.ask('report', {}, { as: { id: 'u1' }, timeout: 2_000 });
+    assert.deepStrictEqual(answers, ['ok']);
+    assert.deepStrictEqual(seen, [null]);
+  });
+
+  it("should check the caller's principal under identity 'principal', by the answering node's gate", async (t) => {
+    const preAuthorize = async (context, principal, authz) => principal.role === 'admin' && authz.action === 'report';
+    const { a, b } = await pair(t, { b: { auth: { preAuthorize } } });
+    const seen = [];
+    b.cluster.respond('report', async (data, from, { principal }) => seen.push(principal.id), {
+      auth: { identity: 'principal', authz: { action: 'report' } },
+    });
+    const admin = await a.cluster.ask('report', {}, { as: { id: 'u1', role: 'admin' }, timeout: 2_000 });
+    assert.deepStrictEqual(admin.answers, [1]);
+    const reader = await a.cluster.ask('report', {}, { as: { id: 'u2', role: 'reader' }, timeout: 2_000 });
+    assert.deepStrictEqual(reader.errors, ['403 forbidden']);
+    const nobody = await a.cluster.ask('report', {}, { timeout: 2_000 });
+    assert.deepStrictEqual(nobody.errors, ['401 missing']);
+    const stale = await a.cluster.ask('report', {}, { as: { id: 'u1', role: 'admin', expiresAt: 1 }, timeout: 2_000 });
+    assert.deepStrictEqual(stale.errors, ['401 expired']);
+    assert.deepStrictEqual(seen, ['u1']);
+  });
+
+  it('should say on its own node that a responder threw, once in a while, and mark the span of the ask', async (t) => {
+    const { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-base');
+    const exporter = new InMemorySpanExporter();
+    const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    const log = recorder();
+    const { a, b } = await pair(t, { b: { logger: log.writer, telemetry: { tracer: provider.getTracer('t') } } });
+    b.cluster.respond('broken', async () => {
+      throw new TypeError("Cannot read properties of undefined (reading 'id')");
+    });
+    b.cluster.respond('well', async () => 'ok');
+    const { errors } = await a.cluster.ask('broken', {}, { timeout: 2_000 });
+    assert.deepStrictEqual(errors, ["Cannot read properties of undefined (reading 'id')"]);
+    await a.cluster.ask('broken', {}, { timeout: 2_000 });
+    await a.cluster.ask('well', {}, { timeout: 2_000 });
+    const said = log.all('cluster.ask.failed');
+    assert.deepStrictEqual(
+      said.map(({ level, name, from, err }) => [level, name, from, err.name]),
+      [
+        ['error', 'broken', 'a', 'TypeError'],
+        ['debug', 'broken', 'a', 'TypeError'],
+      ],
+    );
+    const spans = exporter.getFinishedSpans().filter((span) => span.name.includes('cluster/emit'));
+    const ends = spans.map(({ attributes, status }) => [attributes['wrpc.status'], status.code]);
+    assert.deepStrictEqual(ends, [
+      ['error', 2],
+      ['error', 2],
+      ['ok', 0],
+    ]);
+  });
+
+  it("should take the principal of a call's context as `as`", async (t) => {
+    const { a, b } = await pair(t, { b: { cluster: { secret: 's3cr3t', identity: 'principal' } } });
+    b.cluster.respond('whoami', async (data, from, { principal }) => principal.id);
+    const context = { client: {}, principal: { id: 'u7' } };
+    const { answers } = await a.cluster.ask('whoami', {}, { as: context, timeout: 2_000 });
+    assert.deepStrictEqual(answers, ['u7']);
+  });
+
+  it("should refuse identity 'principal' without a secret, and an `as` that is not a small JSON object", async (t) => {
+    assert.throws(
+      () => new RpcServer({ router: router(), logger: quiet, cluster: { identity: 'principal' } }),
+      /needs options\.secret/,
+    );
+    const rpc = boot(t, null);
+    assert.throws(
+      () => rpc.cluster.respond('x', async () => {}, { auth: { identity: 'principal' } }),
+      /needs cluster\.secret/,
+    );
+    assert.throws(
+      () => rpc.cluster.ask('x', {}, { as: { id: 'x'.repeat(5000) } }),
+      /options\.as must be a JSON object/,
+    );
+  });
+});
+
+describe('cluster: the schema of an ask', () => {
+  const SECRET = 's3cr3t';
+  const MONTH = { type: 'object', required: ['month'] };
+  const URL_OF = { type: 'object', required: ['url'] };
+  // A compiler of `required` alone, which stamps what it checked.
+  const compiled = [];
+  const validatorCompiler = ({ schema, target }) => {
+    compiled.push(target);
+    const validate = (value) => {
+      const missing = schema.required.filter((key) => value?.[key] === undefined);
+      validate.errors = missing.map((key) => ({ message: `must have '${key}'`, instancePath: `/${key}` }));
+      return missing.length === 0;
+    };
+    return validate;
+  };
+  const asPrincipal = { identity: 'principal', authz: { action: 'export' } };
+  const pair = async (t, options = {}) => {
+    const backplane = new MemoryBackplane();
+    t.after(() => backplane.close());
+    const log = recorder();
+    const cluster = { secret: SECRET };
+    const a = boot(t, backplane, { instanceId: 'a', cluster });
+    const b = boot(t, backplane, { instanceId: 'b', cluster, validatorCompiler, ...options, logger: log.writer });
+    await settle();
+    const ask = (name, data, as = { id: 'u1', role: 'admin' }) => a.cluster.ask(name, data, { as, timeout: 2_000 });
+    return { a, b, ask, log };
+  };
+
+  it('should refuse data that does not hold with a 400, whoever the ask runs as, and ask no more of it', async (t) => {
+    const asked = [];
+    const auth = {
+      preAuthorize: (_context, _principal, _authz, extra) => asked.push(['pre', extra.args]) > 0,
+      authorize: (_context, _principal, _authz, data) => asked.push(['authorize', data]) > 0,
+    };
+    const { b, ask } = await pair(t, { auth });
+    const ran = [];
+    const handler = async (data) => ran.push(data);
+    b.cluster.respond('node', handler, { schema: { data: MONTH } });
+    b.cluster.respond('principal', handler, { schema: { data: MONTH }, auth: asPrincipal });
+    for (const name of ['node', 'principal']) {
+      const { answers, errors } = await ask(name, { year: 1 });
+      assert.deepStrictEqual([answers, errors], [[], ["400 Invalid data: /month must have 'month'"]]);
+    }
+    assert.deepStrictEqual(asked, [['pre', { year: 1 }]], 'the right to what the data names was not asked');
+    assert.deepStrictEqual(ran, []);
+    assert.deepStrictEqual((await ask('node', { month: 1 })).answers, [1]);
+    assert.deepStrictEqual((await ask('principal', { month: 2 })).answers, [2]);
+    assert.deepStrictEqual(asked.slice(1), [
+      ['pre', { month: 2 }],
+      ['authorize', { month: 2 }],
+    ]);
+  });
+
+  it('should refuse by authorize what preAuthorize let through, and its data checked', async (t) => {
+    const auth = { authorize: (_context, principal, authz, { month }) => principal.role === authz.role && month < 6 };
+    const { b, ask } = await pair(t, { auth });
+    b.cluster.respond('report', async () => 'ok', { auth: { identity: 'principal', authz: { role: 'admin' } } });
+    assert.deepStrictEqual((await ask('report', { month: 1 })).answers, ['ok']);
+    assert.deepStrictEqual((await ask('report', { month: 7 })).errors, ['403 forbidden']);
+    assert.deepStrictEqual((await ask('report', { month: 1 }, { id: 'u2', role: 'reader' })).errors, ['403 forbidden']);
+  });
+
+  it('should tell the asking node of a wrong answer, and only its own log what was wrong', async (t) => {
+    const { b, ask, log } = await pair(t);
+    b.cluster.respond('report', async () => ({ secret: 'arn:aws' }), { schema: { returns: URL_OF } });
+    assert.deepStrictEqual((await ask('report', {})).errors, ['500 Invalid answer']);
+    const line = log.find('cluster.ask.invalid');
+    assert.deepStrictEqual([line.level, line.name, line.from], ['error', 'report', 'a']);
+    assert.match(line.err.message, /must have 'url'/);
+    b.cluster.unrespond('report');
+    b.cluster.respond('report', async () => ({ url: '/r' }), { schema: { returns: URL_OF } });
+    assert.deepStrictEqual((await ask('report', {})).answers, [{ url: '/r' }]);
+  });
+
+  it('should hand the rights and the handler what a validator made of the data, sync or async', async (t) => {
+    const seen = [];
+    const auth = { authorize: (_context, _principal, _authz, data) => seen.push(data) > 0 };
+    const { b, ask } = await pair(t, { auth, validatorCompiler: undefined });
+    const trim = ({ name }) => ({ name: name.trim() });
+    const standard = {
+      '~standard': {
+        version: 1,
+        vendor: 'test',
+        validate: async (value) =>
+          typeof value.name === 'string' ? { value: trim(value) } : { issues: [{ message: 'name is no text' }] },
+      },
+    };
+    const parts = { plain: trim, later: async (value) => trim(value), standard };
+    for (const [name, data] of Object.entries(parts)) {
+      b.cluster.respond(name, async (value) => value, { schema: { data }, auth: asPrincipal });
+      assert.deepStrictEqual((await ask(name, { name: ' ada ' })).answers, [{ name: 'ada' }]);
+    }
+    assert.deepStrictEqual(seen, [{ name: 'ada' }, { name: 'ada' }, { name: 'ada' }]);
+    assert.deepStrictEqual((await ask('standard', { name: 1 })).errors, ['400 Invalid data: name is no text']);
+  });
+
+  it('should compile a schema where it is declared, or refuse it there', async (t) => {
+    compiled.length = 0;
+    const { b } = await pair(t);
+    const bare = boot(t, null);
+    const respond = (rpc, schema) => rpc.cluster.respond('x', async () => {}, { schema });
+    assert.throws(() => respond(bare, { data: MONTH }), {
+      name: 'ConfigError',
+      message: /schema\.data needs a validatorCompiler/,
+    });
+    assert.throws(() => respond(bare, { returns: 'x' }), { name: 'ConfigError', message: /must be a JSON Schema/ });
+    assert.throws(() => respond(bare, { result: MONTH }), {
+      name: 'ConfigError',
+      message: /unknown key schema\.result/,
+    });
+    assert.throws(() => respond(bare, []), { name: 'ConfigError', message: /schema must be \{ data\?, returns\? \}/ });
+    respond(b, { data: MONTH, returns: URL_OF });
+    assert.deepStrictEqual(compiled, ['x', 'x']);
+    // Declared for this responder alone, no switch of the server turns it off.
+    const off = await pair(t, { validation: { input: false } });
+    respond(off.b, { data: MONTH });
+    assert.deepStrictEqual((await off.ask('x', {})).errors, ["400 Invalid data: /month must have 'month'"]);
+  });
+
+  it('should give one authorize a state on an ask as on a call, and the handler what it left there', async (t) => {
+    const authorize = async (context, principal, _authz, { id }) => {
+      context.state.record = { id, owner: principal.id };
+      return true;
+    };
+    const { a, b } = await pair(t, { auth: { authorize } });
+    const states = [];
+    b.cluster.respond('get', async (data, from, { principal, state }) => {
+      states.push(state);
+      return [principal?.id ?? null, state.record ?? null];
+    });
+    b.cluster.respond(
+      'mine',
+      async (data, from, { principal, state }) => {
+        states.push(state);
+        return [principal.id, state.record];
+      },
+      { auth: asPrincipal },
+    );
+    const as = { id: 'u1', state: { record: 'forged' } };
+    const mine = async (id) =>
+      (await a.cluster.ask('mine', { id, state: 'forged' }, { as, timeout: 2_000 })).answers[0];
+    assert.deepStrictEqual(await mine('r1'), ['u1', { id: 'r1', owner: 'u1' }]);
+    assert.deepStrictEqual(await mine('r2'), ['u1', { id: 'r2', owner: 'u1' }]);
+    const { answers } = await a.cluster.ask('get', { id: 'r3' }, { as, timeout: 2_000 });
+    assert.deepStrictEqual(answers, [[null, null]], "identity 'node' asks no right, and its state is empty");
+    assert.strictEqual(new Set(states).size, 3, 'each ask has a state of its own');
   });
 });

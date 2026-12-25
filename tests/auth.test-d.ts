@@ -30,6 +30,12 @@ const options = auth.bearerAuth({
 expectAssignable<WrpcClientOptions>(options);
 void connect('ws://host', options);
 
+// perCall: the stored access token rides every packet through `credential`
+const perCall = auth.bearerAuth({ store: auth.memoryStore(), signIn: async () => null, perCall: true });
+expectAssignable<WrpcClientOptions>(perCall);
+expectAssignable<WrpcClientOptions>({ credential: async () => 'token' });
+expectAssignable<WrpcClientOptions>({ credential: () => null });
+
 // The server halves are TokenTransport-shaped
 expectType<string | null>(auth.bearerTransport().read({ headers: { authorization: 'Bearer x' } }));
 expectType<null>(auth.bearerTransport({ scheme: 'Token' }).write('x'));

@@ -50,7 +50,7 @@ const META_PREFIX = 'x-wrpc-meta-';
 // its second byte the kind: a packet or a chunk compressed with the codec
 // negotiated on ping/pong (protocol.md#binary-chunks), or a packet whose
 // byte values travel as binary attachments (src/attachments.js). Kind 2
-// stays reserved for a binary packet codec, should one ever be needed.
+// stays reserved.
 const FRAME_MARK = 0;
 const FRAME_ATTACHMENTS = 1;
 const FRAME_PACKET_COMPRESSED = 3;
@@ -64,6 +64,39 @@ const FRAME_CHUNK_COMPRESSED = 4;
 const FRAME_HANDSHAKE = 5;
 const FRAME_SEALED = 6;
 const ENCRYPTION_PARAM = 'wrpc_e';
+// The binary form of the protoarray packet codec (@alexify/wrpc/protoarray):
+// a packet, or a batch, written by the envelope the connection negotiated —
+// sent only to a peer that selected that form (protocol.md#packet-codecs).
+const FRAME_PROTOARRAY = 7;
+// The prefix of a codec's tokens wherever a carrier offers one as a
+// WebSocket subprotocol (`wrpc.pa.t.<id>`): selected by a server whose own
+// codec reads it, hidden from an application's `protocols` and
+// `handleProtocols` otherwise.
+const CODEC_PROTOCOL = 'wrpc.';
+const CODEC_TOKEN = /^wrpc\.pa\./;
+// On HTTP: the tokens a server speaks, on every response (exposed to script
+// on another origin, like `wrpc-version`), and the type of a body a codec
+// wrote — the token it was written with in its `codec` parameter.
+const CODEC_HEADER = 'wrpc-codec';
+// On SSE: the tokens a client offers, in the query of its event stream (an
+// EventSource-style GET sets no header a server could select from).
+const CODEC_PARAM = 'wrpc_codec';
+const CODEC_TYPE = 'application/x-protoarray';
+// A typed payload (protocol.md#typed-payloads): what a decoded packet says
+// of a payload it carries in the wire of its schema — read later, by whoever
+// knows which schema — and where an outbound packet carries its payload
+// already written in the connection's form. Symbols, so JSON never sees them.
+const TYPED_IN = Symbol.for('alexify.wrpc.typed');
+const TYPED_OUT = Symbol.for('alexify.wrpc.typedPayload');
+// A payload its packet left as it arrived (src/raw.js): its text — or its
+// bytes, typed in a binary form — or null for a packet without one. Read by
+// whoever runs the Parsing stage.
+const RAW_IN = Symbol.for('alexify.wrpc.raw');
+// The event a server sends a connection it took out of rooms a call joined
+// for an identity that is over (`Context#join`): `{ rooms, code, reason }`
+// (protocol.md#rooms-left). An older client takes it for an event of a unit
+// it never loaded.
+const ROOMS_LEFT = 'system/rooms-left';
 
 module.exports = {
   CHANNEL_HEADER,
@@ -84,4 +117,14 @@ module.exports = {
   FRAME_HANDSHAKE,
   FRAME_SEALED,
   ENCRYPTION_PARAM,
+  FRAME_PROTOARRAY,
+  CODEC_PROTOCOL,
+  CODEC_TOKEN,
+  CODEC_HEADER,
+  CODEC_PARAM,
+  CODEC_TYPE,
+  TYPED_IN,
+  TYPED_OUT,
+  RAW_IN,
+  ROOMS_LEFT,
 };

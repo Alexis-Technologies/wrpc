@@ -1,10 +1,14 @@
 'use strict';
 
+const { hash } = require('node:crypto');
+
 const { generateUUID } = require('../runtime/node.js');
 const { createLoggerWriter } = require('../logging.js');
 const { parseCookies } = require('../transport.js');
 const { DISABLED: DISABLED_TELEMETRY } = require('../telemetry/shared.js');
-const { ConfigError, ArgumentError } = require('../errors.js');
+const { backoffDelay } = require('../utils.js');
+const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
+const { lineLevels } = require('./errors.js');
 
 const DEFAULT_MAX_SESSIONS = 10000;
 const DEFAULT_SESSION_TTL = 24 * 60 * 60 * 1000; // 24h
@@ -22,6 +26,36 @@ const DEFAULT_SESSION_TTL = 24 * 60 * 60 * 1000; // 24h
 // updates that must find it there.
 const CREATE = Object.freeze({ create: true });
 const UPDATE = Object.freeze({ create: false });
+
+// The longest a re-read of a row, or a packet credential's read, waits for
+// the store. Both stand on the path of a call: a store that stopped
+// answering is a failure there, not a wait without an end.
+const READ_DEADLINE = 5_000;
+// Failed re-reads in a row before the store is rested, and the rest's bounds.
+const TRIP_AFTER = 3;
+const REST_MIN = 500;
+const REST_MAX = 30_000;
+// How long a revocation is held against the reads that were in flight when it
+// landed — far longer than a store takes — and how many are kept before the
+// old ones are looked for.
+const REVOCATION_AGE = 60_000;
+const REVOCATIONS_KEPT = 64;
+
+// `read` runs, and is given up on past the deadline: what it answers later
+// is dropped.
+const withDeadline = (read) => {
+  let timer = null;
+  const late = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new WrpcError('The session store did not answer in time', { code: 503 }));
+    }, READ_DEADLINE);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  const answer = read();
+  // Left behind when the deadline wins: a late failure has nobody to hear it.
+  answer.catch(() => {});
+  return Promise.race([answer, late]).finally(() => clearTimeout(timer));
+};
 
 const DEFAULT_COOKIE = {
   name: 'token',
@@ -134,10 +168,38 @@ const buildCookie = (name, value, options) => {
   return parts.join('; ');
 };
 
+// What a session shares with the saver that writes its state and with the
+// manager that reads its row again.
+const createLifecycle = (data, readAt = Date.now()) => ({
+  // The object behind the `state` proxy: what a fresher row is put into.
+  data,
+  ended: false,
+  // Why it ended: 'revoked' (a logout, a revocation) or 'expired' (its row
+  // is gone, or a renewed token took its place); null while it lives.
+  reason: null,
+  // Told once when it ends: the connection that holds it (Client).
+  onEnd: null,
+  // When the store was asked for the row this state came from — before the
+  // answer, so a row deleted meanwhile is never counted as seen later.
+  readAt,
+  // Writes of the state so far, and the last one still on its way: a row
+  // read beside a write says nothing about it.
+  writes: 0,
+  saving: null,
+});
+
+let lifecycleOf = null;
+
 class Session {
   #lifecycle;
+  // Its token's hash, once a revocation asked (tokenHashOf).
+  tokenHash = null;
 
-  constructor(token, data, save, lifecycle = { ended: false }) {
+  static {
+    lifecycleOf = (session) => session.#lifecycle;
+  }
+
+  constructor(token, data, save, lifecycle = createLifecycle(data)) {
     this.token = token;
     this.#lifecycle = lifecycle;
     this.state = createProxy(data, save);
@@ -148,12 +210,81 @@ class Session {
     return this.#lifecycle.ended;
   }
 
+  /** Why it ended: 'revoked' or 'expired'; null while it lives. */
+  get endReason() {
+    return this.#lifecycle.reason;
+  }
+
+  /** When the store last vouched for it (epoch ms). */
+  get readAt() {
+    return this.#lifecycle.readAt;
+  }
+
   // Called by finalizeSession before the store delete: a save still queued
-  // for this session (the microtask below) must not resurrect it.
-  end() {
-    this.#lifecycle.ended = true;
+  // for this session (the microtask below) must not resurrect it. A session
+  // that expired and is then revoked is revoked: the stronger word stays.
+  end(reason = 'revoked') {
+    endSession(this.#lifecycle, reason);
+  }
+
+  /** The one listener of its end — the connection that holds it. */
+  onEnd(listener) {
+    this.#lifecycle.onEnd = listener;
   }
 }
+
+const endSession = (lifecycle, reason) => {
+  if (lifecycle.ended) {
+    if (reason === 'revoked') lifecycle.reason = reason;
+    return;
+  }
+  lifecycle.ended = true;
+  lifecycle.reason = reason;
+  lifecycle.onEnd?.(reason);
+};
+
+// A fresher row, put into the state object the session already has: a
+// handler that holds `session.state` across an await holds this very
+// object, and one it kept from before the read would write its stale row
+// over the fresh one. Keys are removed one by one and never all at once: a
+// store in this process may answer with the same object.
+const adoptRow = (target, row) => {
+  if (target === row) return;
+  const gone = Object.keys(target);
+  for (let i = 0; i < gone.length; i++) {
+    if (!Object.hasOwn(row, gone[i])) delete target[gone[i]];
+  }
+  const keys = Object.keys(row);
+  for (let i = 0; i < keys.length; i++) {
+    const value = row[keys[i]];
+    Object.defineProperty(target, keys[i], { value, enumerable: true, writable: true, configurable: true });
+  }
+};
+
+// The subject a session belongs to: the `id` of its state — the principal
+// `RpcServer#revoke({ subject })` names. Undefined where there is none.
+const subjectOf = (state) => (typeof state?.id === 'string' && state.id.length > 0 ? state.id : undefined);
+
+// What a backplane and a log line may carry of a token: its SHA-256, never
+// the token — neither is where a credential travels.
+const hashToken = (token) => hash('sha256', token, 'base64url');
+
+// The hash of the token `holder` holds — a session, what the per-call gate
+// knows of a packet credential — kept in its `tokenHash` slot: a revocation
+// compares it on every connection of the instance, and must not hash every
+// token every time (bench/revocation.js). A host's pseudo-session has no slot.
+const tokenHashOf = (holder, token) => {
+  if (typeof token !== 'string') return null;
+  if (holder.tokenHash === undefined) return hashToken(token);
+  return (holder.tokenHash ??= hashToken(token));
+};
+
+// Whether a revocation — a token's hash, or a subject with the one token
+// hash to spare — names a session. `hashOf` is asked only when needed.
+const isRevoked = ({ token, subject, except }, hashOf, id) => {
+  if (token !== undefined) return hashOf() === token;
+  return id === subject && (except === undefined || hashOf() !== except);
+};
 
 class MemorySessionStore {
   #sessions = new Map(); // token -> { data, expires }
@@ -199,7 +330,7 @@ class MemorySessionStore {
 
   // `create: false` (every write after the first): a row that is gone —
   // deleted, or expired — is not brought back; false says so.
-  async set(token, data, { create = true } = {}) {
+  async set(token, data, { create = true, subject } = {}) {
     if (!create) {
       const entry = this.#sessions.get(token);
       if (!entry || this.#expired(entry)) {
@@ -208,13 +339,24 @@ class MemorySessionStore {
       }
     }
     this.#sessions.delete(token);
-    this.#sessions.set(token, { data, expires: this.now() + this.#ttl });
+    this.#sessions.set(token, { data, expires: this.now() + this.#ttl, subject });
     this.#evict();
     return true;
   }
 
   async delete(token) {
     this.#sessions.delete(token);
+  }
+
+  /** Every row of a subject but the one of `exceptToken`; answers how many went. */
+  async deleteBySubject(subject, exceptToken) {
+    let rows = 0;
+    for (const session of this.#sessions) {
+      if (session[1].subject !== subject || session[0] === exceptToken) continue;
+      this.#sessions.delete(session[0]);
+      rows++;
+    }
+    return rows;
   }
 
   /** Sliding expiry: a session in active use should not expire mid-use. */
@@ -255,6 +397,21 @@ class MemorySessionStore {
 class SessionManager {
   #log;
   #otel;
+  // Whether the store deletes by subject (`deleteBySubject`, optional).
+  #bySubject = false;
+  // The revocations a store read in flight must be held against, oldest
+  // first and numbered: a read minds those that landed after it began.
+  #revocations = [];
+  #revocation = 0;
+  // The revocations whose rows are still being deleted, by what they name:
+  // nothing they name is restored meanwhile, whenever its read began.
+  #open = new Map();
+  // The store's health as its re-reads find it: failures in a row, until
+  // when it rests, and how many rests there were (#rest).
+  #failures = 0;
+  #restUntil = 0;
+  #rests = 0;
+  #levels = lineLevels();
 
   constructor(options = {}, logger = globalThis.console, otel = null) {
     const { store = null, generateToken = generateUUID, cookie = {}, transport } = options;
@@ -264,6 +421,7 @@ class SessionManager {
     // the application constructed is its own to configure, but the one wrpc
     // makes on its behalf should report where everything else does.
     this.store = store ?? new MemorySessionStore({ logger: this.#log, otel: this.#otel });
+    this.#bySubject = typeof this.store.deleteBySubject === 'function';
     this.generateToken = generateToken;
     this.cookie = { ...DEFAULT_COOKIE, ...cookie };
     // The injected token carrier; the cookie default keeps the behaviour
@@ -293,7 +451,7 @@ class SessionManager {
     const flush = (state) => {
       pending = false;
       if (lifecycle.ended) return;
-      const options = first ? CREATE : UPDATE;
+      const options = this.#writeOptions(first, state);
       first = false;
       // A store whose set() throws instead of rejecting would otherwise
       // throw out of a microtask — the process, not the session.
@@ -303,18 +461,24 @@ class SessionManager {
       } catch (error) {
         saved = Promise.reject(error);
       }
-      saved.then(
+      const saving = saved.then(
         (result) => {
+          if (lifecycle.saving === saving) lifecycle.saving = null;
           if (result !== false || lifecycle.ended) return;
-          lifecycle.ended = true;
           this.#log.warn({ event: 'session.save', reason: 'gone' });
+          // No row to write to: it expired, or a logout that nobody told
+          // this instance of deleted it. A renewed credential may help.
+          endSession(lifecycle, 'expired');
         },
         (error) => {
+          if (lifecycle.saving === saving) lifecycle.saving = null;
           this.#log.error({ err: error, event: 'session.save' });
         },
       );
+      lifecycle.saving = saving;
     };
     return (state, now = false) => {
+      lifecycle.writes++;
       if (now) return void flush(state);
       if (pending) return;
       pending = true;
@@ -322,8 +486,16 @@ class SessionManager {
     };
   }
 
+  // A store that can delete by subject is told whose row it writes; any
+  // other is handed the two frozen bags it always was.
+  #writeOptions(create, state) {
+    const subject = this.#bySubject ? subjectOf(state) : undefined;
+    if (subject === undefined) return create ? CREATE : UPDATE;
+    return { create, subject };
+  }
+
   create(token = this.generateToken(), data = {}) {
-    const lifecycle = { ended: false };
+    const lifecycle = createLifecycle(data);
     const save = this.#saver(token, lifecycle, true);
     save(data, true); // persist the initial state NOW so restore works immediately
     this.#otel.recordSession('create', 'ok');
@@ -331,26 +503,182 @@ class SessionManager {
   }
 
   async restore(token) {
-    const data = await this.store.get(token);
+    const readAt = Date.now();
+    const data = await this.#read(token);
     if (!data) return null;
-    // Sliding expiry, when the store supports it: restoring IS active use,
-    // and a shared-store session must not expire under a connected client.
-    // Optional and fire-and-forget — a store without touch() keeps absolute
-    // TTLs, which is a valid policy too.
-    if (typeof this.store.touch === 'function') {
-      Promise.resolve(this.store.touch(token)).then(
-        () => this.#otel.recordSession('touch', 'ok'),
-        (error) => {
-          this.#otel.recordSession('touch', 'error');
-          this.#log.error({ err: error, event: 'session.touch' });
-        },
-      );
-    }
-    const lifecycle = { ended: false };
+    this.#touch(token, data);
+    const lifecycle = createLifecycle(data, readAt);
     return new Session(token, data, this.#saver(token, lifecycle, false), lifecycle);
   }
 
-  async destroy(token) {
+  // Sliding expiry, when the store supports it: restoring IS active use,
+  // and a shared-store session must not expire under a connected client.
+  // Optional and fire-and-forget — a store without touch() keeps absolute
+  // TTLs, which is a valid policy too.
+  #touch(token, data) {
+    if (typeof this.store.touch !== 'function') return;
+    const subject = this.#bySubject ? subjectOf(data) : undefined;
+    const touched = subject === undefined ? this.store.touch(token) : this.store.touch(token, { subject });
+    Promise.resolve(touched).then(
+      () => this.#otel.recordSession('touch', 'ok'),
+      (error) => {
+        this.#otel.recordSession('touch', 'error');
+        this.#log.error({ err: error, event: 'session.touch' });
+      },
+    );
+  }
+
+  // One row, unless a revocation that names it landed while the store was
+  // asked: an answer given before the delete must not bring the session back.
+  async #read(token) {
+    const since = this.#revocation;
+    const data = await this.store.get(token);
+    if (!data) return null;
+    const hashOf = () => hashToken(token);
+    for (const entry of this.#open) {
+      const { spec, until } = entry[1];
+      if (until <= Date.now()) this.#open.delete(entry[0]);
+      else if (isRevoked(spec, hashOf, subjectOf(data))) return null;
+    }
+    const landed = this.#revocations;
+    for (let i = landed.length - 1; i >= 0 && landed[i].number > since; i--) {
+      if (isRevoked(landed[i].spec, hashOf, subjectOf(data))) return null;
+    }
+    return data;
+  }
+
+  /**
+   * A revocation (hashes, as a backplane carries them): no read gives back
+   * what it names — not one in flight, nor one that begins before its rows
+   * are gone, which is what `done` says. A `done` that never comes — the
+   * instance that deletes them died — is taken as said after a while.
+   */
+  revoked(spec, done = false) {
+    const now = Date.now();
+    const key = `${spec.token ?? ''} ${spec.subject ?? ''} ${spec.except ?? ''}`;
+    if (done) this.#open.delete(key);
+    else this.#open.set(key, { spec, until: now + READ_DEADLINE });
+    this.#revocations.push({ number: ++this.#revocation, at: now, spec });
+    if (this.#revocations.length < REVOCATIONS_KEPT || this.#revocations[0].at > now - REVOCATION_AGE) return;
+    let fresh = 0;
+    while (this.#revocations[fresh].at <= now - REVOCATION_AGE) fresh++;
+    this.#revocations = this.#revocations.slice(fresh);
+  }
+
+  /**
+   * Asks the store again for a live session: true while its row is there —
+   * the fresher state is then in the session's own `state` object — and
+   * false once it is gone, which ends the session as `expired`. Rejects when
+   * the store failed, answered nothing for READ_DEADLINE, or is being rested
+   * after a run of failures (`retryAt`).
+   */
+  async revalidate(session) {
+    const lifecycle = lifecycleOf(session);
+    if (lifecycle.ended) return false;
+    const probing = this.#rest();
+    const readAt = Date.now();
+    let writes = 0;
+    let row = null;
+    try {
+      row = await withDeadline(async () => {
+        // A write on its way is waited for — the one this very turn queued
+        // included, it is flushed by a microtask — and the row read after
+        // it: one read beside it would put the old state back, for good.
+        await Promise.resolve();
+        if (lifecycle.saving !== null) await lifecycle.saving;
+        // Another began meanwhile: this read says whether the row is there,
+        // and nothing about the state.
+        writes = lifecycle.saving === null ? lifecycle.writes : -1;
+        return await this.#read(session.token);
+      });
+    } catch (error) {
+      this.#failed(error, probing);
+      throw error;
+    }
+    this.#recovered();
+    // Ended while the store was asked: its row says nothing any more.
+    if (lifecycle.ended) return false;
+    if (row === null) {
+      this.#otel.recordSession('revalidate', 'miss');
+      endSession(lifecycle, 'expired');
+      return false;
+    }
+    this.#otel.recordSession('revalidate', 'hit');
+    lifecycle.readAt = readAt;
+    // Written since: the state in hand is the newer one, and its save is
+    // what the store will hold.
+    if (lifecycle.writes === writes) adoptRow(lifecycle.data, row);
+    this.#touch(session.token, row);
+    return true;
+  }
+
+  /** A packet credential's session: `restore`, held to the read deadline. */
+  lookup(token) {
+    return withDeadline(() => this.restore(token));
+  }
+
+  /** Until when re-reads are not asked of a store that keeps failing (epoch ms); 0 when they are. */
+  get retryAt() {
+    return this.#failures >= TRIP_AFTER ? this.#restUntil : 0;
+  }
+
+  // Past TRIP_AFTER failures in a row the store rests for every connection
+  // at once, and then ONE read goes through: a store that is down is not
+  // asked by a thousand sockets, each on a schedule of its own. Counted over
+  // re-reads only — rows the store has answered before — so a token made to
+  // fail its read cannot rest the store for everyone.
+  #rest() {
+    if (this.#failures < TRIP_AFTER) return false;
+    const now = Date.now();
+    if (now < this.#restUntil) throw new WrpcError('The session store is being rested', { code: 503 });
+    // Whoever comes while this one is asking waits for its answer.
+    this.#restUntil = now + READ_DEADLINE;
+    return true;
+  }
+
+  #failed(error, probing) {
+    this.#otel.recordSession('revalidate', 'error');
+    this.#failures++;
+    const failures = this.#failures;
+    let retryIn = 0;
+    if (failures >= TRIP_AFTER && (probing || failures === TRIP_AFTER)) {
+      const attempt = probing ? this.#rests : 0;
+      retryIn = Math.max(REST_MIN, backoffDelay({ attempt, minDelay: 2 * REST_MIN, maxDelay: REST_MAX }));
+      this.#rests = attempt + 1;
+      this.#restUntil = Date.now() + retryIn;
+    }
+    this.#log[this.#levels('session.revalidate')]({ event: 'session.revalidate', err: error, failures, retryIn });
+  }
+
+  #recovered() {
+    if (this.#failures >= TRIP_AFTER) this.#log.info({ event: 'session.store.recovered', failures: this.#failures });
+    this.#failures = 0;
+    this.#rests = 0;
+    this.#restUntil = 0;
+  }
+
+  /**
+   * Deletes every row of a subject but the one of `except`: how many, or
+   * null when the store cannot (no `deleteBySubject`) or failed — said as a
+   * warning, because the rows left let their holders in again.
+   */
+  async destroySubject(subject, except) {
+    if (!this.#bySubject) {
+      this.#log.warn({ event: 'session.revoke.rows', reason: 'unsupported' });
+      return null;
+    }
+    try {
+      const rows = await this.store.deleteBySubject(subject, except);
+      this.#otel.recordSession('destroy', 'ok');
+      return typeof rows === 'number' ? rows : null;
+    } catch (error) {
+      this.#otel.recordSession('destroy', 'error');
+      this.#log.error({ err: error, event: 'session.revoke.rows', reason: 'failed' });
+      return null;
+    }
+  }
+
+  async destroy(token, state = null) {
     // Guarded, and not only for tidiness: `initializeSession` calls
     // finalizeSession() through `void`, so a store.delete that rejects had
     // nowhere to land and took the process down with an unhandled rejection
@@ -358,11 +686,15 @@ class SessionManager {
     // instead: the in-memory half of the session is already gone, and a
     // stored row that outlives it expires on its own TTL.
     try {
-      await this.store.delete(token);
+      const subject = this.#bySubject ? subjectOf(state) : undefined;
+      if (subject !== undefined) await this.store.delete(token, { subject });
+      else await this.store.delete(token);
       this.#otel.recordSession('destroy', 'ok');
+      return true;
     } catch (error) {
       this.#otel.recordSession('destroy', 'error');
       this.#log.error({ err: error, event: 'session.destroy' });
+      return false;
     }
   }
 
@@ -379,4 +711,16 @@ class SessionManager {
   }
 }
 
-module.exports = { isTokenTransport, createProxy, buildCookie, Session, MemorySessionStore, SessionManager };
+module.exports = {
+  READ_DEADLINE,
+  isTokenTransport,
+  createProxy,
+  buildCookie,
+  Session,
+  subjectOf,
+  hashToken,
+  tokenHashOf,
+  isRevoked,
+  MemorySessionStore,
+  SessionManager,
+};

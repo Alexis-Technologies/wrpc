@@ -6,9 +6,9 @@
 // Each binding owns one long-lived client attached to the RpcServer as a
 // request/response carrier (`attach({ persistent: false })`), and every
 // delivery becomes an ordinary call packet dispatched through handleRpc —
-// so the consumer runs the SAME pipeline a WebSocket call does: onRequest,
-// the ready gate, access, preValidation, validators, preHandler, the
-// procedure's queue and timeout, onSend/onError/onTimeout, telemetry. The
+// so the consumer runs the SAME lifecycle a WebSocket call does, every phase
+// of it: the message's body is what preParsing is handed, and the binding's
+// `args` is the parser the Parsing stage runs. The
 // outcome decides the settlement through retry.js: ack, retry with
 // backoff, release (a draining node), or the dead-letter queue.
 //
@@ -25,8 +25,12 @@
 
 const { Emitter } = require('../utils.js');
 const { handleRpc, parseTarget } = require('../rpc/dispatcher.js');
+const { viewOf } = require('../rpc/router.js');
+const { Input } = require('../lifecycle.js');
 const { TRACEPARENT, TRACESTATE, SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { createLoggerWriter } = require('../logging.js');
+const { createAuthGate } = require('../auth/gate.js');
+const { isInactive, sayInactive } = require('../auth/inactive.js');
 const { capabilityOf, brokerName } = require('./port.js');
 const { normalizeRetry, decide } = require('./retry.js');
 const { rpcOf } = require('./host.js');
@@ -159,6 +163,9 @@ const normalizePolicy = (policy, { label, queue: defaultQueue, maxCalls }) => {
     identity: { trust: identity.trust, session: identity.session ?? null, header: identity.header ?? 'authorization' },
     meta: metaNames,
     args,
+    // What the hooks are told the body is: the binding's own parser is a
+    // codec of the application's.
+    format: args === parseJson ? 'json' : 'codec',
   };
 };
 
@@ -184,7 +191,20 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
     tokenClients = DEFAULT_TOKEN_CLIENTS,
     tokenTtl = DEFAULT_TOKEN_TTL,
     encryption = null,
+    auth = null,
   } = options;
+  // The binding's level of the per-call auth policy, under the server's: its
+  // deliveries are checked by it. Without one they are checked as before —
+  // the server's `auth` does not reach a binding that did not ask for it.
+  const gate =
+    auth === null
+      ? null
+      : createAuthGate(auth, {
+          level: 'host',
+          label: 'attachConsumers: options',
+          parent: rpc.authGate,
+          sessions: rpc.sessions,
+        }).prepare(rpc.router);
   // The consuming half of a publisher's `encryption`: a delivery is opened
   // before anything reads it — its headers carry the credential a binding
   // may restore a session from — bound to the queue it was produced to. No
@@ -265,6 +285,14 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
     }
   }
 
+  if (gate === null) {
+    const idle = [];
+    for (let i = 0; i < plans.length; i++) {
+      if (isInactive(router.authFor(plans[i].entry.procedure), null)) idle.push(plans[i].key);
+    }
+    sayInactive(log, idle, { reason: 'binding' });
+  }
+
   // Bound, not started: bindConsumer only builds closures, so a binding the
   // loop refuses further on has started nothing.
   const handles = [];
@@ -284,7 +312,9 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
       procedure: entry.procedure,
       policy,
     };
-    handles.push(bindConsumer({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing }));
+    handles.push(
+      bindConsumer({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing, gate }),
+    );
   }
 
   try {
@@ -337,15 +367,11 @@ const attachConsumers = async (server, broker, table = {}, options = {}) => {
 };
 
 // One binding: its clients, its broker consumer, the per-delivery dispatch.
-const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing }) => {
+const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenClients, tokenTtl, sealing, gate }) => {
   const { policy, procedure, method } = binding;
   const router = rpc.router;
   // The one-procedure router view handleRpc dispatches against.
-  const view = {
-    getProcedure: () => procedure,
-    hooksFor: (proc) => router.hooksFor(proc),
-    compiledFor: (proc) => router.compiledFor(proc),
-  };
+  const view = viewOf(router, procedure);
   const spanAttributes = {
     'messaging.system': system,
     'messaging.destination.name': policy.queue,
@@ -361,6 +387,7 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
     // opens every delivery before it dispatches (a plaintext one under
     // `required` is dead-lettered below), so its clients are encrypted ones.
     const client = rpc.attach(transport, { persistent: false, encrypted: sealing !== null, ...identity });
+    client.gate = gate;
     client.spanKind = SPAN_KIND_CONSUMER;
     client.spanAttributes = spanAttributes;
     return { client, transport };
@@ -543,13 +570,6 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
         return;
       }
     }
-    let args = undefined;
-    try {
-      args = policy.args(body, headers, delivery);
-    } catch (error) {
-      await settle(delivery, { action: 'dead', delay: 0 }, 400, error, unsealed);
-      return;
-    }
     // attach() may refuse (a transport the server will not serve, a bad
     // identity): a bounded retry, then dead — never a delivery that settles
     // nowhere.
@@ -570,7 +590,11 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
       const value = headers[name];
       if (value !== undefined) meta[name] = value;
     }
-    const packet = { type: 'call', id, method, args, meta };
+    const packet = { type: 'call', id, method, meta };
+    // Parsed where every call's payload is — behind the access check and the
+    // preParsing hooks, and by what they made of it.
+    const parse = (raw) => policy.args(typeof raw === 'string' ? raw : toText(raw), headers, delivery);
+    const input = Input.raw('body', { format: policy.format, encode: null, parse }, body);
     // The binding's own deadline for a delivery, as a caller's deadline is
     // (handleRpc): past it the call is a 408, which the retry table takes —
     // and the slot it held comes back. Without one a handler that never
@@ -587,7 +611,7 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
     if (typeof tracestate === 'string') packet[TRACESTATE] = tracestate;
     const outcome = transport.expect(id);
     if (++running === policy.prefetch) fullSince = Date.now();
-    handleRpc(client, packet, view).catch((error) => {
+    handleRpc(client, packet, view, input).catch((error) => {
       // The dispatcher itself threw, not the handler: settled as a 500 so
       // the delivery is not stuck, but the throw was going nowhere. The
       // settlement below only sees a code.
@@ -598,10 +622,18 @@ const bindConsumer = ({ rpc, queue, system, binding, log, onDeadLetter, tokenCli
     running--;
     fullSince = 0;
     try {
-      const decision = closed
-        ? { action: 'release', delay: 0 }
-        : decide({ code, attempt: delivery.attempt, retry: policy.retry, draining: rpc.draining });
-      await settle(delivery, decision, code, error, unsealed);
+      let decision = { action: 'release', delay: 0 };
+      let reason = error;
+      if (!closed) {
+        decision = decide({ code, attempt: delivery.attempt, retry: policy.retry, draining: rpc.draining });
+        // A body that does not parse will not on a retry, whatever `retryOn`
+        // says; what its parser said of it is the reason, not the 400.
+        if (input.failure !== null && error === input.failure) {
+          decision = { action: 'dead', delay: 0 };
+          reason = error.cause;
+        }
+      }
+      await settle(delivery, decision, code, reason, unsealed);
     } finally {
       // Retired while this delivery was in flight (evicted from the cache):
       // closed once its last call has settled — here, after settle(), never

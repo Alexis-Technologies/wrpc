@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 
 const { Server, WrpcClient, Emitter, defineRouter, procedure } = require('../../index.js');
 const { jsonParse } = require('../../src/utils.js');
+const { waitFor } = require('../helpers/wait.js');
 
 const settle = async () => {
   for (let i = 0; i < 8; i++) await Promise.resolve();
@@ -467,7 +468,8 @@ describe('batching', () => {
       body: JSON.stringify(packets),
     });
 
-    await timers.setTimeout(50);
+    // The first one answered, the rest at work.
+    await waitFor(() => [...server.rpc.clients].some((client) => client.calls.size === 19));
     for (const client of server.rpc.clients) client.close();
 
     const res = await pending;

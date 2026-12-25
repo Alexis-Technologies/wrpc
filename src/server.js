@@ -5,6 +5,7 @@ const https = require('node:https');
 
 const { Emitter } = require('./utils.js');
 const { RpcServer, rpcOptions } = require('./rpc/core.js');
+const { checkKeys } = require('./options.js');
 const { createNodeEngine, isEngine } = require('./engine/index.js');
 const {
   receiveBody,
@@ -20,6 +21,22 @@ const { ConfigError, ClosedError } = require('./errors.js');
 
 const DEFAULT_LISTEN_RETRY = 3;
 const DEFAULT_BIND_TIMEOUT = 2000;
+
+const SERVER_KEYS = new Set([
+  'host',
+  'port',
+  'protocol',
+  'nagle',
+  'key',
+  'cert',
+  'SNICallback',
+  'timeouts',
+  'retry',
+  'engine',
+  'maxBodySize',
+  'ws',
+]);
+const TIMEOUT_KEYS = new Set(['bind']);
 
 // Batteries-included shell over the engine-agnostic RpcServer core:
 // creates the node http(s) server, attaches a WebSocket engine (the
@@ -51,7 +68,8 @@ class Server extends Emitter {
     this.#options = options;
     this.#log = createLoggerWriter(logger);
     this.#engine = engine;
-    this.rpc = new RpcServer(rpcOptions({ ...options, cors, logger }));
+    this.rpc = new RpcServer(rpcOptions({ ...options, cors, logger }, SERVER_KEYS, 'Server: options'));
+    checkKeys(options.timeouts, TIMEOUT_KEYS, 'Server: options.timeouts');
     if (engine.standalone) this.#initStandalone(ws, cors);
     else this.#init(ws, cors);
   }
@@ -129,7 +147,11 @@ class Server extends Emitter {
   }
 
   #init(wsOptions, cors) {
-    const { protocol, nagle = true, key, cert, SNICallback } = this.#options;
+    // Off, as node:http has it: with Nagle the second of two small messages —
+    // an event behind an answer, a feed's next value — waited on Linux for an
+    // ACK its receiver holds back, 40 ms. What one turn sends the engine
+    // corks into one write either way.
+    const { protocol, nagle = false, key, cert, SNICallback } = this.#options;
     const proto = protocol === 'http' ? http : https;
     const opt = { key, cert, noDelay: !nagle, SNICallback };
     this.httpServer = proto.createServer(opt);

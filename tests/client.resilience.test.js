@@ -1455,9 +1455,15 @@ describe('refresh', () => {
       heartbeat: false,
       logger: false,
       reconnect: false,
-      refresh: () => {
-        refreshes++;
-        throw new Error('refresh broke');
+      // One attempt and no breaker: the 3.1 schedule. A refresh that throws
+      // without a code fails for now, and is otherwise tried again.
+      refresh: {
+        retry: false,
+        cooldown: 0,
+        handler: () => {
+          refreshes++;
+          throw new Error('refresh broke');
+        },
       },
     });
     t.after(() => void client.close());
@@ -1852,6 +1858,31 @@ describe('the reconnect/refresh edges', () => {
       (error) => error.code === 503 && /Not connected/.test(error.message),
     );
     assert.ok(Date.now() - started < 5000, 'rejected on write, not at the timeout');
+  });
+
+  it("should fail an HTTP call at once on a gateway's own answer, a page or JSON", async (t) => {
+    const answers = [
+      ['text/html', '<h1>504 Gateway Time-out</h1>'],
+      // It parses, and is as much the gateway's own as the page: taken for
+      // wRPC's answer it settled no call, which then waited out its timeout.
+      ['application/json', '{"message":"Endpoint request timed out"}'],
+      ['application/json', '[]'],
+    ];
+    for (const [type, body] of answers) {
+      const fetch = async () => new Response(body, { status: 504, headers: { 'content-type': type } });
+      const client = await WrpcClient.connect('http://127.0.0.1:1/api', {
+        fetch,
+        heartbeat: false,
+        logger: false,
+        reconnect: false,
+        callTimeout: 30_000,
+      });
+      t.after(() => void client.close());
+      client.on('error', () => {});
+      const started = Date.now();
+      await assert.rejects(client.call('test/hello', {}), (error) => error.code === 504, body);
+      assert.ok(Date.now() - started < 5000, 'failed with the status, not at the timeout');
+    }
   });
 
   it('should answer in failPackets a request that left as an attachments frame too', () => {

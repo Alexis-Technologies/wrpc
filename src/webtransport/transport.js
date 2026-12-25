@@ -16,13 +16,13 @@ const ServerWsTransport = ServerTransport.transport.ws;
 class ServerWtTransport extends ServerWsTransport {
   kind = 'wt';
 
-  send(packet, code = 200, text = null) {
+  send(packet, code = 200, serialized = null) {
     const socket = this.connection;
     // Under a codec the mux is off on both ends (the client announced no
     // streams), and control() answers false without looking further.
     const hasMux = typeof socket.streamControl === 'function';
     if (packet.type === 'stream' && hasMux && socket.streamControl(packet)) return true;
-    return super.send(packet, code, text);
+    return super.send(packet, code, serialized);
   }
 }
 

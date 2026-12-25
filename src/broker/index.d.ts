@@ -16,6 +16,7 @@ import type {
   SubscriptionOptions,
   Tracked,
   ConsumePolicy,
+  HostAuth,
   Server,
   RpcServer,
   Validator,
@@ -364,6 +365,13 @@ export interface AttachConsumersOptions {
    * logged `broker.refused`.
    */
   encryption?: EnvelopeEncryptionOptions | false | null;
+  /**
+   * The binding's level of the per-call auth policy, between the server's and
+   * the router's; `true` for the server's as it is. Without it the server's
+   * `auth` does not reach the deliveries, and a procedure that declares an
+   * `authorize` of its own is named in a warning (`auth.inactive`).
+   */
+  auth?: HostAuth | boolean | null;
 }
 
 export interface ConsumerBindingInfo {

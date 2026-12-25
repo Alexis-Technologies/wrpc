@@ -1,6 +1,6 @@
 # Stability & deprecation
 
-What 3.x promises, in one place — the consumer-facing copy of the policy
+What 4.x promises, in one place — the consumer-facing copy of the policy
 [CONTRIBUTING.md](https://github.com/Alexis-Technologies/wrpc/blob/main/CONTRIBUTING.md#stability-and-deprecation)
 holds for contributors.
 
@@ -8,8 +8,8 @@ holds for contributors.
 
 **The `exports` subpaths are the public API.** Everything reachable through
 `@alexify/wrpc` and its subpaths (`/ws`, `/engine`, `/uws`, `/fastify`,
-`/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/deflate`, `/webrtc`,
-`/wt`, `/encryption`, `/broker`, `/broker/redis`, `/broker/nats`,
+`/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/auth/gate`, `/deflate`, `/webrtc`,
+`/wt`, `/protoarray`, `/encryption`, `/broker`, `/broker/redis`, `/broker/nats`,
 `/broker/amqp`, `/broker/kafka`), as typed by the hand-maintained `.d.ts`
 beside each entry, is stable under semver — except where a subpath is listed
 under the carve-outs below. The entries live under `src/` and `exports`
@@ -33,8 +33,7 @@ Five areas are marked `@experimental` in the `.d.ts` files and may change in
 a **minor** (described in the CHANGELOG):
 
 - the **telemetry** writer shapes and metric set (the `telemetry` option,
-  and the `RpcServer#otel` getter the fastify adapter brackets delegated
-  routes with) — the signals will keep improving;
+  and the `RpcServer#otel` getter) — the signals will keep improving;
 - the **engine port** internals beyond the documented `WrpcSocket` contract
   (`capabilities` in particular);
 - **WebTransport**, whole: the `wt` client transport and its `wt` connect

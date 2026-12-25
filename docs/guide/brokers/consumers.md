@@ -76,7 +76,19 @@ missing target, a subscription target or a `prefetch` above the server's
 | `stallAfter` | `60000` | How long every slot of `prefetch` may stay taken before the binding stops answering `healthy` |
 | `identity` | `{ trust: 'none' }` | Who the procedure runs as — see below |
 | `meta` | `[]` | Message headers copied into `ctx.callMeta` |
-| `args` | `JSON.parse(body)` | `(body, headers, delivery) => args` |
+| `args` | `JSON.parse(body)` | `(body, headers, delivery) => args`: the parser of the [Parsing stage](../hooks#the-pipeline) |
+
+What is not one binding's goes into the fourth argument:
+
+| Option | Default | |
+| --- | --- | --- |
+| `auto` | `true` | Bind every declared `consumes` procedure, not only the table's |
+| `onDeadLetter` | — | Called before a message is dead-lettered, for alerting |
+| `logger` | the server's | Where the binding logs; `false` silences it |
+| `tokenClients` | `128` | Clients kept per `identity.trust: 'token'` binding |
+| `tokenTtl` | `60000` | Milliseconds a cached token client is trusted before its token goes to the session store again |
+| `encryption` | off | Opens what a publisher [sealed](../encryption#brokers) |
+| `auth` | off | Puts the deliveries under the per-call gate — see [Per-call checks](#per-call-checks) |
 
 ## What a message becomes
 
@@ -90,6 +102,11 @@ Every delivery is an ordinary call packet dispatched by the core:
   Under [encryption](../encryption#brokers) the headers travel inside the
   sealed message, so a party without the keys — a tracing sidecar reading
   the topic — sees no trace context.
+- It passes the whole [lifecycle](../hooks): `onRequest` with the packet's head,
+  then the access check, `preParsing` with the message's body as it arrived
+  (`extra.part` is `'body'`), then `args`, validation and the rest. A body `args`
+  throws on is dead-lettered at once with `400` and the parser's words, whatever
+  `retryOn` says.
 - The consumer's client reports `ctx.client.transportKind === 'broker'`. It is
   a request/response carrier: it runs calls, is not counted among connected
   clients, and receives no broadcasts.
@@ -105,6 +122,10 @@ The outcome decides the settlement:
 | body `args` cannot parse | **dead letter** (`400`) |
 | a [sealed](../encryption#brokers) delivery under a key id this service does not hold (`kid`) | **retry** like a `503` — a rotation in progress — then **dead letter** |
 | a sealed delivery that does not open, or plaintext where none is accepted | **dead letter** (`400`), logged `broker.refused` |
+
+An error that says no status is a `500`, and so is one whose `code` is a number
+of a library's own table — gRPC's `14`, MongoDB's `10107`, the `23` of
+`AbortSignal.timeout()`: [which numbers count](../../reference/errors#throwing-from-a-handler).
 
 `500` is retried here although [Errors](../../reference/errors#which-codes-are-worth-retrying)
 says not to retry one from a client: a queue's `500` is usually a dependency
@@ -228,6 +249,28 @@ a logout or a rotation takes effect within one ttl. `consumers.forget(value)`
 which is what a logout handler calls. A restore that did not happen (the store
 was down, the token names no session) is never cached as "anonymous": the next
 message under that token tries the store again.
+
+### Per-call checks
+
+A server's [`auth`](../auth#per-call-checks) does not reach a binding that did
+not ask for it: its deliveries are checked as above. `attachConsumers(server,
+broker, table, { auth })` puts the binding under the gate — its level stands
+between the server's and the router's, `true` for the server's policy as it
+is:
+
+```js
+await attachConsumers(server, broker, {}, { auth: { revalidate: 'call' } });
+```
+
+Every delivery then runs the gate: a `401` (the token is missing, unknown,
+expired or revoked) or a `403` ([`preAuthorize` or `authorize`](../auth#rights) said no) is dead-lettered with
+its code in `x-wrpc-dead-reason` — neither is in `retryOn` — and a `503` (the
+store could not be asked, or a right whose function threw) is retried. `revalidate` decides how often a cached
+token client's session is read again, in place of `tokenTtl`'s fixed window.
+
+A consumer that declares a `preAuthorize` or an `authorize` of its own runs **unchecked** in a
+binding without `auth`: the binding says so once, with the names
+(`auth.inactive` in the [log](../logging)).
 
 ## Draining and shutdown
 

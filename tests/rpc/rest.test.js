@@ -6,6 +6,7 @@
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
 
 const { defineRouter, procedure, effectiveSchema } = require('../../index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
@@ -190,47 +191,6 @@ describe('effectiveSchema: default wrpc error responses with user override', () 
   });
 });
 
-describe('invokeBare keeps queue/timeout semantics without hooks or validators', () => {
-  it('should answer 408 on timeout', async () => {
-    const proc = procedure({
-      access: 'public',
-      timeout: 20,
-      handler: () => new Promise(() => {}),
-    });
-    await assert.rejects(proc.invokeBare({ signal: null }, {}), (error) => error.code === 408);
-  });
-
-  it('should answer 503 on queue overflow and hold the slot until the handler settles', async () => {
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const proc = procedure({
-      access: 'public',
-      queue: { concurrency: 1, size: 0 },
-      handler: () => gate,
-    });
-    const first = proc.invokeBare({ signal: null }, {});
-    await assert.rejects(proc.invokeBare({ signal: null }, {}), (error) => error.code === 503);
-    release(42);
-    assert.strictEqual(await first, 42);
-  });
-
-  it('should skip input validators and hooks by contract', async () => {
-    const proc = procedure({
-      access: 'public',
-      input: () => {
-        throw new Error('input validator must not run');
-      },
-      preHandler: () => {
-        throw new Error('hook must not run');
-      },
-      handler: async (_ctx, args) => args,
-    });
-    assert.deepStrictEqual(await proc.invokeBare({ signal: null }, { ok: 1 }), { ok: 1 });
-  });
-});
-
 describe('shell REST dispatch: trie hits answer plain results', () => {
   const scope = suiteScope();
   after(() => scope.close());
@@ -390,21 +350,22 @@ const fakeAjv = (log = []) => ({
 });
 
 describe('injected validation: compile-once, per-part issues, details', () => {
-  it('should compile each declared part exactly once, at build', () => {
-    const compiled = [];
-    defineRouter(
-      {
-        p: {
-          make: procedure({
-            access: 'public',
-            schema: { params: { id: 1 }, querystring: { id: 2 }, body: { id: 3 }, response: { 200: { id: 4 } } },
-            handler: async () => 1,
-          }),
-        },
+  it('should compile each declared part exactly once, at build — the response only where output is checked', () => {
+    const definition = () => ({
+      p: {
+        make: procedure({
+          access: 'public',
+          schema: { params: { id: 1 }, querystring: { id: 2 }, body: { id: 3 }, response: { 200: { id: 4 } } },
+          handler: async () => 1,
+        }),
       },
-      { validation: { ajv: fakeAjv(compiled) } },
-    );
-    assert.deepStrictEqual(compiled.map((s) => s.id).sort(), [1, 2, 3, 4]);
+    });
+    const compiled = [];
+    defineRouter(definition(), { validatorCompiler: fakeAjv(compiled) });
+    assert.deepStrictEqual(compiled.map((s) => s.id).sort(), [1, 2, 3]);
+    const checked = [];
+    defineRouter(definition(), { validatorCompiler: fakeAjv(checked), validation: { output: true } });
+    assert.deepStrictEqual(checked.map((s) => s.id).sort(), [1, 2, 3, 4]);
   });
 
   it('should reject a failing part with 400 and part-prefixed issue paths', async () => {
@@ -418,7 +379,7 @@ describe('injected validation: compile-once, per-part issues, details', () => {
           }),
         },
       },
-      { validation: { ajv: fakeAjv() } },
+      { validatorCompiler: fakeAjv() },
     );
     const proc = router.getProcedure('p', '*', 'make');
     await assert.rejects(proc.invoke({ signal: null }, { body: {} }, undefined, router.compiledFor(proc)), (error) => {
@@ -441,7 +402,7 @@ describe('injected validation: compile-once, per-part issues, details', () => {
           }),
         },
       },
-      { validation: { ajv: fakeAjv() } },
+      { validatorCompiler: fakeAjv() },
     );
     const proc = router.getProcedure('p', '*', 'make');
     const compiled = router.compiledFor(proc);
@@ -475,7 +436,7 @@ describe('injected validation: compile-once, per-part issues, details', () => {
     };
     const router = defineRouter(
       { p: { make: procedure({ access: 'public', schema: { headers: {} }, handler: async () => 'ok' }) } },
-      { validation: { ajv: coercingAjv } },
+      { validatorCompiler: coercingAjv },
     );
     const proc = router.getProcedure('p', '*', 'make');
     const headers = Object.freeze({ a: '1' });
@@ -484,34 +445,58 @@ describe('injected validation: compile-once, per-part issues, details', () => {
     assert.strictEqual(headers.coerced, undefined, 'the frozen snapshot stayed untouched');
   });
 
-  it('should throw at build, naming the procedure, for a schema with parts and no injected ajv', () => {
-    assert.throws(
-      () =>
-        defineRouter({
-          p: { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) },
-        }),
-      /p\/make declares schema validation/,
-    );
+  it('should refuse at the host, naming the procedure, a schema with parts no level can compile', () => {
+    const { RpcServer } = require('../../src/rpc/core.js');
+    const body = () =>
+      defineRouter({ p: { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) } });
+    assert.throws(() => new RpcServer({ router: body(), logger: false }), /p\/make declares schema validation/);
     // headers is an input part like any other: declaring it demands the
     // same injected compiler, loudly, at build.
     assert.throws(
       () =>
-        defineRouter({
-          p: { make: procedure({ access: 'public', schema: { headers: {} }, handler: async () => 1 }) },
+        new RpcServer({
+          router: defineRouter({
+            p: { make: procedure({ access: 'public', schema: { headers: {} }, handler: async () => 1 }) },
+          }),
+          logger: false,
         }),
       /p\/make declares schema validation/,
     );
+    // The host's own level gives one: nothing is missing then.
+    const compiled = [];
+    const server = new RpcServer({ router: body(), validatorCompiler: fakeAjv(compiled), logger: false });
+    assert.notStrictEqual(server.router.compiledFor(server.router.getProcedure('p', '*', 'make')).input, null);
+    assert.strictEqual(compiled.length, 1);
+    // And a schema whose checks are switched off needs no compiler.
+    assert.doesNotThrow(
+      () =>
+        new RpcServer({
+          router: defineRouter({
+            p: {
+              validation: { input: false },
+              make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }),
+            },
+          }),
+          logger: false,
+        }),
+    );
   });
 
-  it('should recompile against the surviving compilers on merge', () => {
-    const compiled = [];
-    const withAjv = defineRouter({}, { validation: { ajv: fakeAjv(compiled) } });
-    const other = defineRouter({}, { validation: { ajv: fakeAjv() } });
-    other.addUnit('p', { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) });
-    const merged = withAjv.merge(other);
-    const proc = merged.getProcedure('p', '*', 'make');
-    assert.notStrictEqual(merged.compiledFor(proc), null);
-    assert.ok(compiled.length > 0, 'the surviving ajv compiled the schema');
+  it("should compile each procedure on merge with its own router's compiler, the merged one filling in", () => {
+    const mine = [];
+    const theirs = [];
+    const withAjv = defineRouter({}, { validatorCompiler: fakeAjv(mine) });
+    const bare = defineRouter({});
+    bare.addUnit('p', { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) });
+    const merged = withAjv.merge(bare);
+    assert.notStrictEqual(merged.compiledFor(merged.getProcedure('p', '*', 'make')).input, null);
+    assert.strictEqual(mine.length, 1, "the receiver's compiler filled in for a router that had none");
+    const own = defineRouter({}, { validatorCompiler: fakeAjv(theirs) });
+    own.addUnit('q', { make: procedure({ access: 'public', schema: { body: {} }, handler: async () => 1 }) });
+    const counted = mine.length;
+    withAjv.merge(own);
+    assert.strictEqual(mine.length, counted, 'a router that had its own compiler keeps it');
+    assert.strictEqual(theirs.length, 2, 'compiled when defined, and again in the merged router');
   });
 });
 
@@ -543,7 +528,7 @@ describe('injected serializer: the compiled fast path feeds the wire', () => {
         }),
       },
     },
-    { validation: { ajv: fakeAjv(), serializer } },
+    { validatorCompiler: fakeAjv(), serializerCompiler: serializer },
   );
 
   const { bootServer: boot } = require('../helpers/server.js');
@@ -566,15 +551,14 @@ describe('injected serializer: the compiled fast path feeds the wire', () => {
     assert.deepStrictEqual(packet.result, { n: 1, serialized: true });
   });
 
-  it('should take the slow path with an onSend hook — the mutated packet wins', async () => {
+  it("should hand an onSend hook the serializer's payload — the projection holds there too", async () => {
     const res = await fetch(`${base}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ type: 'call', id: '1', method: 'q/make', args: {} }),
     });
     const packet = await res.json();
-    // Slow path: plain JSON.stringify of the packet — no `serialized` mark.
-    assert.deepStrictEqual(packet.result, { n: 3 });
+    assert.deepStrictEqual(packet.result, { n: 3, serialized: true });
   });
 });
 
@@ -590,7 +574,7 @@ describe('introspection carries input schema parts; client prevalidates with inj
           }),
         },
       },
-      { validation: { ajv: fakeAjv() } },
+      { validatorCompiler: fakeAjv() },
     );
 
   it('should hold the input parts only in info.schema', () => {
@@ -606,7 +590,7 @@ describe('introspection carries input schema parts; client prevalidates with inj
   it('should reject locally in the client, no request made', async (t) => {
     const { server, port } = await bootServer(t, { router: routerWithSchemas() });
     const client = await connectClient(t, `ws://127.0.0.1:${port}${server.rpc.basePath}`, {
-      validation: { ajv: fakeAjv() },
+      validatorCompiler: fakeAjv(),
     });
     await client.load('p');
     let requests = 0;
@@ -621,6 +605,24 @@ describe('introspection carries input schema parts; client prevalidates with inj
     });
     assert.strictEqual(requests, 0, 'the doomed call never left the client');
     assert.deepStrictEqual(await client.api.p.make({ body: { name: 'x' } }), { made: 'x' });
+  });
+
+  it("should send a doomed call on to the server where the client's validation.input is off", async (t) => {
+    const { server, port } = await bootServer(t, { router: routerWithSchemas() });
+    let compiled = 0;
+    const counting = {
+      compile: (schema) => {
+        compiled++;
+        return fakeAjv().compile(schema);
+      },
+    };
+    const client = await connectClient(t, `ws://127.0.0.1:${port}${server.rpc.basePath}`, {
+      validatorCompiler: counting,
+      validation: { input: false },
+    });
+    await client.load('p');
+    await assert.rejects(client.api.p.make({ body: {} }), (error) => error.code === 400);
+    assert.strictEqual(compiled, 0, 'nothing compiled on the client');
   });
 
   it('should send from the client and answer 400 from the server without injected ajv', async (t) => {
@@ -1011,5 +1013,117 @@ describe('http.headers and http.cache', () => {
     const missing = await fetch(`${base}/mine`);
     assert.strictEqual(missing.status, 403);
     assert.strictEqual(missing.headers.get('cache-control'), null);
+  });
+});
+
+describe('what an endpoint reads', () => {
+  const boot = async (t, options = {}) => {
+    const runs = [];
+    const router = defineRouter({
+      items: {
+        create: procedure({
+          access: 'public',
+          http: { method: 'POST', path: '/items' },
+          handler: async (_context, { query, body }) => {
+            runs.push(body);
+            return { query, body: body === undefined ? 'none' : body };
+          },
+        }),
+      },
+    });
+    const { origin } = await bootServer(t, { router, ...options });
+    const post = async (path, body) => {
+      const res = await fetch(`${origin}/api${path}`, { method: 'POST', body });
+      return { status: res.status, body: await res.json() };
+    };
+    return { post, runs };
+  };
+
+  it('should answer 400 to a body that is not JSON, declared or conventional, and run nothing', async (t) => {
+    const { post, runs } = await boot(t);
+    const wire = { message: 'Bad Request', code: 400 };
+    assert.deepStrictEqual(await post('/items', '{"n":'), { status: 400, body: wire });
+    const conventional = await post('/items/create', 'plain text');
+    assert.strictEqual(conventional.status, 400);
+    assert.deepStrictEqual(conventional.body.error, wire);
+    assert.deepStrictEqual(runs, [], 'a handler ran on a body nobody could read');
+  });
+
+  it('should take no body, an empty one and the literal null for nothing said', async (t) => {
+    const { post } = await boot(t);
+    for (const body of [undefined, '', 'null']) {
+      assert.deepStrictEqual(await post('/items', body), { status: 200, body: { query: {}, body: 'none' } });
+    }
+  });
+
+  it('should read a query name that comes twice as a list, and no prototype out of one', async (t) => {
+    const { post } = await boot(t);
+    const { body } = await post('/items?tag=a&one=1&tag=b&tag=c', '{}');
+    assert.deepStrictEqual(body.query, { tag: ['a', 'b', 'c'], one: '1' });
+    const hostile = await post('/items?__proto__=x&__proto__=y', '{}');
+    assert.ok(Object.hasOwn(hostile.body.query, '__proto__'));
+    assert.strictEqual({}.x, undefined);
+  });
+});
+
+describe('what an endpoint answers that is no JSON', () => {
+  const PUBLIC = Object.freeze({ access: 'public' });
+  const endpoint = (path, handler, headers = undefined) =>
+    procedure({ ...PUBLIC, http: { method: 'GET', path, ...(headers ? { headers } : {}) }, handler });
+  const router = (hooks = {}) =>
+    defineRouter(
+      {
+        files: {
+          csv: endpoint('/csv', async () => 'a,b', { 'content-type': 'text/csv' }),
+          font: endpoint('/font', async () => Uint8Array.of(0, 1, 0, 0), { 'Content-Type': 'font/ttf' }),
+          bare: endpoint('/bare', async () => Uint8Array.of(1)),
+          stream: endpoint('/stream', async () => Readable.from(['x']), { 'content-type': 'text/plain' }),
+          text: endpoint('/text', async () => 'plain'),
+          failed: endpoint(
+            '/failed',
+            async () => {
+              throw Object.assign(new Error('No rows'), { code: 404 });
+            },
+            { 'content-type': 'text/csv' },
+          ),
+        },
+      },
+      { hooks },
+    );
+  const answer = async (origin, path) => {
+    const res = await fetch(`${origin}/api/${path}`);
+    return [res.status, res.headers.get('content-type'), Buffer.from(await res.arrayBuffer()).toString('latin1')];
+  };
+
+  it('should leave as the handler made it under a type of its own, and be refused where it could only break', async (t) => {
+    const { origin } = await bootServer(t, { router: router() });
+    assert.deepEqual(await answer(origin, 'csv'), [200, 'text/csv', 'a,b']);
+    // A font begins as an attachments frame does, and is none.
+    assert.deepEqual(await answer(origin, 'font'), [200, 'font/ttf', '\u0000\u0001\u0000\u0000']);
+    assert.deepEqual(await answer(origin, 'text'), [200, 'application/json', '"plain"']);
+    const [status, type, body] = await answer(origin, 'failed');
+    assert.deepEqual([status, type, JSON.parse(body).message], [404, 'application/json; charset=utf-8', 'No rows']);
+    // Bytes nobody named, a stream no host of the core's sends: said, where a stream used to be the JSON of its fields.
+    for (const path of ['bare', 'stream']) assert.equal((await answer(origin, path))[0], 501, path);
+  });
+
+  it('should be handed to onSend as it leaves, and read by the client as the same result', async (t) => {
+    const seen = [];
+    const onSend = async (_context, head, payload, extra) => {
+      if (head.error) return undefined;
+      seen.push([typeof payload === 'string' ? payload : payload?.length, extra.format]);
+      return payload === 'a,b' ? 'a,b,c' : undefined;
+    };
+    const { origin } = await bootServer(t, { router: router({ onSend }) });
+    const client = await connectClient(t, `${origin}/api`);
+    client.use({
+      files: { csv: { http: { method: 'GET', path: '/csv' } }, font: { http: { method: 'GET', path: '/font' } } },
+    });
+    assert.equal(await client.api.files.csv(), 'a,b,c');
+    assert.deepEqual(await client.api.files.font(), Uint8Array.of(0, 1, 0, 0));
+    assert.deepEqual(seen, [
+      ['a,b', 'raw'],
+      [4, 'raw'],
+    ]);
   });
 });

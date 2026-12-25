@@ -62,6 +62,9 @@ class WtSocket extends EventEmitter {
   // until they arrive, then announced as 'frames' too — the revision, which
   // attachSocket raises to 2 only on a true (protocol.md#versioning).
   peerFrames = null;
+  // The tokens of a negotiated codec the peer announced, null until its
+  // capabilities arrive — then announced as 'codecs' too.
+  peerCodecs = null;
 
   #session;
   #stream;
@@ -110,6 +113,9 @@ class WtSocket extends EventEmitter {
       // This end reads framed messages (the server's revision is 2): said
       // to the peer in the capabilities.
       frames = false,
+      // The tokens of the server's negotiated codec, announced in the
+      // capabilities, or null for none.
+      codecs = null,
     } = {},
   ) {
     super();
@@ -152,6 +158,11 @@ class WtSocket extends EventEmitter {
         onFrames: (reads) => {
           this.peerFrames = reads;
           this.emit('frames', reads);
+        },
+        codecs,
+        onCodecs: (tokens) => {
+          this.peerCodecs = tokens;
+          this.emit('codecs', tokens);
         },
       },
       (data, isBinary) => this.emit('message', data, isBinary),

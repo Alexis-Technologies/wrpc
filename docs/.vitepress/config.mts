@@ -177,7 +177,7 @@ export default withMermaid({
         { text: 'Reference', link: '/reference/protocol', activeMatch: '/reference/' },
         {
           // Hand-synced with package.json "version" — part of the release checklist.
-          text: 'v3.1.0',
+          text: 'v4.0.0',
           items: [
             { text: 'Changelog', link: `${repo}/blob/main/CHANGELOG.md` },
             { text: 'npm', link: 'https://www.npmjs.com/package/@alexify/wrpc' },
@@ -233,6 +233,7 @@ export default withMermaid({
               { text: 'Client', link: '/guide/client' },
               { text: 'Typed client', link: '/guide/typed-client' },
               { text: 'Multiple backends', link: '/guide/multiple-backends' },
+              { text: 'Accounts and tenants', link: '/guide/accounts' },
               { text: 'Browser & bundling', link: '/guide/browser' },
               { text: 'Codegen CLI', link: '/guide/cli' },
               { text: 'TanStack Query', link: '/guide/query' },
@@ -246,6 +247,7 @@ export default withMermaid({
               { text: 'WebRTC: identity and trust', link: '/guide/webrtc-trust' },
               { text: 'WebTransport', link: '/guide/wt' },
               { text: 'Wire codec', link: '/guide/codec' },
+              { text: 'The protoarray codec', link: '/guide/protoarray' },
               { text: 'uWebSockets.js', link: '/guide/adapters/uws' },
               { text: 'Fastify', link: '/guide/adapters/fastify' },
               { text: 'Express', link: '/guide/adapters/express' },

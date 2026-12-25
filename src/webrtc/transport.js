@@ -541,7 +541,17 @@ class ClientRtcTransport extends ClientTransport {
     if (attempt !== this.#attempt) throw new ClosedError('Connection terminated');
     const channel = link.clientChannel;
     if (!channel || channel.readyState !== 'open') throw new ClosedError('The link has no open client channel');
+    // A negotiated codec is this link's to agree on: the first of the peer
+    // host's tokens (its caps) this end offers — the one that host picks.
+    if (this.negotiated) this.codec = null;
     this.revision = this.attachments !== false && !this.codec && peerReads(link, 1) ? 2 : 1;
+    if (this.negotiated && this.revision === 2) {
+      const offered = this.negotiated.offers('webrtc');
+      const tokens = link.peerCaps?.codec?.host;
+      for (let i = 0; Array.isArray(tokens) && i < tokens.length && this.codec === null; i++) {
+        if (offered.includes(tokens[i])) this.codec = this.negotiated.open(tokens[i]);
+      }
+    }
     this.#attach(channel, link.maxMessageSize, activeCompression(this.#compression, link));
   }
 

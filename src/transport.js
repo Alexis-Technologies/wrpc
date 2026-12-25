@@ -3,15 +3,23 @@
 const crypto = require('node:crypto');
 
 const { toKebab } = require('./utils.js');
-const { cacheHeadersFor, RESERVED_HEADERS, checkHeader } = require('./rpc/rest.js');
+const {
+  cacheHeadersFor,
+  RESERVED_HEADERS,
+  checkHeader,
+  isJsonType,
+  kindOf,
+  discard,
+  leavesAsIs,
+} = require('./rpc/rest.js');
 const { STATUS_CODES } = require('./status.js');
-const { publicErrorMessage, publicErrorDetails, wireError } = require('./rpc/errors.js');
-const { ServerTransport } = require('./rpc/server-transport.js');
-const { META_HEADER, META_PREFIX, CHANNEL_HEADER } = require('./wire.js');
+const { publicErrorMessage, publicErrorDetails, wireError, httpStatusOf } = require('./rpc/errors.js');
+const { ServerTransport, frameOf, reshaped } = require('./rpc/server-transport.js');
+const { META_HEADER, META_PREFIX, CHANNEL_HEADER, CODEC_HEADER, CODEC_TYPE } = require('./wire.js');
 const { chooseEncoding, markEncoded } = require('./content-encoding.js');
 const { isPromise } = require('./compression/ids.js');
-const { hasBytes, encodeAttachments, isAttachmentsFrame } = require('./attachments.js');
-const { ArgumentError } = require('./errors.js');
+const { hasBytes, encodeAttachments, decodeAttachments, isAttachmentsFrame } = require('./attachments.js');
+const { ArgumentError, WrpcError } = require('./errors.js');
 
 // HSTS for the host that answered, and no more than that: this used to say
 // `includeSubdomains; preload` on every response — a commitment for the whole
@@ -158,15 +166,18 @@ const allowedBy = (verdict) => {
   return false;
 };
 
-const buildHeaders = (cors, origin, revision = 1, hsts = undefined) => {
+// `codecs`: the tokens of a negotiated packet codec this server speaks on
+// HTTP, as the `wrpc-codec` value — or null for none.
+const buildHeaders = (cors, origin, revision = 1, hsts = undefined, codecs = null) => {
   const headers = {
     ...(hsts === false ? PLAIN_HEADERS : SECURITY_HEADERS),
     'Access-Control-Allow-Methods': cors?.methods ?? DEFAULT_CORS_METHODS,
     'Access-Control-Allow-Headers': allowedHeaders(cors),
-    'Access-Control-Expose-Headers': 'wrpc-version',
+    'Access-Control-Expose-Headers': codecs === null ? 'wrpc-version' : `wrpc-version, ${CODEC_HEADER}`,
   };
   if (typeof hsts === 'string') headers[HSTS] = hsts;
   if (revision === 2) headers['wrpc-version'] = '2';
+  if (codecs !== null) headers[CODEC_HEADER] = codecs;
   if (!cors || !cors.origins) {
     headers['Access-Control-Allow-Origin'] = '*';
     return headers;
@@ -216,6 +227,22 @@ const bodyBytes = (data) => {
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 };
 
+// Whether a batch's answers hold bytes: an answer whose payload is an
+// attachments frame, or one nothing serialized (an error) that carries them.
+const batchHoldsBytes = (ordered) => {
+  for (let i = 0; i < ordered.length; i++) {
+    const { packet, serialized } = ordered[i];
+    if (serialized === null ? hasBytes(packet) : serialized.payload instanceof Uint8Array) return true;
+  }
+  return false;
+};
+
+// One answer of a batch as the object an attachments frame is made of.
+const objectOf = ({ packet, serialized }) => {
+  if (serialized !== null && serialized.payload instanceof Uint8Array) return decodeAttachments(serialized.payload);
+  return reshaped(packet, serialized);
+};
+
 // The same without HSTS, for `http: { hsts: false }` — built once, so a
 // response under that option is a spread like any other, never a `delete`.
 const PLAIN_HEADERS = withoutHeader(SECURITY_HEADERS, HSTS);
@@ -237,10 +264,15 @@ class ServerHttpTransport extends ServerTransport {
   #rest = null;
 
   #status = null;
+  // The scheme a 401 names in WWW-Authenticate — the host's `auth.challenge`,
+  // set by the core on the transports of a host with a per-call gate.
+  challenge = null;
   // The normalized `http.compression` option (content-encoding.js), or null:
   // the core hands it to the transports it builds for real answers.
   #compression = null;
   #failed = null;
+  // `unwritable(id, error)`: told of an answer of a batch nobody could write.
+  #unwritable = null;
 
   constructor(call, options = {}) {
     super(call.remoteAddress ?? '');
@@ -250,13 +282,37 @@ class ServerHttpTransport extends ServerTransport {
     if (options.compression) this.#compression = options.compression;
     // `failed(coding, error)`: the core's reporter for an encoder that threw.
     if (options.failed) this.#failed = options.failed;
+    if (options.unwritable) this.#unwritable = options.unwritable;
     if (Array.isArray(options.batch)) this.#batch = options.batch;
     if (options.rest) {
       this.#rest = options.rest;
       // A declared route's static response headers, applied once here so
       // every answer — result or error — carries them.
-      if (options.rest.headers) Object.assign(this.headers, options.rest.headers);
+      const { headers } = options.rest;
+      for (const name in headers) this.#put(name, headers[name]);
     }
+  }
+
+  // Whether the host answers errors itself (`rest.fail`): no onSend hook is
+  // handed one then.
+  get ownsErrors() {
+    return typeof this.#rest?.fail === 'function';
+  }
+
+  // An error of a route whose host has a format of its own for one: handed
+  // over whole, as it was thrown.
+  error(code = 500, options = {}) {
+    if (!this.ownsErrors) return super.error(code, options);
+    if (this.#responded) return true;
+    this.#responded = true;
+    // What was set for this answer goes with the error, its type aside: the
+    // body is the host's to write.
+    const headers = { ...this.headers };
+    for (const name in headers) if (name.toLowerCase() === 'content-type') delete headers[name];
+    if (this.#setCookies.length > 0) headers['Set-Cookie'] = this.#setCookies;
+    this.#rest.fail(options.error ?? new WrpcError(STATUS_CODES[code] ?? 'Unknown error', { code }), code, headers);
+    this.emit('close');
+    return true;
   }
 
   // The `context.http.setHeader` seam: one header onto this response,
@@ -269,13 +325,67 @@ class ServerHttpTransport extends ServerTransport {
     if (this.#responded) throw headersSent('setHeader');
     const text = String(value);
     checkHeader(name, text, 'setHeader', ArgumentError);
-    // One header per name, whatever the spelling: a second call under
-    // another case replaces the first rather than sending both.
+    this.#put(name, text);
+  }
+
+  // One header per name, whatever the spelling: one set under another case
+  // replaces the first rather than sending both.
+  #put(name, value) {
     const lower = name.toLowerCase();
     for (const key in this.headers) {
       if (key !== name && key.toLowerCase() === lower) delete this.headers[key];
     }
-    this.headers[name] = text;
+    this.headers[name] = value;
+  }
+
+  get #contentType() {
+    for (const key in this.headers) if (key.toLowerCase() === 'content-type') return this.headers[key];
+    return undefined;
+  }
+
+  // What was said in JSON says so, whatever the handler set for its result.
+  #writeJson(text, status) {
+    if (!isJsonType(this.#contentType)) this.#put('Content-Type', 'application/json; charset=utf-8');
+    return this.write(text, status);
+  }
+
+  /**
+   * An endpoint's result that is no JSON, as the Serialization stage hands
+   * it on: text under a type of its own, bytes, a stream where the host
+   * sends one. Null for every other, and wherever a body codec or a schema
+   * writes the answer.
+   */
+  ownBody(result) {
+    const kind = kindOf(result);
+    if (kind === null) return null;
+    const rest = this.#rest;
+    if (rest === null || (rest.codec ?? null) !== null) return null;
+    if (!leavesAsIs(kind, this.#contentType, rest.isHosted === true)) return null;
+    const isPayload = kind !== 'stream';
+    const own = { field: 'result', payload: isPayload ? result : undefined, projected: true, isOwn: true };
+    if (!isPayload) own.stream = result;
+    return own;
+  }
+
+  #sendOwn({ payload, stream }, status) {
+    if (status === 204) {
+      discard(stream ?? null);
+      return this.write('', 204);
+    }
+    // Bytes with no type of their own: never the JSON of the default.
+    const isTyped = typeof payload === 'string' || !isJsonType(this.#contentType);
+    if (!isTyped) this.#put('Content-Type', 'application/octet-stream');
+    if (stream === undefined) return this.#writeCacheable(payload, status, true);
+    if (this.#responded) {
+      discard(stream);
+      return true;
+    }
+    this.#responded = true;
+    const headers = { ...this.headers };
+    if (this.#setCookies.length > 0) headers['Set-Cookie'] = this.#setCookies;
+    this.#respond({ status, headers, body: stream });
+    this.emit('close');
+    return true;
   }
 
   // The `context.http.status` seam: the success status of THIS response
@@ -298,44 +408,151 @@ class ServerHttpTransport extends ServerTransport {
   // until the last one arrives and then emitted in the order the packets
   // were sent, so a caller can zip requests to responses positionally
   // without depending on how fast each handler happened to be.
-  // Both special modes ignore `text` deliberately: batch mode collects the
-  // OBJECTS to re-order and re-serialize as one frame, and REST mode writes
-  // the bare result rather than the callback envelope the text carries.
-  send(packet, code = 200, text = null) {
-    if (this.#rest && packet.type === 'callback') {
-      // The REST body codec (codec.rest) encodes VALUES — the plain result
-      // and the wire error object — never envelopes. Absent, JSON as ever.
-      const codec = this.#rest.codec ?? null;
-      if (packet.error) {
-        return this.write(codec ? codec.encode(packet.error) : JSON.stringify(packet.error), packet.error.code ?? code);
-      }
-      // A REST body is a plain value with no frame to carry bytes in: a
-      // result holding them needs codec.rest, and says so instead of
-      // shipping the objects JSON makes of typed arrays.
-      if (codec === null && this.attachments !== false && hasBytes(packet.result)) {
-        const error = { message: 'Binary results on REST need codec.rest', code: 501 };
-        return this.write(JSON.stringify(error), 501);
-      }
-      const status = this.#status ?? this.#rest.status ?? 200;
-      // 204 promises "no content": the result (if any) is discarded on the
-      // wire by contract, not by accident.
-      if (status === 204) return this.write('', 204);
-      return this.#writeCacheable(restBody(codec, packet.result), status);
-    }
-    if (!this.#batch) return super.send(packet, code, text);
+  // Both special modes keep the packet beside what the Serialization stage
+  // made of its payload (`serialized`): batch mode splices each answer's
+  // payload into one frame, and REST mode writes the bare payload rather
+  // than the callback envelope around it.
+  send(packet, code = 200, serialized = null) {
+    if (this.#rest && packet.type === 'callback') return this.#sendRest(packet, code, serialized);
+    if (!this.#batch) return super.send(packet, packet.error ? httpStatusOf(code) : code, serialized);
     if (this.#responded) return true;
-    this.#collected.push(packet);
+    this.#collected.push({ packet, serialized });
     if (this.#collected.length < this.#batch.length) return true;
-    const ordered = this.#ordered();
-    return this.write(this.#encodeBatch(ordered), 200);
+    return this.write(this.#batchBody(this.#ordered()), 200);
+  }
+
+  // The batch as one body. An answer nobody can write — a BigInt in it, a
+  // cycle — is found only here, when the last of them has come: it is a 500
+  // of its own, or its error without the details, and the others are what
+  // they were. The whole request went unanswered for it.
+  #batchBody(ordered) {
+    try {
+      return this.#encodeBatch(ordered);
+    } catch {
+      for (let i = 0; i < ordered.length; i++) {
+        try {
+          this.#encodeBatch([ordered[i]]);
+        } catch (error) {
+          const { id, error: wire } = ordered[i].packet;
+          this.#unwritable?.(id, error);
+          const said = wire && ordered[i].serialized === null ? { message: wire.message, code: wire.code } : null;
+          ordered[i] = {
+            packet: { type: 'callback', id, error: said ?? wireError(wire?.code ?? 500) },
+            serialized: null,
+          };
+        }
+      }
+      return this.#encodeBatch(ordered);
+    }
+  }
+
+  // The REST body codec (codec.rest) encodes VALUES — the plain result and
+  // the wire error object — never envelopes. Absent, JSON as ever: the
+  // payload the Serialization stage wrote, a serializer's projection where
+  // the procedure has one.
+  #sendRest(packet, code, serialized) {
+    const codec = this.#rest.codec ?? null;
+    if (packet.error) {
+      // As an onSend hook left it, where one was handed the error.
+      const status = httpStatusOf(packet.error.code ?? code);
+      const text = serialized === null ? undefined : serialized.payload;
+      if (codec) return this.write(codec.encode(text === undefined ? packet.error : JSON.parse(text)), status);
+      return this.#writeJson(text ?? JSON.stringify(packet.error), status);
+    }
+    if (serialized !== null && serialized.isOwn === true) {
+      return this.#sendOwn(serialized, this.#status ?? this.#rest.status ?? 200);
+    }
+    const payload = serialized === null ? null : serialized.payload;
+    // A REST body is a plain value with no frame to carry bytes in: a
+    // result holding them needs codec.rest, and says so instead of
+    // shipping the objects JSON makes of typed arrays.
+    const framed =
+      payload instanceof Uint8Array || (serialized === null && this.attachments !== false && hasBytes(packet.result));
+    if (codec === null && framed) {
+      const message = 'Binary results on REST need codec.rest, or a Content-Type of their own';
+      return this.#writeJson(JSON.stringify({ message, code: 501 }), 501);
+    }
+    const status = this.#status ?? this.#rest.status ?? 200;
+    // 204 promises "no content": the result (if any) is discarded on the
+    // wire by contract, not by accident.
+    if (status === 204) return this.write('', 204);
+    // A result written by its schema, for a caller that asked for the
+    // codec's type (protocol.md#rest-bodies) — the result, not a projection.
+    // An onSend hook that replaced the payload has the last word: its text
+    // is the body, whoever asked for the typed one.
+    const { typed } = this.#rest;
+    const hooked = serialized !== null && serialized.replaced === true;
+    if (typed !== undefined && typed !== null && packet.result !== undefined && !hooked) {
+      const wire = this.#typedResult(typed, packet.result);
+      if (wire !== null) {
+        this.headers['Content-Type'] = `${CODEC_TYPE}; schema=${typed.id}`;
+        return this.#writeCacheable(JSON.stringify(wire), status);
+      }
+    }
+    if (payload === null || payload === undefined) return this.#writeCacheable(restBody(codec, packet.result), status);
+    if (codec === null) return this.#writeCacheable(payload, status);
+    // A body codec encodes the value: the projected one where a serializer
+    // or a hook wrote the payload.
+    const value = serialized.projected ? reshaped(packet, serialized).result : packet.result;
+    return this.#writeCacheable(codec.encode(value === undefined ? null : value), status);
+  }
+
+  // A result by its schema — or null for one the schema does not describe:
+  // it leaves as the JSON every caller reads, and `rest.untyped` is told.
+  #typedResult(typed, result) {
+    try {
+      return typed.encode(result);
+    } catch (error) {
+      this.#rest.untyped?.(error);
+      return null;
+    }
   }
 
   // One batch answer: the codec's framing, an attachments frame when any
-  // answer holds bytes, JSON otherwise.
+  // answer holds bytes, the answers' payloads spliced into one JSON array
+  // otherwise.
   #encodeBatch(ordered) {
-    if (this.codec) return this.codec.encode(ordered);
-    if (this.attachments !== false && hasBytes(ordered)) return encodeAttachments(ordered);
-    return JSON.stringify(ordered);
+    const { codec } = this;
+    if (codec?.negotiated === true) return this.#encodeCodedBatch(codec, ordered);
+    if (this.codec) {
+      const packets = [];
+      for (let i = 0; i < ordered.length; i++) packets.push(reshaped(ordered[i].packet, ordered[i].serialized));
+      return this.codec.encode(packets);
+    }
+    if (this.attachments !== false && batchHoldsBytes(ordered)) {
+      const packets = [];
+      for (let i = 0; i < ordered.length; i++) packets.push(objectOf(ordered[i]));
+      return encodeAttachments(packets);
+    }
+    let text = '[';
+    for (let i = 0; i < ordered.length; i++) {
+      const { packet, serialized } = ordered[i];
+      if (i > 0) text += ',';
+      text += serialized === null ? JSON.stringify(packet) : frameOf(packet, serialized);
+    }
+    return `${text}]`;
+  }
+
+  // The same under a negotiated codec: its wire, its payloads spliced in —
+  // and the attachments frame it writes when any answer holds bytes.
+  #encodeCodedBatch(codec, ordered) {
+    const packets = [];
+    if (this.attachments !== false && batchHoldsBytes(ordered)) {
+      for (let i = 0; i < ordered.length; i++) {
+        const { packet, serialized } = ordered[i];
+        const frame = serialized !== null && serialized.payload instanceof Uint8Array;
+        packets.push(frame ? codec.decode(serialized.payload) : reshaped(packet, serialized));
+      }
+      return codec.encode(packets, null, true);
+    }
+    const serialized = [];
+    for (let i = 0; i < ordered.length; i++) {
+      // The codec has a slot for a payload; an error is its envelope's.
+      const isError = ordered[i].serialized !== null && ordered[i].serialized.field === 'error';
+      packets.push(isError ? reshaped(ordered[i].packet, ordered[i].serialized) : ordered[i].packet);
+      serialized.push(isError ? null : ordered[i].serialized);
+    }
+    return codec.encode(packets, serialized);
   }
 
   #ordered() {
@@ -346,7 +563,7 @@ class ServerHttpTransport extends ServerTransport {
     const batch = this.#batch;
     for (let i = 0; i < batch.length; i++) {
       let index = 0;
-      while (index < pending.length && pending[index].id !== batch[i]) index++;
+      while (index < pending.length && pending[index].packet.id !== batch[i]) index++;
       if (index === pending.length) continue;
       answers.push(pending[index]);
       pending.splice(index, 1);
@@ -364,7 +581,7 @@ class ServerHttpTransport extends ServerTransport {
     const collected = this.#collected;
     const byId = new Map();
     for (let i = 0; i < collected.length; i++) {
-      const { id } = collected[i];
+      const { id } = collected[i].packet;
       const bucket = byId.get(id);
       if (bucket === undefined) byId.set(id, [i]);
       else bucket.push(i);
@@ -386,7 +603,7 @@ class ServerHttpTransport extends ServerTransport {
   // as the policy decides once the session is known, a weak ETag over the
   // body, and 304 for a matching If-None-Match — HEAD and GET alike, since
   // the host strips a HEAD body itself.
-  #writeCacheable(body, status) {
+  #writeCacheable(body, status, isOwn = false) {
     const rest = this.#rest;
     const policy =
       rest.cache && status >= 200 && status < 300
@@ -396,14 +613,14 @@ class ServerHttpTransport extends ServerTransport {
             cookies: this.#setCookies.length > 0,
           })
         : null;
-    if (policy === null) return this.write(body, status);
+    if (policy === null) return this.write(body, status, isOwn);
     this.headers['Cache-Control'] = policy.control;
-    if (!policy.etag) return this.write(body, status);
+    if (!policy.etag) return this.write(body, status, isOwn);
     const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body);
     const etag = `W/"${crypto.createHash('sha1').update(bytes).digest('base64url')}"`;
     this.headers['ETag'] = etag;
     if (matchesEtag(this.call.headers?.['if-none-match'], etag)) return this.write('', 304);
-    return this.write(bytes, status);
+    return this.write(bytes, status, isOwn);
   }
 
   // The one funnel every HTTP answer leaves through — packet, batch, REST,
@@ -414,14 +631,17 @@ class ServerHttpTransport extends ServerTransport {
   // goes to zlib's threadpool and the response is written from the
   // callback — `responded` is already true, so a second write and a close
   // racing it are no-ops either way.
-  write(data, httpCode = 200) {
+  write(data, httpCode = 200, isOwn = false) {
     if (this.#responded) return true;
     this.#responded = true;
     const body = bodyBytes(data);
     const headers = { ...this.headers };
+    if (httpCode === 401 && this.challenge !== null) headers['WWW-Authenticate'] = this.challenge;
     // An attachments frame is bytes, and says so — a client reads the body
-    // as bytes only under this type.
-    if (typeof data !== 'string' && isAttachmentsFrame(body)) headers['Content-Type'] = 'application/octet-stream';
+    // as bytes only under this type. A file may begin like one, and is none.
+    if (typeof data !== 'string' && !isOwn && isAttachmentsFrame(body)) {
+      headers['Content-Type'] = 'application/octet-stream';
+    }
     if (this.#setCookies.length > 0) headers['Set-Cookie'] = this.#setCookies;
     const compression = this.#compression;
     const encoder =
@@ -506,14 +726,15 @@ class ServerHttpTransport extends ServerTransport {
     if (!this.#batch) return void this.error(503);
     const message = STATUS_CODES[503];
     const answered = new Set();
-    for (let i = 0; i < this.#collected.length; i++) answered.add(this.#collected[i].id);
+    for (let i = 0; i < this.#collected.length; i++) answered.add(this.#collected[i].packet.id);
     for (const id of this.#batch) {
       if (answered.has(id)) continue;
       answered.add(id);
-      this.#collected.push({ type: 'callback', id: typeof id === 'string' ? id : '', error: { message, code: 503 } });
+      const isId = typeof id === 'string' || typeof id === 'number';
+      const packet = { type: 'callback', id: isId ? id : '', error: { message, code: 503 } };
+      this.#collected.push({ packet, serialized: null });
     }
-    const ordered = this.#ordered();
-    this.write(this.#encodeBatch(ordered), 503);
+    this.write(this.#batchBody(this.#ordered()), 503);
   }
 }
 

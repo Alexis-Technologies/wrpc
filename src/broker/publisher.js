@@ -18,7 +18,7 @@ const { SPAN_KIND_PRODUCER, TRACEPARENT, TRACESTATE } = require('../telemetry/sh
 const { capabilityOf, brokerName, isBrokerLog, isBrokerQueue } = require('./port.js');
 const { createBrokerSealing } = require('./sealing.js');
 const { rpcOf } = require('./host.js');
-const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
+const { ConfigError, ArgumentError, WrpcError, statusIn } = require('../errors.js');
 
 const isValidatorShape = (value) =>
   typeof value === 'function' || (typeof value === 'object' && value !== null && '~standard' in value);
@@ -125,7 +125,7 @@ const createPublisher = (server, broker, table = {}, options = {}) => {
           return to === 'log' ? result : undefined;
         } catch (error) {
           otel.recordBrokerPublish(system, 'error');
-          otel.recordError(handle, error, typeof error.code === 'number' ? error.code : 500);
+          otel.recordError(handle, error, statusIn(error) ?? 500);
           throw error;
         } finally {
           otel.endSpan(handle);

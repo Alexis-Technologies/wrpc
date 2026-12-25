@@ -184,7 +184,9 @@ describe('interop with the published 2.0.1', () => {
     await waitFor(() => second.closed, 'the refusal never reached the writable');
     assert.deepStrictEqual([second.error.code, second.error.message], [429, 'Too many open streams']);
     assert.deepStrictEqual(await client.api.echo.say({ at: 5 }), { at: 5 });
-    // One more error than against this tree's server: 2.0.1 answers the terminate.
+    // One more error than against this tree's server: 2.0.1 answers the
+    // terminate, before the call behind it or after.
+    await waitFor(() => escalated.length > 0, 'the answer of 2.0.1 to the terminate');
     assert.strictEqual(escalated.length, 1);
     assert.strictEqual(escalated[0].code, 400);
     assert.match(escalated[0].message, /is not initialized/);

@@ -69,6 +69,7 @@ describe('hooks', () => {
       {
         hooks: {
           onRequest: hookFor('onRequest'),
+          preParsing: hookFor('preParsing'),
           preValidation: hookFor('preValidation'),
           preHandler: hookFor('preHandler'),
           preSerialization: hookFor('preSerialization'),
@@ -79,7 +80,7 @@ describe('hooks', () => {
     const { url } = await boot(t, router);
     const client = await connect(t, url);
     await client.load('unit');
-    for (const phase of ['onRequest', 'preValidation', 'preHandler', 'preSerialization', 'onSend']) {
+    for (const phase of ['onRequest', 'preParsing', 'preValidation', 'preHandler', 'preSerialization', 'onSend']) {
       failAt.phase = phase;
       await assert.rejects(
         client.api.unit.run(),
@@ -112,6 +113,54 @@ describe('hooks', () => {
     assert.strictEqual(await client.api.unit.who(), 'acme');
   });
 
+  it('should run preParsing after access on calls, feeds and events, its answer replacing the raw payload', async (t) => {
+    const seen = [];
+    const replacing = (kind) => async (_context, raw, extra) => {
+      seen.push([kind, raw, extra.format, extra.part]);
+      return JSON.stringify({ ...JSON.parse(raw), [kind]: true });
+    };
+    const router = defineRouter({
+      unit: {
+        hooks: { preParsing: replacing('unit') },
+        echo: procedure({ access: 'public', preParsing: replacing('procedure'), handler: async (_c, args) => args }),
+        feed: procedure.subscription({
+          access: 'public',
+          async *handler(_context, args) {
+            yield args;
+          },
+        }),
+        guarded: procedure({ handler: async () => 'never' }),
+        old: procedure({ access: 'public', preParsing: async () => ({ parsed: true }), handler: async () => 'never' }),
+        on: { note: { access: 'public', handler: async (_context, data) => void seen.push(['event', data]) } },
+      },
+    });
+    const { url } = await boot(t, router);
+    const client = await connect(t, url);
+    await client.load('unit');
+    seen.length = 0;
+    assert.deepStrictEqual(await client.api.unit.echo({ n: 1 }), { n: 1, unit: true, procedure: true });
+    assert.deepStrictEqual(seen, [
+      ['unit', '{"n":1}', 'json', 'args'],
+      ['procedure', '{"n":1,"unit":true}', 'json', 'args'],
+    ]);
+    const values = [];
+    for await (const value of client.api.unit.feed.iterate({ m: 2 })) values.push(value);
+    assert.deepStrictEqual(values, [{ m: 2, unit: true }]);
+    seen.length = 0;
+    client.sendEvent('unit/note', { e: 3 });
+    await waitFor(() => seen.some(([kind]) => kind === 'event'));
+    assert.deepStrictEqual(seen, [
+      ['unit', '{"e":3}', 'json', 'data'],
+      ['event', { e: 3, unit: true }],
+    ]);
+    // A call refused at the access check never reaches preParsing.
+    seen.length = 0;
+    await assert.rejects(client.api.unit.guarded(), (error) => error.code === 403);
+    assert.deepStrictEqual(seen, []);
+    // The parsed object a 3.x hook answered is refused, not parsed as text.
+    await assert.rejects(client.api.unit.old({}), (error) => error.code === 500);
+  });
+
   it('should pass the phase payloads and keep their ordering around validation', async (t) => {
     const seen = [];
     const router = defineRouter({
@@ -138,7 +187,12 @@ describe('hooks', () => {
     ]);
   });
 
-  it('should let preSerialization reshape the result and onSend mutate the packet', async (t) => {
+  it('should let preSerialization reshape the result and onSend replace the payload it is handed', async (t) => {
+    const seen = [];
+    // Not strict, like a hook in a CommonJS file without the directive: only
+    // the Function constructor writes such code inside this strict file.
+    // oxlint-disable-next-line no-new-func
+    const redact = new Function('packet', 'delete packet.result.token;');
     const router = defineRouter(
       {
         unit: {
@@ -146,6 +200,9 @@ describe('hooks', () => {
             access: 'public',
             handler: async () => ({ user: 'ada', password: 'hunter2' }),
           }),
+          mutating: procedure({ access: 'public', handler: async () => ({ n: 1 }) }),
+          redacting: procedure({ access: 'public', handler: async () => ({ user: 'ada', token: 't0k3n' }) }),
+          wrong: procedure({ access: 'public', handler: async () => ({ n: 2 }) }),
         },
       },
       {
@@ -155,16 +212,32 @@ describe('hooks', () => {
             void password;
             return safe;
           },
-          onSend: async (_context, packet) => {
-            packet.result = { ...packet.result, stamped: true };
+          onSend: async (context, packet, payload) => {
+            seen.push([Object.keys(packet), packet.type, typeof payload, Object.isFrozen(packet)]);
+            if (context.method === 'unit/mutating') packet.result = { changed: true };
+            if (context.method === 'unit/redacting') return void redact(packet);
+            if (context.method === 'unit/wrong') return { not: 'a payload' };
+            return JSON.stringify({ ...JSON.parse(payload), stamped: true });
           },
         },
       },
     );
-    const { url } = await boot(t, router);
+    const { url } = await boot(t, router, { logger: false });
     const client = await connect(t, url);
     await client.load('unit');
+    seen.length = 0;
     assert.deepStrictEqual(await client.api.unit.secret(), { user: 'ada', stamped: true });
+    // The packet says which answer this is, and holds no result: the payload
+    // is the result, already written.
+    assert.deepStrictEqual(seen, [[['type', 'id'], 'callback', 'string', true]]);
+    // A write to it throws, and the call answers 500 instead of sending what
+    // the hook meant to change —
+    await assert.rejects(client.api.unit.mutating(), (error) => error.code === 500);
+    // — and so does a 3.x hook that redacts the result in place, in code that
+    // is not strict too: `packet.result` is not there to be changed quietly
+    // while the payload leaves as it was written.
+    await assert.rejects(client.api.unit.redacting(), (error) => error.code === 500);
+    await assert.rejects(client.api.unit.wrong(), (error) => error.code === 500);
   });
 
   it('should fire the observational phases and never break the call', async (t) => {

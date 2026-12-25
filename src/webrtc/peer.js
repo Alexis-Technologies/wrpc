@@ -20,7 +20,7 @@
 // `held` used to be public methods marked @internal, absent from the types
 // and callable all the same.
 
-const { Emitter, normalizeWaterMarks } = require('../utils.js');
+const { Emitter, normalizeWaterMarks, isNegotiatedCodec } = require('../utils.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
 const { isRtcAdapter, createW3cAdapter } = require('./port.js');
@@ -32,6 +32,7 @@ const { isSignaler, isSignalMessage } = require('./signaler.js');
 const { isPeerId } = require('./ids.js');
 const { createAssertionVerifier, sdpFingerprint, isAssertion, AssertionError, outcomeOf } = require('./assertions.js');
 const { normalizeCompression } = require('../compression/index.js');
+const { NO_KEYS, checkKeys } = require('../options.js');
 const { ConfigError, ArgumentError, ClosedError } = require('../errors.js');
 
 // Signals held for a peer whose accept() has not answered yet; past it
@@ -102,7 +103,9 @@ class WrpcPeer extends Emitter {
       assertions = null,
       logger = false,
       telemetry = null,
+      ...rest
     } = options;
+    checkKeys(rest, NO_KEYS, 'WrpcPeer: options');
     if (!isSignaler(signaler)) throw new ConfigError('WrpcPeer: options.signaler must satisfy the Signaler contract');
     if (assertions !== null && (typeof assertions !== 'object' || Array.isArray(assertions))) {
       throw new ConfigError('WrpcPeer: options.assertions must be an object');
@@ -257,10 +260,20 @@ class WrpcPeer extends Emitter {
   // What every description this peer sends announces: its codecs, and
   // which of its halves read framed messages (`f`: 1 the host, 2 the
   // client) — each end of a link sends a frame only where the other said so.
+  // And the tokens of each half's negotiated packet codec (`codec`: `host`,
+  // `client`), of which each direction of a link takes the first of its
+  // host's list its client's holds — the server's rule, which both ends of
+  // the link can apply (protocol.md#packet-codecs).
   #caps() {
     const client = this.#clientOptions;
-    const f = (this.#host?.revision === 2 ? 1 : 0) | (client.attachments !== false && !client.codec ? 2 : 0);
-    return this.#compression === null ? { f } : { enc: this.#compression.ids, f };
+    const negotiated = isNegotiatedCodec(client.codec);
+    const reads = client.attachments !== false && (!client.codec || negotiated);
+    const f = (this.#host?.revision === 2 ? 1 : 0) | (reads ? 2 : 0);
+    const caps = this.#compression === null ? { f } : { enc: this.#compression.ids, f };
+    const host = this.#host?.revision === 2 ? (this.#host.negotiatedCodec?.offers('webrtc') ?? []) : [];
+    const own = negotiated && reads ? client.codec.offers('webrtc') : [];
+    if (host.length > 0 || own.length > 0) caps.codec = { host, client: own };
+    return caps;
   }
 
   /**

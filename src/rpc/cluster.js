@@ -9,6 +9,8 @@ const { DISABLED, SPAN_KIND_CONSUMER } = require('../telemetry/shared.js');
 const { hasBytes, encodeAttachments, ENVELOPE_DEPTH } = require('../attachments.js');
 const { ReplayWindow, DEFAULT_REPLAY_WINDOW } = require('../encryption/envelope.js');
 const { ConfigError, ArgumentError, ProtocolError } = require('../errors.js');
+const { isJsonValue, normalizeAuth } = require('../auth/policy.js');
+const { clip } = require('./errors.js');
 
 // Cluster: presence, introspection and node-to-node messaging across every
 // wrpc instance sharing a backplane. Built ON TOP of the pub/sub contract
@@ -54,6 +56,8 @@ const DEFAULT_MAX_SKEW = 30_000;
 // with it, and the value is whatever was published to the channel: anything
 // outside this set is one `<unknown>` series, not a series of its own.
 const ENVELOPE_TYPES = new Set(['hello', 'state', 'digest', 'sync', 'delta', 'bye', 'e', 'q', 'a', 'cmd']);
+// What a refusal says of an ask's data to the node that asked.
+const MAX_REFUSAL = 512;
 // Refusal keys remembered for rate-limiting their lines at once (#loud).
 const MAX_REFUSED_KEYS = 1024;
 // Refusals in a row for a sender's clock before it is called 'degraded'.
@@ -113,12 +117,63 @@ const isStringList = (list) => {
   return true;
 };
 
+// The fields of a `revoke` command: absent, or a bounded non-empty string —
+// a token's hash, a subject.
+const MAX_REVOKE_FIELD = 1024;
+const isRevokeField = (value) =>
+  value === undefined || (typeof value === 'string' && value.length > 0 && value.length <= MAX_REVOKE_FIELD);
+// The principal an ask carries on behalf of a caller (`{ as }`): a JSON
+// object, bounded — it rides every envelope of the question.
+const MAX_PRINCIPAL = 4096;
+const CLUSTER_IDENTITIES = new Set(['node', 'principal']);
+
+// `as` is a principal, or the Context of a call (its `principal`).
+const principalOf = (as) => {
+  if (as === undefined || as === null) return null;
+  const principal = Object.hasOwn(as, 'client') && Object.hasOwn(as, 'principal') ? as.principal : as;
+  if (principal === null) return null;
+  const isPlain = typeof principal === 'object' && !Array.isArray(principal) && isJsonValue(principal);
+  if (!isPlain || JSON.stringify(principal).length > MAX_PRINCIPAL) {
+    throw new ArgumentError(`Cluster.ask: options.as must be a JSON object of at most ${MAX_PRINCIPAL} characters`);
+  }
+  return principal;
+};
+
+// A `recheck` command names a subject, and nothing else.
+const isRecheckSpec = ({ subject }) => subject !== undefined && isRevokeField(subject);
+
+// `reason`: 'expired' for a token that was renewed; anything else — an older
+// peer's silence included — is a revocation.
+const isRevokeSpec = ({ token, subject, except, reason }) =>
+  (token !== undefined || subject !== undefined) &&
+  isRevokeField(reason) &&
+  isRevokeField(token) &&
+  isRevokeField(subject) &&
+  isRevokeField(except);
+
 // The instance a prefixed client id belongs to: everything before the first
 // dot. A standalone Client's id has no dot and no instance — not addressable.
 const instanceOfClientId = (id) => {
   if (typeof id !== 'string') return null;
   const dot = id.indexOf('.');
   return dot > 0 ? id.slice(0, dot) : null;
+};
+
+const SCHEMA_PARTS = new Set(['data', 'returns']);
+
+// A responder's `schema`, its two parts and nothing else: a part misspelled
+// would be a check nobody makes.
+const schemaOf = (schema, name) => {
+  if (schema === undefined || schema === null) return {};
+  const label = `Cluster.respond('${name}')`;
+  if (typeof schema !== 'object' || Array.isArray(schema)) {
+    throw new ConfigError(`${label}: schema must be { data?, returns? }`);
+  }
+  const keys = Object.keys(schema);
+  for (let i = 0; i < keys.length; i++) {
+    if (!SCHEMA_PARTS.has(keys[i])) throw new ConfigError(`${label}: unknown key schema.${keys[i]}`);
+  }
+  return schema;
 };
 
 class Cluster extends Emitter {
@@ -155,6 +210,7 @@ class Cluster extends Emitter {
   // requestId -> { missing: Set<instance>, answers, errors, expected, timer, resolve }
   #requests = new Map();
   #responders = new Map();
+  #identity = 'node';
   #unsubscribes = [];
   #timer = null;
   #closed = false;
@@ -169,6 +225,8 @@ class Cluster extends Emitter {
    *   join(selector, rooms) / leave(selector, rooms) / disconnect(selector)
    *   event(selector, name, data)   — deliver one event to the selected client(s)
    *   ask(rooms, name, data, timeout, onCount) -> Promise<{answers, errors}>
+   *   revoke({ token?, subject?, except? }) — end the matching sessions here
+   *   recheck({ subject }) -> Promise<number> — ask about a subject's identities here now
    */
   constructor({
     backplane = null,
@@ -206,7 +264,29 @@ class Cluster extends Emitter {
     // anyone to any room. The HMAC turns "can publish" into "can publish
     // AND holds the shared secret". Node-only by construction (node:crypto)
     // — this file never ships to a browser.
-    this.#secret = typeof options.secret === 'string' && options.secret.length > 0 ? options.secret : null;
+    // One that is no secret is refused: a Buffer, or the '' of a variable
+    // nobody set, used to leave the cluster unsigned without a word.
+    const { secret } = options;
+    const isGiven = secret !== undefined && secret !== null;
+    if (isGiven && (typeof secret !== 'string' || secret.length === 0)) {
+      throw new ConfigError('RpcServer: options.cluster.secret must be a non-empty string');
+    }
+    this.#secret = isGiven ? secret : null;
+    // Who an ask runs as on the node that answers it: 'node' (the default,
+    // 3.1's) — the asking node is trusted, and nothing else is said; or
+    // 'principal' — the caller it asks for, checked by the answering node's
+    // auth gate. Signed envelopes are what make a principal worth reading:
+    // without `secret`, anything on the backplane could claim to be anyone.
+    const { identity = 'node' } = options;
+    if (!CLUSTER_IDENTITIES.has(identity)) {
+      throw new ConfigError("Cluster: options.identity must be 'node' or 'principal'");
+    }
+    if (identity === 'principal' && this.#secret === null) {
+      throw new ConfigError(
+        "Cluster: options.identity 'principal' needs options.secret — an unsigned principal is anyone's to claim",
+      );
+    }
+    this.#identity = identity;
     // What a signature alone does not say: WHEN and WHERE. `replay` is new
     // in 2.0, so a value that is not one of its two is a TypeError rather
     // than the lenient fallback the 1.0 options above keep.
@@ -748,32 +828,53 @@ class Cluster extends Emitter {
     if (typeof name !== 'string' || name.length === 0) {
       throw new ArgumentError('Event name must be a non-empty string');
     }
-    return this.#request('emit', { name, data }, options.timeout ?? this.#requestTimeout).then(
-      ({ payloads, incomplete }) => {
-        const answers = [];
-        const errors = [];
-        for (let i = 0; i < payloads.length; i++) {
-          const payload = payloads[i];
-          if (payload && typeof payload === 'object' && 'error' in payload) errors.push(payload.error);
-          else answers.push(payload?.value);
-        }
-        return { answers, errors, incomplete };
-      },
-    );
+    // On behalf of a caller: its principal rides the question, for a node
+    // whose responder runs as one (`identity: 'principal'`).
+    const principal = principalOf(options.as);
+    const args = principal === null ? { name, data } : { name, data, principal };
+    return this.#request('emit', args, options.timeout ?? this.#requestTimeout).then(({ payloads, incomplete }) => {
+      const answers = [];
+      const errors = [];
+      for (let i = 0; i < payloads.length; i++) {
+        const payload = payloads[i];
+        if (payload && typeof payload === 'object' && 'error' in payload) errors.push(payload.error);
+        else answers.push(payload?.value);
+      }
+      return { answers, errors, incomplete };
+    });
   }
 
   /**
    * Registers this node's answer to `cluster.ask(name)` from other nodes.
    * One responder per name: two answers to one question are ambiguous.
+   * `schema: { data, returns }` holds what an ask brings and what the handler
+   * answers, whoever the ask runs as.
    */
-  respond(name, handler) {
+  respond(name, handler, options = {}) {
     if (typeof handler !== 'function') {
       throw new ArgumentError('Cluster.respond: handler must be a function');
     }
     if (this.#responders.has(name)) {
       throw new ArgumentError(`Duplicate responder for '${name}'`);
     }
-    this.#responders.set(name, handler);
+    // The handler's level of the auth policy: `identity` overrides the
+    // cluster's, the rest stands under the server's level as a procedure's
+    // does — `authorize` and `authz` decide the principal's right to ask.
+    const auth = normalizeAuth(options.auth, 'cluster', `Cluster.respond('${name}')`);
+    // `auth: false` is the responder that opts out: the asking node is
+    // trusted, as without a policy.
+    const identity = auth?.clusterIdentity ?? (auth?.enabled === false ? 'node' : this.#identity);
+    if (identity === 'principal' && this.#secret === null) {
+      throw new ConfigError(`Cluster.respond('${name}'): identity 'principal' needs cluster.secret`);
+    }
+    const { data = null, returns = null } = schemaOf(options.schema, name);
+    this.#responders.set(name, {
+      handler,
+      auth,
+      identity,
+      checkData: data === null ? null : this.#local.check(name, 'data', data),
+      checkAnswer: returns === null ? null : this.#local.check(name, 'returns', returns),
+    });
   }
 
   unrespond(name) {
@@ -835,6 +936,40 @@ class Cluster extends Emitter {
   }
 
   /**
+   * Ends sessions on every instance — this one too: `{ token }` the sessions
+   * of a token's HASH (never the token itself: a backplane is not where a
+   * credential travels), `{ subject, except }` those of a principal id but
+   * the one token hash `except` names. The per-call auth gate's revocation
+   * (`RpcServer#revoke`, a logout under `auth.revocation: 'broadcast'`).
+   * Fire-and-forget; an instance older than 4.0 ignores the op.
+   */
+  revoke(spec) {
+    if (!isRevokeSpec(spec)) throw new ArgumentError('Cluster.revoke: a token hash or a subject, as strings');
+    const args = {};
+    if (spec.token !== undefined) args.token = spec.token;
+    if (spec.subject !== undefined) args.subject = spec.subject;
+    if (spec.except !== undefined) args.except = spec.except;
+    if (spec.reason === 'expired') args.reason = spec.reason;
+    if (spec.done === true) args.done = true;
+    this.#command('revoke', {}, args);
+  }
+
+  /**
+   * Asks every instance — this one too — about a subject's identities now,
+   * rather than at their next `revalidate`: their rows are read again and
+   * what they admitted takes its admission (`RpcServer#recheck`). Settles
+   * with how many identities THIS instance asked about; the others hear it
+   * fire-and-forget, and an instance older than 4.0 ignores the op.
+   */
+  recheck(spec) {
+    if (!isRecheckSpec(spec)) throw new ArgumentError('Cluster.recheck: a subject, as a string');
+    const args = { subject: spec.subject };
+    const here = this.#local.recheck(args);
+    if (this.#backplane && !this.#closed) this.#post(CLUSTER_CHANNEL, { t: 'cmd', op: 'recheck', sel: {}, ...args });
+    return here;
+  }
+
+  /**
    * One event to ONE client, wherever it is connected: the id names the
    * instance, so this is an addressed command — one publish, one receiver
    * — never a broadcast-and-filter. `room` narrows delivery to a client
@@ -865,6 +1000,8 @@ class Cluster extends Emitter {
     else if (op === 'leave') this.#local.leave(selector, args.rooms);
     else if (op === 'disconnect') this.#local.disconnect(selector);
     else if (op === 'event') this.#local.event(selector, args.name, args.data);
+    else if (op === 'revoke') this.#local.revoke(args);
+    else if (op === 'recheck') void this.#local.recheck({ subject: args.subject });
     else return false;
     return true;
   }
@@ -1000,7 +1137,7 @@ class Cluster extends Emitter {
       // them — and is not walked; an answer is the application's.
       this.#post(instanceChannel(from), { t: 'a', a: requestId, fin, payload }, op === 'fetch' ? undefined : payload);
     };
-    const run = () => {
+    const run = (handle) => {
       if (op === 'fetch') {
         const list = this.#local.descriptors(args.sel ?? {});
         // A truncated reply says so — silent truncation is the one thing
@@ -1013,7 +1150,7 @@ class Cluster extends Emitter {
         }
         return { list };
       }
-      if (op === 'emit') return this.#respondTo(args, from);
+      if (op === 'emit') return this.#respondTo(args, from, handle);
       if (op === 'bask') {
         const { rooms, name, data, timeout } = args;
         return this.#local.ask(rooms ?? null, name, data, timeout, (count) => reply({ count }, false));
@@ -1027,10 +1164,12 @@ class Cluster extends Emitter {
     const stub = { transportKind: 'backplane', persistent: true };
     this.#otel.withSpan({ client: stub, packet: envelope, target: `cluster/${op}`, kind: SPAN_KIND_CONSUMER }, (h) =>
       Promise.resolve()
-        .then(run)
+        .then(() => run(h))
         .then(
           (payload) => {
-            this.#otel.endSpan(h, { 'wrpc.status': 'ok' });
+            // An ask that was refused, or whose responder threw, is answered
+            // with an error: its span used to say 'ok'.
+            this.#otel.endSpan(h, { 'wrpc.status': payload?.error === undefined ? 'ok' : 'error' });
             reply(payload, true);
           },
           (error) => {
@@ -1043,12 +1182,51 @@ class Cluster extends Emitter {
     );
   }
 
-  async #respondTo(args, from) {
+  async #respondTo(args, from, handle) {
     const responder = this.#responders.get(args.name);
     if (!responder) return { error: `No responder for '${args.name}'` };
+    const { name } = args;
+    const { handler, auth, identity, checkData, checkAnswer } = responder;
+    let { data } = args;
+    // What the rights leave for the handler: this node's own, never the wire's.
+    let info = { principal: null, state: {} };
     try {
-      return { value: await responder(args.data, from) };
+      // On behalf of a caller: the answering node's gate decides — a 401 or
+      // 403 comes back as the error, said as `<code> <reason>` — in the order
+      // a call is asked: who it is and the coarse right, the data, the right
+      // to what the data names.
+      const isAsked = identity === 'principal';
+      const admitted = isAsked ? await this.#local.admit(name, args.principal ?? null, auth, from, data) : null;
+      if (isAsked && admitted.error !== null) return { error: admitted.error };
+      if (checkData !== null) {
+        try {
+          data = await checkData(data);
+        } catch (error) {
+          return { error: `400 ${clip(`${error?.message ?? error}`, MAX_REFUSAL)}` };
+        }
+      }
+      if (isAsked) {
+        const error = await this.#local.authorize(admitted, auth, from, data);
+        if (error !== null) return { error };
+        const { principal, state } = admitted.context;
+        info = { principal, state };
+      }
+      const value = await handler(data, from, info);
+      if (checkAnswer === null) return { value };
+      // An answer that does not hold is this node's fault: what is wrong with
+      // it is said here, and the asking node hears only that it is.
+      try {
+        return { value: await checkAnswer(value) };
+      } catch (error) {
+        this.#log.error({ event: 'cluster.ask.invalid', name: clip(name), from: clip(from), err: error });
+        return { error: '500 Invalid answer' };
+      }
     } catch (error) {
+      // This node's to look into: the asking one hears the message alone, and
+      // said nothing of it either. Once in a while: an ask comes in a loop.
+      const level = this.#loud(`failed\0${name}`) === 'warn' ? 'error' : 'debug';
+      this.#log[level]({ event: 'cluster.ask.failed', name: clip(name), from: clip(from), err: error });
+      this.#otel.recordError(handle, error);
       return { error: error?.message ?? 'Responder failed' };
     }
   }
@@ -1143,7 +1321,7 @@ class Cluster extends Emitter {
       case 'q':
         return void this.#serve(envelope);
       case 'cmd': {
-        const { op, sel: selector, rooms, name, data } = envelope;
+        const { op, sel: selector, rooms, name, data, token, subject, except, reason, done } = envelope;
         // Wire-shape sanity on the most powerful envelope type: op a
         // string, sel a plain object, rooms (when present) an array of
         // strings, an event's name a non-empty string — a malformed
@@ -1153,10 +1331,12 @@ class Cluster extends Emitter {
         if (selector !== undefined && !isRecord) return;
         if (rooms !== undefined && (!Array.isArray(rooms) || !isStringList(rooms))) return;
         if (op === 'event' && (typeof name !== 'string' || name.length === 0)) return;
+        if (op === 'revoke' && !isRevokeSpec({ token, subject, except, reason })) return;
+        if (op === 'recheck' && !isRecheckSpec({ subject })) return;
         try {
           // `op` arrived from a peer: an unrecognised one is ignored, the same
           // way the switch's own default ignores an unrecognised envelope type.
-          this.#applyOp(op, selector ?? {}, { rooms, name, data });
+          this.#applyOp(op, selector ?? {}, { rooms, name, data, token, subject, except, reason, done });
         } catch (error) {
           this.#log.error({ err: error, event: 'cluster.command', op });
         }

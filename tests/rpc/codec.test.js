@@ -81,7 +81,7 @@ describe('codec', () => {
     await assert.rejects(WrpcClient.connect('ws://x/api', { codec: {} }), /options\.codec/);
   });
 
-  it('should be mutually exclusive with compiled serializers', () => {
+  it('should take a packet codec beside compiled serializers', () => {
     const router = defineRouter(
       {
         p: {
@@ -93,13 +93,11 @@ describe('codec', () => {
         },
       },
       {
-        validation: {
-          ajv: { compile: () => () => true },
-          serializer: { compile: () => (value) => JSON.stringify(value) },
-        },
+        validatorCompiler: { compile: () => () => true },
+        serializerCompiler: { compile: () => (value) => JSON.stringify(value) },
       },
     );
-    assert.throws(() => new RpcServer({ router, codec: toyCodec() }), /mutually exclusive/);
+    assert.doesNotThrow(() => new RpcServer({ router, codec: toyCodec(), logger: false }));
   });
 
   describe('end to end over ws: calls, events, batches, asks', () => {

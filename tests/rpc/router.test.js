@@ -229,14 +229,30 @@ describe('router', () => {
       });
     });
 
-    it('should map an output validator rejection to code 500', async () => {
+    // The plan a router compiles for a procedure: which checks its levels
+    // turned on (src/rpc/settings.js).
+    const planOf = (proc) => defineRouter({ u: { p: proc } }).compiledFor(proc);
+
+    it('should leave the output unchecked unless a level turns the check on', async () => {
       const proc = procedure({
         handler: async () => ({ secret: true }),
         output: () => {
           throw new Error('secret leak');
         },
       });
-      await assert.rejects(proc.invoke({}, {}), (error) => {
+      assert.deepStrictEqual(await proc.invoke({}, {}, undefined, planOf(proc)), { secret: true });
+      assert.deepStrictEqual(await proc.invoke({}, {}), { secret: true }, 'nor without a plan');
+    });
+
+    it('should map an output validator rejection to code 500', async () => {
+      const proc = procedure({
+        handler: async () => ({ secret: true }),
+        output: () => {
+          throw new Error('secret leak');
+        },
+        validation: { output: true },
+      });
+      await assert.rejects(proc.invoke({}, {}, undefined, planOf(proc)), (error) => {
         assert.strictEqual(error.code, 500);
         assert.match(error.message, /Invalid procedure result: secret leak/);
         return true;
@@ -247,8 +263,20 @@ describe('router', () => {
       const proc = procedure({
         handler: async () => ({ a: 1, b: 2 }),
         output: (result) => ({ a: result.a }),
+        validation: { output: true },
       });
-      assert.deepStrictEqual(await proc.invoke({}, {}), { a: 1 });
+      assert.deepStrictEqual(await proc.invoke({}, {}, undefined, planOf(proc)), { a: 1 });
+    });
+
+    it('should switch the input check off where a level says so', async () => {
+      const proc = procedure({
+        handler: async (_context, args) => args,
+        input: () => {
+          throw new Error('never');
+        },
+        validation: { input: false },
+      });
+      assert.deepStrictEqual(await proc.invoke({}, { n: 1 }, undefined, planOf(proc)), { n: 1 });
     });
 
     it('should take the Standard Schema validator success path', async () => {

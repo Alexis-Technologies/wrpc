@@ -4,7 +4,10 @@ import type { Engine, EngineConnectionSource, WrpcSocket, EngineAttachOptions } 
 import type { Backplane } from './src/scaling/index.js';
 import type { EnvelopeEncryptionOptions, ServerEncryptionOptions } from './src/encryption/index.js';
 import type {
+  AuthGate,
   Broadcast,
+  ClusterHandlerAuth,
+  Principal,
   Client,
   ClientMeta,
   Context,
@@ -13,9 +16,15 @@ import type {
   Procedure,
   RoomRegistry,
   Router,
+  RouterHooks,
   SessionManager,
+  ServerAuth,
   SessionsOptions,
+  SettingsLevel,
+  QueueLevel,
+  SerializedPayload,
   procedure,
+  Validator,
 } from './src/rpc.js';
 import {
   Emitter,
@@ -26,6 +35,9 @@ import {
   WrpcLogWriter,
   WrpcTelemetryOptions,
   WrpcCodec,
+  WrpcNegotiatedCodec,
+  WrpcConnectionCodec,
+  WrpcCodecCarrier,
   CompressionOptions,
   Compressor,
 } from './src/client.js';
@@ -163,9 +175,17 @@ export interface ClusterOptions {
    * node". Room events travel unsigned; ACL the broker for those. A signed
    * envelope also carries the sender's counter, channel and clock, so a
    * copy replayed later or moved to another channel is refused too (see
-   * `replay`).
+   * `replay`). Not empty: a value that is no secret is a `ConfigError`.
    */
   secret?: string;
+  /**
+   * Who a node-to-node ask runs as on the node that answers it: 'node' (the
+   * default) trusts the asking node; 'principal' checks the caller it asks
+   * for (`cluster.ask(name, data, { as })`) by that node's auth gate. Needs
+   * `secret`: an unsigned principal is anyone's to claim. A responder may
+   * say otherwise (`respond(name, handler, { auth: { identity } })`).
+   */
+  identity?: 'node' | 'principal';
   /**
    * What a node under `secret` does with a signed envelope that carries no
    * counter — the one a 1.x node sends. `'strict'` (the default) refuses
@@ -305,6 +325,21 @@ export declare class Cluster extends Emitter {
   leave(target: string | ClusterSelector, ...rooms: Array<string>): void;
   disconnect(target: string | ClusterSelector): void;
   /**
+   * Ends sessions on every instance, this one too: `{ token }` names a
+   * token's SHA-256 (base64url) — never the token — and `{ subject, except }`
+   * a principal id, but the session of the token hash `except` names. What
+   * `RpcServer#revoke` and a logout under the per-call auth gate send.
+   * `reason: 'expired'` is a token that was renewed, `done` the second word:
+   * the rows are gone.
+   */
+  revoke(spec: { token?: string; subject?: string; except?: string; reason?: 'expired'; done?: boolean }): void;
+  /**
+   * Asks every instance — this one too — about a subject's identities now
+   * (`RpcServer#recheck`); settles with how many THIS instance asked about.
+   * Fire-and-forget for the others; an instance older than 4.0 ignores it.
+   */
+  recheck(spec: { subject: string }): Promise<number>;
+  /**
    * One event to ONE client by id — an addressed command, so only the
    * instance its id names hears it. `room` narrows delivery to a client
    * still in that room. Fire-and-forget, at-most-once.
@@ -318,10 +353,44 @@ export declare class Cluster extends Emitter {
    * Asks every other node and collects their answers — each node answers
    * through its `cluster.respond(name, fn)` responder, or contributes an
    * error when it has none.
+   *
+   * `as`: the caller this node asks for — a principal (a JSON object of at
+   * most 4096 characters) or the Context of a call (its `principal`) — read
+   * by a responder whose identity is 'principal'; a 401 or 403 there comes
+   * back in `errors` as `'<code> <reason>'`.
    */
-  ask(name: string, data?: unknown, options?: { timeout?: number }): Promise<ClusterAskResult>;
-  /** One responder per name; a duplicate registration throws. */
-  respond(name: string, handler: (data: unknown, from: string) => unknown): void;
+  ask(
+    name: string,
+    data?: unknown,
+    options?: { timeout?: number; as?: Principal | { principal: Principal | null; client: unknown } | null },
+  ): Promise<ClusterAskResult>;
+  /**
+   * One responder per name; a duplicate registration throws.
+   *
+   * `auth`: the handler's level of the auth policy — `identity: 'principal'`
+   * checks the principal an ask carries by this server's gate (`authorize`,
+   * `authz`) before the handler runs, and hands it over; 'node' (the
+   * cluster's default) trusts the asking node, as 3.1 did, and so does
+   * `auth: false`.
+   *
+   * `schema`: `data` holds what an ask brings — checked behind
+   * `preAuthorize` and before `authorize`, whoever the ask runs as; what the
+   * check answers is what the handler gets — and `returns` what the handler
+   * answers. Each is a validator, or a JSON Schema for the server's
+   * `validatorCompiler`; one nobody can compile is a ConfigError here. In
+   * `errors` a wrong ask is `'400 …'`, a wrong answer `'500 Invalid answer'`.
+   *
+   * `state` is what an `authorize` left on its `context.state`.
+   */
+  respond(
+    name: string,
+    handler: (
+      data: any,
+      from: string,
+      info: { principal: Principal | null; state: Record<string, unknown> },
+    ) => unknown,
+    options?: { auth?: ClusterHandlerAuth; schema?: { data?: Validator | object; returns?: Validator | object } },
+  ): void;
   unrespond(name: string): boolean;
 }
 
@@ -367,7 +436,15 @@ export interface HttpCall {
   method: string;
   url: string;
   headers: Record<string, string | undefined>;
-  body?: string | Buffer | null;
+  /** The body's text or bytes — or the value a host that parses JSON made of it. */
+  body?: string | Buffer | object | null;
+  /**
+   * What a `body` the host parsed arrived as, for a `preParsing` hook to
+   * read. The call works with `body`: the application may have changed it.
+   */
+  raw?: string | Buffer | null;
+  /** The host framework's request (`context.request`). */
+  hostRequest?: import('./src/rpc.js').HostRequest | null;
   remoteAddress?: string;
   respond(response: { status: number; headers: Record<string, string | number | Array<string>>; body?: Buffer }): void;
   /**
@@ -390,8 +467,13 @@ export interface HttpCall {
 // ---------------------------------------------------------------------------
 // Logging
 
-export interface RpcServerOptions {
+export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLevel {
   router: Router;
+  /**
+   * The host's hooks: in front of every router's, unit's and procedure's,
+   * the system router's (`system/introspect`) included.
+   */
+  hooks?: RouterHooks;
   sessions?: SessionsOptions;
   cors?: CorsOptions | null;
   /** Default '/api'; '' serves from the root. */
@@ -431,7 +513,17 @@ export interface RpcServerOptions {
    * `'session'` gates it behind a session, `false` leaves the API surface
    * unadvertised. A router defining its own introspect always wins.
    */
-  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean };
+  introspection?:
+    | boolean
+    | 'session'
+    | { access?: boolean | 'session'; schemas?: boolean; authz?: boolean; snapshots?: boolean };
+  /**
+   * The server's level of the per-call auth policy: identity (401 with a
+   * reason) and rights (403) on every call, subscribe and inbound event.
+   * Without it, and without `auth` on any router level, a session is
+   * checked the way 3.1 did (403 / 503).
+   */
+  auth?: ServerAuth | boolean;
   /** Packets accepted in one batch frame; default 128. */
   maxBatch?: number;
   /** Concurrent subscriptions per client; default 256. */
@@ -477,6 +569,35 @@ export interface RpcServerOptions {
    * `streamIdleTimeout`. Default 300000; `Infinity` turns it off.
    */
   streamHoldTimeout?: number;
+  /**
+   * Milliseconds the observers of a failure — its `onTimeout` and `onError`
+   * hooks, all of them together — may hold its answer up; the answer leaves
+   * then, and the hook works on (`hook.stalled`). Default 1000; 0 waits for
+   * none, `Infinity` for as long as they take.
+   */
+  observerTimeout?: number;
+  /**
+   * Bytes of the args of calls that are over which the watches
+   * (`context.watch()`) and rooms (`context.join()`) they left may keep, per
+   * connection: a policy that asks a right asks it again with them. Past it the
+   * next one is a `429`. Default 1 MiB; `Infinity` counts nothing.
+   */
+  maxHeldArgs?: number;
+  /**
+   * How the events of one connection wait for the hooks of the ones before
+   * them: `'all'` (default), `'event'`, `'none'` or a function that answers
+   * the queue's key — or `{ in, limit, drop }`. Only events that pass hooks
+   * wait, and only until the one before them has started.
+   */
+  eventOrder?: import('./src/rpc.js').InboundEventOrder;
+  /**
+   * Whether RPC is on: asked per message and per request where it is a
+   * function. Off, packets, `/unit/method` calls and new connections are
+   * answered 503 and a live connection is closed (1013) at its next
+   * message, so a client with `transport: ['ws', 'http']` moves to the
+   * declared REST routes, which answer either way. Default true.
+   */
+  acceptRpc?: boolean | (() => boolean);
   /** SSE channel options, or `false` to remove the events endpoint. */
   sse?: import('./src/sse/index.js').SseOptions | false;
   /**
@@ -530,10 +651,11 @@ export interface RpcServerOptions {
   /**
    * Pluggable wire codec for wrpc packets (ws, packet-mode HTTP, SSE data,
    * worker ports). Text-only: encode must produce single-line text. REST
-   * mode, SSE control frames and binary chunks stay outside it. Mutually
-   * exclusive with compiled response serializers.
+   * mode, SSE control frames and binary chunks stay outside it. Or a codec
+   * both ends negotiate per connection (`protoarrayCodec()` of
+   * `@alexify/wrpc/protoarray`), which leaves JSON to a peer that offers none.
    */
-  codec?: WrpcCodec;
+  codec?: WrpcCodec | WrpcNegotiatedCodec;
   /**
    * Cap on peer-declared metadata, measured on the ENCODED input: the ws
    * handshake carriers (the `wrpc.h.` + `wrpc.m.` subprotocol offers share
@@ -560,31 +682,128 @@ export interface RpcServerOptions {
 
 export declare class RpcServer extends Emitter {
   readonly router: Router;
+  /** The per-call auth gate, or null where none runs. */
+  readonly authGate: AuthGate | null;
   readonly sessions: SessionManager;
   readonly rooms: RoomRegistry;
   readonly instanceId: string;
   readonly basePath: string;
   /** The injected codec option, verbatim; null without one. */
-  readonly codec: WrpcCodec | null;
+  readonly codec: WrpcCodec | WrpcNegotiatedCodec | null;
+  /** The negotiated packet codec, or null. */
+  readonly negotiatedCodec: WrpcNegotiatedCodec | null;
+  /**
+   * The subprotocol a WebSocket upgrade is answered with, from the offer: a
+   * codec token this server's codec picks, else the newest revision offered.
+   */
+  selectProtocol(offered: ReadonlyArray<string>): string;
+  /**
+   * The token this server's negotiated codec picks from what a client
+   * offered on `carrier` — a list, or the comma-joined text a header or a
+   * query carries — or null for JSON: no such codec, a server that speaks
+   * revision 1 (`attachments: false`), nothing in common. The one place
+   * every carrier asks.
+   */
+  selectCodec(offered: unknown, carrier: WrpcCodecCarrier): string | null;
+  /**
+   * The codec of a connection that agreed on `token`, or null for JSON (a
+   * token this server does not speak is logged as `codec.refused`).
+   * `stateless`: the one codec every request of a request/response carrier
+   * shares — it agrees on no payload.
+   */
+  openCodec(token: string, carrier: WrpcCodecCarrier, stateless?: boolean): WrpcConnectionCodec | null;
+  /** The indices of a client's typed-payload offer this connection types (protocol.md#typed-payloads). */
+  agreePayloads(client: Client, offer: unknown): ReadonlyArray<number>;
   /** Where the SSE stream lives: `${basePath}/events`. */
   readonly eventsPath: string;
   /** The SSE channel registry, or null when `sse: false`. */
   readonly sse: import('./src/sse/index.js').SseChannels | null;
   readonly clients: Set<Client>;
   /**
-   * A host-delegated REST route runs its procedure outside handleHttpCall:
-   * the host owns routing/validation/serialization, wrpc the session and
-   * client lifecycle. Call `release()` when the response closes.
+   * Ends sessions here and (under `auth.revocation: 'broadcast'`, the
+   * default) on every instance: `{ token }`, or `{ subject, except? }` —
+   * every session whose principal `id` is `subject` but the one of the token
+   * `except`. A live connection of an ended session is answered `401
+   * revoked` from its next call, and its feeds end. The rows are deleted
+   * too, a subject's only by a store with `deleteBySubject`: `rows` is how
+   * many went, and null when the store cannot say — whoever holds a token
+   * whose row stayed gets in again at the next request or reconnect.
    */
-  delegatedContext(
-    request?: { method?: string; headers?: Record<string, string | undefined>; remoteAddress?: string; url?: string },
-    target?: { method?: string; procedure?: Procedure } | null,
-  ): Promise<{
-    client: Client;
-    context: Context;
-    transport: ServerTransport;
-    release: () => void;
-  }>;
+  revoke(spec: { token: string } | { subject: string; except?: string }): Promise<{ rows: number | null }>;
+  /**
+   * Asks about every identity of `subject` now — here and, under
+   * `auth.revocation: 'broadcast'`, on every instance — rather than at its
+   * next `revalidate` (`0` included): its session rows are read again and
+   * every feed and watch it admitted takes its admission at once. A right
+   * taken away ends them with a 403; a changed role is the principal from
+   * here on and a watch's `onAdmitted` hears it. No session ends for it, and
+   * a store that fails ends nothing; a look that says nothing (a function
+   * that threw or hung, a 408, a 429, a 5xx) is asked again, and ends 403
+   * after the third. Settles within five seconds whatever hangs. `checked`:
+   * the identities this instance asked about. The command is said once.
+   */
+  recheck(spec: { subject: string }): Promise<{ checked: number }>;
+  /**
+   * What `Client#finalizeSession` tells its host of a logout, and a renewed
+   * token (`'expired'`) with it: every other holder of that token — that
+   * token only — ends, on every instance under `revocation: 'broadcast'`.
+   * Said again with `done` once its row is gone. False without a gate.
+   */
+  sessionFinalized(token: string, reason?: 'revoked' | 'expired', done?: boolean): boolean;
+  /**
+   * A REST call whose route its host matched itself (the fastify adapter's
+   * native routes): the host owns the listener, the routing and the reading
+   * of the body, and the call runs the lifecycle it runs everywhere —
+   * answered through `call.respond`, or `given.fail` for an error a host
+   * formats itself. @experimental
+   */
+  handleRoute(
+    call: HttpCall,
+    route: { unitKey: string; methodName: string; proc: Procedure; http: import('./src/rpc.js').HttpRoute },
+    given: {
+      params: Record<string, string>;
+      query: Record<string, any>;
+      /** The bytes or text that arrived — a value the host parsed, and by what — or both: the value is the body then. */
+      body:
+        | { raw: string | Uint8Array | null; refused?: unknown }
+        | { value: unknown; format: 'json' | 'parsed'; raw?: string | Uint8Array };
+      source?: unknown;
+      router?: object;
+      fail?: (error: unknown, code: number) => void;
+    },
+  ): Promise<void>;
+  /** Whether RPC is on (`acceptRpc`). */
+  readonly acceptsRpc: boolean;
+  /** The `cors` it was built with. An adapter given this core as `rpc` keeps its origins on the WebSocket upgrade. */
+  readonly cors: CorsOptions | null;
+  /**
+   * The seams of a host framework with requests of its own — the fastify
+   * plugin sets both, null elsewhere. `viewRequest`: what `context.request`
+   * shows of the host's request a call came with. `handshake`: a handshake
+   * that is no request of the host's (a WebTransport session) run through
+   * its hooks — `{ hostRequest }`, or the status it is refused with.
+   * @experimental
+   */
+  viewRequest:
+    | ((
+        request: unknown,
+        call: { shared: boolean; credential: unknown; args(): unknown; mapped: boolean },
+      ) => import('./src/rpc.js').HostRequest)
+    | null;
+  handshake:
+    | ((info: {
+        headers: Record<string, string>;
+        url: string;
+        remoteAddress: string;
+        kind: string;
+      }) => Promise<{ hostRequest: unknown } | { hostRequest?: undefined; status: number; reason: string }>)
+    | null;
+  /**
+   * A handshake's headers as a host's own hooks are to read them: what the
+   * client declared beside what arrived, and a page's Bearer offer as the
+   * `authorization` it stands for. @experimental
+   */
+  handshakeHeaders(headers: Record<string, string | undefined>, url?: string): Record<string, string>;
   /** Cluster-wide presence, introspection and node-to-node messaging. */
   readonly cluster: Cluster;
   constructor(options: RpcServerOptions);
@@ -611,7 +830,14 @@ export declare class RpcServer extends Emitter {
    */
   attachSocket(
     socket: WrpcSocket | Connection,
-    meta?: { headers?: Record<string, string | undefined>; url?: string; remoteAddress?: string; kind?: string },
+    meta?: {
+      headers?: Record<string, string | undefined>;
+      url?: string;
+      remoteAddress?: string;
+      kind?: string;
+      /** The host framework's request of the handshake (`context.request`). */
+      hostRequest?: import('./src/rpc.js').HostRequest | null;
+    },
   ): Client;
   /**
    * Speaks the protocol over a `MessagePort`. `meta` is what a consumer
@@ -621,7 +847,14 @@ export declare class RpcServer extends Emitter {
    * carries no `v`. Without it the port starts at revision 1 and the page
    * names its own on its first ping (protocol.md#versioning).
    */
-  attachPort(port: MessagePort, meta?: { headers?: Record<string, string | undefined>; v?: number } | null): Client;
+  attachPort(
+    port: MessagePort,
+    meta?: {
+      headers?: Record<string, string | undefined>;
+      v?: number;
+      hostRequest?: import('./src/rpc.js').HostRequest | null;
+    } | null,
+  ): Client;
   /**
    * Any persistent transport announcing its inbound traffic as 'packet'
    * (text) and 'chunk' (bytes) events — the seam a wire the core never heard
@@ -658,8 +891,17 @@ export declare class RpcServer extends Emitter {
     maxStreamBuffer: number;
     streamIdleTimeout: number;
     streamHoldTimeout: number;
+    observerTimeout: number;
+    maxHeldArgs: number;
     compression: NormalizedCompression | null;
     attachments: boolean;
+    eventOrder: Readonly<{
+      in: import('./src/rpc.js').EventOrderMode;
+      out: import('./src/rpc.js').EventOrderMode;
+      limit: number;
+      bytes: number;
+      drop: 'new' | 'old';
+    }>;
   }>;
   /**
    * @experimental Whether `encryption.required` is on: what a binding built
@@ -687,9 +929,9 @@ export declare class RpcServer extends Emitter {
    */
   readonly healthy: boolean;
   /**
-   * The server telemetry writer, for hosts that run procedures outside the
-   * dispatcher (the fastify adapter's delegated routes bracket invokeBare
-   * with it). @experimental — the writer's shape may change in a minor.
+   * The server telemetry writer, for whoever stands on the core from outside
+   * (a broker binding counts its deliveries by it). @experimental — the
+   * writer's shape may change in a minor.
    */
   readonly otel: unknown;
   /**
@@ -721,6 +963,11 @@ export interface ServerOptions extends RpcServerOptions {
   host?: string;
   port?: number;
   protocol?: string;
+  /**
+   * Nagle's algorithm on the sockets of the built-in listener. Default false:
+   * a small message leaves at once. With `true` the second of two waits for
+   * the first one's ACK — about 40 ms on Linux.
+   */
   nagle?: boolean;
   key?: string;
   cert?: string;
@@ -873,6 +1120,11 @@ export type AttachOptions = {
    * own frames.
    */
   encrypted?: boolean;
+  /**
+   * What `context.request` shows the calls of this client — the request the
+   * channel was signalled over, say. None by default.
+   */
+  hostRequest?: import('./src/rpc.js').HostRequest | null;
 } & (
   | { session?: null; request?: null }
   | { session: { token?: string; state?: Record<string, unknown>; [key: string]: unknown }; request?: null }
@@ -918,13 +1170,18 @@ export class ServerTransport extends Emitter {
   /** False while a packet holding bytes leaves as JSON — revision 1, or the server's `attachments: false`. */
   attachments: boolean;
   /** The packet codec the server attached the transport with, or null for JSON. */
-  codec: WrpcCodec | null;
+  codec: WrpcCodec | WrpcConnectionCodec | null;
   constructor(source: string);
   /** Sets the revision and `attachments` with it; emits 'revision' with the one that was left. */
   setRevision(revision: 1 | 2): void;
   error(code?: number, options?: ErrorOptions): boolean;
-  /** Returns the transport's backpressure signal (false = above the mark). */
-  send(packet: object, code?: number): boolean;
+  /**
+   * Returns the transport's backpressure signal (false = above the mark).
+   * `serialized`: what the Serialization stage made of the packet's payload
+   * — `{ field, payload, projected }`, the payload spliced into the packet's
+   * envelope as it was written.
+   */
+  send(packet: object, code?: number, serialized?: SerializedPayload | null): boolean;
   /** The raw write every send() ends in; returns the same backpressure signal. */
   write(data: string | Uint8Array): boolean;
   /** @experimental A packet as one datagram where the connection has them (WebTransport); false otherwise. */
@@ -936,6 +1193,22 @@ declare class ServerHttpTransport extends ServerTransport {
   call: HttpCall;
   headers: Record<string, string>;
   readonly responded: boolean;
+  /** True where the host answers errors in a format of its own (`RpcServer#handleRoute`, `given.fail`). */
+  readonly ownsErrors: boolean;
+  /**
+   * An endpoint's result that leaves as the handler made it — text under a
+   * `Content-Type` of its own, bytes, a stream — as the Serialization stage
+   * hands it on; null for every other.
+   */
+  ownBody(result: unknown): {
+    field: 'result';
+    payload: string | Uint8Array | undefined;
+    projected: true;
+    isOwn: true;
+    stream?: unknown;
+  } | null;
+  /** The WWW-Authenticate value a 401 carries (the host's `auth.challenge`), or null. */
+  challenge: string | null;
   constructor(call: HttpCall, options?: TransportOptions);
   write(data: string | Buffer, httpCode?: number): boolean;
   /** True when this transport collects a batch frame's answers. */

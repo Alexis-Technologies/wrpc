@@ -7,6 +7,7 @@
 // peer host needs, while these three functions are pure.
 
 const { STATUS_CODES } = require('../status.js');
+const { statusIn } = require('../errors.js');
 
 // A peer-controlled string on its way into a log line — a method, an id,
 // a packet type: bounded before it becomes a record, because the line is
@@ -62,6 +63,55 @@ const wireError = (code, error) => {
   if (details !== undefined) wire.details = details;
   return wire;
 };
+
+// The same as JSON. Its `details` are whatever the application put there,
+// and what JSON has no spelling for — a BigInt, a cycle — is left out: the
+// answer they stood in is worth more than they are.
+const errorText = (code, error) => {
+  try {
+    return JSON.stringify(wireError(code, error));
+  } catch {
+    return JSON.stringify({ message: publicErrorMessage(code, error), code });
+  }
+};
+
+// What is left of such an error, for whoever writes it whole.
+const withoutDetails = (error) => (error ? { message: error.message, expose: error.expose } : null);
+
+// An error's `code` as the status of an HTTP answer. The code itself is the
+// application's to choose and stays in the body; HTTP takes three digits,
+// and any but a 4xx or a 5xx would say that the call went well.
+const httpStatusOf = (code) => (Number.isInteger(code) && code >= 400 && code <= 599 ? code : 500);
+
+/**
+ * The numeric status of a failure: its own `code` where that is a status
+ * (`statusIn` in src/errors.js), 408 for a deadline, 500 for everything else —
+ * an error of a library, a throw of anything at all.
+ * `isHosted`: the invocation came with a request of a host framework, whose
+ * own functions — an `authenticate(request)`, a JWT plugin — say it in
+ * `statusCode`, beside a `code` that is a name: so one function answers a
+ * call as it answers a route.
+ *
+ * `isHandler`: the handler threw it, or let it through — and then it may be
+ * anybody's: the 401 of a store's SDK is about this server's credentials,
+ * its text names them, and a client that reads it as its own refreshes. Its
+ * status counts where it is meant for the caller: `expose: true` (as
+ * http-errors sets it), or an error of the framework's own.
+ */
+const codeOf = (error, isHosted = false, isHandler = false) => {
+  const own = statusIn(error);
+  if (own !== undefined) return own;
+  const code = error?.code;
+  if (code === 'ETIMEOUT') return 408;
+  const isMeant = !isHandler || error?.expose === true || `${code}`.startsWith('FST_');
+  const status = isHosted && isMeant ? error?.statusCode : undefined;
+  return Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500;
+};
+
+// By the name of its class, not `instanceof`: an error of another realm, or
+// of a library that does not extend Error, is one.
+const isError = (value) => value?.constructor?.name?.includes('Error') || false;
+
 const clip = (text, max = 128) => {
   if (typeof text !== 'string') return text;
   return (text.length > max ? `${text.slice(0, max)}…` : text).replace(CONTROL, ' ');
@@ -78,4 +128,29 @@ const lineLevels = (interval = LOUD_INTERVAL, max = 0) => {
   };
 };
 
-module.exports = { LOUD_INTERVAL, publicErrorMessage, publicErrorDetails, wireError, clip, lineLevels };
+// The level of a line about what a PEER did — or about what its packets
+// made this side do, over and over: `warn` for the first of a kind on a
+// host, `debug` for LOUD_INTERVAL after it. One limiter per host (a server,
+// a peer host; a client on its own is its own), made on its first line.
+const spoken = new WeakMap();
+const levelFor = (client, kind) => {
+  const host = client.server ?? client;
+  let levels = spoken.get(host);
+  if (levels === undefined) spoken.set(host, (levels = lineLevels()));
+  return levels(kind);
+};
+
+module.exports = {
+  LOUD_INTERVAL,
+  publicErrorMessage,
+  publicErrorDetails,
+  wireError,
+  errorText,
+  withoutDetails,
+  httpStatusOf,
+  codeOf,
+  isError,
+  clip,
+  lineLevels,
+  levelFor,
+};

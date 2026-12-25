@@ -50,6 +50,10 @@ const HEADER_REPLY = 'wrpc-reply';
 // refused unread. A stateless request is revision 1 both ways: its body is
 // read as text and its answer is JSON, so bytes travel as 1.0's JSON.
 const HEADER_VERSION = 'wrpc-version';
+// A negotiated packet codec of a session (protocol.md#packet-codecs): on a
+// `hello`, the tokens the client offers (comma-joined, its order); on the
+// `welcome`, the ONE the service picked — every packet after it, both ways.
+const { CODEC_HEADER: HEADER_CODEC } = require('../../wire.js');
 const RESERVED_PREFIX = 'wrpc-';
 
 const KIND = Object.freeze({
@@ -196,6 +200,7 @@ module.exports = {
   HEADER_TIME,
   HEADER_REPLY,
   HEADER_VERSION,
+  HEADER_CODEC,
   KIND,
   serviceAddress,
   peerHeaders,

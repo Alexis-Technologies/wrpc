@@ -22,6 +22,19 @@
  * one — the whole cost is the stringify of a typed array, which is what 1.0
  * paid on every event, and it is paid once.
  *
+ * A member that negotiated a packet codec (protocol.md#packet-codecs) gets
+ * the event in its codec's form, built on the first such member and shared
+ * by the rest — one more form, like the JSON twin. What must NOT be paid is
+ * anything per member to find that form: a key written for each one (two
+ * template strings and a Map lookup) cost a member of a codec room 270 ns
+ * against a JSON member's 50 (1500 members over real sockets); with the
+ * forms of one emit found by comparing a token and two flags it is 90–110.
+ * What is left is the encode of the form itself, once an emit — which at
+ * 100 members is most of the difference. Measured after that change (Node
+ * 24, 100 members, a text event): 898K ops/s all revision 2, 477K all in
+ * the codec's text form, 304K all in its binary one (an envelope, the
+ * payload's UTF-8 and a frame to allocate), 277K for a room of all three.
+ *
  * Run with `node bench/broadcast-revisions.js` or `pnpm bench`.
  */
 
@@ -30,6 +43,7 @@
 const { bench } = require('./support/harness.js');
 const { RpcServer } = require('../src/rpc/core.js');
 const { defineRouter, procedure } = require('../src/rpc/router.js');
+const { protoarrayCodec } = require('../src/protoarray/index.js');
 
 const MEMBERS = 100;
 
@@ -48,9 +62,9 @@ const fakeSocket = (protocol) => ({
   terminate() {},
 });
 
-const room = (protocols) => {
+const room = (protocols, options = {}) => {
   const router = defineRouter({ unit: { ping: procedure({ access: 'public', handler: async () => 'pong' }) } });
-  const rpc = new RpcServer({ router, logger: false, sse: false });
+  const rpc = new RpcServer({ router, logger: false, sse: false, ...options });
   for (let i = 0; i < MEMBERS; i++) {
     const client = rpc.attachSocket(fakeSocket(protocols[i % protocols.length]), { headers: {} });
     client.join('room');
@@ -74,7 +88,29 @@ const main = async () => {
   await bench('1 KB bytes event — half revision 1 (frame + JSON)', () => mixed.to('room').emit('files/ready', BYTES));
   await bench('1 KB bytes event — all revision 1 (JSON)', () => old.to('room').emit('files/ready', BYTES));
 
-  await Promise.all([modern.close(), mixed.close(), old.close()]);
+  // The codec's rooms: its text form, its binary one, and half of each beside
+  // revision-2 members — the subprotocol a codec connection was answered.
+  const codec = protoarrayCodec();
+  const tokens = codec.offers('ws');
+  const text = `wrpc.${tokens[0]}`;
+  const framed = `wrpc.${tokens[1]}`;
+  const coded = room([text], { codec });
+  const codedBinary = room([framed], { codec });
+  const codedMixed = room(['wrpc.v2', text, framed], { codec });
+
+  await bench('text event — all in the codec, text form', () => coded.to('room').emit('chat/message', TEXT));
+  await bench('text event — all in the codec, binary form', () => codedBinary.to('room').emit('chat/message', TEXT));
+  await bench('text event — JSON, codec text and codec binary members', () =>
+    codedMixed.to('room').emit('chat/message', TEXT));
+
+  await Promise.all([
+    modern.close(),
+    mixed.close(),
+    old.close(),
+    coded.close(),
+    codedBinary.close(),
+    codedMixed.close(),
+  ]);
   if (sink < 0) console.log(sink);
 };
 

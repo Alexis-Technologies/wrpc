@@ -39,19 +39,39 @@ const nodeStream =
     };
   };
 
+// When a response is over: written, or left by its peer. fastify over
+// uWebSockets.js announces a peer that left as 'aborted' and nothing more —
+// a call it had made ran on, its client kept, until its own answer.
+const onResponseOver = (raw, listener) => {
+  if (typeof raw?.on !== 'function') return;
+  raw.on('close', listener);
+  raw.on('aborted', listener);
+};
+
 // The one upgrade gate every host shares. With an explicit ws.path the
 // engine already gates the pathname, and the default RPC-path gate would
 // 403 every upgrade to a custom path — keep only the origin check then.
-// A ws.verifyClient supplied by the app replaces the gate entirely.
-const createUpgradeGate = ({ rpc, cors = null, ws = {} }) => {
+// A ws.verifyClient supplied by the app replaces the gate entirely. The
+// origins are the host's `cors`, else the core's: a core built with an
+// allowlist and handed to an adapter as `rpc` kept it over HTTP, while a page
+// of any origin could open a WebSocket.
+// Before either: a host whose RPC is switched off (`acceptRpc`) takes no
+// connection, and says so in a status a client tries again after.
+const createUpgradeGate = (options) => {
+  const gate = gateOf(options);
+  return (info) => (options.rpc.acceptsRpc === false ? 503 : gate(info));
+};
+
+const gateOf = ({ rpc, cors, ws = {} }) => {
   if (ws.verifyClient) return ws.verifyClient;
+  const allowed = cors?.origins ? cors : (rpc.cors ?? null);
   const checkPath = ws.path === undefined;
   return ({ req }) => {
     if (checkPath) {
       const pathname = getPathname(req.url);
       if (pathname !== '/' && rpc.matchPath(pathname) === null) return false;
     }
-    return isOriginAllowed(cors, req.headers.origin);
+    return isOriginAllowed(allowed, req.headers.origin);
   };
 };
 
@@ -178,15 +198,45 @@ const eachHeader = (headers, visit) => {
 // selects the newest revision offered, and knows nothing of the server
 // above it: a server that sends and reads no framed messages (`attachments:
 // false`, a packet codec — `rpc.revision` 1) narrows it to `wrpc.v1`, so a
-// 2.x client does not send a frame it would be refused. An application that
-// configured its own `protocols`/`handleProtocols` owns the negotiation.
-const revisionProtocols = (rpc, ws = {}) =>
-  rpc.revision === 1 && !ws.protocols && !ws.handleProtocols ? { protocols: [WRPC_V1] } : null;
+// 2.x client does not send a frame it would be refused, and a server with
+// a negotiated codec selects for it (`selectProtocol` — the codec's token,
+// else the newest revision). An application that configured its own
+// `protocols`/`handleProtocols` owns the negotiation, and its WebSocket
+// speaks no codec.
+const revisionProtocols = (rpc, ws = {}) => {
+  if (ws.protocols || ws.handleProtocols) return null;
+  if (rpc.negotiatedCodec) return { selectProtocol: (offered) => rpc.selectProtocol(offered) };
+  return rpc.revision === 1 ? { protocols: [WRPC_V1] } : null;
+};
+
+// The options of createUwsEngine, apart from those of its attach(): the
+// fastify plugin takes both in one bag, `ws`, and hands on what is the
+// engine's.
+const UWS_ENGINE_KEYS = new Set([
+  'logger',
+  'uws',
+  'app',
+  'ssl',
+  'idleTimeout',
+  'maxPayloadLength',
+  'maxBackpressure',
+  'closeOnBackpressureLimit',
+  'maxLifetime',
+  'compression',
+  'sendPingsAutomatically',
+  'maxBodySize',
+]);
+const engineOptionsOf = (options = {}) => {
+  const picked = {};
+  for (const key of UWS_ENGINE_KEYS) if (options[key] !== undefined) picked[key] = options[key];
+  return picked;
+};
 
 module.exports = {
   getPathname,
   MAX_BODY_SIZE,
   nodeStream,
+  onResponseOver,
   createUpgradeGate,
   shutdown,
   respondBodyError,
@@ -195,4 +245,6 @@ module.exports = {
   statusLine,
   eachHeader,
   revisionProtocols,
+  UWS_ENGINE_KEYS,
+  engineOptionsOf,
 };

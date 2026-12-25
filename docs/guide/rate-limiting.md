@@ -34,72 +34,71 @@ what an actual rate limiter is for.
 
 ## The mechanism: `onRequest`
 
-`onRequest` fires once per accepted packet, **before** session restore and
-the access check, and the target procedure is already resolved — so
-`context.procedure` and `context.method` are available inside it. It is
-plain code, not a policy DSL:
+`onRequest` runs once for every call, subscription and event, and for a call to a
+method that does not exist — with the session restored, before the access check,
+and before anything of the payload is parsed. It is plain code, not a policy DSL:
 
 ```js
 const { WrpcError } = require('@alexify/wrpc');
 
-const buckets = new WeakMap();
+const rules = {
+  default: { limit: 100, windowMs: 1000 },
+  units: { auth: { limit: 10, windowMs: 60_000 } }, // every method of the unit together
+};
+const buckets = new Map();
 
-const rateLimit = (limit = 50, windowMs = 1000) => async (context) => {
-  const key = context.client; // or context.session — survives a reconnect
-  let bucket = buckets.get(key);
+const rateLimit = async (context) => {
+  const { client, session, procedure, method } = context;
+  const unit = method.split('/')[0];
+  // The procedure's own rule, its unit's, the default — each with a bucket of its own.
+  const own = procedure?.meta?.rateLimit;
+  const byUnit = Object.hasOwn(rules.units, unit) ? rules.units[unit] : undefined;
+  const rule = own ?? byUnit ?? rules.default;
+  let scope = '*';
+  if (own) scope = method;
+  else if (byUnit) scope = unit;
+  const who = session?.state.userId ?? client.meta.remoteAddress;
+  const key = `${who} ${scope}`;
   const now = Date.now();
-  if (!bucket || now - bucket.start >= windowMs) {
-    bucket = { start: now, used: 0 };
-    buckets.set(key, bucket);
-  }
-  if (++bucket.used > limit) throw new WrpcError('Rate limit exceeded', { code: 429, expose: true });
+  let bucket = buckets.get(key);
+  if (!bucket || now >= bucket.end) buckets.set(key, (bucket = { end: now + rule.windowMs, used: 0 }));
+  if (++bucket.used > rule.limit) throw new WrpcError('Rate limit exceeded', { code: 429, expose: true });
 };
 
-const router = defineRouter(units, { hooks: { onRequest: rateLimit(50) } });
-```
+// What nobody asks for any more is let go of.
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, { end }] of buckets) if (now >= end) buckets.delete(key);
+}, 60_000).unref();
 
-See [Hooks](./hooks#the-pipeline) for the full phase list and how router,
-unit and procedure hooks flatten into one pipeline.
-
-### Different limits for different procedures
-
-`onRequest` can only be registered at router or unit level (it runs before a
-procedure-level hook would apply), but by the time it runs
-`context.procedure` — including `context.procedure.meta` — is already set.
-One global hook reading per-procedure config is the idiomatic way to vary
-limits without registering a hook per procedure:
-
-```js
 const router = defineRouter(
   {
-    auth: {
-      login: procedure({
-        access: 'public',
-        meta: { rateLimit: { limit: 5, windowMs: 60_000 } }, // brute-force guard
-        handler: loginHandler,
-      }),
-    },
+    auth: { login: procedure({ access: 'public', handler: login }) },
     search: {
-      query: procedure({
-        meta: { rateLimit: { limit: 200, windowMs: 1000 } },
-        handler: searchHandler,
-      }),
+      query: procedure({ meta: { rateLimit: { limit: 20, windowMs: 1000 } }, handler: search }),
     },
   },
-  { hooks: { onRequest: rateLimitFromMeta } }, // reads context.procedure.meta.rateLimit
+  { hooks: { onRequest: rateLimit } },
 );
 ```
 
-A unit-level hook (`hooks: { onRequest: ... }` inside a unit's own
-definition) works too when the limit is the same for every procedure in that
-unit but different from the router's default — see
-[Hooks → Three levels, one flat pipeline](./hooks#three-levels-one-flat-pipeline).
+::: warning Key by the caller, not by `context.client`
+On HTTP every request is a client of its own, so a bucket per `context.client`
+never fills there — and a socket empties it by reconnecting. The user is the
+session's; before a sign-in, the address. Behind a proxy that address is the
+proxy's: read the client's from a header the proxy sets.
+:::
+
+The buckets above are one process's. For a limit across instances keep them in
+Redis (`INCR` with an expiry) — the hook is async.
+
+`false` takes the hook off a procedure ([levels](./hooks#levels)):
+`procedure({ onRequest: false, handler })` — a health check, say.
 
 ### Subscription quotas
 
-Subscriptions are gated on open, not per value — the value loop is the
-hottest path in the library and stays hook-free by design. Use
-`onSubscribe`/`onUnsubscribe` instead; `onUnsubscribe` fires on **every**
+A subscription is counted by `onRequest` once, when it opens. How many a client
+may hold is `onSubscribe`'s and `onUnsubscribe`'s; `onUnsubscribe` fires on **every**
 ending (completion, error, unsubscribe, disconnect), so a quota cannot leak.
 See [Hooks → Recipe: subscription quotas](./hooks#recipe-subscription-quotas).
 
@@ -118,7 +117,7 @@ differs sharply per transport**.
 | HTTP (packet mode) & declarative REST | Yes — each call is its own request | Every call |
 | SSE | Inbound only — each client→server call is a POST; the server→client stream is one long-lived GET | Every inbound call, none of the outbound push |
 | WebSocket | Only the upgrade, once per connection | The handshake, never a message after it |
-| WebTransport | No — the session lives on a separate HTTP/3 host the framework never runs | Nothing, not even the handshake |
+| WebTransport | No — the session lives on a separate HTTP/3 host the framework never runs | Under fastify the handshake, which the plugin runs through its hooks; elsewhere nothing |
 | WebRTC (data channel) | No — peer-to-peer after signaling | Nothing |
 | WebRTC signaling | Only if the signaling unit is itself served over HTTP/WS through a host framework | The signaling exchange, not the data channel it sets up |
 | Worker port (`attachPort`) | No — a `MessagePort` inside one process | Nothing |
@@ -160,13 +159,14 @@ app.use(require('express-rate-limit')({ windowMs: 60_000, max: 100 }));
 app.use(wrpc.handler);
 ```
 
-One caveat on the fastify REST bridge: the routes it registers for
-`http`-mapped procedures carry a fixed `config: { wrpc: true }`, not merged
-with a procedure's own `meta` — so `@fastify/rate-limit`'s per-route
-`config.rateLimit` override is not wired through automatically. Either
-compute `max` from `request.url` in the plugin's own options, or handle
-per-procedure limits with the `meta`-driven `onRequest` hook above, which
-works identically for REST and packet-mode calls.
+The route of an `http`-mapped procedure carries it in its `config`, so a
+plugin's own limits can read the same `meta`:
+
+```js
+await fastify.register(require('@fastify/rate-limit'), {
+  max: (request) => request.routeOptions.config.wrpc?.procedure.meta.rateLimit?.limit ?? 100,
+});
+```
 
 The batteries-included [`Server`](./server) owns its whole `node:http`
 listener rather than composing as middleware — multiple `'request'`
@@ -200,9 +200,9 @@ the dispatcher, so `onRequest` is the only layer that sees them.
 
 [WebTransport](./wt) sessions are more isolated than WebSockets, not less:
 the `CONNECT` handshake is accepted by an entirely separate, injected HTTP/3
-host (`Http3Server`, `quico`, …) on its own port — the fastify/express
-instance never runs it and has no visibility into it, not even for the
-initial session. `verify` passed to `attachSession`/`acceptSessions` is the
+host (`Http3Server`, `quico`, …) on its own port. Under the
+[fastify plugin](./adapters/fastify#handshakes) it is run through fastify's hooks all
+the same, once per session; express has no visibility into it. `verify` passed to `attachSession`/`acceptSessions` is the
 WebTransport analogue of `verifyClient`: a one-time admission gate at
 session accept, not a rate limiter.
 
@@ -239,7 +239,7 @@ uniformly regardless of which transport the client is actually using:
 ```js
 await fastify.register(require('@fastify/rate-limit'), { max: 300, timeWindow: '1 minute' });
 await fastify.register(wrpcFastify, {
-  router: defineRouter(units, { hooks: { onRequest: rateLimitFromMeta } }),
+  router: defineRouter(units, { hooks: { onRequest: rateLimit } }),
 });
 ```
 

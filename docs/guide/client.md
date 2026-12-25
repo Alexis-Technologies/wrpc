@@ -135,13 +135,24 @@ await WrpcClient.connect(url, {
 | `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
 | `authenticate` | — | Presents the connection's credential; awaited before the reconnect restore — see [Authenticating](#authenticating). |
 | `refresh` | — | Single-flight credential refresh with a one-shot retry — see [Refreshing a credential](#refreshing-a-credential). |
+| `credential` | — | A function whose answer rides every call, subscribe and event packet — and, on the REST leg, `Authorization: Bearer` — for a server that checks it per call — see [A credential on every packet](#per-packet-credential). |
+| `signOut` | `'anonymous'` | What a [sign-out](#signing-out) does to the connection: `'anonymous'` keeps it for public methods, `'close'` closes the client. |
+| `onSignOut` | — | Runs once per sign-out, before `'signed-out'`: where a token store is cleared — see [Signing out](#signing-out). |
+| `hooks` | — | The [lifecycle hooks](./hooks.md#client-hooks) of this client: what it calls, what it answers, `onConnect`/`onDisconnect`. `client.addHook(phase, fn)` adds one later. |
+| `observerTimeout` | `1000` | Milliseconds the [observers of a failure](./hooks#observer-timeout) — `onTimeout` and `onError`, together — may keep the caller from hearing of it. `0` waits for none, `Infinity` for as long as they take. |
+| `eventOrder` | `'all'` | How events wait for the hooks of the ones before them, each way: `'all'`, `'event'`, `'none'`, a function, or `{ in, out, limit, bytes, drop }` — see [Event order](./hooks.md#event-order). |
+| `preAuthorize`, `authorize` | — | Refuse a call the introspected `authz` says the user may not make, before it is sent: the functions of a server's policy, at the same stages — see [Checking a right before calling](#checking-a-right-before-calling). |
+| `principal` | — | Who the user is, for those two and for `context.principal` of every hook: a value, or a function (async too) asked for every attempt. |
 | `headers` | — | Connection-phase headers, re-evaluated per open; validated by `schema.headers` — see [Metadata](./metadata). |
 | `meta` | — | Connection-phase metadata (unvalidated); per-call twin via `{ meta }` / `withMeta()` — see [Metadata](./metadata). |
 | `carrier` | `'auto'` | ws only — how `headers`/`meta` leave on the handshake: real headers from Node, subprotocol tokens from a browser; `'protocol'` / `'query'` force one — see [Choosing the ws carrier](./metadata#choosing-the-ws-carrier-carrier). |
 | `fetch` | global `fetch` | http/sse only — see [Injecting `fetch`](#injecting-fetch-http-sse). |
 | `random` | `Math.random` | Jitter source; injectable so tests can pin the schedule. |
 | `generateId` | uuid v4 | Packet/subscription/stream ids, and the [broker transport's](./brokers/rpc) session and correlation ids — bring your own (cuid/ulid/a test counter). Correlation ids, not secrets; every id must stay within 255 UTF-8 bytes. |
-| `protocols` | `['wrpc.v2', 'wrpc.v1']` | WebSocket subprotocols to offer: the [protocol revisions](../reference/protocol#versioning) this client speaks, newest first, of which the server selects one — a 1.0 server selects `wrpc.v1`, and is then spoken to as 1.0 was (`client.revision` reads `1`). `['wrpc.v1']` alone under `attachments: false`. `[]` offers nothing — revision 1, and a browser's declared bags go through the connect-URL query, since a carrier token needs a protocol the server can answer. |
+| `protocols` | `['wrpc.v2', 'wrpc.v1']` | WebSocket subprotocols to offer: the [protocol revisions](../reference/protocol#versioning) this client speaks, newest first, of which the server selects one — a 1.0 server selects `wrpc.v1`, and is then spoken to as 1.0 was (`client.revision` reads `1`). A [negotiated codec](./protoarray)'s tokens go first, and `client.codec` says which the server picked. `['wrpc.v1']` alone under `attachments: false`. `[]` offers nothing — revision 1, and a browser's declared bags go through the connect-URL query, since a carrier token needs a protocol the server can answer. |
+| `validatorCompiler` | — | Pre-validates a call against the input schemas [introspection](./router#validators) carried, so a doomed call is refused here with the server's `400` — fastify's `({ schema, httpPart }) => validate`, or ajv itself. `validation: { ajv }` before 4.0. Under `validation: { output: true }` it checks an [ask's answer](./rooms#answers) too. |
+| `serializerCompiler` | — | Writes an [ask's answer](./rooms#answers) by its `emits` entry's `schema.returns`, which introspection carries — fastify's `({ schema }) => serialize`, or fast-json-stringify behind `{ compile }`. |
+| `validation` | `{ input: true, output: false }` | Which checks the `validatorCompiler` runs: `input`, a call before it is sent; `output`, an ask's answer before it is — one that does not hold is answered `500`. |
 | `logger` | off | A Console or pino-shaped logger; observes errors in addition to the `'error'` event. |
 | `telemetry` | off | OTel tracer/meter/api — see [Telemetry](./telemetry). |
 
@@ -344,6 +355,151 @@ deadlock). A subscription refused with a code **outside** `refresh.on`
 stays terminal — re-subscribe from the handle's `onError` if such a feed
 can outlive its session.
 
+A call refused for the credential **before** — it crossed the renewal on the
+wire — goes out again under the new one, with no second refresh. Aborting a
+call's `signal` ends its wait for a refresh at once, with a `499`.
+
+### A credential on every packet {#per-packet-credential}
+
+`headers` present a credential to the **connection**. A server with
+[per-call checks](./auth#per-call-checks) can be handed one with every packet
+instead, and checks the call by it alone:
+
+```js
+const client = await connect(url, {
+  credential: () => tokens.access, // a string, or null for none
+  refresh: async (c) => (tokens = await c.call('auth/refresh', { token: tokens.refresh })),
+});
+```
+
+It is read on every open — after `authenticate` — and again inside every
+refresh, so a packet never waits for it, and it wins over the connection's
+session for that call. `bearerAuth({ perCall: true })` from
+[`@alexify/wrpc/auth`](./auth#the-client-half-stores-and-bearerauth) wires it
+to a token store. On the REST leg it is the request's `Authorization: Bearer`,
+unless `headers` declare one — and on plain requests a `headers` function is asked
+again after every refresh and sign-in. Send it only to a 4.0 server: an older one ignores the field and hands it
+to its hooks.
+
+### When a refresh fails {#when-a-refresh-fails}
+
+Not every failure of a refresh means the user must sign in again. A server
+restarting answers the refresh call `503`, or closes the socket under it —
+signing the user out for that would be wrong. So the client tells them apart:
+
+| The refresh failed with | Means | What happens |
+| --- | --- | --- |
+| a code of `refresh.fatal` (default `[401, 403]`), or an error with `signOut: true` | the credential was refused | the client [signs out](#signing-out) |
+| anything else — `408`, `429`, `5xx`, a closed socket, an error without a code | the server's moment | tried again |
+
+Tried again how: never while the connection is down — the reconnect's
+`authenticate` heals that — and otherwise `refresh.retry.attempts` times (5)
+a growing wait apart (500 ms doubling, up to 30 s, with jitter), one run for
+every caller. A run that still fails rests the refresh for
+`refresh.cooldown` ms (60 s; `0` turns the breaker off): a refused call
+meanwhile comes back at once, and the next refusal after the rest lets ONE
+attempt through. `refresh.onExhausted: 'signOut'` signs out instead of
+waiting. A caller waits for a run no longer than its own deadline
+(`timeout`, `callTimeout`) and then gets its refusal back with
+`details.refresh: 'pending'`; the run goes on.
+
+```js
+const client = await connect(url, {
+  refresh: {
+    handler: async (c) => (tokens = await c.call('auth/refresh', { token: tokens.refresh })),
+    fatal: [401, 403],
+    retry: { attempts: 5, minDelay: 500, maxDelay: 30_000 },
+    cooldown: 60_000,
+    onExhausted: 'wait',
+  },
+});
+```
+
+`retry: false, cooldown: 0` is one attempt and no breaker — the 3.1 schedule.
+A feed whose refresh failed for now is owed one: it opens again once a later
+refresh, a sign-in or a reconnect succeeds, and the client tries for it by
+itself when the breaker's rest is over — a page that only listens makes no call
+that would.
+
+| `refresh.…` | Default | |
+| --- | --- | --- |
+| `handler` | — | Renews the credential; `refresh: fn` is the same with every default |
+| `on` | `[401]` | The refusal codes that run it |
+| `fatal` | `[401, 403]` | The codes of its own failure that sign out |
+| `retry` | `{ attempts: 5, minDelay: 500, maxDelay: 30000 }` | The attempts of a run; `false` for one |
+| `cooldown` | `60000` | Milliseconds the breaker rests it; `0` for no breaker (a feed is then tried for every `maxDelay`) |
+| `onExhausted` | `'wait'` | Or `'signOut'` |
+
+A server with [per-call checks](./auth#per-call-checks) says why it refused:
+a `403` with `details.reason: 'forbidden'` is a right the caller lacks and is
+never refreshed, even with `403` in `refresh.on`; a `401` with `revoked` is a
+session that was ended, and signs out without a refresh. A `403` without a
+reason (a server without `auth`) is refreshed as before when it is listed.
+
+### Signing out {#signing-out}
+
+A refused credential or a revoked session signs the client out — once, and so
+does a reconnect whose `authenticate` is refused with a code of
+`refresh.fatal`: the next one would present the same credential.
+`client.signedOut` is true at once, `onSignOut(client, { reason, error })` runs
+(where a token store is cleared: `bearerAuth` does it), and `'signed-out'` is
+emitted when it is done — so a listener may sign in again there. `reason` is
+`'revoked'`, `'refresh'`, `'authenticate'` or `'refresh-unavailable'`. `signOut: 'anonymous'` (the default) keeps the connection for public
+methods and refreshes nothing until a sign-in; `signOut: 'close'` closes the
+client.
+
+```js
+client.on('signed-out', ({ reason }) => router.push('/login'));
+// … after the user signed in again:
+await client.reauthenticate(); // runs `authenticate` on the live connection, reads the credential again
+```
+
+A reconnect whose `authenticate` succeeds signs back in too.
+
+### Checking a right before calling
+
+With the server's `introspection: { authz: true }`, each method carries its
+`authz`, and the client can refuse a call before it is sent. It takes the two
+functions of the server's [policy](./auth#rights), with the same arguments, so
+one module serves both ends:
+
+```js
+// shared/access.js
+export const preAuthorize = (context, principal, authz, extra) =>
+  kerberos.isAllowed({ principal, resource: resourceOf(authz, extra.args), action: authz.action });
+
+// the page
+const client = await connect(url, {
+  preAuthorize,
+  // What only a page knows: the record it has loaded already.
+  authorize: (context, principal, authz, args) => {
+    const patient = cache.get(args.id);
+    if (patient === undefined) return undefined; // the server knows
+    return kerberos.isAllowed({ principal, resource: toResource(patient), action: authz.action });
+  },
+  principal: () => session.user,
+});
+```
+
+| | When | Is handed |
+| --- | --- | --- |
+| `preAuthorize` | behind `onRequest`, before the args are checked | `(context, principal, authz, extra)`; `extra.args` are the caller's |
+| `authorize` | behind `validatorCompiler`, before `preHandler` | `(context, principal, authz, args, extra)`: the args that leave, as `preValidation` hooks left them |
+
+`true` lets the call go. So does `undefined`, which on a server refuses: this
+end may not know the record a call names, and the server does. Anything else is
+a `403` with `details: { reason: 'forbidden', local: true }`, and nothing goes on
+the wire. What a function throws rejects the call as it is, and is neither
+retried nor refreshed for.
+
+A [feed](./subscriptions) is asked the same way, by a function that answers a
+promise too, and again every time it is opened again. `context.role` is
+`'caller'` here and `'handler'` on a server.
+
+It is advice for the interface — hide a button, skip a doomed round trip: the
+server asks its own functions regardless. A call by name (`client.call`) and a
+method without an `authz` are asked nothing.
+
 ## Transport fallback
 
 `transport` also accepts an **ordered list** of candidates:
@@ -378,6 +534,10 @@ The semantics:
   candidate exhausting emits `'reconnect-failed'`. There is no wrap-around,
   and no automatic upgrade back — reconnect the client if you want `ws`
   again.
+- **Calls find their way by themselves.** On `'http'` a method whose procedure has
+  an [`http` mapping](./rest) goes to its endpoint, any other as a packet — also
+  the methods learnt over the socket, and even where the server refuses to be
+  introspected again (`'restore-failed'`; what is known stays known).
 - The URL is re-spelled per candidate (`wss:` ⇄ `https:`), so one URL
   serves the whole list.
 - **Capability loss is loud.** Falling onto a non-persistent transport
@@ -430,14 +590,24 @@ client.on('reconnect', ({ units, attempts, subscriptions }) => {});
 client.on('reconnect-failed', ({ attempts }) => {});
 client.on('restore-failed', ({ error, attempts }) => {});
 client.on('authenticate-failed', ({ error, attempts, reconnected }) => {});
+client.on('refresh-failed', ({ error, cause, transient }) => {}); // once per run; `transient`: it is tried again
+client.on('refresh-stalled', ({ error, cooldown }) => {}); // the breaker rests the refresh
+client.on('signed-out', ({ reason, error }) => {});
 client.on('heartbeat-timeout', () => {});
+client.on('transport-fallback', ({ from, to }) => {});
+client.on('drain', () => {}); // a paced transport takes more
+client.on('rooms-left', ({ rooms, code, reason }) => {}); // rooms a call joined for an identity that is over
 client.on('unhandled-event', ({ name, data }) => {});
 client.on('error', (error) => {});
 ```
 
 Server → client events for a **loaded** unit arrive on the unit itself
 (`client.api.chat.on('message', …)`); anything that reaches no listener
-surfaces as `unhandled-event` rather than vanishing.
+surfaces as `unhandled-event` rather than vanishing. A client with
+[hooks](./hooks#client-hooks) keeps events in the order they came, each way, by its
+[`eventOrder`](./hooks#event-order); and what must be there before the first call —
+settings, a joined room — belongs in its [`onConnect`](./hooks#client-onconnect),
+which `connect()` waits for, not in an `'open'` listener.
 
 `client.attempt` is how many reconnect attempts have been made since the last
 successful open, and `client.active` is whether the transport is up.
@@ -577,6 +747,6 @@ Vite, esbuild with `platform: 'browser'`, Rollup (with
 `@rollup/plugin-node-resolve` and `browser: true`), Parcel, Bun. It contains the client, the streams and the
 chunk helpers, and **no Node builtins** — the server half is not in it.
 
-The main entry is ~35 KB min+gzip in that build; `scripts/size.js` enforces a
+The main entry is ~50 KB min+gzip in that build; `scripts/size.js` enforces a
 budget on it in CI. See [Browser & bundling](./browser) for the full table, the
 `browser` field map, and what is deliberately missing from that entry.

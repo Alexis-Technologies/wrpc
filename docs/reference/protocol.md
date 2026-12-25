@@ -12,7 +12,8 @@ client code work over any, and behind a worker.
 ## Stability
 
 **This page is the wire protocol at revision 2** — what `@alexify/wrpc` has
-spoken since 2.0 (3.0 changed the JavaScript API, not the wire), next to
+spoken since 2.0 (3.0 changed the JavaScript API, not the wire; what 4.0
+added to the wire is negotiated or opted into), next to
 revision 1, which it still speaks to a 1.0 peer ([Versioning](#versioning)).
 An independent implementation written against it keeps working for the life
 of the revision. It has three tiers, and the promise differs by tier:
@@ -103,7 +104,9 @@ The rules that keep this compatible in every direction:
 - The name `wrpc.` is reserved as a prefix: applications must not mint their
   own subprotocols under it. Besides revisions it holds the **carrier
   tokens** of [connection metadata](#connection-metadata) — offers that are
-  read, never selected.
+  read, never selected — and, since 4.0, the tokens of a
+  [packet codec](#packet-codecs) (`wrpc.pa.t.<id>`), which only a server
+  whose own codec reads one selects.
 
 The other carriers have no subprotocol, and each says the revision where it
 can. Between two 2.0+ ends, the four that negotiate it look like this:
@@ -209,6 +212,12 @@ has the upgrade order.
 | **`pace`** on a `stream` announcement, and the `stream` packet of status **`limit`** it asks for — how far the sender may send, said by a receiver that cannot hold its carrier back — in both directions (since 3.1); and `pace` on a worker port's first `pong` | [Flow control](#stream-flow-control) | Opt-in per stream. A 1.0, 2.x or 3.0 sender never sets the field, so it is never told a limit: it is paced by its carrier alone, and where that carrier cannot be paused a reader that falls behind still ends in `413`, as before. A 1.0, 2.x or 3.0 receiver ignores the field and never says a limit: a newer sender facing it is held by nothing but its transport. An older worker answers a `pong` without `pace`, and the page behind it neither sets the field nor says a limit. | nothing |
 | `pace` on a **`ping`** — what a worker's port paces its posts by: its `pong` is the port's drain | [`ping` / `pong`](#ping-pong-both-directions) | Additive: every end answers a ping, whatever it carries. An end from 3.1 answers this one with a `pong` that says `pace` too — what tells it from the answer to a heartbeat asked meanwhile — and a worker holds that answer while its own socket is full; a server a port is attached to answers at once. An older end answers at once with a plain `pong`, which a page takes for the answer where the far end never said `pace` on its first — the page is then paced by the far end's message loop alone, as nothing paced it before. An older page sends no such ping. | nothing |
 | `headers` and `cache` on a procedure's `http` descriptor in **introspection** | [Introspection](#introspection) | Additive: unknown keys of a descriptor are ignored. | nothing |
+| `schema.returns` on an `emits` entry in **introspection** (since 4.0), and an ask's answer checked by it | [Introspection](#introspection), [Asks](#asks-an-event-with-an-id) | Additive: an older client ignores the key and answers as it always did; a 4.0 server checks that answer like a newer client's, a `400` for one that does not hold. | nothing |
+| **Per-call auth** (since 4.0): `401` with `details.reason` and `403` with `reason: 'forbidden'` from a server with `auth`; the **`auth`** credential on `call`, `subscribe` and `event`; `authz` in **introspection** under `introspection: { authz: true }` | [Sessions](#sessions), [`call`](#call-client-server) | Opt-in on the server. An older client is answered `401` where it was answered `403`, and refreshes if `401` is in its `refresh.on` (the default); it never sends `auth`. An older server answers `403` without a reason, and a 4.0 client treats that as before — a refresh when `403` is listed. A 4.0 client that sends `auth` to an older server is checked by its connection's session, and that server's hooks see the field. | send `auth` only to a 4.0 server |
+| **`system/rooms-left`** (since 4.0): the event that says a connection left the rooms calls joined for an identity that is over | [Leaving with an identity](#rooms-left) | Additive: an older client takes it for an event of a unit it never loaded — an `unhandled-event`, nothing else; an older server never sends it. | nothing |
+| **Packet codecs** (since 4.0): the `wrpc.pa.*` subprotocol tokens, `wrpc-codec` on an HTTP response and a body's `codec=` type, `wrpc_codec` on an SSE stream and `codec` on its `ready` frame, `codec` on a port's first `ping`/`pong`, in WebTransport capabilities, a WebRTC description's caps and a broker session's `hello`/`welcome`; framed message kind 7 | [Packet codecs](#packet-codecs) | Negotiated: a peer that offers no token is selected none and spoken to in JSON; an older server ignores the tokens, the header, the query and the fields, and an older client sends none. | nothing |
+| **Typed payloads** (since 4.0): `pt` on a `ping`/`pong`, the `~` tags of the codec's envelope; `snapshots` in introspection under `introspection: { snapshots: true }` | [Typed payloads](#typed-payloads) | Inside a negotiated codec only: an older peer never negotiates one. Introspection's new key is ignored by an older client. | nothing |
+| A codec's **REST bodies** (`application/x-protoarray; schema=<id>`) and its **backplane envelope** (`wrpc-pa:<id>:`), since 4.0 | [REST bodies](#rest-bodies), [The backplane](#backplane) | REST: opt-in per request, by the caller's `Content-Type` and `Accept`. The backplane: **not additive** — an instance without the codec drops the envelope and logs `backplane.encoded`. | the backplane: turn `codec.backplane` on only once every instance runs the codec — a two-step rollout |
 | **WebRTC**: the data-channel framing, the signaling messages, the trust assertions | [WebRTC](#webrtc) | A new carrier: a 1.0 peer has no WebRTC transport and never meets it. | nothing |
 | The **compression rule** — `enc` lists, a sender compresses with the first codec of its own list the peer announced | [Compression](#compression) | Governs only what two 2.0 ends negotiate. | nothing |
 | **WebTransport**, the **broker binding**, **session encryption** with **sealed requests** and **broker sealing** — experimental | [WebTransport](#webtransport), [Broker binding](#broker-binding), [Session encryption](#session-encryption) | New carriers and formats, opt-in on both ends; a 1.0 peer never meets them. | nothing |
@@ -236,11 +245,16 @@ below) is addressable as `method {basePath}{path}`, args arrive structured
 as `{ params, query, body }`, and the response is the **plain result** (or
 the wire error object) with the mapped status — external REST semantics.
 This is additive: a peer that ignores `http` keeps every existing mode.
+A query key that is repeated is a list (`?tag=a&tag=b`), and a request under
+per-call auth says its [credential](#call-client-server) in `Authorization:
+Bearer`.
 
 Everything on this page describes the **JSON framing**, which is the
-protocol. An application MAY replace the framing on both of its own ends
-with an injected [wire codec](../guide/codec) — that is an opt-in
-arrangement outside this page's interoperability promise: an independent
+protocol — and, since 4.0, the [packet codecs](#packet-codecs) two ends
+**negotiate** on it, falling back to that JSON. An application MAY also
+replace the framing on both of its own ends with an injected static
+[wire codec](../guide/codec) — that is an opt-in arrangement outside this
+page's interoperability promise: an independent
 implementation is only guaranteed to interoperate over JSON. The same
 holds for REST bodies: both REST modes' bodies (declared routes' plain
 results and the conventional mode's callback envelopes, requests and
@@ -405,6 +419,23 @@ that understands it uses it to *shorten* the procedure's own time budget
 (never to widen it — the caller's budget is a courtesy, the procedure's
 timeout is the server's protection); one that does not ignores it, and only
 the caller's local timer applies. Additive, absent unless set.
+
+`call`, `subscribe` and `event` packets may carry an optional **`auth`**
+field (since 4.0) — the caller's credential for this one invocation, a
+string of at most `auth.maxCredentialBytes` characters (8192 by default):
+
+```json
+{ "type": "call", "id": "b1f0…", "method": "orders/create", "args": { … }, "auth": "eyJhbGciOi…" }
+```
+
+A server with a per-call [auth gate](#sessions) takes it off the packet
+before anything else reads it — a hook, a span, a log line never see it —
+and checks the invocation by it instead of the connection's session: the
+session store is asked what the token is (once per connection, again at the
+policy's `revalidate`), and an `authenticate` function may decide on its own
+(a JWT). A value that is not such a string is answered `400`. A server
+without a gate drops the field; a server older than 4.0 ignores it like any
+unknown field — and passes the packet, field and all, to its hooks.
 
 ### `callback` — server → client {#callback-server-client}
 
@@ -816,6 +847,7 @@ chunk of a stream it does not know:
       1     binary attachments: u32 headerLen (big-endian), JSON `[packet, [[path, byteLength], …]]`, then the buffers back to back
       3     a packet, compressed with the codec negotiated on ping/pong (below); the receiver inflates, then reads it as a text frame
       4     a chunk, compressed likewise; the receiver inflates, then reads it as a binary chunk
+      7     a packet, or a batch, in the binary form of a negotiated packet codec (below, since 4.0)
       other reserved — a 400 error packet
 ```
 
@@ -904,7 +936,7 @@ collide with a method, since both are reserved in the router definition too:
 | Key | Meaning |
 | --- | --- |
 | `on` | The unit's inbound (client → server) event handlers: `{ [event]: { access, signature? } }`. What `wrpc types` turns into the contract's `sends` key, typing `client.sendEvent`. |
-| `emits` | The unit's *declared* outbound (server → client) events, verbatim from the router's declaration-only `emits` key: `{ [event]: { data?, returns? } }` in the `signature` shape language. What `wrpc types` turns into the contract's `events` key, typing the unit emitter and `client.respond`. |
+| `emits` | The unit's *declared* outbound (server → client) events, from the router's `emits` key: `{ [event]: { data?, returns?, schema? } }` — `data`/`returns` in the `signature` shape language, and (since 4.0, where the input schemas travel) `schema: { returns }`, the JSON Schema an ask's answer is checked and written by. What `wrpc types` turns into the contract's `events` key, typing the unit emitter and `client.respond`. |
 
 This is what `load()` consumes to build `client.api` (the two reserved keys
 are skipped — they are declarations, not methods), and what the `wrpc types`
@@ -971,6 +1003,30 @@ when the request proves same-origin intent through `Sec-Fetch-Site`.
 Otherwise they run as public — ambient-authority dispatch would be a CSRF
 hole.
 
+### Per-call checks {#per-call-checks}
+
+A server with `auth` (since 4.0) checks every `call`, `subscribe` and inbound
+`event` of a procedure whose policy is on: identity, then rights. A refusal
+is answered as any error is — a `callback`, or the `end` of a subscription —
+with these codes and reasons in `details`:
+
+| `code` | `details.reason` | Means |
+| --- | --- | --- |
+| `401` | `missing` | no credential: neither the connection nor the packet presented one |
+| `401` | `invalid` | a credential the server does not know |
+| `401` | `expired` | it expired, its session is gone from the store, or the token was renewed |
+| `401` | `revoked` | its session was ended — a logout of the same token |
+| `403` | `forbidden` | the caller is known and may not do this |
+| `429` | — | too many credentials on this connection were nobody's |
+| `503` | — | the session store could not be asked; retry |
+
+A `401` asks the client to renew its credential (a refresh) unless the
+reason is `revoked`; a `403` with `forbidden` is never helped by one. Over
+HTTP a `401` carries `WWW-Authenticate` when the server sets
+`auth.challenge`. A procedure whose policy is off, and every procedure of a
+server without `auth`, is checked as before: `403` without a reason when
+there is no session, `503` when the store could not be asked.
+
 ## Rooms
 
 A room is a named set of clients. Broadcasting to one is not a new packet
@@ -988,6 +1044,22 @@ Rooms are released automatically when a client disconnects. `to(...rooms)`
 is a union — a client in several targeted rooms still gets one copy — and
 `to()` with no rooms reaches **nobody**, so a computed room list that came
 back empty never falls back to every connected client.
+
+### Leaving with an identity {#rooms-left}
+
+A room a call joined for the identity it was admitted as (`context.join`,
+since 4.0) is left once that identity is over on the connection, and the
+server says so with an ordinary event:
+
+```json
+{ "type": "event", "name": "system/rooms-left", "data": { "rooms": ["team:42"], "code": 401, "reason": "expired" } }
+```
+
+`code` and `reason` are those of the refusal that ended the identity
+([Per-call checks](#per-call-checks)): `401` with `revoked` or `expired`, `403`
+with `forbidden`. Nothing is sent for a room left by the application or by the
+connection's close. An older client takes it for an event of a unit it never
+loaded.
 
 ### Across instances
 
@@ -1076,7 +1148,16 @@ addressed commands. Its envelopes are `{ v, from, epoch, t, … }`, where
 `from` is the publisher (self-messages are dropped), `epoch` is the boot
 marker that distinguishes a restart from a live node, and `t` selects the
 message kind (presence hello/state/delta/bye, request `q`/answer `a`,
-command `cmd`, node event `e`). These envelopes are an implementation
+command `cmd`, node event `e`). A `cmd` of op `revoke` (since 4.0) ends
+sessions on every instance — `token`, a token's SHA-256 in base64url (the
+token itself never travels), or `subject`, a principal id, with `except`,
+the hash of the one token to spare; `reason: 'expired'` says the token was
+renewed, not revoked, and `done: true` is the second word of the same
+revocation, once its rows are gone — in between no instance restores what it
+names. A `cmd` of op `recheck` (since 4.0) carries a `subject` alone: every
+instance asks about that principal's identities now (`RpcServer#recheck`).
+An older instance ignores both ops. These
+envelopes are an implementation
 detail of `@alexify/wrpc`'s own cluster layer, not part of the frozen wire
 protocol clients speak — they never reach a client connection.
 
@@ -1568,6 +1649,182 @@ frame replayed to another instance would otherwise be new to it. A receiver
 MAY consult a memory shared by the instances (keyed by the envelope's own
 header — key id, sender salt, counter) to refuse the replay within that
 allowance too.
+
+## Packet codecs <Badge type="info" text="since 4.0" /> {#packet-codecs}
+
+A **packet codec** writes the packets of one connection in another form
+than JSON. Unlike the static [wire codec](../guide/codec), which both ends
+must simply agree on, a packet codec is **negotiated per connection**:
+each end offers the tokens it speaks, the server picks one, and a
+connection with nothing in common — or with a peer that offers nothing,
+which is every release before 4.0 — speaks the JSON of this page as
+before. The one packet codec wRPC defines is **protoarray**
+(`@alexify/wrpc/protoarray`); its tokens are `pa.<form>.<envelope id>`:
+
+| Token | Form |
+| --- | --- |
+| `pa.t.<id>` | **text**: a packet is the envelope's positional array, JSON — `[tag, …fields]` |
+| `pa.b.<id>` | **binary**: a packet is framed message kind 7 |
+
+`<id>` names a version of the [envelope](#codec-envelope) (eight hex digits,
+the FNV-1a fingerprint protoarray gives its schema). A server answers with
+its own first form the offer holds, at the newest envelope version both
+ends know. A codec connection speaks [revision 2](#versioning): a server
+with `attachments: false` negotiates no codec.
+
+### Negotiation {#codec-negotiation}
+
+```mermaid
+sequenceDiagram
+  participant C as client
+  participant S as server
+  Note over C,S: WebSocket — the subprotocol
+  C->>S: Sec-WebSocket-Protocol: wrpc.pa.t.6833230d, wrpc.pa.b.80d9dead, wrpc.v2, wrpc.v1
+  S-->>C: Sec-WebSocket-Protocol: wrpc.pa.t.6833230d
+  Note over C,S: HTTP — a response says, the next request uses
+  C->>S: POST, JSON body
+  S-->>C: wrpc-codec: pa.t.6833230d, pa.b.80d9dead
+  C->>S: POST, Content-Type:<br>application/x-protoarray#59;<br>codec=pa.t.6833230d
+  Note over C,S: worker port — the first ping
+  C->>S: { "type": "ping", "v": 2, "codec": ["pa.t.6833230d"] }
+  S-->>C: { "type": "pong", "v": 2, "pace": true, "codec": "pa.t.6833230d" }
+```
+
+| Carrier | Offer | Answer |
+| --- | --- | --- |
+| WebSocket | subprotocol tokens `wrpc.pa.<form>.<id>`, before the revisions | the token selected; a server whose application negotiates on its own never sees them |
+| HTTP | — | every response's `wrpc-codec` (the server's tokens, its order, exposed to script on another origin); a client takes the first it speaks for its next request, whose `Content-Type: application/x-protoarray; codec=<token>` names it, and is answered in it. A token the server does not speak is a `415` that read nothing, and a server without the codec answers such a body with errors that name no call (a `callback` with an empty `id` each — what 1.0 to 3.x answer): only on one of those do the same packets go again, **once**, as JSON. Any other answer — a gateway's `504`, a page, an answer without the header — is no word of the server's that it read nothing, so nothing is sent again (the call fails with that status) and the codec is kept; a client changes codec only on a server's `wrpc-codec`, or on such a refusal |
+| SSE | `wrpc_codec=<tokens>` in the event stream's query | `codec` on the `ready` frame; the text form only — a data line is text. A channel's POSTs name the token like HTTP's |
+| Worker port | `codec` (a list) on the first `ping` | `codec` (one token) on its `pong`, which leaves in JSON; every packet after it is in the codec |
+| WebTransport | `codec` (a list) in the capabilities each end sends first | none: both ends take the first token of the **server's** list the client's holds — the rule a server applies everywhere. A stream's chunks stay on the control stream under a codec |
+| WebRTC | `codec: { host, client }` in a description's caps | none: each direction of a link takes the first of its host's list the other end's client offered |
+| Broker session | `wrpc-codec` on the `hello` (comma-joined) | `wrpc-codec` on the `welcome`; a stateless request stays JSON — it is revision 1 |
+
+A packet one end wrote before the codec was agreed on is JSON: a text-form
+connection reads a JSON packet object, or a batch of them, as itself.
+
+### The envelope {#codec-envelope}
+
+The envelope is a protoarray `union` picked by `type`: one branch per kind
+of packet, every field of 4.0 in it, in the order the tag numbers below
+give. A packet kind that carries a payload has a second value, its name
+with `~` — the same branch, its payload [typed](#typed-payloads):
+
+| Tag | Type | Fields, in order |
+| --- | --- | --- |
+| 0, 1 | `call`, `call~` | `id`, `method`, `args`, `meta`, `timeout`, `tp`, `ts`, `auth` |
+| 2, 3 | `callback`, `callback~` | `id`, `result`, `error` |
+| 4, 5 | `event`, `event~` | `name`, `data`, `id`, `meta`, `tp`, `ts`, `auth` |
+| 6, 7 | `subscribe`, `subscribe~` | `id`, `method`, `args`, `lastEventId`, `meta`, `tp`, `ts`, `auth` |
+| 8, 9 | `data`, `data~` | `id`, `data`, `eventId` |
+| 10 | `end` | `id`, `error` |
+| 11, 12 | `unsubscribe`, `cancel` | `id` |
+| 13 | `stream` | `id`, `name`, `size`, `status`, `limit`, `cancel`, `pace` |
+| 14, 15 | `ping`, `pong` | `enc`, `v`, `pace`, `pt` |
+
+`id`, `args`, `result`, `data`, `meta`, `error`, `lastEventId`, `eventId`,
+`enc` and `pt` are `json`; `method` and `name` strings; the rest optional
+scalars. A field the wire leaves out arrives absent, as in JSON — except a
+**payload**, which arrives `null`: the wire does not tell a payload that is
+`null` from one that is missing. A field a later version of wRPC adds is
+appended to its branch in a new envelope version (the versions only ever
+append; `wrpc` tests each one against the one before with protoarray's
+`./evolve`), so two ends of different releases settle on the newest one
+both know.
+
+**The text form.** `{ "type": "call", "id": "7", "method": "chat/send", "args": { "text": "hi" } }`
+is `[0,"7","chat/send",{"text":"hi"}]`; a batch is an array of such arrays —
+a packet starts with its tag, a number, a batch with an array. A payload a
+serializer already wrote is spliced in as it is.
+
+**The binary form** is framed message kind 7:
+
+```
+0x00 0x07  uvar count  message…          count 0: one packet; n: a batch of n
+message:   uvar envLen  envelope  uvar payloadLen+1  payload
+```
+
+`envelope` is protoarray's binary wire of the packet without its payload
+(an envelope of its own, `pa.b.<id>`); the payload follows as its JSON in
+UTF-8 — kept out of the envelope, whose writer may write a string past 21
+characters as UTF-16, which would double a JSON payload — or as its
+schema's bytes when typed; `0` is no payload. A string of the envelope past
+21 characters is UTF-8 or UTF-16 at the writer's choice — wRPC writes UTF-8
+where its protoarray has `strings: 'utf8'` (3.1, and the built-in module) —
+and a reader reads both. Both forms carry a packet that holds bytes as an
+[attachments frame](#binary-chunks) whose header holds the text form's
+array instead of the packet object.
+
+### Typed payloads {#typed-payloads}
+
+On a codec connection a payload can be written by the **schema** of the
+procedure, event or answer it belongs to — `["Ada",36]` for
+`{ name: 'Ada', age: 36 }` in the text form, the schema's binary wire in the
+binary one — where both ends hold that schema. A payload is named by a key,
+its part and its target:
+
+| Key | The payload of |
+| --- | --- |
+| `a:<unit>/<method>` | a `call`'s or a `subscribe`'s `args` |
+| `r:<unit>/<method>` | a call's `callback` `result` |
+| `d:<unit>/<method>` | a feed's `data` values |
+| `o:<unit>/<event>` | an `event` a client sends |
+| `e:<unit>/<event>` | an `event` a server sends |
+| `q:<unit>/<event>` | the `callback` `result` that answers an ask |
+
+A client offers the keys it holds a schema of on a `ping` — `pt`, a list of
+`[key, schema id]`, of which a server reads the first 4096 — and the server
+answers with a `pong` whose `pt` lists
+the indices of the offer it takes: those it holds the same schema of (the
+same id) and types on this carrier. From the `pong` on, either end MAY
+write an agreed payload typed; a typed packet says so by its tag (`call~`,
+`callback~`, `event~`, `subscribe~`, `data~`), so nothing waits on the
+agreement — an end reads every key it offered or took, by its target:
+the packet's `method` or `name`, or the call, feed or ask its `id` answers.
+A typed payload that does not read is the call's `400`. A schema's id is
+the fingerprint of its canonical form, so a schema that changed at one end
+is simply not agreed on.
+
+Typing is per packet, never a promise: an end MAY write any payload of an
+agreed key untyped, as JSON under the plain tag, and the other end reads
+it as it reads any JSON payload. wRPC does so for a value its schema does
+not describe — a result of `null`, an array where the schema is a record —
+so that one packet leaves as JSON (and the end that wrote it logs
+`payload.untyped` with the key), and the peers that agreed on the schema
+are answered as a JSON peer is. A typed payload decodes as its schema
+gives it: a field the value left out is present, and `null`.
+
+`introspection: { snapshots: true }` puts the metaschema snapshot of each
+schema a payload is typed by into introspection — `snapshots: { args,
+result | data }` on a method, `{ args }` on an `on` handler, `{ data,
+returns }` on an `emits` entry — for a client to compile.
+
+### REST bodies {#rest-bodies}
+
+Where a level's `codec.rest` is on, a REST body is written by a schema
+where it **is** the value the schema describes:
+
+- a conventional call's body — its args — named by
+  `Content-Type: application/x-protoarray; schema=<id>`: the positional
+  JSON of the procedure's input schema. A schema the server does not read
+  it by is a `415`;
+- a declared route's result, for a request whose `Accept` names
+  `application/x-protoarray`: answered under
+  `Content-Type: application/x-protoarray; schema=<id>` (`Vary: Accept`).
+
+A callback envelope, a declared route's request (one part of its args) and
+an error stay JSON.
+
+### The backplane {#backplane}
+
+Where an `emits` entry's `codec.backplane` is on, a room's event crosses
+the backplane as `wrpc-pa:<id>:` and the positional JSON of the codec's
+backplane envelope — `v`, `instance`, `epoch`, `seq`, `rooms`, `name`,
+`data`, `unreliable`, `typed` — its `data` written by the entry's schema
+where it has one (`typed`). Compression (`wrpc-enc:`) and sealing
+(`wrpc-sealed:`) wrap it as they wrap JSON. An instance without the codec
+cannot read it, drops it and logs `backplane.encoded`: turn it on only once
+every instance runs the codec. The cluster's channels stay JSON.
 
 ## Compression <Badge type="info" text="since 2.0" /> {#compression}
 

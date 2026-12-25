@@ -354,6 +354,7 @@ expectAssignable<wrpc.ConnectionHook>((_client: Client, payload: { rooms: Set<st
 expectType<Client['log']>(client.log);
 expectType<string>(client.transportKind);
 expectType<boolean>(client.persistent);
+expectType<boolean>(client.gone);
 expectType<boolean>(client.binary);
 expectType<string>(client.generateId());
 expectType<number>(client.maxCalls);
@@ -424,6 +425,9 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWate
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: 60_000 });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ streamHoldTimeout: '5m' });
 expectAssignable<wrpc.RpcServerOptions>({ router, streamHoldTimeout: Infinity });
+expectAssignable<wrpc.RpcServerOptions>({ router, observerTimeout: 0 });
+expectError<wrpc.RpcServerOptions>({ router, observerTimeout: '1s' });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ observerTimeout: Infinity });
 // How many streams one end may have open towards the other: its own to cap.
 expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: 16 });
 expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: Infinity });
@@ -491,6 +495,15 @@ expectType<void>(rpc.cluster.disconnect({}));
 expectType<void>(rpc.cluster.sendEvent('cache/invalidate', { key: 'users' }));
 expectType<Promise<wrpc.ClusterAskResult>>(rpc.cluster.ask('stats', {}, { timeout: 500 }));
 expectType<void>(rpc.cluster.respond('stats', (data, from) => ({ data, from })));
+rpc.cluster.respond(
+  'export',
+  (data, from, { principal, state }) => {
+    expectType<wrpc.Principal | null>(principal);
+    return state.record;
+  },
+  { schema: { data: { type: 'object' }, returns: (value) => value }, auth: { identity: 'principal' } },
+);
+expectError(rpc.cluster.respond('export', () => 1, { schema: { result: {} } }));
 expectType<boolean>(rpc.cluster.unrespond('stats'));
 expectAssignable<wrpc.RpcServerOptions>({ router, cluster: { presenceInterval: 1000, requestTimeout: 500 } });
 
@@ -546,7 +559,7 @@ declare const anyTransport: wrpc.ServerTransport;
 expectType<1 | 2>(anyTransport.revision);
 // Declared from birth: every transport has both fields, the send path one shape.
 expectType<boolean>(anyTransport.attachments);
-expectType<wrpc.WrpcCodec | null>(anyTransport.codec);
+expectType<wrpc.WrpcCodec | wrpc.WrpcConnectionCodec | null>(anyTransport.codec);
 expectType<void>(anyTransport.setRevision(1));
 declare const portTransport: InstanceType<typeof wrpc.ServerTransport.transport.event>;
 expectType<1 | 2>(portTransport.negotiate(2));
@@ -695,6 +708,7 @@ expectType<boolean>(
 // The peer's word on how far a stream this end sends may go.
 expectType<void>(serverClient.paceStream({ id: 's', limit: 1 << 20 }));
 expectType<number>(serverClient.streamHoldTimeout);
+expectType<number>(serverClient.observerTimeout);
 expectType<number>(serverClient.maxOutboundStreams);
 expectType<wrpc.StreamLedger | null>(serverClient.ledger);
 
@@ -845,20 +859,112 @@ expectType<Array<{ unitKey: string; methodName: string; proc: wrpc.Procedure; ht
 );
 expectAssignable<wrpc.RpcServerOptions>({ router, querystring: { parse: (text) => ({ text }) } });
 
-// Injected validation compilers
-expectAssignable<wrpc.ValidationOptions>({
-  ajv: { compile: (schema) => (value) => Boolean(schema && value) },
-  serializer: { compile: () => (value) => JSON.stringify(value) },
+// Injected compilers, at every level (fastify's names and shapes)
+expectAssignable<wrpc.SettingsLevel>({
+  validatorCompiler: { compile: (schema) => (value) => Boolean(schema && value) },
+  serializerCompiler: { compile: () => (value) => JSON.stringify(value) },
 });
-const compiledRouter = wrpc.defineRouter({}, { validation: { ajv: { compile: () => () => true } } });
+expectAssignable<wrpc.SettingsLevel>({
+  validatorCompiler:
+    ({ schema, httpPart }) =>
+    (value) => ({ value: { schema, httpPart, value } }),
+  serializerCompiler:
+    ({ httpStatus }) =>
+    (value) =>
+      `${httpStatus}:${JSON.stringify(value)}`,
+  validation: { input: true, output: false },
+  serializer: false,
+});
+expectError(wrpc.defineRouter({}, { validation: { ajv: { compile: () => () => true } } }));
+wrpc.defineRouter({}, { strict: true, validatorCompiler: { compile: () => () => true } });
+// A validator may answer later: its verdict as a promise.
+wrpc.defineRouter({}, { validatorCompiler: () => async () => ({ error: new Error('no') }) });
+wrpc.defineRouter({}, { validatorCompiler: { compile: () => async () => true } });
+const compiledRouter = wrpc.defineRouter(
+  { unit: { serializer: false, validation: { output: true }, m: async () => 1 } },
+  { validatorCompiler: { compile: () => () => true } },
+);
 expectType<wrpc.CompiledArtifacts | null>(compiledRouter.compiledFor(mapped));
+expectType<wrpc.ResolvedSettings>(compiledRouter.settingsFor(mapped));
+expectType<((value: unknown) => string) | null>(compiledRouter.eventSerializer('chat/message'));
+expectType<wrpc.Router>(compiledRouter.bindHost({ hooks: { preParsing: async () => undefined } }));
 expectType<boolean>(compiledRouter.hasSerializers);
+// A transport built by hand writes what the Serialization stage made of a payload.
+expectType<string | Uint8Array>(
+  wrpc.packetText({ codec: null }, { type: 'callback', id: '1' }, { field: 'result', payload: '1', projected: false }),
+);
+wrpc.defineRouter({
+  chat: {
+    emits: {
+      message: { data: { text: 'string' }, schema: { data: { type: 'object' } }, serializer: true },
+    },
+    send: async () => 1,
+  },
+});
+wrpc.procedure({ handler: async () => 1, validation: { input: false }, preParsing: async () => undefined });
+// onSend is handed the payload the Serialization stage wrote, and may replace it.
+wrpc.defineRouter(
+  {},
+  {
+    hooks: {
+      onSend: async (_context, head, payload, extra) => {
+        expectType<string | number | null>(head.id);
+        expectType<number | undefined>(head.error?.code);
+        // The result is the payload, not a field of the head.
+        expectError(head.result);
+        expectType<string | Uint8Array | undefined>(payload);
+        expectType<'args' | 'body' | 'data' | 'result' | 'error'>(extra.part);
+        return typeof payload === 'string' ? payload : undefined;
+      },
+      onRequest: (context, head, extra) => {
+        expectType<string>(head.method);
+        expectType<'handler' | 'caller'>(context.role);
+        // The args are the carrier's and the stage's: behind `extra`.
+        expectError(head.args);
+        expectError((extra.args = 1));
+      },
+      preParsing: (_context, raw) => {
+        expectType<string | Uint8Array | null>(raw);
+        return raw;
+      },
+      onRequestAbort: (_context, head) => void head.error?.code,
+    },
+    queueBefore: 'preValidation',
+  },
+);
+expectError(wrpc.defineRouter({}, { hooks: { preParsing: () => ({ parsed: true }) } }));
+expectError(wrpc.defineRouter({}, { queueBefore: 'validation' }));
+// `false` takes a phase back, at a unit and a procedure only.
+expectAssignable<wrpc.UnitHooks>({ onRequest: false, preHandler: [false, hook] });
+expectAssignable<wrpc.ProcedureOptions>({ handler: async () => null, onRequest: false, onSend: async () => '1' });
+expectError<wrpc.RouterHooks>({ onRequest: false });
+wrpc.procedure({ handler: async () => 1, queue: { concurrency: 1, before: 'handler' } });
+expectAssignable<wrpc.RpcServerOptions>({ router, eventOrder: 'event', queueBefore: 'handler' });
+expectAssignable<wrpc.RpcServerOptions>({
+  router,
+  eventOrder: { in: (name) => name, limit: 10, bytes: 1_048_576, drop: 'old' },
+});
+expectError<wrpc.RpcServerOptions>({ router, eventOrder: { bytes: '1mb' } });
+expectError<wrpc.RpcServerOptions>({ router, eventOrder: { out: 'all' } });
 expectAssignable<wrpc.RpcServerOptions>({ router, introspection: { access: 'session', schemas: false } });
+expectAssignable<wrpc.RpcServerOptions>({
+  router,
+  validatorCompiler: { compile: () => () => true },
+  validation: { output: true },
+  hooks: { onRequest: async () => undefined },
+});
 
 // Client options: pluggable querystring + injected pre-validation
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
   querystring: { stringify: (query: object) => String(query) },
-  validation: { ajv: { compile: () => () => true } },
+  validatorCompiler: { compile: () => () => true },
+});
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
+  serializerCompiler:
+    ({ schema }) =>
+    (value) =>
+      JSON.stringify({ schema, value }),
+  validation: { input: false, output: true },
 });
 
 // Transport fallback list
@@ -892,7 +998,7 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
   codec: { rest: { encode: () => new Uint8Array(), decode: () => null } },
 });
 declare const rpcForCodec: RpcServer;
-expectType<wrpc.WrpcCodec | null>(rpcForCodec.codec);
+expectType<wrpc.WrpcCodec | wrpc.WrpcNegotiatedCodec | null>(rpcForCodec.codec);
 
 // Phase-5 surface: cluster hardening, rooms linger, SSE address seam
 expectAssignable<wrpc.RpcServerOptions>({
@@ -1034,6 +1140,10 @@ expectAssignable<object | null | undefined>(clientWs.encryption);
   const client = {} as WrpcClient;
   expectType<1 | 2>(client.revision);
   expectType<boolean>(client.pacing);
+  client.on('rooms-left', (left) => {
+    expectType<wrpc.RoomsLeft>(left);
+    expectType<Array<string>>(left.rooms);
+  });
   const rpc = {} as RpcServer;
   expectType<1 | 2>(rpc.revision);
   const peer = {} as Client;
@@ -1047,3 +1157,143 @@ expectType<'ALX_ERR_CONFIG'>(configError.code);
 expectAssignable<TypeError>(configError);
 expectType<'ALX_ERR_ARGUMENT'>(new ArgumentError('x', { cause: configError }).code);
 expectAssignable<ErrorCode>(configError.code);
+
+// Per-call auth: one base policy, each level extending it with its own fields
+{
+  const preAuthorize: wrpc.PreAuthorizeFunction = async (context, principal, authz, extra) =>
+    principal.id === 'a' && authz !== null && extra.args !== undefined;
+  const authorize: wrpc.AuthorizeFunction = async (context, principal, authz, args, extra) => {
+    context.state.owner = principal.id;
+    return args.id === principal.id && extra.via === 'packet';
+  };
+  const authenticate: wrpc.AuthenticateFunction = async (context, { principal }) =>
+    principal ? { ...principal, expiresAt: Date.now() + 1000 } : null;
+  const guarded = wrpc.defineRouter(
+    {
+      patient: {
+        auth: { authz: { resource: 'patient' }, merge: 'compose' },
+        update: wrpc.procedure({ auth: { authz: { action: 'update' }, preAuthorize }, handler: async () => 'ok' }),
+        ping: wrpc.procedure({ auth: false, handler: async () => 'pong' }),
+      },
+    },
+    { auth: { authenticate, revalidate: 'call' } },
+  );
+  expectAssignable<wrpc.RpcServerOptions>({
+    router: guarded,
+    auth: {
+      preAuthorize,
+      authorize,
+      afterQueue: { maxAge: 'revalidate' },
+      revalidate: 30_000,
+      revocation: 'broadcast',
+      challenge: 'Bearer',
+      maxCredentialBytes: 4096,
+    },
+    introspection: { authz: true },
+  });
+  expectAssignable<wrpc.RpcServerOptions>({ router: guarded, auth: true });
+  // A field of another level is not part of that level's type.
+  expectError(wrpc.procedure({ auth: { revocation: 'local' }, handler: async () => 'x' }));
+  expectError<wrpc.ServerAuth>({ authz: { action: 'read' } });
+  expectType<wrpc.Principal | null>(({} as wrpc.Context).principal);
+  const watch = ({} as wrpc.Context).watch((principal) => expectType<wrpc.Principal>(principal));
+  expectType<wrpc.IdentityWatch>(watch);
+  expectType<AbortSignal>(watch.signal);
+  expectType<void>(watch.release());
+  expectType<wrpc.IdentityWatch>(({} as wrpc.Client).watchIdentity({} as wrpc.Context));
+  expectError(({} as wrpc.Context).watch('soon'));
+  expectType<wrpc.AuthGate | null>(({} as wrpc.RpcServer).authGate);
+  expectType<Promise<{ checked: number }>>(({} as wrpc.RpcServer).recheck({ subject: 'u1' }));
+  expectError(({} as wrpc.RpcServer).recheck({ token: 't' }));
+  expectType<ReadonlyArray<wrpc.PreAuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).preAuthorize);
+  expectType<ReadonlyArray<wrpc.AuthorizeFunction>>(({} as wrpc.EffectiveAuthPolicy).authorize);
+  expectAssignable<wrpc.ServerAuth>({ authorize: false, preAuthorize: false, afterQueue: false });
+  expectError<wrpc.ServerAuth>({ afterQueue: true });
+  expectError<wrpc.ServerAuth>({ afterQueue: { recheck: 'always' } });
+  wrpc.procedure({ queue: { concurrency: 1, before: 'authorize' }, handler: async () => 1 });
+  expectError(wrpc.procedure({ queue: { concurrency: 1, before: 'access' }, handler: async () => 1 }));
+  // The router keeps what was written and checks nothing; the gate does.
+  for (const { label, levels } of guarded.authLevels()) {
+    expectType<string>(label);
+    expectType<'router' | 'unit' | 'procedure'>(levels[0]!.level);
+  }
+  expectError(guarded.checkAuthz());
+  const gate = ({} as wrpc.RpcServer).authGate!;
+  expectType<void>(gate.checkAuthz(guarded));
+  guarded.introspect(null, { authz: (proc) => gate.authzOf(guarded, proc) });
+  expectError(guarded.introspect(null, { authz: true }));
+  expectType<wrpc.ProcedureAuth | boolean | null>(wrpc.procedure({ auth: true, handler: async () => 1 }).auth);
+  // A revocation answers how many rows went, or that the store cannot say.
+  expectType<Promise<{ rows: number | null }>>(({} as wrpc.RpcServer).revoke({ subject: 'u1', except: 'token' }));
+  expectError(({} as wrpc.RpcServer).revoke({ except: 'token' }));
+  expectAssignable<wrpc.SessionStore>({
+    get: async () => null,
+    set: async (_token, _data, options) => void options?.subject,
+    delete: async () => {},
+    deleteBySubject: async (subject: string, exceptToken?: string) => (subject === exceptToken ? 0 : 1),
+  });
+}
+
+// The client's half of per-call auth: refresh outcomes, sign-out, the advisory pre-check
+{
+  expectAssignable<wrpc.WrpcClientOptions>({
+    refresh: {
+      handler: async () => {},
+      fatal: [401],
+      retry: { attempts: 3, minDelay: 100 },
+      cooldown: 0,
+      onExhausted: 'signOut',
+    },
+    signOut: 'close',
+    onSignOut: async (client: WrpcClient, info: wrpc.SignOutInfo) => void info.reason,
+    preAuthorize: (context, principal, authz, extra) => context.role === 'caller' && extra.args.id === principal?.id,
+    authorize: async (context, principal, authz, args) => (args.known ? true : undefined),
+    principal: async () => ({ id: 'u1' }),
+  });
+  // One function for both ends, and for a cluster ask.
+  const preAuthorize: wrpc.PreAuthorizeFunction<wrpc.RightsContext> = (context, principal, authz, extra) =>
+    extra.args.id === principal.id;
+  const authorize: wrpc.AuthorizeFunction<wrpc.RightsContext> = async (context, principal, authz, args) => {
+    context.state.record = args.id;
+    return context.method !== null && principal.id === args.id;
+  };
+  expectAssignable<wrpc.ServerAuth>({ preAuthorize, authorize });
+  expectAssignable<wrpc.WrpcClientOptions>({ preAuthorize, authorize, principal: { id: 'u1' } });
+  expectAssignable<wrpc.WrpcClientOptions>({ principal: () => null });
+  expectError<wrpc.WrpcClientOptions>({ authorize: true });
+  expectError<wrpc.WrpcClientOptions>({ principal: 'u1' });
+  expectAssignable<wrpc.RightsContext>({} as wrpc.Context);
+  expectAssignable<wrpc.RightsContext>({} as wrpc.ClientHookContext);
+  expectAssignable<wrpc.WrpcClientOptions>({ refresh: { handler: async () => {}, retry: false } });
+  expectError<wrpc.WrpcClientOptions>({ signOut: 'logout' });
+  expectType<boolean>(({} as WrpcClient).signedOut);
+  expectType<Promise<void>>(({} as WrpcClient).reauthenticate());
+}
+
+// A client's hooks: the phases of a server's, and one function for both ends
+declare const hookedClient: WrpcClient;
+expectType<WrpcClient>(
+  hookedClient.addHook('onRequest', async (context, head) => {
+    expectType<'caller' | 'handler'>(context.role);
+    expectType<number>(context.attempt);
+    expectType<'call' | 'subscribe' | 'event'>(head.type);
+  }),
+);
+hookedClient.addHook('onConnect', async (client, { reconnected }) => {
+  expectType<boolean>(reconnected);
+  await client.call('app/config');
+});
+expectError(hookedClient.addHook('onRequets', async () => {}));
+expectError(hookedClient.addHook('onSend', async () => 1));
+expectAssignable<WrpcClientOptions>({
+  hooks: {
+    onSend: [(_context, _head, payload) => (typeof payload === 'string' ? payload : undefined)],
+    preParsing: async (_context, raw) => raw,
+    onDisconnect: (_client, { reconnecting }) => reconnecting,
+  },
+  eventOrder: { in: 'event', out: (name) => (name === 'cursor/move' ? null : name), limit: 10, drop: 'old' },
+});
+expectError<WrpcClientOptions>({ eventOrder: { drop: 'newest' } });
+const bothEnds = async (context: { role: string; method: string | null }) => void [context.role, context.method];
+expectAssignable<WrpcClientOptions>({ hooks: { onRequest: bothEnds } });
+expectAssignable<wrpc.RpcServerOptions>({ router, hooks: { onRequest: bothEnds } });

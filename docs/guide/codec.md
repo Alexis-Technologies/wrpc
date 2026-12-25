@@ -1,5 +1,12 @@
 # Wire codec
 
+::: tip A codec both ends negotiate
+[The protoarray codec](./protoarray) is one the two ends of every
+connection agree on — in a text or a binary form, falling back to JSON
+with a peer that offers none — rather than one both must share. This page
+is about the static kind.
+:::
+
 By default every wRPC packet travels as JSON. The `codec` option replaces
 that framing with your own — superjson, devalue — injected on **both** sides
 (for encryption, see [Encryption](./encryption): a codec is synchronous and
@@ -90,12 +97,14 @@ follow:
   pass bodies through as Buffers untouched. Express 4 with a global
   `express.json()` would consume JSON-typed bodies before wRPC reads them;
   a binary `contentType` is unaffected.
-- **The fastify adapter refuses `codec.rest` next to delegated REST
-  routes** (procedures with `http` mappings): delegation exists *for*
-  fastify's serialization, schemas and swagger, and a codec-framed body
-  would silently bypass them. Serve binary REST from a core host, or drop
-  the mappings under the plugin. `codec.rest` without mappings registers
-  normally.
+- **So does the fastify adapter**, whose [declared
+  routes](./adapters/fastify#declarative-rest-routes) hand the body on as it
+  arrived. The plugin registers a buffer parser for the codec's `contentType`,
+  unless the application has one, which must then keep the `Buffer`.
+- **Hooks see your framing.** `preParsing` is handed `codec.encode(args)`, and a
+  REST body as `codec.rest` wrote it, both with `extra.format` `'codec'`. The codec
+  reads a packet whole, so this is the one carrier where the args were parsed
+  before the hook ran.
 - Like the packet codec, `codec.rest` is an opt-in framing **outside** the
   protocol's interop promise.
 
@@ -108,10 +117,10 @@ follow:
   fan-out and client batching take a per-recipient / whole-array encode
   instead of the JSON fast paths — deliberate slow paths, only the codec
   knows its framing.
-- **Mutually exclusive with compiled response serializers**
-  ([`validation.serializer`](./router#validators)): a compiled serializer
-  emits JSON the codec would have to re-frame. The server refuses the
-  combination at construction.
+- **Beside compiled response serializers** ([`serializerCompiler`](./router#compilers)):
+  the serializer is the projection of a result, and a codec that encodes
+  objects is handed the projected value — the fields the schema leaves out
+  do not reach it. 3.x refused the combination at construction.
 - **Content-Type**: packet-mode HTTP requests and responses carry
   `codec.contentType` when set. Under the [fastify adapter](./adapters/fastify)
   a non-JSON content type needs an app-side `addContentTypeParser` (as raw

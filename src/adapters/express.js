@@ -1,6 +1,6 @@
 'use strict';
 
-const { RpcServer, rpcOptions } = require('../rpc/core.js');
+const { rpcOf } = require('../rpc/core.js');
 const { createNodeEngine, isEngine } = require('../engine/index.js');
 const {
   receiveBody,
@@ -27,9 +27,13 @@ const { ConfigError } = require('../errors.js');
 // rather than answered with 404, so wrpc composes with the rest of the app
 // instead of swallowing its routes.
 
+const WRPC_KEYS = new Set(['rpc', 'engine', 'ws', 'maxBodySize']);
+// The core's options this file reads too: the origins of an upgrade.
+const READS = new Set(['cors']);
+
 const createWrpc = (options = {}) => {
-  const { cors = null, logger = globalThis.console, ws = {}, maxBodySize = MAX_BODY_SIZE } = options;
-  const rpc = options.rpc ?? new RpcServer(rpcOptions({ ...options, cors, logger }));
+  const { cors, ws = {}, maxBodySize = MAX_BODY_SIZE } = options;
+  const rpc = rpcOf(options, WRPC_KEYS, READS, 'createWrpc: options');
   const engine = options.engine ?? createNodeEngine(ws);
   if (!isEngine(engine)) {
     throw new ConfigError('createWrpc: options.engine does not implement the Engine contract');

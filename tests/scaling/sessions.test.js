@@ -6,6 +6,7 @@ const { setImmediate: settle } = require('node:timers/promises');
 
 const { createRedisSessionStore } = require('../../src/scaling/index.js');
 const { SessionManager } = require('../../src/rpc/sessions.js');
+const { sortedSets } = require('../helpers/store.js');
 
 // An in-repo fake shaped like ioredis for the commands the store uses:
 // get / set(key, value, 'PX', ttl) / del / pexpire, all promise-returning.
@@ -117,5 +118,74 @@ describe('createRedisSessionStore', () => {
     assert.strictEqual(await store.set('gone', { a: 1 }, { create: false }), false);
     assert.strictEqual(await store.set('new', { a: 1 }), true);
     assert.strictEqual(await store.set('new', { a: 2 }, { create: false }), true);
+  });
+});
+
+describe('createRedisSessionStore: subjects', () => {
+  const indexed = (options = {}) => {
+    const redis = Object.assign(new FakeRedis(), sortedSets());
+    return { redis, store: createRedisSessionStore({ client: redis, subjects: true, ...options }) };
+  };
+
+  it('should refuse the option for a client that lacks the commands', () => {
+    const client = new FakeRedis();
+    assert.throws(() => createRedisSessionStore({ client, subjects: 'yes' }), /subjects must be a boolean/);
+    assert.throws(() => createRedisSessionStore({ client, subjects: true }), /subjects needs a client with zadd\(\)/);
+    const bare = Object.assign(new FakeRedis(), sortedSets(), { pexpire: undefined });
+    assert.throws(() => createRedisSessionStore({ client: bare, subjects: true }), /needs a client with pexpire\(\)/);
+  });
+
+  it('should keep no index, and no deleteBySubject, without the option', async () => {
+    const redis = Object.assign(new FakeRedis(), sortedSets());
+    const store = createRedisSessionStore({ client: redis });
+    await store.set('x', { id: 'u1' }, { create: true, subject: 'u1' });
+    assert.strictEqual(redis.sets.size, 0);
+    assert.strictEqual(store.deleteBySubject, undefined);
+  });
+
+  it('should delete every row of a subject but the one to spare', async () => {
+    const { redis, store } = indexed();
+    const sessions = new SessionManager({ store }, false);
+    for (const [token, id] of [
+      ['x', 'u1'],
+      ['y', 'u1'],
+      ['z', 'u2'],
+    ]) {
+      sessions.create(token, { id });
+    }
+    await settle();
+    assert.strictEqual(await sessions.destroySubject('u1', 'y'), 1);
+    assert.strictEqual(await store.get('x'), null);
+    assert.deepStrictEqual(await store.get('y'), { id: 'u1' });
+    assert.deepStrictEqual(await store.get('z'), { id: 'u2' });
+    assert.deepStrictEqual([...redis.sets.get('wrpc:session:subject:u1').keys()], ['y']);
+  });
+
+  it('should take a deleted row, and the expired ones at a sign-in, out of the index', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+    const { redis, store } = indexed({ ttl: 500 });
+    await store.set('old', { id: 'u1' }, { create: true, subject: 'u1' });
+    await store.set('gone', { id: 'u1' }, { create: true, subject: 'u1' });
+    await store.delete('gone', { subject: 'u1' });
+    const held = redis.sets.get('wrpc:session:subject:u1');
+    assert.deepStrictEqual([...held.keys()], ['old']);
+    t.mock.timers.setTime(2_000);
+    await store.set('new', { id: 'u1' }, { create: true, subject: 'u1' });
+    assert.deepStrictEqual([...held.keys()], ['new']);
+  });
+
+  it('should move a touched row on in the index too', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+    const { redis, store } = indexed({ ttl: 500 });
+    await store.set('x', { id: 'u1' }, { create: true, subject: 'u1' });
+    t.mock.timers.setTime(1_400);
+    await store.touch('x', { subject: 'u1' });
+    assert.strictEqual(redis.sets.get('wrpc:session:subject:u1').get('x'), 1_900);
+  });
+
+  it('should not index a write that found no row', async () => {
+    const { redis, store } = indexed();
+    assert.strictEqual(await store.set('x', { id: 'u1' }, { create: false, subject: 'u1' }), false);
+    assert.strictEqual(redis.sets.size, 0);
   });
 });

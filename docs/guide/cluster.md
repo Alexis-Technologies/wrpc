@@ -78,7 +78,8 @@ from "same process, merge them".
 | `requestTimeout` | `2000` ms | Backstop for `fetchClients`/`ask`; resolves `incomplete`, never rejects. |
 | `rooms` | all | Which rooms replicate: an array, predicate or RegExp. See the cardinality note below. |
 | `maxFetch` | `1000` | Per-node ceiling on one `fetchClients` reply; a node over it answers its first `maxFetch` descriptors and the result carries `truncated: true` (never silent). `0` disables. |
-| `secret` | — | Opt-in HMAC-SHA256 envelope authentication, with replay protection — see [Trusting the backplane](#trusting-the-backplane). |
+| `secret` | — | Opt-in HMAC-SHA256 envelope authentication, with replay protection — see [Trusting the backplane](#trusting-the-backplane). A non-empty string; anything else but `undefined` or `null` is a `ConfigError`. |
+| `identity` | `'node'` | Who an `ask` runs as on the node that answers it: `'node'` trusts the node that asked, `'principal'` checks the caller it asks for — see [On behalf of a caller](#on-behalf-of-a-caller). Needs `secret`; a responder may say otherwise. |
 | `replay` | `'strict'` | Under `secret`: what to do with a signed envelope that carries no counter, which is what a 1.x node sends. `'strict'` refuses it; `'accept'` lets it through during a rolling upgrade from 1.x. |
 | `maxSkew` | `30000` ms | Under `secret`: how far an envelope's clock may sit from this node's, both ways. |
 | `compression` | off | Deflate the cluster envelopes this node publishes, after signing — the same marker and two-step rollout rule as [`rooms.compression`](./scaling#compression); an unreadable envelope logs `cluster.encoded`. |
@@ -212,6 +213,7 @@ if (client) client.sendEvent('system/notice', { text: 'hi' });
 server.cluster.join(clientId, 'ops');           // addressed: ONE node hears it
 server.cluster.leave({ room: 'chat' }, 'x');    // selector: applied on every node
 server.cluster.disconnect({ room: 'banned' });
+await server.cluster.recheck({ subject: user.id }); // every node asks about that user now — said once (see auth)
 ```
 
 Because `client.id` is instance-prefixed, an id-addressed command travels as
@@ -264,6 +266,75 @@ As everywhere in wRPC, `emit` is the local `Emitter` emit and the wire send is
 `sendEvent`. One responder per name — two answers to one question are
 ambiguous, so a duplicate `respond()` throws. A node **without** a responder
 contributes an entry in `errors`, not silence.
+
+### On behalf of a caller
+
+By default an ask runs as the **node** that sent it: the answering node
+trusts its fleet (and, under `cluster.secret`, verifies that the envelope
+came from it). An ask can carry the caller it is made for instead, and a
+responder can insist on it:
+
+```js
+// the asking node, inside a handler
+const { answers, errors } = await context.server.cluster.ask('reports/export', { month }, { as: context });
+
+// the answering node
+server.cluster.respond(
+  'reports/export',
+  async (data, from, { principal, state }) => exportFor(principal.id, state.report, data.month),
+  { auth: { identity: 'principal', authz: { resource: 'report', action: 'export' } } },
+);
+```
+
+`as` is the call's Context (its `principal`) or a principal object (a JSON
+object of at most 4096 characters). Under `identity: 'principal'` — on the
+responder, or for every responder with `cluster: { identity: 'principal' }`
+— the answering node checks it with its own [auth gate](./auth#per-call-checks):
+an `expiresAt` that passed, the `authenticate` functions, then the
+[rights](./auth#rights) with the responder's `authz` — `preAuthorize`, which reads
+the data by `extra.args`, and `authorize`, which is handed it. Their `context` is
+`{ method, cluster: true, from, principal, state }`, with no connection behind it;
+`state` is made anew for every ask, and the handler gets it back. A refusal comes back in
+`errors` as `'401 missing'`, `'401 expired'`, `'401 invalid'`,
+`'403 forbidden'` or — a right whose function threw — `'503 undecided'`: the code
+and the reason, never the text of an error one of
+those functions threw: that stays in the answering node's log
+(`cluster.ask.refused`, `auth.authorize.failed`). `auth: false` on a responder
+keeps it on the asking node's word. It needs `cluster.secret` — an unsigned principal is
+anyone's to claim — and it moves no trust boundary: a principal is what a
+node of the fleet **says** about its caller, not a proof the caller made.
+
+### The schema of an ask {#the-schema-of-an-ask}
+
+A responder may say what it takes and what it answers:
+
+```js
+server.cluster.respond('reports/export', exportReport, {
+  schema: {
+    data: { type: 'object', required: ['month'], properties: { month: { type: 'integer' } } },
+    returns: { type: 'object', required: ['url'] },
+  },
+  auth: { identity: 'principal' },
+});
+```
+
+```
+preAuthorize → schema.data → authorize → the handler → schema.returns
+```
+
+| | In `errors` of the asking node |
+| --- | --- |
+| data that does not hold | `'400 Invalid data: …'`; neither `authorize` nor the handler runs |
+| an answer that does not | `'500 Invalid answer'`; what is wrong with it is in this node's log (`cluster.ask.invalid`) |
+
+Each part is a JSON Schema for the server's own `validatorCompiler`, or a
+validator — a function or a [Standard Schema](./router#validators). What it
+answers in the value's place is what `authorize`, the handler or the asking node
+gets. A schema nobody can compile is a `ConfigError` in `respond`. The schema
+holds under `identity: 'node'` too, where no right is asked, and the server's
+`validation` switches do not turn it off, as they do the `schema.returns` of an
+[`emits` entry](./rooms#answers): it was declared for this responder alone. Hooks
+do not run around an ask between nodes.
 
 ## Acks: asking clients
 

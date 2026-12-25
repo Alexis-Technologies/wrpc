@@ -18,7 +18,7 @@ See [SECURITY.md](https://github.com/Alexis-Technologies/wrpc/blob/main/SECURITY
 | Set `sessions.cookie.secure` / `sameSite` | Defaults suit `http://localhost`, not the public internet. |
 | Replace `MemorySessionStore` | It is a bounded in-process map; sessions vanish on restart and do not span instances. |
 | Decide on `introspection` | `true` publishes your method list to anyone. `'session'` or `false` narrows it. |
-| Lower `maxCalls` / `maxSubscriptions` / `maxBatch` / `maxStreams` / `maxOutboundStreams` / `maxStreamBuffer` / `streamIdleTimeout` / `streamHoldTimeout` if a connection is untrusted | The defaults are generous. |
+| Lower `maxCalls` / `maxSubscriptions` / `maxBatch` / `maxStreams` / `maxOutboundStreams` / `maxStreamBuffer` / `maxHeldArgs` / `eventOrder.bytes` / `streamIdleTimeout` / `streamHoldTimeout` if a connection is untrusted | The defaults are generous. |
 
 ## The trust boundary
 
@@ -133,6 +133,8 @@ spend on your behalf.
 | --- | --- | --- |
 | `maxCalls` | `1000` | In-flight calls per connection — each holds a controller, a context and possibly a queue slot. |
 | `maxSubscriptions` | `256` | Live subscriptions per connection. |
+| `maxHeldArgs` | 1 MiB | Bytes of args a connection's [watches and rooms](./auth#what-lasts) keep, to be asked about their right with. The args of a live subscription are its handler's, and count nowhere: `maxSubscriptions` of them, each as large as `maxBuffer` lets a message be — lower that, and refuse what a schema does not name. |
+| `eventOrder` `limit`, `bytes` | `1024`, 16 MiB | Events of a connection that wait behind the [hooks](./hooks#event-order) of the ones before them, and the bytes they came in. |
 | `maxBatch` | `128` | Packets in one [batch frame](./client#batching). |
 | `maxStreams` | `256` | Binary [streams](./streams#limits) a connection holds open — each is the peer's to announce. |
 | `maxOutboundStreams` | `256` | Binary streams a server has open **towards** a connection — each a writable and whatever feeds it, held for as long as its receiver likes (see `streamHoldTimeout`), and a peer that calls a download in a loop decides how many. Past it `createStream()` throws, and the call is answered `429`. |
@@ -198,6 +200,23 @@ throw new WrpcError('Rate limited: 100/min', { code: 429 }); // 4xx — the mess
 Stack traces never travel. See the [error reference](../reference/errors) for
 the full code table.
 
+## Results leave as their schema says
+
+A procedure with a `schema.response` and a [`serializerCompiler`](./router#compilers)
+at any of its levels sends what the serializer writes — the projection of the
+schema — and nothing else, on every path: one call, an HTTP batch, a REST
+body, a feed's values, an `onSend` hook's payload. A field a handler returns
+by mistake (`passwordHash` on a user row) does not reach the peer — nor an
+`onSend` hook, on a [typed](../reference/protocol#typed-payloads) connection either. 3.x used
+the serializer on a single call only, and sent the whole result on the
+others. A procedure without one sends what its handler returns: redact in
+`preSerialization`, or declare the response.
+
+An **error** is held back the same way: the message and the `details` of a `5xx` stay
+in your log. Under fastify that includes one whose
+[`statusCode` was not meant for the caller](./adapters/fastify#error-status) — the
+`403` of a cloud SDK, with the role and the bucket in its text.
+
 ## Subprotocol negotiation
 
 The client offers the [protocol revisions](../reference/protocol#versioning)
@@ -224,6 +243,14 @@ of access logs the way you would `Authorization`.
   [Rate limiting & throttling](./rate-limiting).
 - **It does not authenticate.** `startSession` trusts whatever your login
   handler verified.
+- **It does not check a hook of yours that reads the args too early.**
+  `extra.args` in `onRequest` parses a body before the access check: see
+  [the warning](./hooks#extra). And `false` at a procedure takes an inherited guard
+  off it — the `hooks.disabled` line at startup lists where.
+- **It does not know what a caller may do.** An `access: 'session'` procedure runs
+  for every session there is. The [rights](./auth#rights) — `preAuthorize` for a kind of
+  thing, `authorize` for one record — are functions of yours; asked there rather than
+  in a hook, they refuse unless they say yes and are asked again while a feed or a room lasts.
 - **It does not encrypt by default.** Run `protocol: 'https'`, or terminate TLS
   at a proxy and run `'http'` behind it — that comes first, always. Where TLS
   ends before the data does (a Redis backplane, a broker's log, a shared

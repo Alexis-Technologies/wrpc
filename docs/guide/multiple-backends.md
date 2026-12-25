@@ -20,6 +20,10 @@ flowchart LR
   W -.-> IDB[("IndexedDB")]
 ```
 
+Several **accounts** of one backend are the same answer one level down — a
+client per account, not one client shared by them: see
+[Accounts and tenants](./accounts).
+
 ## The model: one instance, one connection, one backend
 
 `WrpcClient.connect()` (the `connect()` alias too) always resolves **one**

@@ -7,12 +7,13 @@ Key facts:
 - Name: written **wRPC** in prose, short for Web RPC. The npm package is `@alexify/wrpc`; the CLI is `wrpc`; wire names keep the lowercase spelling (`wrpc.v2`, `wrpc-version`, `x-wrpc-*`).
 - Not to be confused with: wRPC by the Bytecode Alliance (a WIT-based RPC framework for WebAssembly components, Rust and Go) or webrpc (schema-first code generation over HTTP and JSON). They are unrelated projects.
 - npm: `@alexify/wrpc` — zero runtime dependencies (no `dependencies`, `peerDependencies` or `optionalDependencies` field), CommonJS, ships `src/` as-is with no build step.
-- Size: the browser entry is under 32 KB min+gzip (a budget CI enforces; 33 KB with the SSE transport, 2 KB for the TanStack Query bindings) — the measured table is at https://wrpc.vercel.app/guide/browser#bundle-size.
+- Size: the browser entry is under 49 KB min+gzip (a budget CI enforces; 51 KB with the SSE transport, 2 KB for the TanStack Query bindings) — the measured table is at https://wrpc.vercel.app/guide/browser#bundle-size.
 - Runtimes: Node.js >= 22 on the server, any modern browser through a bundler on the client. The browser build contains zero Node builtins.
 - Transports: WebSocket, plain HTTP (packet mode and declared REST), Server-Sent Events, WebTransport over HTTP/3 (experimental), WebRTC data channels between peers, a worker `MessagePort` (Service Worker or SharedWorker), and a message broker between services (experimental). One router serves all of them; the client picks one by URL scheme or option, with a fallback list such as `['wt', 'ws']`.
 - Hosts: batteries-included `Server`, or fastify / express / bare `node:http` / uWebSockets.js — every host injected, never depended on. Message brokers (ioredis, NATS, amqplib, kafkajs), WebRTC stacks and HTTP/3 stacks are injected the same way.
 - Public API: `Server`, `RpcServer`, `defineRouter`, `procedure`, `WrpcClient`, `connect<Api>()`, `tracked`, `createEventLog`, `RoomRegistry`, `Broadcast`, `Cluster`, `WrpcReadable`, `WrpcWritable`.
-- Subpaths: `@alexify/wrpc`, `/ws`, `/engine`, `/uws`, `/fastify`, `/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/deflate`, `/webrtc`, `/wt`, `/encryption`, `/broker` and `/broker/redis`, `/broker/nats`, `/broker/amqp`, `/broker/kafka` (the WebTransport, broker and encryption ones `@experimental`), plus a `wrpc types` codegen CLI.
+- Subpaths: `@alexify/wrpc`, `/ws`, `/engine`, `/uws`, `/fastify`, `/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/auth/gate`, `/deflate`, `/webrtc`, `/wt`, `/protoarray`, `/encryption`, `/broker` and `/broker/redis`, `/broker/nats`, `/broker/amqp`, `/broker/kafka` (the WebTransport, broker and encryption ones `@experimental`), plus a `wrpc types` codegen CLI.
+- Packet codecs: `@alexify/wrpc/protoarray` (`protoarrayCodec()`) is a codec the two ends negotiate per connection — protoarray's positional JSON (text) or its binary wire (framed message kind 7), JSON with a peer that offers none — with typed payloads written by metaschema schemas, REST bodies and a backplane envelope, each opt-in through the `codec` setting of every level.
 - The wire protocol is documented at revision 2 (`wrpc.v2`) — revision 1 plus framed messages (bytes travel as bytes), negotiated per connection so a 2.0+ peer speaks `wrpc.v1` to a 1.0 peer with nothing to configure; its newer carrier conventions are badged `since 2.0` with a changes-since-1.0 table: JSON packets (`call`, `callback`, `event`, `subscribe`, `data`, `end`, `unsubscribe`, `cancel`, `stream`, `ping`, `pong`) plus a binary chunk framing.
 - Source: https://github.com/Alexis-Technologies/wrpc
 
@@ -27,9 +28,9 @@ Key facts:
 - [Server](https://wrpc.vercel.app/guide/server): `RpcServer` vs the batteries-included `Server`, options, what it serves over HTTP, CORS, lifecycle.
 - [Router & procedures](https://wrpc.vercel.app/guide/router): `defineRouter`/`procedure`, access levels, Standard Schema validators, timeouts, queues, versioned units, introspection.
 - [Declarative REST](https://wrpc.vercel.app/guide/rest): A real REST endpoint declared on a procedure — verb, path, status, `/vN` version paths, schemas, OpenAPI.
-- [Hooks](https://wrpc.vercel.app/guide/hooks): Lifecycle phases in the fastify tradition; router, unit and procedure levels flattened into one pipeline. No `(ctx, next)` middleware.
+- [Hooks](https://wrpc.vercel.app/guide/hooks): One lifecycle, in the fastify tradition, for every call, feed and event on every transport, on the server and on the client; server, router, unit and procedure levels, `false` to opt out, event order. No `(ctx, next)` middleware.
 - [Sessions](https://wrpc.vercel.app/guide/sessions): Token plus state store, cookies, the cross-site GET gate, pluggable stores, a sealed store.
-- [Authentication](https://wrpc.vercel.app/guide/auth): Bearer and payload token carriers, client token stores, the authenticate/refresh lifecycle.
+- [Authentication](https://wrpc.vercel.app/guide/auth): Bearer and payload token carriers, client token stores, the authenticate/refresh lifecycle, per-call checks (401 with a reason, 403 forbidden) on four policy levels, revocation, sign-out.
 - [Metadata](https://wrpc.vercel.app/guide/metadata): Connection headers and metadata, per-call metadata, and how each transport carries them.
 - [Rooms & events](https://wrpc.vercel.app/guide/rooms): Events in both directions, join/leave, the chainable `Broadcast`, acks via `ask()`.
 - [Subscriptions](https://wrpc.vercel.app/guide/subscriptions): Async-generator feeds, backpressure, and resume through `tracked()` + `createEventLog()`.
@@ -65,7 +66,7 @@ Key facts:
 - [WebTransport](https://wrpc.vercel.app/guide/wt): wRPC over HTTP/3 — streams without head-of-line blocking, unreliable events, WebSocket fallback, an injected HTTP/3 host (experimental).
 - [Wire codec](https://wrpc.vercel.app/guide/codec): Replacing the JSON framing with your own codec on both ends.
 - [uWebSockets.js](https://wrpc.vercel.app/guide/adapters/uws): The standalone engine and what it changes.
-- [Fastify](https://wrpc.vercel.app/guide/adapters/fastify): The plugin, both backends, hook ordering, shutdown.
+- [Fastify](https://wrpc.vercel.app/guide/adapters/fastify): The plugin, both backends, hook ordering, handshakes through fastify's hooks, `context.request`, REST without wRPC for an emergency, shutdown.
 - [Express](https://wrpc.vercel.app/guide/adapters/express): Middleware that owns no listener; driving upgrades by hand.
 
 ## Operations
@@ -86,4 +87,4 @@ Key facts:
 - [Wire format](https://wrpc.vercel.app/reference/wire-format): Binary chunk framing, data-channel and WebTransport frames, and the from-scratch RFC 6455/7692 WebSocket engine.
 - [Engine port](https://wrpc.vercel.app/reference/engine): The `Engine`/`WrpcSocket` contract, hosted vs standalone, writing your own.
 - [Errors & close codes](https://wrpc.vercel.app/reference/errors): The full status-code table, which codes retry, and the close codes.
-- [Stability & deprecation](https://wrpc.vercel.app/reference/stability): What 3.x promises — semver spelled out, the `@experimental` carve-outs, and the wire protocol's own, stronger promise.
+- [Stability & deprecation](https://wrpc.vercel.app/reference/stability): What 4.x promises — semver spelled out, the `@experimental` carve-outs, and the wire protocol's own, stronger promise.

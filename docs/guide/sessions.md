@@ -52,7 +52,7 @@ These live on `context.client`:
 | --- | --- |
 | `startSession(token?, data?)` | Creates a session **and** sends the cookie. What a login calls. |
 | `initializeSession(token?, data?)` | Creates it without touching cookies. |
-| `restoreSession(token)` | Loads one from the store. `false` if it is gone. |
+| `restoreSession(token)` | Loads one from the store. `false` if it is gone. Under [`auth`](./auth#feeds), what the session before admitted — feeds, watches, rooms of `context.join` — goes on only when it is the same user's. |
 | `finalizeSession()` | Deletes it from the store and drops it — and ends it on this instance's other connections that restored the same token. `false` if there was none. |
 
 `token` defaults to a freshly generated one; pass your own to adopt an existing
@@ -84,10 +84,33 @@ bearer token — holds its own copy of the session; `finalizeSession()` on one
 marks the others ended, so their next call to a `session` procedure is a
 `403`, as on the connection that logged out (a handler already running there
 finishes with its `context.session`). **Another instance** has its copies in
-its own memory and does not hear of it: a connection there keeps the session
-until it reconnects — the restore then finds no row — or until your
-application tells it, over the [cluster](./scaling) or the rooms backplane. A
-store with short TTLs and `touch()` narrows that window.
+its own memory: without [`auth`](./auth#revocation) it does not hear of it,
+and a connection there keeps the session until it reconnects — the restore
+then finds no row — or until your application tells it, over the
+[cluster](./scaling) or the rooms backplane. With `auth`, a logout travels
+over the cluster to every instance (the token's hash, never the token), and
+`server.rpc.revoke()` ends a session — or every session of a user — from
+anywhere. A logout ends the session of **its own token**: each device that
+signed in on its own holds another, and keeps it. A store with short TTLs and
+`touch()` narrows the window either way.
+
+**A renewed token is not a logout.** `startSession()` with another token on a
+connection that has a session — the usual `auth/refresh` — retires the old one
+as *expired*: with [`auth`](./auth#feeds), the connection's feeds go on under
+the new session when its state has the same `id`, and whoever else holds the
+old token is told to renew it, not that it was revoked.
+
+**Give the state an `id`.** It is the subject `revoke({ subject })` ends every
+session of, and what tells a renewed session from another user's.
+
+**Deleting by subject.** A store may have `deleteBySubject(subject,
+exceptToken)`, which answers how many rows went; `server.rpc.revoke({ subject
+})` uses it. `MemorySessionStore` has it, `createRedisSessionStore` under
+`subjects: true` (a sorted set of tokens per `id`, two more commands a write),
+and `sealedStore` over a store that does, which it tells an HMAC of the
+subject. Such a store is handed the `subject` with `set`, `touch` and `delete`.
+Without it the rows stay, `revoke` answers `{ rows: null }` and says
+`session.revoke.rows`: delete them yourself, or their holders get in again.
 
 **A store that fails is not a missing session.** When the store throws while a
 connection's token is restored (`session.restore` in the log), the connection

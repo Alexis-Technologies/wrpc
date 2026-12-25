@@ -2,6 +2,7 @@ import { expectAssignable, expectError, expectType } from 'tsd';
 import * as adapter from '../src/adapters/fastify.js';
 import type { FastifyLike, WrpcFastifyOptions } from '../src/adapters/fastify.js';
 import type { Engine } from '../src/engine/index.js';
+import { defineRouter } from '../index.js';
 import type { RpcServer, Router } from '../index.js';
 import type { UwsApp } from '../src/adapters/uws.js';
 
@@ -56,6 +57,10 @@ expectAssignable<WrpcFastifyOptions>({ router, mirror: true });
 expectAssignable<WrpcFastifyOptions>({ router, drain: 5000, mirror: { allowHeaders: ['x-request-id'] } });
 expectError<WrpcFastifyOptions>({ router, mirror: { allowHeaders: 'x-request-id' } });
 expectError<WrpcFastifyOptions>({ router, drain: '5s' });
+// Whose compilers a delegated route runs
+expectAssignable<WrpcFastifyOptions>({ router, routeCompilers: 'fastify' });
+expectAssignable<WrpcFastifyOptions>({ router, routeCompilers: { serializer: 'fastify' } });
+expectError<WrpcFastifyOptions>({ router, routeCompilers: 'ajv' });
 expectAssignable<WrpcFastifyOptions>({
   router,
   restErrors: 'app',
@@ -67,3 +72,46 @@ expectAssignable<WrpcFastifyOptions>({
     headers: (context) => ({ authorization: `Bearer ${String(context.uuid)}` }),
   },
 });
+
+// An application names its own request once, and `context.request` is it.
+declare module '../index.js' {
+  interface HostRequest {
+    user?: { id: string };
+  }
+}
+defineRouter(
+  {},
+  {
+    hooks: {
+      preValidation: async (context) => {
+        expectType<string | undefined>(context.request?.user?.id);
+      },
+    },
+  },
+);
+expectAssignable<WrpcFastifyOptions>({
+  router,
+  ws: { path: '/ws' },
+  wt: { path: '/wt' },
+  handshake: { preValidation: async () => undefined, config: { public: true } },
+});
+expectAssignable<WrpcFastifyOptions>({
+  router,
+  handshake: (transport) => (transport === 'wt' ? null : { onRequest: [async () => undefined] }),
+});
+expectError<WrpcFastifyOptions>({ router, handshake: { handler: async () => undefined } });
+
+// Declared routes without wRPC, and RPC switched off beside them
+expectAssignable<WrpcFastifyOptions>({
+  router,
+  acceptRpc: () => false,
+  rest: {
+    lifecycle: (route, raw) => (route.unit === 'items' && raw.headers['x-canary'] ? 'fastify' : 'wrpc'),
+    hooks: ({ procedure }) => (procedure.access === 'public' ? null : { preValidation: async () => undefined }),
+    context: async (request) => ({ session: { state: { user: request.user } } }),
+    unguarded: true,
+  },
+});
+expectError<WrpcFastifyOptions>({ router, rest: { lifecycle: 'none' } });
+expectError<WrpcFastifyOptions>({ router, rest: { hooks: { handler: async () => undefined } } });
+expectError<WrpcFastifyOptions>({ router, acceptRpc: 'no' });

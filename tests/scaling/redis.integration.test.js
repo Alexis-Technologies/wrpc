@@ -19,6 +19,7 @@ const assert = require('node:assert/strict');
 const { RpcServer, defineRouter, procedure } = require('../../index.js');
 const { createRedisAdapter, createRedisSessionStore } = require('../../src/scaling/index.js');
 const { sealedStore, generateKey } = require('../../src/encryption/index.js');
+const { SessionManager } = require('../../src/rpc/sessions.js');
 const { decodeAttachments } = require('../../src/attachments.js');
 const { WRPC_V2 } = require('../../src/wire.js');
 const { waitFor: sharedWaitFor } = require('../helpers/wait.js');
@@ -323,4 +324,44 @@ describe('sealed session store on redis', () => {
     await after.delete(TOKEN);
     assert.deepStrictEqual(await client.keys(`${keyPrefix}*`), []);
   });
+
+  it(
+    'should delete every row of a subject but one, sealed or not, and index no row that expired',
+    { skip },
+    async (t) => {
+      const ring = { current: 'k1', ring: { k1: generateKey() } };
+      for (const sealed of [false, true]) {
+        const keyPrefix = `${prefix()}:subjects:`;
+        const client = connect(t, keyPrefix);
+        const inner = createRedisSessionStore({
+          client,
+          prefix: keyPrefix,
+          ttl: 60_000,
+          subjects: true,
+          logger: false,
+        });
+        const store = sealed ? sealedStore(inner, { keys: ring, logger: false }) : inner;
+        const manager = new SessionManager({ store }, false);
+        for (const [token, id] of [
+          ['x', 'u1'],
+          ['y', 'u1'],
+          ['z', 'u2'],
+        ]) {
+          manager.create(token, { id });
+        }
+        await waitFor(async () => (await client.keys(`${keyPrefix}*`)).length === 5, 'three rows and two indexes');
+        assert.strictEqual(await manager.destroySubject('u1', 'y'), 1);
+        assert.strictEqual(await store.get('x'), null);
+        assert.deepStrictEqual(await store.get('y'), { id: 'u1' });
+        assert.deepStrictEqual(await store.get('z'), { id: 'u2' });
+        const [index] = (await client.keys(`${keyPrefix}subject:*`)).slice(0, 1);
+        assert.ok((await client.pttl(index)) > 50_000, 'the index expires with the rows it names');
+        // One that went on its own leaves the index at the next sign-in.
+        const short = `${keyPrefix}subject:gone`;
+        await client.zadd(short, Date.now() - 1, 'expired');
+        await inner.set('w', { id: 'gone' }, { create: true, subject: 'gone' });
+        assert.deepStrictEqual(await client.zrange(short, 0, -1), ['w']);
+      }
+    },
+  );
 });

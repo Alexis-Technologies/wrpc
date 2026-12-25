@@ -114,6 +114,11 @@ export interface RedisSessionClient {
   set(...args: Array<any>): Promise<any>;
   del(...args: Array<any>): Promise<any>;
   pexpire?(...args: Array<any>): Promise<any>;
+  /** The sorted-set commands `subjects: true` needs, and `pexpire` with them. */
+  zadd?(...args: Array<any>): Promise<any>;
+  zrange?(...args: Array<any>): Promise<any>;
+  zrem?(...args: Array<any>): Promise<any>;
+  zremrangebyscore?(...args: Array<any>): Promise<any>;
 }
 
 export interface RedisSessionStoreOptions {
@@ -129,6 +134,12 @@ export interface RedisSessionStoreOptions {
   prefix?: string;
   /** Milliseconds; default 24h; 0 = no expiry. */
   ttl?: number;
+  /**
+   * Keeps which tokens a subject holds (a sorted set per `state.id`), so
+   * `RpcServer#revoke({ subject })` deletes their rows: two more commands a
+   * write. Default false: the rows of a revoked subject stay, with a warning.
+   */
+  subjects?: boolean;
 }
 
 /** The store `createRedisSessionStore` returns: the core's SessionStore contract, `touch` present when the client has pexpire and ttl > 0. */

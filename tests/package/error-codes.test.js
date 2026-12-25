@@ -26,11 +26,24 @@ const read = (file) => readFileSync(path.join(ROOT, file), 'utf8');
 
 const codesIn = (text) => new Set(text.match(CODE));
 
+// A module another library wrote (scripts/protoarray-envelope.js): its codes
+// are protoarray's, and never reach a caller — the codec turns what it throws
+// into a malformed packet.
+const GENERATED = new Set(['src/protoarray/envelope.js']);
+const isGenerated = (name) => GENERATED.has(`src/${name.split(path.sep).join('/')}`);
+
+// A code another library throws, which wRPC reads and never throws, by the
+// file that reads it: protoarray 3.0 refuses `strings: 'utf8'` with it.
+const READ = new Map([['ALX_ERR_INVALID_OPTIONS', 'src/protoarray/payloads.js']]);
+
 const sourceCodes = () => {
   const codes = new Set();
   for (const name of readdirSync(path.join(ROOT, 'src'), { recursive: true })) {
-    if (!name.endsWith('.js')) continue;
-    for (const code of codesIn(read(path.join('src', name)))) codes.add(code);
+    if (!name.endsWith('.js') || isGenerated(name)) continue;
+    const file = `src/${name.split(path.sep).join('/')}`;
+    for (const code of codesIn(read(file))) {
+      if (READ.get(code) !== file) codes.add(code);
+    }
   }
   return codes;
 };
@@ -60,6 +73,8 @@ const tableCodes = () => {
 const BARE_TYPE_ERRORS = {
   'src/attachments.js': 2,
   'src/client/core.js': 1,
+  'src/protoarray/forms.js': 1,
+  'src/protoarray/payloads.js': 1,
   'src/webrtc/peer.js': 1,
   'src/webrtc/signaler.js': 3,
 };
@@ -89,7 +104,7 @@ const BARE_RANGE_ERRORS = {
 const countIn = (needle) => {
   const found = {};
   for (const name of readdirSync(path.join(ROOT, 'src'), { recursive: true })) {
-    if (!name.endsWith('.js')) continue;
+    if (!name.endsWith('.js') || isGenerated(name)) continue;
     const file = `src/${name.split(path.sep).join('/')}`;
     const count = read(file).split(needle).length - 1;
     if (count > 0) found[file] = count;

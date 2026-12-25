@@ -9,17 +9,30 @@ import {
   WrpcClient,
   WrpcClientOptions,
   WrpcCodec,
+  WrpcNegotiatedCodec,
   WrpcLogger,
   WrpcLogWriter,
   WrpcTelemetryOptions,
   WrpcWritable,
 } from '../client.js';
-import { AskOptions, AskResult, Broadcast, Client, ClientHost, RoomRegistry, Router } from '../rpc.js';
+import {
+  AskOptions,
+  AskResult,
+  AuthGate,
+  Broadcast,
+  Client,
+  ClientHost,
+  RoomRegistry,
+  Router,
+  RouterHooks,
+  SettingsLevel,
+  QueueLevel,
+} from '../rpc.js';
 
 // A browser peer defines its router with these, which the main browser
 // entry deliberately leaves out (its byte budget); they are the same
 // functions the Node barrel exports.
-export { defineRouter, procedure, tracked, createEventLog, buildDictionary } from '../rpc.js';
+export { defineRouter, procedure, tracked, createEventLog, buildDictionary, packetText } from '../rpc.js';
 
 // ---------------------------------------------------------------------------
 // The RTC port: wrpc's own W3C-shaped structural contract. A browser
@@ -360,9 +373,11 @@ export declare class RtcPeerTransport extends Emitter {
 // ---------------------------------------------------------------------------
 // PeerHost: the server half of a peer, browser-safe.
 
-export interface PeerHostOptions {
+export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLevel {
   router: Router;
-  codec?: WrpcCodec | null;
+  /** The host's hooks: in front of every router's, unit's and procedure's. */
+  hooks?: RouterHooks;
+  codec?: WrpcCodec | WrpcNegotiatedCodec | null;
   /** Binary attachments in packets (see RpcServerOptions.attachments). Default true; off under a codec. */
   attachments?: boolean;
   logger?: WrpcLogger | boolean;
@@ -380,7 +395,7 @@ export interface PeerHostOptions {
    * whether the schemas travel. `'session'` is every peer here under `trust:
    * 'link'` or `'assertion'` — a link is its session — so it reads as true.
    */
-  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean };
+  introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean; snapshots?: boolean };
   maxBatch?: number;
   maxSubscriptions?: number;
   maxCalls?: number;
@@ -394,6 +409,12 @@ export interface PeerHostOptions {
   streamIdleTimeout?: number;
   /** Milliseconds a stream this host sends may stand at one limit of its receiver's before it is stopped with 408. Default 300000. */
   streamHoldTimeout?: number;
+  /** Milliseconds the observers of a failure may hold its answer up (RpcServerOptions.observerTimeout). Default 1000. */
+  observerTimeout?: number;
+  /** Bytes of args the watches and rooms of one link may keep for the rights they are asked again (RpcServerOptions.maxHeldArgs). Default 1 MiB. */
+  maxHeldArgs?: number;
+  /** How the events of one link wait for the hooks of the ones before them (RpcServerOptions.eventOrder). */
+  eventOrder?: import('../rpc.js').InboundEventOrder;
   metaMaxBytes?: number;
   /**
    * 'link' (default): every attached Client gets a frozen pseudo-session
@@ -405,6 +426,14 @@ export interface PeerHostOptions {
    * assertion claims (`session.data.claims`). 'none' leaves `session` null.
    */
   trust?: PeerTrust;
+  /**
+   * The per-call auth gate, injected: `createAuthGate(policy, { level:
+   * 'host' })` of `@alexify/wrpc/auth/gate`. Its principal is the link's
+   * facts (`session.state`: the peer, the room, an assertion's claims). A
+   * router that declares `auth` needs one. Without it, calls are checked by
+   * the link as before.
+   */
+  auth?: AuthGate | null;
   instanceId?: string | null;
   /** The same injection RpcServer takes: spans for answered calls, the connection gauge, the rtc instruments. */
   telemetry?: WrpcTelemetryOptions | null;
@@ -432,6 +461,10 @@ export declare class PeerHost extends Emitter implements ClientHost {
    * false` or a packet codec. A WrpcPeer announces it in its descriptions.
    */
   readonly revision: 1 | 2;
+  /** The negotiated packet codec (protocol.md#packet-codecs), or null. */
+  readonly negotiatedCodec: WrpcNegotiatedCodec | null;
+  /** The indices of a client's typed-payload offer this link types (protocol.md#typed-payloads). */
+  agreePayloads(client: Client, offer: unknown): number[];
   getClient(id: string): Client | undefined;
   attach(
     transport: RtcPeerTransport,

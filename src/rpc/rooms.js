@@ -3,6 +3,9 @@
 const { jsonParse, backoffDelay } = require('../utils.js');
 const { createLoggerWriter } = require('../logging.js');
 const { hasBytes, encodeAttachments } = require('../attachments.js');
+const { packetText, reshaped, serializedData } = require('./server-transport.js');
+const { types, typedData } = require('./payloads.js');
+const { lineLevels } = require('./errors.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
 
 // Rooms: named groups of clients, layered on top of the existing
@@ -105,6 +108,10 @@ class RoomRegistry {
 
   join(client, room) {
     checkRoom(room);
+    // A handler that wakes after the disconnect — through `client.join` or
+    // `server.rooms.join` — joins nothing: the client's leaveAll ran, and it
+    // stayed a member for the life of the process.
+    if (client.gone === true) return false;
     let members = this.#rooms.get(room);
     const created = !members;
     if (created) {
@@ -160,6 +167,15 @@ class RoomRegistry {
 // An immutable, chainable delivery target. Every modifier returns a NEW
 // Broadcast, so `const room = server.to('chat')` can be kept and reused
 // without later `.except()` calls leaking into it.
+// The message one emit already built for a codec's token and a member's
+// flags, in its `[token, flags, message, …]` — or null.
+const codedFor = (coded, token, flags) => {
+  for (let i = 0; i < coded.length; i += 3) {
+    if (coded[i] === token && coded[i + 1] === flags) return coded[i + 2];
+  }
+  return null;
+};
+
 class Broadcast {
   #registry;
   #clients;
@@ -172,6 +188,9 @@ class Broadcast {
   #otel;
   #codec;
   #attachments;
+  // The host's lookup of an outbound event's serializer by its name
+  // (Router#eventSerializer), or null where nothing serializes events.
+  #serializer;
 
   constructor({
     registry,
@@ -185,6 +204,7 @@ class Broadcast {
     targets = null,
     excluded = null,
     localOnly = false,
+    serializer = null,
   }) {
     this.#registry = registry;
     this.#clients = clients;
@@ -197,6 +217,18 @@ class Broadcast {
     this.#targets = targets;
     this.#excluded = excluded;
     this.#localOnly = localOnly;
+    this.#serializer = serializer;
+  }
+
+  // What packetText reads of a carrier — this fan-out's codec and its
+  // attachments flag — and the event's data through its serializer.
+  #eventData(name, data) {
+    const serialize = this.#serializer === null ? null : this.#serializer(name);
+    return serialize === null ? null : serializedData(this.#carrier(), serialize, data, 'An event');
+  }
+
+  #carrier() {
+    return { codec: this.#codec, attachments: this.#attachments };
   }
 
   #derive(changes) {
@@ -212,6 +244,7 @@ class Broadcast {
       targets: this.#targets,
       excluded: this.#excluded,
       localOnly: this.#localOnly,
+      serializer: this.#serializer,
       ...changes,
     });
   }
@@ -280,13 +313,20 @@ class Broadcast {
     // the broadcaster is usually far from whoever built the value.
     let text = null;
     let binary = false;
+    let serialized = null;
     const packet = { type: 'event', name, data };
     try {
+      // The event's serializer (its `emits` entry's `schema.data`), once
+      // for the whole fan-out: the projection travels to every recipient,
+      // and across the backplane the data goes as it is — each instance
+      // serializes for its own.
+      serialized = this.#eventData(name, data);
       // A configured codec is server-wide, so this stays a SINGLE encode
       // for the whole fan-out — same property the JSON path has. Bytes in
       // the data make it ONE attachments frame for every recipient that
       // reads frames.
-      if (this.#codec) text = this.#codec.encode(packet);
+      if (serialized !== null) text = packetText(this.#carrier(), packet, serialized);
+      else if (this.#codec) text = this.#codec.encode(packet);
       else if (this.#attachments !== false && hasBytes(packet)) {
         binary = true;
         text = encodeAttachments(packet);
@@ -310,6 +350,14 @@ class Broadcast {
     // room costs one extra stringify per emit, not one per member
     // (bench/broadcast-revisions.js).
     let plain = null;
+    // The same event in each negotiated codec's form, built on the first
+    // recipient that speaks it (protocol.md#packet-codecs): one encode per
+    // form, however many members speak it. `[token, flags, message, …]` — a
+    // handful of forms at most, found by comparing: a key written for every
+    // member (two template strings and a Map) cost a member of a codec room
+    // 270 ns where a JSON member costs 50 (bench/broadcast-revisions.js).
+    let coded = null;
+    let eventKey = null;
     let sent = 0;
     for (const client of this.#recipients()) {
       if (this.#excluded?.has(client)) continue;
@@ -317,7 +365,27 @@ class Broadcast {
       if (!client.persistent) continue;
       try {
         let shared = message;
-        if (binary && !client.attachments) {
+        const { codec } = client;
+        if (codec?.negotiated === true) {
+          coded ??= [];
+          eventKey ??= `e:${name}`;
+          // Typed where the member's connection agreed on the event's
+          // schema: one more form, the same across every such member.
+          const table = codec.payloads;
+          const agreed = table !== undefined && table !== null && table.size > 0 && table.has(eventKey);
+          const flags = (client.attachments ? 2 : 0) + (agreed ? 1 : 0);
+          const { token } = codec;
+          shared = codedFor(coded, token, flags);
+          if (shared === null) {
+            // Data that does not fit the schema comes back null, and this
+            // form's members get the event untyped — written once for all
+            // of them, like any other form.
+            const typed = agreed ? typedData(client, eventKey, data) : null;
+            const own = codec.encode(packet, typed ?? serialized, typed === null && client.attachments);
+            shared = { text: own, frames: null, inner: null, compress: message.compress };
+            coded.push(token, flags, shared);
+          }
+        } else if (binary && !client.attachments) {
           // Its own slots: `message.frames` may already hold the frame an
           // earlier recipient's engine built from the binary form.
           if (plain === null) {
@@ -399,12 +467,19 @@ class Broadcast {
   // the shared prefix, not a second JSON.stringify of the data.
   #askLocal(name, data, timeout) {
     let prefix = null;
+    let serialized = null;
     try {
+      serialized = this.#eventData(name, data);
       // The suffix surgery below splices a per-recipient id into JSON text;
       // under a codec the whole packet is encoded per recipient instead —
       // a deliberate slow path, since only the codec knows its framing.
-      prefix = this.#codec ? null : JSON.stringify({ type: 'event', name, data }).slice(0, -1);
-      if (this.#codec) this.#codec.encode({ type: 'event', name, data }); // surface a circular payload NOW
+      const event = { type: 'event', name, data };
+      if (!this.#codec) {
+        prefix = (serialized === null ? JSON.stringify(event) : packetText(this.#carrier(), event, serialized)).slice(
+          0,
+          -1,
+        );
+      } else this.#codec.encode(reshaped(event, serialized)); // surface a circular payload NOW
     } catch (error) {
       this.#log.error({ err: error, event: 'broadcast.serialize', name });
       return { expected: 0, done: Promise.resolve({ answers: [], errors: [] }) };
@@ -416,9 +491,13 @@ class Broadcast {
         if (!client.persistent) continue;
         const id = client.generateId();
         try {
-          const frame = this.#codec
-            ? this.#codec.encode({ type: 'event', name, data, id })
-            : `${prefix},"id":${JSON.stringify(id)}}`;
+          const { codec } = client;
+          let frame = null;
+          if (codec?.negotiated === true) {
+            const typed = types(client) ? typedData(client, `e:${name}`, data) : null;
+            frame = codec.encode({ type: 'event', name, data, id }, typed ?? serialized, client.attachments);
+          } else if (this.#codec) frame = this.#codec.encode(reshaped({ type: 'event', name, data, id }, serialized));
+          else frame = `${prefix},"id":${JSON.stringify(id)}}`;
           client.sendRaw(frame);
         } catch (error) {
           this.#log.error({ err: error, event: 'broadcast.send', name });
@@ -426,7 +505,7 @@ class Broadcast {
         }
         // Registered AFTER the write went through: a send that threw never
         // parks an answer slot that nothing will settle.
-        pending.push(client.expectAnswer(id, timeout));
+        pending.push(client.expectAnswer(id, timeout, name));
       }
     }
     const done = Promise.allSettled(pending).then((settled) => {
@@ -488,6 +567,9 @@ class RoomsBackplane {
   // on the way in. Injected, so this browser-bundled file carries none of
   // zlib, base64 or the option parsing.
   #envelope;
+  #pack;
+  #unpack;
+  #levels = lineLevels();
 
   constructor({
     backplane,
@@ -498,6 +580,8 @@ class RoomsBackplane {
     epoch = Math.random().toString(36).slice(2, 10),
     onGap = null,
     envelope = null,
+    pack = null,
+    unpack = null,
     maxTracked = DEFAULT_MAX_TRACKED,
   }) {
     if (!Number.isInteger(maxTracked) || maxTracked < 1) {
@@ -512,6 +596,12 @@ class RoomsBackplane {
     this.#epoch = `${epoch}`;
     this.#onGap = typeof onGap === 'function' ? onGap : null;
     this.#envelope = envelope;
+    // A room's event in the protoarray codec's backplane envelope
+    // (`wrpc-pa:<id>:`, protocol.md#backplane): `pack(envelope)` answers the
+    // text, or null where the event's `codec.backplane` is off; `unpack`
+    // reads one back — or answers, as a word, why this instance cannot.
+    this.#pack = pack;
+    this.#unpack = unpack;
   }
 
   /** The boot marker stamped on every envelope this instance publishes. */
@@ -671,7 +761,7 @@ class RoomsBackplane {
         }
         message = this.#envelope.encodeBytes(envelope, channel);
       } else {
-        message = JSON.stringify(envelope);
+        message = (this.#pack === null ? null : this.#pack(envelope)) ?? JSON.stringify(envelope);
       }
     } catch (error) {
       // Non-serializable payload: local delivery already happened, so this
@@ -699,6 +789,17 @@ class RoomsBackplane {
     }
   }
 
+  // An envelope this instance cannot read, and why (`reason`): its
+  // compression codec is not held here, or the packet codec's envelope is
+  // not read — no codec on this instance, a version or a schema it does not
+  // know, data that does not read. Named, because the alternative is an
+  // event that silently never arrives; and the first of a reason aloud, the
+  // rest at debug for a while — in a rollout done out of order it is a line
+  // for every event every other instance publishes.
+  #encoded(channel, reason) {
+    this.#log[this.#levels(reason)]({ event: 'backplane.encoded', channel, reason });
+  }
+
   #receive(channel, message) {
     if (this.#closed) return;
     let text = message;
@@ -709,7 +810,7 @@ class RoomsBackplane {
       // rolling-deploy symptom this option's documentation warns about.
       if (this.#envelope !== null) text = this.#envelope.decode(message, channel);
       else if (message.charCodeAt(0) === 119 && message.startsWith('wrpc-enc:')) text = null;
-      if (text === null) return void this.#log.warn({ event: 'backplane.encoded', channel });
+      if (text === null) return void this.#encoded(channel, 'compression');
       // Refused by a sealing envelope, which reported why — or our own echo.
       if (text === undefined) return;
       // Still sealed: this instance holds no keys (with or without a
@@ -719,7 +820,15 @@ class RoomsBackplane {
         return void this.#log.warn({ event: 'backplane.sealed', channel });
       }
     }
-    const envelope = typeof text === 'string' ? jsonParse(text) : text;
+    let envelope = text;
+    if (typeof text === 'string') {
+      // The codec's envelope: read by an instance that runs the codec — one
+      // that does not is the rollout's first step left out, and says so.
+      if (text.charCodeAt(0) === 119 && text.startsWith('wrpc-pa:')) {
+        envelope = this.#unpack === null ? 'codec' : this.#unpack(text);
+        if (typeof envelope === 'string') return void this.#encoded(channel, envelope);
+      } else envelope = jsonParse(text);
+    }
     if (!envelope || typeof envelope !== 'object') return;
     // Echo suppression: every instance sees its own publishes.
     if (envelope.instance === this.#instance) return;
@@ -821,4 +930,12 @@ class RoomsBackplane {
   }
 }
 
-module.exports = { BROADCAST_CHANNEL, ENVELOPE_VERSION, roomChannel, RoomRegistry, Broadcast, RoomsBackplane };
+module.exports = {
+  BROADCAST_CHANNEL,
+  ENVELOPE_VERSION,
+  roomChannel,
+  checkRoom,
+  RoomRegistry,
+  Broadcast,
+  RoomsBackplane,
+};

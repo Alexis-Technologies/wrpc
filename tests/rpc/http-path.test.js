@@ -93,7 +93,7 @@ describe('the HTTP request path', () => {
 
     assert.strictEqual(signals.length, 3);
     for (const signal of signals) assert.strictEqual(signal.aborted, false, 'an answered call keeps its signal');
-    assert.deepStrictEqual(atResponse, [false, false], 'onResponse runs on a call that is still not aborted');
+    assert.deepStrictEqual(atResponse, [false, false, false], 'onResponse runs on a call that is still not aborted');
     // The per-request clients are gone all the same.
     assert.strictEqual(rpc.clients.size, 0);
   });

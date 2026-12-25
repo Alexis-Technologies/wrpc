@@ -81,6 +81,7 @@ const createServerTelemetry = (telemetry) => {
   let clusterRequests = null;
   let clusterInstances = null;
   let sseEvents = null;
+  let codecs = null;
   let rtcLinks = null;
   let rtcRedials = null;
   let rtcRestarts = null;
@@ -97,6 +98,11 @@ const createServerTelemetry = (telemetry) => {
   let compressionFailures = null;
   let rooms = null;
   let queueDepth = null;
+  let watches = null;
+  let identityEnds = null;
+  let undecided = null;
+  let hookFailures = null;
+  let eventsDropped = null;
 
   // Checked separately from the others: a meter with counters and histograms
   // but no up/down counter would otherwise disable every instrument here.
@@ -144,6 +150,22 @@ const createServerTelemetry = (telemetry) => {
         unit: '{operation}',
         description: 'Session operations, by kind and result',
       });
+      identityEnds = meter.createCounter('wrpc.server.identity.ends', {
+        unit: '{end}',
+        description: 'Feeds, watches and rooms that ended with the identity they were admitted as, by kind and reason',
+      });
+      undecided = meter.createCounter('wrpc.server.auth.undecided', {
+        unit: '{ask}',
+        description: 'Rights whose function threw, so that nobody knows: refused with 503, by stage',
+      });
+      hookFailures = meter.createCounter('wrpc.server.hooks.failures', {
+        unit: '{failure}',
+        description: 'Observing hooks that threw, or did not settle within observerTimeout, by phase and reason',
+      });
+      eventsDropped = meter.createCounter('wrpc.server.events.dropped', {
+        unit: '{event}',
+        description: 'Inbound events that found no room behind the hooks of the ones before them',
+      });
       clusterMessages = meter.createCounter('wrpc.cluster.messages', {
         unit: '{message}',
         description: 'Backplane envelopes received, by type',
@@ -167,6 +189,10 @@ const createServerTelemetry = (telemetry) => {
       sseEvents = meter.createCounter('wrpc.server.sse.events', {
         unit: '{event}',
         description: 'SSE channel lifecycle events (open/reattach/replay/gap/expired)',
+      });
+      codecs = meter.createCounter('wrpc.server.codecs', {
+        unit: '{connection}',
+        description: 'Connections that agreed on a negotiated packet codec, by carrier and by form',
       });
       brokerDeliveries = meter.createCounter('wrpc.broker.deliveries', {
         unit: '{message}',
@@ -231,6 +257,7 @@ const createServerTelemetry = (telemetry) => {
       clusterMessages = null;
       clusterRequests = null;
       sseEvents = null;
+      codecs = null;
       rtcRedials = null;
       rtcRestarts = null;
       brokerDeliveries = null;
@@ -243,6 +270,10 @@ const createServerTelemetry = (telemetry) => {
       rtcAssertions = null;
       encryption = null;
       compressionFailures = null;
+      identityEnds = null;
+      undecided = null;
+      hookFailures = null;
+      eventsDropped = null;
     }
   }
   if (canGauge) {
@@ -278,6 +309,10 @@ const createServerTelemetry = (telemetry) => {
         unit: '{call}',
         description: 'Calls waiting for a concurrency slot',
       });
+      watches = meter.createUpDownCounter('wrpc.server.watches', {
+        unit: '{watch}',
+        description: 'Live watches of what outlives a call, and holds of the rooms calls joined, by kind',
+      });
     } catch {
       connections = null;
       subscriptions = null;
@@ -286,6 +321,7 @@ const createServerTelemetry = (telemetry) => {
       rtcLinks = null;
       rooms = null;
       queueDepth = null;
+      watches = null;
     }
   }
 
@@ -457,6 +493,18 @@ const createServerTelemetry = (telemetry) => {
       }
     },
 
+    recordCodec(carrier, form) {
+      try {
+        // A connection that agreed on a negotiated packet codec, by the
+        // carrier it came by and the codec's form (`pa.t`, `pa.b`) — beside
+        // wrpc.server.connections, the share of the fleet's connections
+        // that speak it. Both closed sets.
+        codecs?.add(1, { 'wrpc.transport': carrier, 'wrpc.codec': form });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
     recordSseEvent(kind) {
       try {
         // A closed kind set: open | reattach | replay | gap | expired. The
@@ -556,6 +604,53 @@ const createServerTelemetry = (telemetry) => {
     recordRooms(delta) {
       try {
         rooms?.add(delta);
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // `kind`: `watch` (Context#watch) or `room` (a hold of Context#join).
+    recordWatch(delta, kind) {
+      try {
+        watches?.add(delta, { 'wrpc.watch.kind': kind });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // What ended with its identity — `feed`, `watch`, `room` — and why: the
+    // refusal's reason (`expired`, `revoked`, `invalid`, `forbidden`). A
+    // closed connection is not counted.
+    recordIdentityEnd(kind, reason) {
+      try {
+        identityEnds?.add(1, { 'wrpc.watch.kind': kind, 'wrpc.auth.reason': reason });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // A right that could not be asked (`preAuthorize`, `authorize`): a 503 on
+    // the call's own metrics, which a store that is down is as well.
+    recordUndecided(stage) {
+      try {
+        undecided?.add(1, { 'wrpc.auth.stage': stage });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    // `reason`: `error`, or `stalled` — past `observerTimeout`.
+    recordHookFailure(phase, reason) {
+      try {
+        hookFailures?.add(1, { 'wrpc.hook.phase': phase, 'wrpc.hook.reason': reason });
+      } catch {
+        // An SDK that throws must not break the call it measures.
+      }
+    },
+
+    recordEventDropped() {
+      try {
+        eventsDropped?.add(1);
       } catch {
         // An SDK that throws must not break the call it measures.
       }

@@ -258,8 +258,7 @@ describe('cluster', () => {
 });
 
 describe('rooms and cluster options', () => {
-  it('should validate rooms compression and encryption without a backplane, refuse rooms.backplane and warn on an unknown key', () => {
-    const { recorder } = require('../helpers/recorder.js');
+  it('should validate rooms compression and encryption without a backplane, refuse rooms.backplane and an unknown key', () => {
     const { generateKey } = require('../../src/encryption/index.js');
     assert.throws(
       () => new RpcServer({ router, logger: false, sse: false, rooms: { compression: { codec: 'nope' } } }),
@@ -273,17 +272,11 @@ describe('rooms and cluster options', () => {
       () => new RpcServer({ router, logger: false, sse: false, rooms: { backplane: new MemoryBackplane() } }),
       /rooms\.backplane is not an option/,
     );
-    const log = recorder();
-    const rpc = new RpcServer({
-      router,
-      logger: log.writer,
-      sse: false,
-      rooms: { linger: 10, bogus: true, encryption: { keys: generateKey() } },
-    });
-    rpc.close();
-    assert.deepStrictEqual(
-      log.all('rooms.option').map((e) => [e.level, e.key]),
-      [['warn', 'bogus']],
+    const rooms = { linger: 10, encryption: { keys: generateKey() } };
+    new RpcServer({ router, logger: false, sse: false, rooms }).close();
+    assert.throws(
+      () => new RpcServer({ router, logger: false, sse: false, rooms: { ...rooms, bogus: true } }),
+      /options\.rooms: unknown option 'bogus'/,
     );
   });
 

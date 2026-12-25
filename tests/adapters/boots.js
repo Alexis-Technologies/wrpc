@@ -71,12 +71,15 @@ const requireUws = () => {
 const rpcOptions = (options) => ({
   router: options.router,
   sessions: options.sessions,
+  auth: options.auth,
   cors: options.cors ?? null,
   basePath: options.basePath,
   http: options.http,
   encryption: options.encryption,
   querystring: options.querystring,
   maxStreamBuffer: options.maxStreamBuffer,
+  codec: options.codec,
+  acceptRpc: options.acceptRpc,
   logger: false,
 });
 

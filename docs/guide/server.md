@@ -41,11 +41,12 @@ with every adapter; the network half belongs to the shell.
 | `router` | — | The [`Router`](./router). Required. |
 | `basePath` | `'/api'` | Where both endpoints live. `''` serves from the root. |
 | `sessions` | `{}` | [Session](./sessions) store, cookie and token generator. |
+| `auth` | off | [Per-call checks](./auth#per-call-checks): identity (`401`, with a reason) and rights (`403`) on every call, subscribe and inbound event. `true`, or the server's level of the policy. |
 | `cors` | `null` | See [CORS](#cors) below. |
 | `backplane` | `null` | Carries room events between instances — see [Scaling](./scaling). |
 | `instanceId` | a uuid | Identifies this instance on the backplane. |
 | `generateId` | uuid v4 | Every id the server mints — `instanceId`, client ids, context uuids, stream ids, REST packet ids, SSE channel ids, the cluster epoch. Bring your own (cuid/ulid). See [Identifiers](./production#identifiers). |
-| `introspection` | `true` | `system/introspect` exposure: `true` public, `'session'` gated, `false` off. |
+| `introspection` | `true` | `system/introspect` exposure: `true` public, `'session'` gated, `false` off; or `{ access, schemas, authz, snapshots }` — `schemas: false` keeps the input schemas back, `authz: true` adds each method's [effective `authz`](./auth#feeds), `snapshots: true` the metaschema snapshots of [typed payloads](./protoarray#typed-payloads). |
 | `maxBatch` | `128` | Packets accepted in one [batch frame](./client#batching). |
 | `maxSubscriptions` | `256` | Concurrent [subscriptions](./subscriptions) per client. |
 | `maxCalls` | `1000` | In-flight calls per client; past it a call answers `429`. |
@@ -54,6 +55,11 @@ with every adapter; the network half belongs to the shell.
 | `maxStreamBuffer` | 64 MiB | Bytes the [streams of one connection](./streams#limits) may hold — a readable holds everything until it has a reader, and the size a stream announced is the peer's word. The stream nobody reads yet whose chunk goes past it fails and its sender is answered `413`; a stream being read is paced instead — where the carrier can pause, the socket stays paused while the streams being read [hold more than half of it](./streams#shared), and a connection holds this cap and a chunk for each stream being read; on uWebSockets.js, a WebRTC channel and a broker session what a reader is behind by counts too, past its mark of 32 chunks or two megabytes, and a connection holds this cap and what is under the mark of each stream being read. A chunk counts as its bytes plus 256. `Infinity` lifts it. There a sender that asked is [told how far it may send](./streams#limit) — a share of this option — so the cap is met only by one that did not ask, or did not wait. |
 | `streamIdleTimeout` | `30000` | Milliseconds a stream a peer announced may go [without a reader and without a byte](./streams#limits) before it fails with `408` and gives its bytes and its slot back — an upload whose call was refused before its handler read it. Swept on a timer of that period. `Infinity` turns it off. The same sweep ends a stream whose reader takes nothing of what waits for it while its sender is [held back](./streams#limit), and, after two of them, a stream this server sends to a receiver that holds it back and went silent — both with `408`. |
 | `streamHoldTimeout` | `300000` | Milliseconds a stream this server sends may stand at **one** [limit](./streams#limit) of its receiver's before it is stopped with `408` (`Stream … was held at one limit by its receiver`). A receiver that repeats its limit is taken for alive, and one that repeats the same limit holds a handler's producer — and what it keeps open — for as long as it likes. Looked at on the sweeps of `streamIdleTimeout`; `Infinity` turns it off. |
+| `observerTimeout` | `1000` | Milliseconds the [observers of a failure](./hooks.md#observer-timeout) — its `onTimeout` and `onError` hooks, together — may hold its answer up; the answer leaves then, and the hook works on. `0` waits for none, `Infinity` for as long as they take. |
+| `maxHeldArgs` | 1 MiB | Bytes of the args of calls that are over which the watches and rooms they left may keep, per connection: under a policy that [asks a right](./auth#what-lasts) it is asked again with them. Past it the next `context.watch()` or `context.join()` is a `429`; `Infinity` counts nothing. |
+| `eventOrder` | `'all'` | How the inbound events of one connection wait for the [hooks](./hooks.md) of the ones before them: `'all'` one queue, `'event'` one per event name, `'none'` nobody waits, a function `(name) => key` (`null`: no queue) — or `{ in, limit, bytes, drop }`, where `limit` (`1024` events) and `bytes` (`16777216`) bound what waits on a connection and `drop` (`'new'`, `'old'`) says which event goes past them. See [Event order](./hooks.md#event-order) |
+| `acceptRpc` | `true` | Whether RPC is on; a function is asked per message and per request. Off: packets, `/unit/method` calls and new connections are answered `503`, a live connection is answered once more and closed (`1013`), and the [declared REST routes](./rest.md) answer as before — the way to move clients with `transport: ['ws', 'http']` to them |
+| `queueBefore` | `'preHandler'` | Where the [queue](./router.md#timeouts-and-queues) of every procedure that does not say (`queue.before`) stands: before `'preValidation'`, `'authorize'`, `'preHandler'` or `'handler'` |
 | `sse` | `{}` | [SSE](./sse) channel options, or `false` to remove the endpoint. |
 | `http` | `{}` | The HTTP side's own options: `compression`, off by default — see [Compression](#compression) — and `hsts`, the `Strict-Transport-Security` value of every HTTP answer: `max-age=31536000` by default (the answering host alone), a string of your own, or `false` for none. |
 | `compression` | off | Accept per-message compressed frames from a Node WebSocket client that negotiated them — see [Compression](#compression). |
@@ -61,10 +67,15 @@ with every adapter; the network half belongs to the shell.
 | `attachments` | `true` | Bytes in args, results and events travel as [binary attachments](./streams#attachments) to every peer that negotiated [revision 2](../reference/protocol#versioning); `false` makes the server speak revision 1 — JSON, to everyone, with `wrpc.v1` selected and `wrpc-version: 1` answered. |
 | `logger` | `globalThis.console` | Where the server logs — a Console or a pino-shaped logger; `false` silences it. See [Logging](./logging). |
 | `telemetry` | `null` | OTel traces and metrics — see [Telemetry](./telemetry). |
+| `hooks` | — | The server's [hooks](./hooks#levels): in front of every router's, unit's and procedure's, `system/introspect` included. |
+| `validatorCompiler` | — | The server's level of the [validator compiler](./router#compilers): fastify's `({ schema, httpPart }) => validate`, or ajv itself. A router, a unit or a procedure overrides it. |
+| `serializerCompiler` | — | The server's level of the [serializer compiler](./router#compilers): fastify's `({ schema, httpStatus }) => serialize`, or fast-json-stringify behind `{ compile }`. |
+| `validation` | `{ input: true, output: false }` | The server's level of [which checks run](./router#switches). |
+| `serializer` | `true` | `false` turns the [serializer](./router#switches) off from the server down. |
 
-Lifecycle [hooks](./hooks) are not a server option: they belong to the
-router (`defineRouter(units, { hooks })`), which is what every shell and
-adapter shares.
+Every shell and adapter passes these on to the `RpcServer` it builds; a
+router, a unit or a procedure sets the same fields for itself, and the
+nearest level wins field by field — see [Levels](./router#levels).
 
 ### Network options
 
@@ -73,7 +84,7 @@ adapter shares.
 | `host` / `port` | — | Passed to `listen()`. Port `0` binds a free one. |
 | `protocol` | `'https'` | `'http'` uses `node:http`; anything else uses `node:https`. |
 | `key` / `cert` / `SNICallback` | — | TLS material, forwarded to `https.createServer`. |
-| `nagle` | `true` | `false` sets `noDelay` on the listener. |
+| `nagle` | `false` | Nagle's algorithm on the listener's sockets. `true` holds a small message until the one before it is acknowledged, up to 40 ms on Linux. What one turn sends leaves in one write either way, so `true` can save packets only where small messages follow each other faster than a round trip — a feed of ticks to a distant phone — and pays for it in delay. A standalone engine and the adapters' own servers do not read it. |
 | `engine` | `createNodeEngine()` | The WebSocket [engine](../reference/engine). |
 | `ws` | `{}` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, `perMessageDeflate`, … Compression is **off** until you pass `perMessageDeflate` — see [performance](./performance#compression-is-off-by-default). |
 | `maxBodySize` | 10 MiB | Request-body cap in bytes for the built-in HTTP path. |
@@ -284,7 +295,7 @@ What it costs — `bench/http-compression.js`, one-shot gzip of a callback:
 
 The first row is the reason for the 1 KiB threshold; the last one — half a
 millisecond on the event loop — is what `async` is for. Under the fastify
-adapter, [delegated REST routes](./adapters/fastify#response-headers-and-caching-on-delegated-routes)
+adapter, [declared REST routes](./adapters/fastify#declarative-rest-routes)
 answer through fastify's own reply and are `@fastify/compress`'s to encode;
 the packet endpoint and conventional REST paths under the plugin follow this
 option like any host.

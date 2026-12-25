@@ -104,6 +104,7 @@ The first table is the request path and the engines; the ones after it are
 
 | `event` | Level | Means |
 | ------- | ----- | ----- |
+| `answer.unwritable` | warn, then debug | An answer could not be written as it was (`id`, `code`, `err`): an error whose `details` hold what JSON has no spelling for — a BigInt, a cycle — or a result of a batch that does. The error left without its details, the result as a `500`; the caller is answered either way |
 | `rpc.error` | error/debug | An error answer went out. `error` when nothing else said why — a handler that threw (`err` carries the stack), a stream or chunk that could not be taken; `debug` under every refusal that has its own line above, so one refusal is one alert |
 | `call.unknown` | warn, then debug | A call for a method this router does not have — a stale client, or a typo. [The first is a warning](#what-a-peer-can-do-in-a-loop), the ones behind it debug |
 | `call.duplicate` | warn | Two in-flight calls with one id: a `generateId` that repeats, or a retry that reused one |
@@ -119,10 +120,9 @@ The first table is the request path and the engines; the ones after it are
 | `revision.peer` | debug | A connection settled on [revision 1](../reference/protocol#versioning) — a 1.0 peer, or one that reads no frames (`transport`; on a WebSocket the selected `protocol`, on a worker port the revision the page `named`). Per connection, so debug: the count is `wrpc.server.connections` by `wrpc.revision` |
 | `revision.mismatch` | warn, then debug | A WebSocket engine composed by hand selected `wrpc.v2` (`protocol`) for a server that sends and reads no framed messages (`attachments: false`, a packet codec): the client will send a frame this server refuses. The built-in shells narrow their engine to `wrpc.v1` themselves — pass `protocols: ['wrpc.v1']` to yours. A warn for the first connection, debug for every one after it |
 | `batch.refused` | debug | A batch outside `1..maxBatch` |
-| `subscribe.refused` | warn | A subscription refused before it started (`code`; the peer's `id`, clipped to 128 characters) |
+| `subscribe.refused` | warn | A subscription refused before it started (`code`, the `reason` of a `401` or `403`; the peer's `id`, clipped to 128 characters). A `401` and a `403` are one warning in ten seconds, the rest debug |
 | `ws.frame`, `ws.protocol`, `ws.invalid-utf8` | warn | A peer's frame violated the protocol; the connection was closed |
 | `ws.upgrade` | error | The node engine's upgrade handling threw (`err`) — a `verifyClient`, `handleProtocols` or deflate `filter` of the application, or a `'connection'` listener; the socket was answered `500`. Emitted as `'error'` on the `WebsocketServer` too, when something listens |
-| `cors.option` | warn | `options.cors` holds a `key` nothing reads (the allowlist is `origins`; a `cors.origin` key is a `TypeError`) — at construction, so a mistyped option does not leave the origin gate open in silence |
 | `ws.gate.async` | warn | A `verifyClient` gate answered with a promise. A gate answers `true` synchronously or the upgrade is refused (`403`, a `ws.refused` line each) — a promise is truthy, and an `async` gate used to admit every peer. Once per engine |
 | `ws.refused` | warn, debug | A WebSocket upgrade that was not accepted (`status`, the request `path` clipped to 128 characters; on the node engine the `reason` it was answered with). **warn** for `403` — the `verifyClient` gate, which under the shells is the [origin allowlist](./security#origin-on-the-upgrade); **debug** for the rest (a wrong path, a handshake no WebSocket client sends) |
 | `ws.heartbeat` | debug | The node engine terminated a connection that did not answer its protocol ping within `pingInterval` (`peer`) — the one end of a connection the peer's own Close never explains |
@@ -130,6 +130,13 @@ The first table is the request path and the engines; the ones after it are
 | `ws.inflate`, `ws.deflate` | warn | permessage-deflate failed on the way in (or the inflated message was too big), or on the way out; the connection was closed |
 | `ws.close.dropped` | warn | A graceful `close()` waited `closeTimeout` for messages still queued behind a compress in flight (context takeover, `async`) and gave up: `frames` and `bytes` never left, the Close frame did |
 | `compression.failed` | warn | A per-message or HTTP/SSE codec threw (`carrier`: `http`, `sse`, `wt`, `rooms`, `cluster`, `broker`; `direction`: `encode` — the message left plain — or `decode` — the frame was refused; `codec`, `code`, `err`). **Once** per carrier, direction and codec for the life of the server; every failure is counted in `wrpc.compression.failures` |
+| `codec.agreed` | debug | A connection agreed on a [negotiated packet codec](./protoarray) (`carrier`; `codec`, its form — `pa.t`, `pa.b`; `token`). One a connection, none for an HTTP request, which agrees on nothing that lasts; the count is `wrpc.server.codecs` |
+| `codec.refused` | warn, then debug | A packet codec's token this server does not speak ([the first is a warning](#what-a-peer-can-do-in-a-loop)): an HTTP body written for another instance — answered `415` — or an engine composed by hand that selected one; the connection speaks JSON (`carrier`, `token`) |
+| `payloads.agreed` | debug | What a client's offer of [typed payloads](./protoarray#typed-payloads) came to: `offered`, `taken`, `stale` (keys this server types by another schema) and `shared` — whether the table is one an earlier connection with the same offer made |
+| `payloads.stale` | warn, then debug | A client offered payload keys this server types by ANOTHER schema (`stale`, how many; `key`, the first): its contract is of another build, and those payloads travel as JSON until it is deployed again |
+| `payloads.uncompiled` | warn, then debug | A level types a payload whose schema this server's codec cannot compile (`count`; `key`, the first; `reason` or `err`): no protoarray was injected — `protoarrayCodec({ protoarray })` — or protoarray refuses the schema. Nothing of it is typed |
+| `payloads.capped` | debug | A client's offer of typed payloads held more keys than a server reads of one (`offered`, `read`: 4096): the rest stay JSON |
+| `payload.untyped` | warn, then debug | A [typed payload](./protoarray#typed-payloads) its schema does not describe — a result, a feed's value, an event's data, a REST result — left as JSON instead (`key`, the payload's: `r:users/get`; `err`, protoarray's error with the path). The first for a key is a warning, the next ones `debug` for ten seconds: a handler that answers what its schema leaves out is yours to fix, and the peers that agreed on the schema are answered as a JSON peer is |
 | `frame.refused` | warn, then debug | A framed message from a socket peer that was not taken ([the first is a warning](#what-a-peer-can-do-in-a-loop)): a kind nobody negotiated (`kind`, `negotiated`), or one that did not inflate (`reason: 'inflate'`, the `codec`, and the `code` — `ERR_BUFFER_TOO_LARGE` is `maxMessage`, anything else the bytes). Answered with an id-less `400`; the connection lives |
 | `socket.error` | debug | The engine socket under a client raised `error`; the connection is closed. The engine's own line (`ws.*`, `uws.dropped`) already said what happened |
 | `uws.dropped` | error | uWebSockets.js discarded an outbound frame: a hole in the stream |
@@ -191,7 +198,7 @@ The first table is the request path and the engines; the ones after it are
 | `http.refused` | warn | An HTTP request the core refused before any call existed (`code`, and the `path` or `method`): 404 for a path that is not the RPC's, 403 for a packet request that is not a POST |
 | `http.failed` | error | Something threw while an HTTP request was being routed (`err`): the request was answered `500` — or left as it was when an answer or a stream had already started. A bug, or a peer's input nothing refused first |
 | `cors.refused` | warn | A request from an `origin` the `cors` option does not allow |
-| `subscribe.end` | warn/debug | A subscription ended (`id`, `method`): `warn` with the `code` when it died on the server's side, `debug` for a completion or an unsubscribe |
+| `subscribe.end` | warn/debug | A subscription ended (`id`, `method`): `warn` with the `code` when it died on the server's side, `debug` for a completion or an unsubscribe. One the [per-call gate](./auth#feeds) ended (`401`, `403`, with its `reason`) is a credential that ran out or was taken back: one warning in ten seconds, the rest debug |
 | `subscription.return` | warn | A subscription handler's own cleanup (`finally`, `return()`) threw after the stream had ended |
 | `subscription.aborted` | debug | A subscription handler threw after the peer had already unsubscribed or gone; the error reaches nobody else |
 | `call.ok` | debug | A call answered without an error (`method`, `id`) — the narration line, built only when a logger takes debug |
@@ -208,11 +215,12 @@ The first table is the request path and the engines; the ones after it are
 | `backplane.publish`, `backplane.subscribe`, `backplane.unsubscribe` | error | The backplane rejected a publish, a channel subscribe (`attempt`; retried with a backoff, `healthy` is false meanwhile) or an unsubscribe |
 | `backplane.recovered`, `cluster.recovered` | warn | A subscribe that had been failing went through (`channel`, `attempt`). Whatever was published in between is lost — the gap is the news |
 | `backplane.deliver`, `backplane.handler` | error | An envelope from another instance could not be delivered to local sockets; a subscriber of the in-process `MemoryBackplane` threw |
-| `backplane.encoded`, `cluster.encoded` | warn | A compressed envelope (`wrpc-enc:`) reached an instance whose `compression` does not hold that codec — a rollout that changed the codec in one step |
+| `backplane.encoded` | warn, then debug | A rooms envelope this instance cannot read, and why (`reason`): `compression` — a compressed one (`wrpc-enc:`) whose codec its `compression` does not hold; or the packet codec's (`wrpc-pa:`) — `codec`, this instance runs none; `envelope`, a version it does not know; `schema`, the event's data was written by a schema it holds none of; `data`, it does not read by it. A rollout done in one step: the first of a reason is a warning, the next ones `debug` for ten seconds — it is a line for every event another instance publishes |
+| `cluster.encoded` | warn | A compressed cluster envelope (`wrpc-enc:`) reached an instance whose `compression` does not hold that codec — a rollout that changed the codec in one step |
 | `backplane.sealed`, `cluster.sealed` | warn | A sealed envelope reached an instance with no `encryption` keys: it reads none of the fleet's events until it is given them. `cluster.sealed` (and `cluster.encoded`) is a warn once per channel each `presenceTimeout`, debug in between |
 | `backplane.unsealed`, `cluster.unsealed` | warn | A plaintext envelope reached an instance that seals and does not `acceptPlaintext` — an instance left behind by the rollout, or somebody publishing by hand |
 | `backplane.bytes` | warn | Bytes in an event that a rooms registry wired by hand — without the envelope an `RpcServer` injects — was asked to send across instances (`name`): delivered locally only |
-| `rooms.option` | warn | An unknown key under `rooms` (`key`) — a typo that would otherwise be a silently ignored option |
+| `rooms.left` | debug | A connection was taken out of the rooms calls [joined for an identity](./rooms#joining-and-leaving) that is over (`count`, `code`, `reason`), and told so with `system/rooms-left`; `err` when that event could not be sent |
 | `cluster.join` | info | An instance joined the cluster (`instance`) |
 | `cluster.evict` | warn | An instance went silent past `presenceTimeout` and was dropped from presence (`instance`, `reason: 'timeout'`) — partitioned, or dead without a goodbye. A routine goodbye is not logged |
 | `cluster.fetch.incomplete`, `cluster.fetch.truncated` | warn | `fetchClients` returned less than the fleet has (`received`): an instance did not answer in time, or one answered only its first `maxFetch` clients |
@@ -224,7 +232,19 @@ The first table is the request path and the engines; the ones after it are
 
 | `event` | Level | Means |
 | ------- | ----- | ----- |
-| `session.restore` | error | The session store threw while a connection's session was being restored (`err`); the client continues without a session, and a `session` procedure answers it `503` (`Session store unavailable`) rather than `403` — what a broker consumer retries |
+| `session.restore` | error | The session store threw while a connection's session was being restored (`err`); the client continues without a session, and a `session` procedure answers it `503` (`Session store unavailable`) rather than `403` — what a broker consumer retries. A connection asks again with the calls that come, a growing wait apart (`failures`, `retryIn` ms, at debug), until the store answers |
+| `session.revalidate` | warn, then debug | The session store threw, or answered nothing for 5 s, while the [per-call gate](./auth#per-call-checks) re-read a live session (`err`, `failures` in a row, `retryIn` ms). Not a missing session: the connection keeps the one it has, and a procedure with `revalidate: 'call'` answers `503`. After three failures in a row the store rests for the whole host (`retryIn`), then one read is let through. One warning in ten seconds, the rest debug |
+| `session.store.recovered` | info | The session store answered again after it had been rested (`failures` in a row until then) |
+| `session.revoke.rows` | warn, error | `RpcServer#revoke({ subject })` ended the live sessions and left their rows: the store has no `deleteBySubject` (`reason: 'unsupported'`), or it failed (`reason: 'failed'`, `err`). Whoever holds one of those tokens gets in again at the next request or reconnect |
+| `auth.watch` | error | An `authenticate` function threw while a running feed or a [watch](./auth#what-outlives-the-call) took its admission again (`err`, `method`): it goes on, and is asked about at the next `revalidate`; or a watch's `onAdmitted` threw, which ends nothing |
+| `auth.inactive` | warn | Procedures bring an `authorize`, a `preAuthorize`, an `authenticate` or an `authz` of their own that nothing runs (`methods`, the first ten, and their `count`): a level above says `enabled: false` and none turns it on again, or — with `reason: 'binding'` — a [broker binding](./brokers/consumers#per-call-checks) was attached without `auth`. Once, when the host is built |
+| `session.rechecked` | info, debug | `RpcServer#recheck` asked about a subject's identities on this instance (`subject`, how many were `checked`) — the instance that was asked and every other that heard it; debug where it found nobody (`checked: 0`). `session.recheck` (error) is one connection's check that threw (`err`) |
+| `auth.recheck.undecided` | warn | A look that `recheck` asked for said nothing — a function threw or did not answer in time, or answered a `408`, `429` or `5xx` (`method`, `code`, how many looks are `left`): asked again, and ended `403` after the last. The first in ten seconds is a warning, the rest debug |
+| `session.revoked` | info | `RpcServer#revoke` or a logout under [`auth`](./auth#revocation) ended sessions on this instance: `by` (`token` or `subject`), the `subject`, and how many holders `ended`. Never the token |
+| `cluster.ask.failed` | error, then debug | A responder of this node threw (`name`, `from`, `err`). The asking node hears its message and nothing else; a name fails aloud once in a presence timeout, the rest is debug |
+| `cluster.ask.invalid` | error | A responder of this node answered what its [`schema.returns`](./cluster#the-schema-of-an-ask) does not allow (`name`, `from`, `err` with the issues). The asking node hears `'500 Invalid answer'` and no more |
+| `cluster.ask.refused` | warn, then debug | A [cluster ask on behalf of a caller](./cluster#on-behalf-of-a-caller) was refused by this node's gate (`name`, `from`, `code`, `reason`), or an `authenticate` function threw (`err`). The asking node hears the code and the reason, never the error's text |
+| `auth.authorize.failed` | warn | A [right](./auth#rights) threw an error that says no status (`stage`: `preAuthorize` or `authorize`, `err`, `method`). The gate fails closed: nothing runs, and the answer is `503` `undecided`. The first of a stage in ten seconds is a warning, the rest debug — `wrpc.server.auth.undecided` counts them all. A thrown error with a [status](../reference/errors#throwing-from-a-handler) is the function's own answer and is not logged here |
 | `session.unsealed` | warn | A row under a sealed store's key that is not a sealed row of that `kid` — written by something else. Read as a missing session; **never carries the token** |
 | `session.migrate` | warn | A stale copy of a session row — under an older key, or a sealed one while `seal: false` — could not be deleted (`err`); the session itself was written |
 | `sse.refused` | warn | A channel request refused (`code`, `reason`): an unknown or expired channel, a wrong channel secret, a cap (`maxChannels`, `maxChannelsPerAddress`) |
@@ -296,7 +316,18 @@ one — and bound to the remote `peer`.
 | ------- | ----- | ----- |
 | `listen`, `listen.retry` | info / warn | The server is listening (`port`); the address was in use and the bind is tried again |
 | `close` | error | The HTTP server's `close()` reported an error. (The client logs `close` at info: the connection ended) |
-| `hook.error` | warn | An observational router hook — `onResponse`, `onError`, `onDisconnect` and the like — threw (`phase`, `err`): reported and contained, what it observed is unaffected |
+| `hook.error` | warn, then debug | An observational hook — `onResponse`, `onError`, `onDisconnect` and the like — threw (`phase`, `err`): reported and contained, what it observed is unaffected. For `onSend` it is one that threw on an ERROR it was handed: the peer is answered a bare 500 |
+| `hook.stalled` | warn, then debug | An `onTimeout` or `onError` hook — `onResponse` on a feed — did not settle within [`observerTimeout`](./hooks#observer-timeout) (`phase`, `timeout`): the answer it held up left without it. The hook works on; what it throws later is a `hook.error` |
+| `fastify.handshake` | error / warn | A handshake could not be run through fastify's hooks (`transport`, `err`) and was refused 503 — an application that is closing. At `warn`, when the plugin is registered: the injected `engine` upgrades on its own, so the application's hooks do not run on its handshakes and `context.request` is `null` on its connections |
+| `rest.failed` | error / debug | fastify, a route under `rest.lifecycle: 'fastify'`: its handler threw (`method`, `code`, `err`) — at `error` for a `5xx`. No dispatcher is there to say it, and fastify says nothing for a route with an error handler of its own |
+| `rest.lifecycle` | warn | fastify, `rest.lifecycle` is a function: its answer changed (`mode`), or it threw or answered neither mode (`method`, `answered`, `err`) and the lifecycle of wRPC ran. The first of a kind at warn, then debug for ten seconds |
+| `rest.unguarded` | warn | fastify, once: the procedures that are not public and have no guard of their own under `rest.lifecycle: 'fastify'` — said instead of refusing them, because `rest.unguarded` is `true` |
+| `rest.unauthorized` | warn | Under [`rest.authorize: false`](./adapters/fastify#rest-without-wrpc), once, when the plugin is registered: the procedures whose `preAuthorize` or `authorize` is not asked while `rest.lifecycle` is `'fastify'` (`procedures`) — `rest.hooks` has to ask those rights |
+| `rest.bypass` | info | fastify, once: what each procedure declares that does not run under `rest.lifecycle: 'fastify'` (`input`, `output`, `queue`, `timeout`, `hooks`) |
+| `rpc.off` | warn | `acceptRpc` answered false: a packet, a request or a connection was refused with `503` (`transport`, `peer`). With an `err`, the switch itself threw, and RPC stays on. The first of a kind at warn, then debug for ten seconds |
+| `hooks.disabled` | info | Said once, when the host is built: the procedures that took `onRequest`, `preValidation` or `preHandler` back with `false` where a level above has one (`procedures`, `unit/method: phases` each) — a guard that does not run there |
+| `events.dropped` | warn | An inbound event found no room behind the hooks of the ones before it (`name`, `dropped` — how many on this connection so far — `limit`, `bytes`): a hook is slower than its peer sends. At `debug` for ten seconds after each warning; see [Event order](./hooks.md#event-order) |
+| `events.order` | warn | An `eventOrder` function threw (`err`) or answered no string and no null for `name`: the event took the shared queue. Rate-limited likewise |
 | `onConnect.stalled` | warn | An `onConnect` hook has not settled within the stall window (`peer`, `ms`): the client's calls are waiting on it |
 | `listener.close`, `listener.draining`, `listener.attach`, `listener.detach` | error | An application listener of a client's `close`, of the server's `close`/`draining`, or of a peer host's `attach`/`detach`, threw. The server's `close()` still resolves — it awaits its `close` listeners, and one that fails is this line |
 | `emitter.listeners` | warn | `MaxListenersExceededWarning`: one event of a server, a client, a connection or a peer has more listeners than its `maxListeners` — usually a leak, never a throw. Without a `logger` option it goes to `console.warn`; a peer host and a peer, whose `logger` is `false` unless given, stay silent |
@@ -309,6 +340,7 @@ They are what a "connection that works but is missing something" looks like:
 
 | `event` | Level | Means |
 | ------- | ----- | ----- |
+| `payload.untyped` | debug | The args of a call or a subscribe, an event's data or an ask's answer did not fit the schema this connection agreed on for them ([typed payloads](./protoarray#typed-payloads)) and left as JSON — for the server to answer as it answers a JSON client (`key`, `err`) |
 | `meta.oversize` | warn | A declared bag (headers, meta, or the per-call aggregate under batching) did not fit `metaMaxBytes` on its carrier (`carrier`, `bytes`) and was **not sent** — the server would have dropped it whole |
 | `declared.unsendable` | warn | A declared header could not travel on this carrier at all (a value the carrier's grammar refuses) |
 | `declared.exposed` | warn | Declared headers were put in the connect URL's query, where access logs keep them: a credential (`key: 'authorization'`) because `carrier: 'query'` (or WebTransport) left no other carrier, or every declared header (`keys`) when the client redialled with the query on its own (`handshake.requery`) — an `x-api-key` belongs in the `authorization` header a server reads, never in a declared bag |
@@ -316,13 +348,14 @@ They are what a "connection that works but is missing something" looks like:
 | `handshake.ambiguous` | warn | A browser client that offered `wrpc.v1` alone (`attachments: false`, or its own `protocols`) carried `headers`/`meta` as subprotocol tokens and was answered `wrpc.v1`: a 2.0+ server read them, a 1.0 server did not, and the answer is the same — so there was no redial. Once per transport. Against a 1.0 server set `carrier: 'query'` |
 | `handshake.fallback` | warn | The Node WebSocket constructor refused the headers init bag (`reason` is the error's name, never the message: undici repeats a header value in it); the browser carriers were used instead |
 | `transport.fallback` | warn | A transport of the list could not connect; the next one was tried |
-| `authenticate.failed`, `refresh.failed`, `restore.failed` | warn | The `authenticate` hook, the `refresh` hook, or the re-`load()`/re-subscribe after a reconnect failed |
+| `authenticate.failed`, `refresh.failed`, `restore.failed` | warn | The `authenticate` hook, the `refresh` hook, or the re-`load()`/re-subscribe after a reconnect failed. `refresh.failed` is said once per run, with `transient`: `true` when the failure was the server's moment (tried again, rested by the breaker), `false` when the credential was refused (the client signs out) |
+| `signed-out` | info | The client [signed out](./client#signing-out) (`reason`: `revoked`, `refresh`, `authenticate`, `refresh-unavailable`) — a refused credential, a revoked session — once per sign-out |
 | `reconnecting`, `reconnect.failed` | info/warn | A reconnect attempt (`attempt`, `delay`), and the one that gave up |
 | `open`, `reconnected` | info | The connection opened (`url`) — for the first time, or again after `attempts` reconnect attempts |
 | `close` | info | The connection ended (`url`); a reconnect, if any, follows as `reconnecting` |
 | `sse.gap` | warn | The server said this channel's replay buffer no longer holds what was missed: event loss, not a routine reconnection |
 | `heartbeat.timeout` | warn | No `pong` within the heartbeat window; the connection is terminated and reconnects |
-| `subscription.refresh` | warn | The credential `refresh` run for a subscription's retry failed (`id`, `err`): the subscription ends with the refusal the feed earned — the twin of `refresh.failed` on the call side |
+| `subscription.refresh` | warn | The credential `refresh` run for a subscription's retry signed the client out (`id`): the subscription ends with the refusal the feed earned — the twin of `refresh.failed` on the call side. A run that failed for now leaves the feed owed one instead |
 | `encryption.failed` | warn | The session handshake did not complete, or a frame did not open; the connection is closed — never a fallback to plaintext |
 
 An error the client has no caller to hand to is **escalated**: logged at
@@ -345,7 +378,9 @@ An error the client has no caller to hand to is **escalated**: logged at
 | `stream.capacity`, `stream.buffer` | Not an `'error'`: the client's own debug lines when it refuses a stream its server announced past `maxStreams` (`429`, `direction: 'receive'`) or one of its own past `maxOutboundStreams` (`direction: 'send'` — `createStream()` throws), or fails one past `maxStreamBuffer` (`413`) — the server's rows of the same names, for the other direction |
 | `subscription.error` | A subscription ended with an error and had no `onError` to tell |
 | `subscription.listener` | A subscription's own `onEnd`/release callback threw |
-| `listener.error`, `listener.open`, `listener.close`, `listener.drain`, `listener.reconnecting`, `listener.reconnect-failed`, `listener.heartbeat-timeout`, `listener.authenticate-failed`, `listener.refresh-failed`, `listener.restore-failed`, `listener.transport-fallback` | A listener of yours for that client event threw |
+| `listener.error`, `listener.open`, `listener.close`, `listener.drain`, `listener.reconnecting`, `listener.reconnect-failed`, `listener.heartbeat-timeout`, `listener.authenticate-failed`, `listener.refresh-failed`, `listener.refresh-stalled`, `listener.signed-out`, `listener.restore-failed`, `listener.transport-fallback` | A listener of yours for that client event threw |
+| `signout.hook` | Your `onSignOut` hook threw |
+| `event.send` | A [hook of the client](./hooks.md#client-hooks) refused an event it was sending: nothing left |
 | `client.error` | An escalated error with no more specific origin |
 
 ### Why some refusals are `debug`
@@ -375,6 +410,8 @@ what a stale client, a typo and a scanner all start with — and none is a line
 to write at the speed a peer can send packets. The first of a kind on a server
 is a `warn`; for ten seconds after it the same kind is said at `debug`. That
 covers `call.unknown`, `packet.malformed`, `packet.unknown`, `frame.refused`,
+`codec.refused`, `payloads.stale`, `payloads.uncompiled`, `payload.untyped`,
+`answer.unwritable`, `hook.error`, `hook.stalled`,
 the `rpc.warn` of an event that was dropped, and the `rpc.error` of a `403`,
 of a `408` the caller's own `timeout` produced and of a `429` a handler
 answered — one download too many (`maxOutboundStreams`), or a rate limit of

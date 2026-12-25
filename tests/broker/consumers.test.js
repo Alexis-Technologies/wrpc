@@ -9,6 +9,7 @@ const { defineRouter, procedure } = require('../../index.js');
 const { MemoryBroker, attachConsumers } = require('../../src/broker/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
+const { RemoteStore } = require('../helpers/store.js');
 const { quiet, waitFor } = require('./support.js');
 
 const coded = (message, code) => Object.assign(new Error(message), { code });
@@ -258,6 +259,34 @@ describe('attachConsumers', () => {
     ]);
   });
 
+  it('should retry a dependency that fell over, whatever number its library gives the failure', async (t) => {
+    // Taken for statuses, none of them in `retryOn`, these were dead letters
+    // on the first attempt; an Error without a number was retried.
+    const blips = {
+      deadline: new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+      grpc: coded('14 UNAVAILABLE', 14),
+      mongo: coded('not primary', 10107),
+    };
+    const calls = { deadline: 0, grpc: 0, mongo: 0 };
+    const work = (name) =>
+      procedure({
+        access: 'public',
+        consume: { retry: fastRetry, deadLetter: 'blips.dead' },
+        handler: async () => {
+          if (++calls[name] === 1) throw blips[name];
+        },
+      });
+    const consumes = { deadline: work('deadline'), grpc: work('grpc'), mongo: work('mongo') };
+    const { broker, rpc } = boot(t, { jobs: { consumes } });
+    const dead = await drain(t, broker, 'blips.dead');
+    const consumers = await attachConsumers(rpc, broker);
+    t.after(() => consumers.stop());
+    for (const name of Object.keys(blips)) await broker.queue.produce(name, '{}');
+    await waitFor(() => Object.values(calls).every((count) => count === 2));
+    await timers.setTimeout(30);
+    assert.deepStrictEqual(dead, []);
+  });
+
   it('should dead-letter an undecodable body and a failing validator on arrival', async (t) => {
     let ran = 0;
     const { broker, rpc } = boot(t, {
@@ -349,6 +378,73 @@ describe('attachConsumers', () => {
       ['declared', { id: 1 }],
       ['record', { body: 'raw text', from: 'svc-a' }],
     ]);
+  });
+
+  it('should hand preParsing the body of the message, and its parser what the hook made of it', async (t) => {
+    const seen = [];
+    const got = [];
+    const hooks = {
+      onRequest: async (_context, head, extra) => {
+        seen.push(['onRequest', 'args' in head, extra.format, head.meta.queue]);
+      },
+      preParsing: async (_context, raw, extra) => {
+        seen.push(['preParsing', raw, extra.format, extra.part]);
+        return raw.replace('sealed:', '');
+      },
+    };
+    const target = 'audit.v1/record';
+    const { broker, rpc } = boot(t, {
+      'audit.v1': {
+        record: procedure({ access: 'public', ...hooks, handler: async (_ctx, args) => void got.push(args) }),
+      },
+    });
+    const consumers = await attachConsumers(rpc, broker, {
+      plain: { target },
+      own: { target, args: (body, headers) => ({ line: body, from: headers.from }) },
+    });
+    t.after(() => consumers.stop());
+    await broker.queue.produce('plain', 'sealed:{"id":1}');
+    await waitFor(() => got.length === 1);
+    await broker.queue.produce('own', 'sealed:a line', { headers: { from: 'svc-a' } });
+    await waitFor(() => got.length === 2);
+    assert.deepEqual(got, [{ id: 1 }, { line: 'a line', from: 'svc-a' }]);
+    assert.deepEqual(seen, [
+      ['onRequest', false, 'json', 'plain'],
+      ['preParsing', 'sealed:{"id":1}', 'json', 'body'],
+      ['onRequest', false, 'codec', 'own'],
+      ['preParsing', 'sealed:a line', 'codec', 'body'],
+    ]);
+  });
+
+  it('should dead-letter a body its parser refuses at once, in the words of the parser', async (t) => {
+    const told = [];
+    let ran = 0;
+    const { broker, rpc } = boot(t, {
+      app: { call: procedure({ access: 'public', handler: async () => void ran++ }) },
+    });
+    const args = () => {
+      throw new Error('not one of ours');
+    };
+    // 400 among what is retried: a body does not get better on a retry.
+    const retry = { ...fastRetry, retryOn: [400, 500] };
+    const table = { json: { target: 'app/call', retry }, own: { target: 'app/call', retry, args } };
+    const options = { onDeadLetter: ({ code, error }) => void told.push([code, error.name, error.message]) };
+    const consumers = await attachConsumers(rpc, broker, table, options);
+    t.after(() => consumers.stop());
+    const dead = await drain(t, broker, 'own.dlq');
+    await broker.queue.produce('json', '{"id":');
+    await waitFor(() => told.length === 1);
+    await broker.queue.produce('own', '{}');
+    await waitFor(() => dead.length === 1);
+    assert.deepEqual(
+      told.map(([code, name]) => [code, name]),
+      [
+        [400, 'SyntaxError'],
+        [400, 'Error'],
+      ],
+    );
+    assert.equal(dead[0].headers['x-wrpc-dead-reason'], '400 not one of ours');
+    assert.equal(ran, 0);
   });
 
   it('should fail the attach on a malformed table before anything runs', async (t) => {
@@ -834,6 +930,128 @@ describe('attachConsumers', () => {
     await assert.rejects(
       async () => attachConsumers(bad.rpc, bad.broker, {}, { logger: quiet }),
       /timeout must be a number/,
+    );
+  });
+});
+
+describe('attachConsumers: per-call auth', () => {
+  const world = (t, serverAuth, { retry = false } = {}) => {
+    const seen = [];
+    const rpc = new RpcServer({
+      router: defineRouter({
+        acct: {
+          consumes: {
+            work: procedure({
+              auth: { authz: { action: 'work' } },
+              consume: { identity: { trust: 'token' }, retry, deadLetter: 'work.dead' },
+              handler: async (ctx) => void seen.push(ctx.principal?.user ?? ctx.session.state.user),
+            }),
+          },
+        },
+      }),
+      logger: quiet,
+      sse: false,
+      sessions: { transport: bearerTransport() },
+      auth: serverAuth,
+    });
+    const broker = new MemoryBroker({ logger: quiet });
+    t.after(async () => {
+      await rpc.close();
+      broker.close();
+    });
+    return { rpc, broker, seen };
+  };
+
+  it("should leave a binding without auth on the 3.1 check, whatever the server's auth", async (t) => {
+    const { rpc, broker, seen } = world(t, { preAuthorize: async () => false });
+    const dead = await drain(t, broker, 'work.dead');
+    const ada = rpc.sessions.create(undefined, { user: 'ada' });
+    await timers.setTimeout(5);
+    await attachConsumers(rpc, broker);
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${ada.token}` } });
+    await waitFor(() => seen.length === 1);
+    await broker.queue.produce('work', '{}');
+    await waitFor(() => dead.length === 1);
+    assert.match(dead[0].headers['x-wrpc-dead-reason'], /^403/);
+    assert.deepStrictEqual(seen, ['ada']);
+  });
+
+  it('should hear a recheck: the next delivery is admitted as the row says now', async (t) => {
+    const store = new RemoteStore();
+    store.rows.set('ada', { id: 'ada', role: 'admin' });
+    const seen = [];
+    const rpc = new RpcServer({
+      router: defineRouter({
+        acct: {
+          consumes: {
+            work: procedure({
+              consume: { identity: { trust: 'token' }, retry: false },
+              handler: async (ctx) => void seen.push(ctx.principal.role),
+            }),
+          },
+        },
+      }),
+      logger: quiet,
+      sse: false,
+      sessions: { store, transport: bearerTransport() },
+      auth: { revalidate: 60_000 },
+    });
+    const broker = new MemoryBroker({ logger: quiet });
+    t.after(async () => {
+      await rpc.close();
+      broker.close();
+    });
+    await attachConsumers(rpc, broker, {}, { auth: true });
+    const headers = { authorization: 'Bearer ada' };
+    await broker.queue.produce('work', '{}', { headers });
+    await waitFor(() => seen.length === 1);
+    store.rows.set('ada', { id: 'ada', role: 'guest' });
+    assert.deepStrictEqual(await rpc.recheck({ subject: 'ada' }), { checked: 1 });
+    await broker.queue.produce('work', '{}', { headers });
+    await waitFor(() => seen.length === 2);
+    assert.deepStrictEqual(seen, ['admin', 'guest']);
+  });
+
+  it('should retry a delivery whose right could not be asked, and not call it forbidden', async (t) => {
+    let asked = 0;
+    const authorize = async () => {
+      if (++asked === 1) throw new Error('a database that restarts');
+      return true;
+    };
+    const { rpc, broker, seen } = world(t, { authorize }, { retry: fastRetry });
+    const dead = await drain(t, broker, 'work.dead');
+    const ada = rpc.sessions.create(undefined, { user: 'ada' });
+    await timers.setTimeout(5);
+    await attachConsumers(rpc, broker, {}, { auth: true });
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${ada.token}` } });
+    await waitFor(() => seen.length === 1);
+    assert.deepStrictEqual([asked, dead], [2, []]);
+  });
+
+  it('should check every delivery of a binding with auth: 401 and 403 are dead-lettered with their reason', async (t) => {
+    const preAuthorize = async (ctx, principal, authz) => principal.user === 'ada' && authz.action === 'work';
+    const { rpc, broker, seen } = world(t, { preAuthorize });
+    const dead = await drain(t, broker, 'work.dead');
+    const ada = rpc.sessions.create(undefined, { user: 'ada' });
+    const bob = rpc.sessions.create(undefined, { user: 'bob' });
+    await timers.setTimeout(5);
+    await attachConsumers(rpc, broker, {}, { auth: true });
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${ada.token}` } });
+    await waitFor(() => seen.length === 1);
+    await broker.queue.produce('work', '{}', { headers: { authorization: `Bearer ${bob.token}` } });
+    await broker.queue.produce('work', '{}');
+    await waitFor(() => dead.length === 2);
+    const reasons = dead.map((delivery) => delivery.headers['x-wrpc-dead-reason']).sort();
+    assert.match(reasons[0], /^401/);
+    assert.match(reasons[1], /^403/);
+    assert.deepStrictEqual(seen, ['ada']);
+  });
+
+  it('should refuse a binding level that sets a field of another level', async (t) => {
+    const { rpc, broker } = world(t, undefined);
+    await assert.rejects(
+      attachConsumers(rpc, broker, {}, { auth: { authz: {} } }),
+      /auth\.authz is not an option of the host level/,
     );
   });
 });

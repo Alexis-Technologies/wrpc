@@ -200,13 +200,15 @@ Read it honestly:
   (`bench/http-headers.js`, the ceiling row answering with and without them).
   They are security defaults and stay on.
 - **What the core costs on its own.** `bench/http-call.js` drives
-  `handleHttpCall` with a stub in place of the socket: about 320,000 requests
-  a second on either path, so ~3 µs of a request is wRPC's routing, client and
-  dispatch with node's HTTP parser, header writing and socket taken out.
-- **The two paths cost the same.** A declared REST route (plain JSON in and
-  out) and packet mode (the call packet a WebSocket carries, as one POST)
-  are within 3% of each other: the REST bridge's trie is not where the time
-  goes.
+  `handleHttpCall` with a stub in place of the socket: about 400,000 requests a
+  second on a declared route and 420,000 in packet mode, so ~2.5 µs of a request is
+  wRPC's routing, client and dispatch with node's HTTP parser, header writing and
+  socket taken out.
+- **The two paths cost nearly the same.** A declared REST route (plain JSON in and
+  out) is about 5% behind packet mode (the call packet a WebSocket carries, as one
+  POST): its args are put together from the path, the query and the body, and its
+  answer may be [no JSON](./rest#other-types). That is a tenth of a microsecond a
+  request, which the table above does not resolve.
 - **Which to reach for.** For traffic that is mostly RPC, a persistent
   transport is the better carrier — the WebSocket rows above. For an
   HTTP-first API, the [fastify adapter](./adapters/fastify) serves wRPC's
@@ -698,7 +700,7 @@ it is a ratchet, and it runs in CI's lint job. See
 [Browser & bundling](./browser#bundle-size) for the table and what is in each
 entry.
 
-The main entry's budget is 29 KB min+gzip ([the measured table](./browser#bundle-size)), and that is the *whole* client —
+The main entry's budget is 50 KB min+gzip ([the measured table](./browser#bundle-size)), and that is the *whole* client —
 calls, subscriptions, streams, reconnection with backoff, auth hooks — not
 a core that then needs a realtime add-on and a query-binding add-on layered
 on top of it. It is small enough to arrive in the same round trip as your
