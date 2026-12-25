@@ -23,13 +23,14 @@ const { Link, LINK_VERSION } = require('./link.js');
 const { RemoteWorkers } = require('./remote.js');
 const { serveSession, serveRequest } = require('./transport.js');
 const { missingIn, serveJob } = require('./context.js');
+const { StreamHost, servePost, sharedOf } = require('./shared.js');
 
 const ENTRY = Symbol.for('wrpc.workerEntry');
 const THREAD_MESSAGE = 'wrpc:thread';
 // What serveWorker() reads itself; the rest are options of the RpcServer.
 const OWN_KEYS = new Set(['onStop', 'rpc']);
 // What another thread may open a channel for.
-const SERVED = { __proto__: null, session: serveSession, request: serveRequest, job: serveJob };
+const SERVED = { __proto__: null, session: serveSession, request: serveRequest, job: serveJob, post: servePost };
 
 // How long a thread may be held by one call that shares it before that is
 // said, and how often it is looked at while such calls run.
@@ -58,6 +59,8 @@ class WorkerHost {
   slot = 0;
   /** The groups of the process, this one's among them. */
   workers = null;
+  /** What a server here has in common with those of the other threads: options of it. */
+  shared = null;
   // The calls that share the thread now, by their targets, and when its loop
   // last turned.
   #sharing = new Map();
@@ -73,12 +76,15 @@ class WorkerHost {
     this.group = init.group;
     this.slot = init.slot;
     this.workers = new RemoteWorkers(link, init, this.#log);
+    // A task of Piscina is no place for a server.
+    if (link !== null) this.shared = sharedOf(link, init, this);
     const given = this.#given;
     const built = typeof given === 'function' ? await given(this) : given;
     if (hasMethod(built, 'listen')) {
       this.#server = built;
       this.rpc = built.rpc ?? null;
     } else this.#serve(built);
+    if (link !== null && this.rpc !== null) this.rpc.streamHost = new StreamHost(link, this.workers);
     if (link !== null) link.onOpen = (channel, payload) => this.open(link, channel, payload);
     return { version: LINK_VERSION, threadId, expected: this.workers.expected };
   }

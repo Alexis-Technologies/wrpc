@@ -44,6 +44,13 @@ narrower promise — see
   threads are held for subscriptions and sessions. A cancelled call is told so
   and keeps its thread — Piscina's abort, which ends it, is left for one that
   does not answer. `piscina` stays yours to install, configure and close.
+- **One application in several threads**: `host.shared` gives the server each
+  thread builds one session store, one backplane and an `instanceId` of its
+  own, so that a cookie, a room, an ask and a `cluster.revoke()` are good in
+  all of them. Both live in the thread that created the groups, and
+  `createWorkers(groups, { sessions, backplane })` puts Redis there — one
+  connection for a process, not for a thread. A POST for an event stream that
+  another thread holds is answered there (`rpc.streamHost`).
 - **The `worker` client transport**, registered by that subpath: a client of a
   server in another thread. `connect('worker://cpu', { transport: 'worker',
   workers })` holds a session with one thread of the group — calls, events,

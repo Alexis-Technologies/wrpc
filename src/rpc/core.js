@@ -584,6 +584,13 @@ class RpcServer extends Emitter {
    * WebTransport session — run through its hooks.
    */
   viewRequest = null;
+  /**
+   * Set by whoever runs several servers behind one port — a group of worker
+   * threads: `opened(id)` and `closed(id)` hear of this one's event streams,
+   * and `forward(id, call)` has another one answer a POST for a stream of
+   * its own, false where nobody holds it (src/worker/shared.js).
+   */
+  streamHost = null;
   handshake = null;
   // `acceptRpc`: whether packets are taken at all. Its declared REST routes
   // are not RPC, and answer either way.
@@ -837,6 +844,7 @@ class RpcServer extends Emitter {
             otel: this.#otel,
             addClient,
             channelKey,
+            observe: (id, isOpen) => (isOpen ? this.streamHost?.opened(id) : this.streamHost?.closed(id)),
           });
   }
 
@@ -2234,7 +2242,7 @@ class RpcServer extends Emitter {
   // `headers` are the same CORS-bearing response headers every other HTTP
   // answer carries: without them a browser on another origin cannot read
   // this response at all, which makes cross-origin SSE impossible.
-  #handleChannelPost(call, channelRef, headers) {
+  #handleChannelPost(call, channelRef, headers, isForwarded = false) {
     // Channel POSTs answer packet-mode bodies, so the packet codec's type.
     if (this.#codec?.contentType) headers = { ...headers, 'Content-Type': this.#codec.contentType };
     const ref = splitChannelRef(channelRef);
@@ -2243,6 +2251,13 @@ class RpcServer extends Emitter {
       const body = Buffer.from(this.#codec ? this.#codec.encode(packet) : JSON.stringify(packet));
       call.respond({ status, headers: { ...headers, 'Content-Length': body.length }, body });
     };
+    // Not this server's, where several stand behind one port: the one that
+    // holds the channel reads the secret and the cookie, and answers.
+    if (channel === null && ref !== null && this.streamHost !== null && !isForwarded) {
+      const answer = () => this.#handleChannelPost(call, channelRef, headers, true);
+      this.streamHost.forward(ref.id, call).then((isAnswered) => isAnswered || answer(), answer);
+      return;
+    }
     if (!channel || !this.#sse.holds(channel, ref.secret)) {
       // 409, matching the events endpoint: "this channel is gone" is the
       // signal the client recovers from by starting a fresh channel — and

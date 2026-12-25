@@ -6,7 +6,8 @@
  */
 
 import type { ResourceLimits, Worker, MessagePort } from 'node:worker_threads';
-import type { ProcedureWorkers } from '../rpc.js';
+import type { ProcedureWorkers, SessionStore } from '../rpc.js';
+import type { Backplane } from '../scaling/index.js';
 
 export type {
   ProcedureWorker,
@@ -97,7 +98,6 @@ export interface WorkerTicket {
   overdue(): void;
 }
 
-/** What a group of threads is to whoever gives it work: structural, so an application may bring its own. */
 /** What `run()` runs: a procedure of the group's router, or the export of a file. */
 export type WorkerTarget = string | { file: string; name?: string };
 
@@ -119,6 +119,7 @@ export interface WorkerRun {
   run<T = any>(target: WorkerTarget, args?: unknown, options?: WorkerRunOptions): Promise<T>;
 }
 
+/** What a group of threads is to whoever gives it work: structural, so an application may bring its own. */
 export interface WorkerPoolLike {
   claim(options?: WorkerClaim): Promise<WorkerTicket>;
   start(): Promise<unknown>;
@@ -155,6 +156,12 @@ export interface Workers extends Emitter, ProcedureWorkers {
   readonly groups: Array<string>;
   /** False before `start()`, after `close()`, and while a group has no thread that stays up. */
   readonly healthy: boolean;
+  /**
+   * The sessions and the backplane of the threads, as options of a server of
+   * this one: `new Server({ router, ...threads.shared })` is one more
+   * instance of the application they are.
+   */
+  readonly shared: { sessions: { store: SessionStore }; backplane: Backplane };
   pool(name: string): WorkerPool;
   /** Starts every group: all are up when it answers, or none is — with a `WorkerError` that says why. */
   start(): Promise<this>;
@@ -166,6 +173,28 @@ export interface Workers extends Emitter, ProcedureWorkers {
   on(event: string, listener: (value: any) => unknown): void;
 }
 
+export interface WorkersOptions {
+  logger?: WrpcLogger | boolean;
+  /** Where the sessions of the threads' servers are kept; default the memory of the thread that creates the groups. */
+  sessions?: SessionStore;
+  /**
+   * What the rooms of the threads' servers span; default these threads and no
+   * further. One for the process, whatever the number of its threads. Yours
+   * to close.
+   */
+  backplane?: Backplane;
+  /** What the `instanceId` of each thread's server begins with; default a UUID. No `.` in it. */
+  instanceId?: string;
+}
+
+/** What the servers in the threads have in common: options for each (`new Server({ router, ...host.shared })`). */
+export interface WorkerShared {
+  /** One for every thread that ever starts: it names an instance of the cluster. */
+  instanceId: string;
+  sessions: { store: SessionStore };
+  backplane: Backplane;
+}
+
 /**
  * Describes the threads of this process. A group is its options, a pool of
  * the application's own, or — `serveWorker(...)` itself — this very thread:
@@ -173,7 +202,7 @@ export interface Workers extends Emitter, ProcedureWorkers {
  */
 export declare function createWorkers(
   groups: Record<string, WorkerGroupOptions | WorkerPoolLike | WorkerEntry>,
-  options?: { logger?: WrpcLogger | boolean },
+  options?: WorkersOptions,
 ): Workers;
 
 /** Where a thread is, for the function given to `serveWorker()`. */
@@ -182,6 +211,8 @@ export interface WorkerHost {
   readonly slot: number;
   /** The groups of the process, for this thread to give work to. */
   readonly workers: RemoteWorkers;
+  /** What makes the servers of the threads one application; `null` in a task of Piscina, no place for a server. */
+  readonly shared: WorkerShared | null;
 }
 
 /** The groups as a thread sees them: it uses them, and neither starts nor ends any. */

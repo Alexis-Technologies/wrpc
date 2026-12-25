@@ -806,6 +806,18 @@ export declare class RpcServer extends Emitter {
       }) => Promise<{ hostRequest: unknown } | { hostRequest?: undefined; status: number; reason: string }>)
     | null;
   /**
+   * Set by whoever runs several servers behind one port: `opened` and
+   * `closed` hear of this one's event streams by their ids, and `forward` has
+   * another one answer a POST for a stream of its own — false where nobody
+   * holds it. A group of worker threads sets it for the server it runs.
+   * @experimental
+   */
+  streamHost: {
+    opened(id: string): void;
+    closed(id: string): void;
+    forward(id: string, call: unknown): Promise<boolean>;
+  } | null;
+  /**
    * A handshake's headers as a host's own hooks are to read them: what the
    * client declared beside what arrived, and a page's Bearer offer as the
    * `authorization` it stands for. @experimental

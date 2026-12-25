@@ -1,7 +1,7 @@
 import { expectAssignable, expectError, expectType } from 'tsd';
 import { MessagePort, Worker } from 'node:worker_threads';
 
-import { RpcServer, Server, connect, defineRouter, procedure } from '../index.js';
+import { MemorySessionStore, RpcServer, Server, connect, defineRouter, procedure } from '../index.js';
 import {
   ClientWorkerTransport,
   createWorkers,
@@ -10,6 +10,7 @@ import {
   transfer,
   WorkerError,
 } from '../src/worker/index.js';
+import { MemoryBackplane } from '../src/scaling/index.js';
 import type {
   WorkerContext,
   WorkerEntry,
@@ -18,6 +19,7 @@ import type {
   RemoteWorkerPool,
   Workers,
   WorkerPoolStats,
+  WorkerShared,
   WorkerTicket,
 } from '../src/worker/index.js';
 
@@ -42,6 +44,16 @@ expectType<Promise<void>>(threads.close({ drain: 1000 }));
 expectType<Promise<void>>(threads.restart('cpu', { drain: 1000 }));
 expectType<boolean>(threads.healthy);
 expectType<Array<string>>(threads.groups);
+expectAssignable<RpcServer>(new RpcServer({ router, ...threads.shared }));
+createWorkers(
+  { web: { file: '/web.js' } },
+  { sessions: new MemorySessionStore(), backplane: new MemoryBackplane(), instanceId: 'app' },
+);
+expectError(createWorkers({ web: { file: '/web.js' } }, { session: null }));
+serveWorker((host) => {
+  expectType<WorkerShared | null>(host.shared);
+  return new Server({ router, port: 0, ...host.shared });
+});
 expectType<WorkerPool>(threads.pool('cpu'));
 expectType<WorkerPoolStats>(threads.pool('cpu').stats);
 expectType<Promise<WorkerTicket>>(threads.pool('cpu').claim({ use: 'feed', signal: new AbortController().signal }));

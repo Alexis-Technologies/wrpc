@@ -17,6 +17,7 @@
 const { MessageChannel } = require('node:worker_threads');
 
 const { Emitter } = require('../utils.js');
+const { generateUUID } = require('../runtime/node.js');
 const { ConfigError, ClosedError } = require('../errors.js');
 const { checkKeys } = require('../options.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
@@ -25,8 +26,9 @@ const { WorkerPool } = require('./pool.js');
 const { Moved } = require('./link.js');
 const { isEntry } = require('./host.js');
 const { createRunner } = require('./handlers.js');
+const { Shared } = require('./shared.js');
 
-const WORKERS_KEYS = new Set(['logger']);
+const WORKERS_KEYS = new Set(['logger', 'sessions', 'backplane', 'instanceId']);
 // The name is part of a thread's address (`worker://<group>`) and of its
 // instance's id, where a dot separates.
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
@@ -50,8 +52,13 @@ class Workers extends Emitter {
   // What the threads hold of the groups, or wait for, by who asked and the id
   // it asked under: `{ controller, ticket }`.
   #held = new Map();
+  #stops = new Map();
   // What the routers of this thread mean to run in the groups.
   #expected = [];
+  // What the servers of the threads have in common, and the id of the
+  // instance each of theirs begins with.
+  #shared;
+  #instanceId;
 
   constructor(groups, options = {}) {
     super({ warn: emitterWarning(options.logger) });
@@ -60,6 +67,12 @@ class Workers extends Emitter {
     if (typeof groups !== 'object' || groups === null || Array.isArray(groups)) {
       throw new ConfigError('createWorkers: groups must be an object, a group by its name');
     }
+    const { sessions, backplane, instanceId = null } = options;
+    if (instanceId !== null && (typeof instanceId !== 'string' || instanceId === '' || instanceId.includes('.'))) {
+      throw new ConfigError('createWorkers: options.instanceId must be a non-empty string without "."');
+    }
+    this.#instanceId = instanceId ?? generateUUID();
+    this.#shared = new Shared({ sessions, backplane, logger: this.#log });
     const names = Object.keys(groups);
     if (names.length === 0) throw new ConfigError('createWorkers: at least one group is required');
     for (let i = 0; i < names.length; i++) this.#add(names[i], groups[names[i]], options);
@@ -70,7 +83,14 @@ class Workers extends Emitter {
       throw new ConfigError(`createWorkers: '${name}' is no name for a group: letters, digits, '-' and '_'`);
     }
     const supervisor = {
-      init: () => ({ groups: this.groups, fallback: this.#fallback() }),
+      init: (thread) => ({
+        groups: this.groups,
+        fallback: this.#fallback(),
+        store: this.#shared.facts,
+        // Another one for every thread: the one that takes the place of a
+        // thread lives beside it for a while.
+        instanceId: thread === null ? null : `${this.#instanceId}-${thread.group}${thread.slot}-${thread.serial}`,
+      }),
       serve: (thread) => this.#serve(thread),
       gone: (thread) => this.#gone(thread),
     };
@@ -87,8 +107,11 @@ class Workers extends Emitter {
   // What a thread may ask for (remote.js).
   #serve(thread) {
     const held = new Map();
+    const { serve, stop } = this.#shared.serve(thread);
     this.#held.set(thread.key, held);
+    this.#stops.set(thread.key, stop);
     return {
+      ...serve,
       claim: (asked) => this.#claim(thread.key, held, asked),
       unclaim: (id) => held.get(id)?.controller.abort(new ClosedError('Taken back')),
       overdue: (id) => held.get(id)?.ticket?.overdue(),
@@ -124,6 +147,8 @@ class Workers extends Emitter {
   }
 
   #gone(thread) {
+    this.#stops.get(thread.key)?.();
+    this.#stops.delete(thread.key);
     const held = this.#held.get(thread.key);
     if (held === undefined) return;
     this.#held.delete(thread.key);
@@ -173,6 +198,15 @@ class Workers extends Emitter {
   /** The names of the groups, as they were given. */
   get groups() {
     return Array.from(this.#groups.keys());
+  }
+
+  /**
+   * The sessions and the backplane of the threads, for a server of this one:
+   * `new Server({ router, ...threads.shared })` is one more instance of them.
+   */
+  get shared() {
+    const { store, backplane } = this.#shared;
+    return { sessions: { store }, backplane };
   }
 
   /** True once started, while every group has a thread that stays up. */

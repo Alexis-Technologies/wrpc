@@ -178,6 +178,51 @@ cannot be is found there and not in production:
 createWorkers({ main: serveWorker({ rpc: server.rpc }), cpu: { file } });
 ```
 
+## One application in several threads {#shared}
+
+Two servers in two threads are two instances: a session signed in at one is
+unknown to the other, and a room of one ends there. `host.shared` is what
+makes them one application — options for the server each thread builds:
+
+```js
+module.exports = serveWorker((host) =>
+  new Server({ router, port: 8000 + host.slot, workers: host.workers, ...host.shared }));
+```
+
+| `host.shared` | |
+| --- | --- |
+| `sessions.store` | One store, in the memory of the thread that created the groups: a cookie is good in every thread, and `cluster.revoke()` reaches them all |
+| `backplane` | [Rooms](./rooms), asks, presence and [cluster](./scaling) commands span the threads |
+| `instanceId` | Another for every thread that ever starts |
+
+An event stream lives in the thread its `GET` came to, while a `POST` for it
+may come to any. It is handed to the thread that holds the stream, which reads
+the channel's secret and the cookie itself. A handler finds `context.request`
+`null` for one that was handed over: a host's request does not leave its
+thread.
+
+Several processes are joined the same way as ever, at one place — where the
+groups are described — and once for each process:
+
+```js
+const threads = createWorkers(groups, {
+  backplane: createRedisAdapter({ pub }),
+  sessions: createRedisSessionStore({ client: pub }),
+  instanceId: process.env.HOSTNAME,
+});
+```
+
+| Option of `createWorkers()` | Default | |
+| --- | --- | --- |
+| `sessions` | memory | The session store of every thread's server |
+| `backplane` | these threads | What their rooms span; yours to close |
+| `instanceId` | a UUID | What the id of each thread's instance begins with; no `.` in it |
+| `logger` | the console | `false` silences the groups |
+
+The options of a session beside its store — the cookie's name, `secure` — are
+the server's: `sessions: { ...host.shared.sessions, secure: true }`. A server
+of the first thread itself joins the others with `...threads.shared`.
+
 ## Over Piscina {#piscina}
 
 If your application has a [Piscina](https://github.com/piscinajs/piscina)

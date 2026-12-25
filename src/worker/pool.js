@@ -139,6 +139,7 @@ class Thread {
   constructor(group, slot, serial) {
     this.group = group;
     this.slot = slot;
+    this.serial = serial;
     this.key = `${group}-${slot}#${serial}`;
   }
 
@@ -148,6 +149,18 @@ class Thread {
 
   get isIdle() {
     return this.calls === 0;
+  }
+
+  /**
+   * The way to this thread for `asker`, another one: the key it keeps its
+   * link under, and the port of a new one, or null where it has one.
+   */
+  share(asker) {
+    if (this.peers.has(asker)) return { key: this.key, port: null };
+    const { port1, port2 } = new MessageChannel();
+    this.peers.add(asker);
+    this.link.notify('peer', { port: port2 }, [port2]);
+    return { key: this.key, port: port1 };
   }
 }
 
@@ -177,17 +190,9 @@ class Ticket {
     if (!this.#isReleased) this.#pool.suspect(this.#thread);
   }
 
-  /**
-   * The way to the thread for `asker`, another thread: the key it keeps its
-   * link under, and the port of a new one, or null where it has one.
-   */
+  /** The way to its thread for another one (Thread#share). */
   share(asker) {
-    const thread = this.#thread;
-    if (thread.peers.has(asker)) return { key: thread.key, port: null };
-    const { port1, port2 } = new MessageChannel();
-    thread.peers.add(asker);
-    thread.link.notify('peer', { port: port2 }, [port2]);
-    return { key: thread.key, port: port1 };
+    return this.#thread.share(asker);
   }
 }
 

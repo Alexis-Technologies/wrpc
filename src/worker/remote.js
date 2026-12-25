@@ -124,7 +124,7 @@ class RemoteWorkers {
     const asked = this.#link.request('claim', { id, group, use, exclusive });
     // The answer is taken whatever became of who asked: it may hold the port
     // of a link the next one will be told this thread has.
-    const granted = asked.then(({ key, port }) => new RemoteTicket(this, id, this.#linkTo(key, port)));
+    const granted = asked.then(({ key, port }) => new RemoteTicket(this, id, this.linkTo(key, port)));
     if (signal === null) return granted;
     let giveUp = null;
     const aborted = new Promise((_resolve, reject) => {
@@ -144,7 +144,8 @@ class RemoteWorkers {
     }
   }
 
-  #linkTo(key, port) {
+  /** The link to a thread, by what the owner of the groups answered of the way to it. */
+  linkTo(key, port) {
     if (port === null) return this.#links.get(key);
     const link = new Link(port, { isOwner: true, logger: this.#log });
     link.onClose = () => this.#links.delete(key);
