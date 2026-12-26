@@ -12,6 +12,7 @@ const { bootServer, connectClient } = require('../helpers/server.js');
 const { waitFor } = require('../helpers/wait.js');
 const { suiteScope } = require('../helpers/scope.js');
 const { recorder } = require('../helpers/recorder.js');
+const { RemoteStore } = require('../helpers/store.js');
 
 const { describe, it } = test;
 const jobs = path.join(__dirname, 'fixtures', 'jobs.js');
@@ -256,6 +257,84 @@ describe('a feed of a group of threads', () => {
     const started = Date.now();
     assert.strictEqual((await dying.ended).code, 503);
     assert.ok(Date.now() - started < 1000);
+  });
+});
+
+// A session writes its state to the store through a proxy, which structured
+// clone refuses: whatever holds one crosses as the plain object it stands for.
+describe('the state of a session between threads', () => {
+  const scope = suiteScope();
+  const ada = { id: 'ada', visits: 0 };
+  let workers = null;
+  test.after(() => scope.close());
+  test.before(async () => {
+    workers = createWorkers({ cpu: { file: jobs, size: 1 } }, { logger: false });
+    scope.after(() => workers.close());
+    await workers.start();
+  });
+
+  // A server of its own over the one group, and a client that signed in.
+  const signedIn = async (t, options = {}) => {
+    const log = recorder();
+    const { server, url, origin } = await bootServer(t, { router, workers, logger: log.writer, ...options });
+    const client = await connectClient(t, url, { logger: false });
+    await client.load('job', 'session', 'room', 'feed');
+    await client.api.session.start({});
+    const [held] = Array.from(server.clients).filter(({ session }) => session !== null);
+    return { server, url, origin, log, client, held, api: client.api };
+  };
+  const hooked = (t, hook) => {
+    hooks.push(hook);
+    t.after(() => hooks.splice(hooks.indexOf(hook), 1));
+  };
+
+  it('should reach the client in a result, an event, a value of a feed and the details of an error', async (t) => {
+    const { api } = await signedIn(t);
+    const heard = [];
+    api.room.on('tick', (data) => heard.push(data));
+    assert.deepStrictEqual(await api.session.give({}), ada);
+    assert.deepStrictEqual(await api.session.give({ how: 'nested' }), { list: [ada] });
+    await api.session.give({ how: 'event' });
+    assert.deepStrictEqual(heard, [{ state: ada }]);
+    await assert.rejects(api.session.give({ how: 'error' }), { code: 409, details: { state: ada } });
+    const { values, ended } = follow(api.feed.mine, {});
+    assert.strictEqual(await ended, null);
+    assert.deepStrictEqual(values, [ada, { state: ada }]);
+  });
+
+  it('should reach a handler in what a hook left it and in the arguments of code', async (t) => {
+    const { api, held } = await signedIn(t);
+    hooked(t, async (context) => {
+      context.state.user = context.session.state;
+      context.client.data.user = context.session.state;
+      context.client.data.timer = () => {};
+    });
+    const { state, data } = await api.job.whole({});
+    assert.deepStrictEqual(state, { user: ada });
+    assert.deepStrictEqual(data, { user: ada });
+    assert.deepStrictEqual(await workers.pool('cpu').run('job/echo', { by: held.session.state }), { by: ada });
+  });
+
+  it('should not be blamed for what stands beside it', async (t) => {
+    const { api, log } = await signedIn(t);
+    hooked(t, async (context) => {
+      context.principal = context.session.state;
+      context.state.db = { query() {} };
+    });
+    await assert.rejects(api.job.where({}), { code: 500 });
+    assert.match(log.find('rpc.error').err.message, /context\.state cannot be cloned/);
+  });
+
+  it('should tell a watch over there who its client is now', async (t) => {
+    const store = new RemoteStore();
+    const { api, server, log } = await signedIn(t, { auth: true, sessions: { store } });
+    await api.room.watch({});
+    store.rows.get('token-1').roles = ['admin'];
+    await server.rpc.recheck({ subject: 'ada' });
+    const admitted = async () => (await workers.pool('cpu').run('job/seen')).admitted;
+    await waitFor(async () => (await admitted()).length > 0, 'the look');
+    assert.deepStrictEqual((await admitted()).at(-1), { ...ada, roles: ['admin'] });
+    assert.strictEqual(log.find('auth.watch'), undefined);
   });
 });
 

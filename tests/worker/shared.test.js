@@ -237,6 +237,10 @@ describe('servers of several threads', () => {
     assert.deepStrictEqual((await post(a, 'auth/visit', {}, cookie)).result, { id: 'ada', visits: 2 });
     const live = await connectClient(t, wsOf(a), { headers: { cookie } });
     assert.deepStrictEqual(await live.call('auth/visit', {}), { id: 'ada', visits: 3 });
+    // A token renewed for the state there is: a proxy, on its way to the one store.
+    const { cookie: renewed } = await post(b, 'auth/renew', {}, cookie);
+    assert.notStrictEqual(renewed, cookie);
+    assert.deepStrictEqual((await post(a, 'auth/visit', {}, renewed)).result, { id: 'ada', visits: 4 });
     // The row is gone from the one store when that answers: no thread restores it.
     assert.deepStrictEqual((await post(b, 'auth/revoke', { id: 'ada' })).result, { rows: 1 });
     assert.strictEqual((await post(a, 'auth/visit', {}, cookie)).error.code, 403);

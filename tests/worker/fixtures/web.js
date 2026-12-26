@@ -30,6 +30,7 @@ const routerOf = (address = () => null, isApart = false) =>
         return client.session.token;
       }),
       visit: procedure({ handler: async ({ session }) => ({ id: session.state.id, visits: ++session.state.visits }) }),
+      renew: procedure({ handler: async ({ client }) => client.startSession(undefined, client.session.state) }),
       revoke: open(async ({ server }, { id }) => server.revoke({ subject: id })),
     },
     room: {

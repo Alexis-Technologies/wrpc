@@ -17,6 +17,7 @@ const { tracked } = require('../rpc/subscriptions.js');
 const { Moved } = require('./link.js');
 const { describeError, restoreError, unavailable } = require('./errors.js');
 const { isLocated, loadHandler, pathOf } = require('./files.js');
+const { plainOf } = require('./values.js');
 const JOB = require('./job.js');
 
 const WORKER_KEYS = new Set(['group', 'exclusive', 'file', 'name']);
@@ -43,9 +44,10 @@ const normalizeWorker = (value, label, isFeed) => {
   return { group, exclusive, file: file === null ? null : pathOf(file, `${label}: worker.file`), name };
 };
 
+// As the link posts it (`postValue`): a proxy in it is no reason to refuse it.
 const isCloneable = (value) => {
   try {
-    structuredClone(value);
+    structuredClone(plainOf(value));
     return true;
   } catch {
     return false;
