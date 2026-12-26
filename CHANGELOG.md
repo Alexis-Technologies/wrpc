@@ -13,6 +13,8 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.1.1] - 2026-12-26
+
 ### Fixed
 
 - **Every procedure with `worker` was a `500` under `auth` without an
@@ -6865,7 +6867,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...HEAD
+[4.1.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...v4.0.0
 [3.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...v3.1.0
