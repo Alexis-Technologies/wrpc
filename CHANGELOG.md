@@ -34,6 +34,11 @@ narrower promise — see
   `session.state` it kept while its client signed in as somebody else wrote to
   the session of the new one. It writes to the one it was read of, as without
   `worker`: one that is over saves nothing.
+- **A client's `onTimeout` hook missed most calls that ran out of their own
+  `timeout`.** That deadline goes to the server too, whose `408` is the first to
+  arrive past a few hundred milliseconds, and the hook heard of this end's clock
+  alone. It hears of every `408` now, a procedure's own `timeout` included, as a
+  server's `onTimeout` does and as the guide said; `onError` is as it was.
 - **The guide's `authenticate` answered a `500` to a token the store does not
   know**, where it is a `401`: it read `principal.id` of a `null`.
 

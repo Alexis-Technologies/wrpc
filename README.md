@@ -133,7 +133,7 @@ then gzipped):
 
 | Entry | min | min+gzip | budget |
 | ----- | ---:| --------:| ------:|
-| `@alexify/wrpc` — browser (client, streams, chunks) | 146.0 KB | **49.7 KB** | 50.0 KB |
+| `@alexify/wrpc` — browser (client, streams, chunks) | 145.9 KB | **49.7 KB** | 50.0 KB |
 | `@alexify/wrpc` — node (client + server) | 474.9 KB | 162.4 KB | — |
 | `@alexify/wrpc/ws` (WebSocket engine) | 40.1 KB | 14.1 KB | — |
 | `@alexify/wrpc/engine` (engine port) | 40.6 KB | 14.3 KB | — |
@@ -141,15 +141,15 @@ then gzipped):
 | `@alexify/wrpc/fastify` | 392.7 KB | 135.8 KB | — |
 | `@alexify/wrpc/express` | 363.3 KB | 125.1 KB | — |
 | `@alexify/wrpc/scaling` (rooms backplane) | 8.3 KB | 3.2 KB | — |
-| `@alexify/wrpc/broker` (broker core, memory broker) | 286.4 KB | 100.1 KB | — |
+| `@alexify/wrpc/broker` (broker core, memory broker) | 286.3 KB | 100.0 KB | — |
 | `@alexify/wrpc/broker/redis` | 41.6 KB | 15.7 KB | — |
 | `@alexify/wrpc/broker/nats` | 39.5 KB | 14.8 KB | — |
 | `@alexify/wrpc/broker/amqp` | 43.4 KB | 16.0 KB | — |
 | `@alexify/wrpc/broker/kafka` | 36.7 KB | 13.7 KB | — |
-| `@alexify/wrpc/worker` (worker threads) | 454.8 KB | 156.3 KB | — |
+| `@alexify/wrpc/worker` (worker threads) | 454.7 KB | 156.3 KB | — |
 | `@alexify/wrpc/worker/piscina` | 81.2 KB | 29.0 KB | — |
-| `@alexify/wrpc/sse` — browser (client transport) | 150.2 KB | **51.3 KB** | 52.0 KB |
-| `@alexify/wrpc/sse` — node | 251.5 KB | 86.0 KB | — |
+| `@alexify/wrpc/sse` — browser (client transport) | 150.1 KB | **51.2 KB** | 52.0 KB |
+| `@alexify/wrpc/sse` — node | 251.4 KB | 86.0 KB | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.8 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` (token strategies) | 6.2 KB | **2.7 KB** | 3.0 KB |
 | `@alexify/wrpc/auth/gate` (the per-call auth gate, for a PeerHost) | 23.6 KB | **8.5 KB** | 9.0 KB |
@@ -157,8 +157,8 @@ then gzipped):
 | `@alexify/wrpc/protoarray` (the protoarray packet codec) | 86.4 KB | **21.2 KB** | 22.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 34.4 KB | **12.4 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 48.9 KB | 17.8 KB | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 285.3 KB | **95.5 KB** | 96.0 KB |
-| `@alexify/wrpc/webrtc` — node | 299.5 KB | 100.0 KB | — |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 285.2 KB | **95.5 KB** | 96.0 KB |
+| `@alexify/wrpc/webrtc` — node | 299.4 KB | 100.0 KB | — |
 | `@alexify/wrpc/wt` (WebTransport server half) | 75.2 KB | 26.8 KB | — |
 
 The Node-only rows are reported for visibility into what each subpath pulls in

@@ -289,10 +289,12 @@ class Attempt {
   /**
    * A failure, observed before anybody hears of it — for `observerTimeout` at
    * most: whoever called waits behind the hooks, its own deadline long past.
-   * `isTimeout`: this end's own deadline. `refuse(payload)`: where the failure is this end's answer,
-   * writes it — `wire` as it is, or the payload an onSend hook made of it.
+   * onTimeout hears of any 408, as on a server: a call's `timeout` runs at
+   * both ends, and whose clock was up first is nothing to go by.
+   * `refuse(payload)`: where the failure is this end's answer, writes it —
+   * `wire` as it is, or the payload an onSend hook made of it.
    */
-  async failed(error, { isTimeout = false, wire = null, refuse = null } = {}) {
+  async failed(error, { wire = null, refuse = null } = {}) {
     if (this.isOver) return;
     const { call } = this;
     const wasSent = this.#sent;
@@ -302,7 +304,7 @@ class Attempt {
     call.error = error;
     call.writes('error');
     const until = this.#hooks.until();
-    if (isTimeout) await this.#safe('onTimeout', error, until);
+    if (code === 408) await this.#safe('onTimeout', error, until);
     await this.#safe('onError', error, until);
     if (refuse !== null) refuse(await this.#refusal(wire, code, wasSent));
     void this.#close('onResponse', code);
