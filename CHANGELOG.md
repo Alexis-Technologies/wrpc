@@ -13,6 +13,8 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.1.0] - 2026-12-26
+
 ### Added
 
 - **The threads of a server process, `@alexify/wrpc/worker`**
@@ -79,6 +81,32 @@ narrower promise — see
 - **`RpcServer.attach(transport, { session })`** gives a session that comes
   without a `token` the client's id for one, so that no two connections share
   it: a sign-out, or a revocation, is the end of whoever has the token.
+
+### Documentation
+
+- **[Worker threads](./docs/guide/workers.md)** has a guide of its own: a handler
+  in a group, a service in a thread, a server in every thread, what the threads
+  have in common and what they do not, Piscina, which of them to take, and the
+  life of a group. [Architecture](./docs/guide/architecture.md) shows where a
+  call leaves the connection's thread, [Production](./docs/guide/production.md)
+  how such a process is stopped and what `healthy` says,
+  [Telemetry](./docs/guide/telemetry.md#worker-utilization) how busy a thread
+  is, [Logging](./docs/guide/logging.md#worker-threads) the lines they write.
+  `examples/workers` is the whole of it in four files.
+- **[Stability](./docs/reference/stability.md)** counts worker threads among the
+  `@experimental` areas, six now: they may change in a minor. SECURITY.md names
+  them among the surfaces where a report matters.
+
+### Tooling
+
+- **One contract for every kind of group** (`tests/worker/pool-contract.js`):
+  wRPC's own threads, the thread that made the groups, and Piscina under each of
+  its three `atomics`. The `worker` transport passes the lifecycle, hostile hooks
+  and rights contracts of every carrier, and the adapters' specification runs
+  once more with its server in a thread.
+- `src/worker` has a coverage floor, `bench/worker-link.js`,
+  `bench/worker-pool.js` and `bench/worker-listen.js` measure it, and `piscina`
+  is a devDependency, for the tests only.
 
 ## [4.0.0] - 2026-12-25
 
@@ -6809,7 +6837,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...HEAD
+[4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...v4.0.0
 [3.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...v3.0.0

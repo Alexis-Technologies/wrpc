@@ -62,6 +62,7 @@ const keywords = [
   'consumer',
   'event-driven',
   'durable-feed',
+  'worker-threads',
 ].join(', ');
 
 // schema.org structured data — helps search and AI engines understand the
@@ -177,7 +178,7 @@ export default withMermaid({
         { text: 'Reference', link: '/reference/protocol', activeMatch: '/reference/' },
         {
           // Hand-synced with package.json "version" — part of the release checklist.
-          text: 'v4.0.0',
+          text: 'v4.1.0',
           items: [
             { text: 'Changelog', link: `${repo}/blob/main/CHANGELOG.md` },
             { text: 'npm', link: 'https://www.npmjs.com/package/@alexify/wrpc' },

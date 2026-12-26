@@ -42,7 +42,7 @@ module.exports = defineRouter({
 });
 
 // main.js
-const server = new Server({ router, workers: threads, port: 8000 });
+const server = new Server({ router, workers: threads, protocol: 'http', port: 8000 });
 await threads.start();
 await server.listen();
 ```
@@ -209,7 +209,7 @@ process.once('SIGTERM', () => threads.close({ drain: 10_000 }));
 ```js
 // web.js
 module.exports = serveWorker((host) =>
-  new Server({ router, workers: host.workers, ...host.listen, ...host.shared }));
+  new Server({ router, protocol: 'http', workers: host.workers, ...host.listen, ...host.shared }));
 ```
 
 The function answers anything with `listen()` and `close({ drain })`. A

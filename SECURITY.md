@@ -41,6 +41,12 @@ areas where a report matters most:
 - **The cluster surface** (`src/rpc/cluster.js`): the backplane is a trust
   peer of every node; the opt-in `cluster.secret` HMAC and the command
   shape validation exist to be unbreakable too.
+- **The threads of a process** (`src/worker/`): they trust each other, and
+  their clients do not trust one another — a call, an event or a session that
+  reaches another client through a thread they share, a stream's channel
+  answered without its secret and its session, the neighbours' bytes sent
+  along with a buffer, a procedure a client starts past its access, work one
+  client can end or starve for the others.
 - **The codegen CLI** (`src/cli/`): everything read from a remote server's
   introspection is untrusted input to a file generator.
 - **Encryption** (`src/encryption/`, and the sealed layers built on it in
@@ -64,7 +70,7 @@ areas where a report matters most:
 
 Denial-of-service through resource exhaustion on any of these surfaces is
 in scope; the limits exist to be unbreakable. Subpaths marked
-`@experimental` (`./wt`, `./encryption`, `./broker/*`) are in scope too:
+`@experimental` (`./wt`, `./encryption`, `./broker/*`, `./worker`) are in scope too:
 experimental describes the API's stability, not how seriously a hole in it
 is taken.
 

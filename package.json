@@ -1,6 +1,6 @@
 {
   "name": "@alexify/wrpc",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "wRPC (Web RPC): a fast, zero-dependency RPC protocol for Node.js and browsers - one router over WebSocket, HTTP, SSE, REST, WebTransport and WebRTC, plus message brokers - typed client, subscriptions, rooms, cluster, binary streams, compression and encryption",
   "type": "commonjs",
   "main": "index.js",
@@ -285,7 +285,8 @@
     "queue",
     "consumer",
     "event-driven",
-    "durable-feed"
+    "durable-feed",
+    "worker-threads"
   ],
   "author": "Alex Dolid <dolid.sasha@gmail.com>",
   "license": "MIT",
