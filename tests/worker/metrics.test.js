@@ -4,12 +4,11 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-const { Piscina } = require('piscina');
-
 const { createWorkers } = require('../../src/worker/index.js');
 const { createPiscinaPool } = require('../../src/worker/piscina/index.js');
 const { createMetrics, point } = require('../helpers/metrics.js');
 const { waitFor } = require('../helpers/wait.js');
+const { createPiscina } = require('./support.js');
 
 const file = path.join(__dirname, 'fixtures', 'jobs.js');
 
@@ -91,8 +90,7 @@ describe('the metrics of the groups', () => {
 
   it('should count the work of a group over Piscina', async (t) => {
     const { meter, collect } = createMetrics();
-    const piscina = new Piscina({ minThreads: 1, maxThreads: 1, maxQueue: 1 });
-    t.after(() => piscina.destroy());
+    const piscina = createPiscina(t, { maxQueue: 1 });
     const api = { metrics: { getMeter: () => meter } };
     const workers = await boot(t, { reports: createPiscinaPool({ piscina, file }) }, { api });
     const pool = workers.pool('reports');

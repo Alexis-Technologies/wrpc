@@ -235,8 +235,18 @@ describe('servers of several threads', () => {
     const { cookie } = await post(a, 'auth/signIn', { id: 'ada' });
     assert.deepStrictEqual((await post(b, 'auth/visit', {}, cookie)).result, { id: 'ada', visits: 1 });
     assert.deepStrictEqual((await post(a, 'auth/visit', {}, cookie)).result, { id: 'ada', visits: 2 });
-    await post(b, 'auth/revoke', { id: 'ada' });
+    const live = await connectClient(t, wsOf(a), { headers: { cookie } });
+    assert.deepStrictEqual(await live.call('auth/visit', {}), { id: 'ada', visits: 3 });
+    // The row is gone from the one store when that answers: no thread restores it.
+    assert.deepStrictEqual((await post(b, 'auth/revoke', { id: 'ada' })).result, { rows: 1 });
     assert.strictEqual((await post(a, 'auth/visit', {}, cookie)).error.code, 403);
+    // A connection that holds the session is told over the backplane, in its own time.
+    const isRefused = () =>
+      live.call('auth/visit', {}).then(
+        () => false,
+        ({ code }) => code === 403,
+      );
+    await waitFor(isRefused, 'the end of the session on a live connection');
   });
 
   it('should answer the POST of an event stream where the stream is', async (t) => {

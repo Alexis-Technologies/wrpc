@@ -10,6 +10,7 @@ const { createWorkers, serveWorker, isWorkerPool, WorkerError } = require('../..
 const { defineRouter } = require('../../index.js');
 const { waitFor } = require('../helpers/wait.js');
 const { recorder } = require('../helpers/recorder.js');
+const { createClock } = require('./support.js');
 
 const fixture = (name) => path.join(__dirname, 'fixtures', name);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -382,11 +383,12 @@ describe('a thread that dies', () => {
   });
 
   it('should forget the deaths of a thread that has worked for long since', async (t) => {
-    const { pool, workers } = await boot(t, { size: 1, restart: { min: 10, max: 30 } });
+    const clock = createClock(t);
+    const { pool, workers } = await boot(t, { size: 1, restart: { min: 10, max: 60_000 } });
     const failures = [];
     pool.on('lost', (event) => failures.push(event.failures));
-    for (const pause of [0, 0, 60]) {
-      await sleep(pause);
+    for (const worked of [0, 0, 60_000]) {
+      clock.skip(worked);
       const { worker } = workers.at(-1);
       worker.postMessage({ do: 'exit', code: 1 });
       await until(

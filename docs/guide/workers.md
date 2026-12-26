@@ -248,7 +248,8 @@ Whether a port can be shared is found out by trying, as the groups start: a
 - **`restart('web')`** has a new thread listen before the old one stops, and
   calls that run are given `drain` ms. A connection the kernel had given to
   the old listener, and that it had not taken yet as it closed, is reset
-  (`ECONNRESET`): no handler has seen it, and a client connects again. With a port
+  (`ECONNRESET`), and a call that reaches it as it closes is answered `503`: no
+  handler has seen either, and a client makes them again. With a port
   to itself a thread has to let go of it first: the next one is loaded by
   then, and the port is closed for a moment.
 - **A thread that dies** takes its connections with it; clients reconnect, to
@@ -279,7 +280,7 @@ makes them one application — options for the server each thread builds:
 
 | `host.shared` | |
 | --- | --- |
-| `sessions.store` | One store, in the memory of the thread that created the groups: a cookie is good in every thread, and `cluster.revoke()` reaches them all |
+| `sessions.store` | One store, in the memory of the thread that created the groups: a cookie is good in every thread, and [`server.rpc.revoke()`](./auth#revocation) ends a session in all of them |
 | `backplane` | [Rooms](./rooms), asks, presence and [cluster](./scaling) commands span the threads |
 | `instanceId` | Another for every thread that ever starts |
 

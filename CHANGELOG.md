@@ -58,7 +58,7 @@ narrower promise — see
   `reusePort` for it.
 - **One application in several threads**: `host.shared` gives the server each
   thread builds one session store, one backplane and an `instanceId` of its
-  own, so that a cookie, a room, an ask and a `cluster.revoke()` are good in
+  own, so that a cookie, a room, an ask and a `server.rpc.revoke()` are good in
   all of them. Both live in the thread that created the groups, and
   `createWorkers(groups, { sessions, backplane })` puts Redis there — one
   connection for a process, not for a thread. `generateId` makes the ids of

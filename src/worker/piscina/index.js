@@ -31,6 +31,10 @@ const DEFAULT_STALL_TIMEOUT = 10_000;
 
 const noop = () => {};
 
+// The loop has read what came while it was held up: it runs its timers before
+// that, and a deadline may be one of them.
+const caughtUp = () => new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
+
 const isPiscina = (value) =>
   hasFunctions(value, ['run']) && Number.isInteger(value.maxThreads) && Array.isArray(value.threads);
 
@@ -47,6 +51,8 @@ class TaskTicket {
   #kill;
   #threadId = 0;
   #isSuspect = false;
+  // Given up on before its thread is known, and asked about once it is.
+  #isAwaited = false;
   #isReleased = false;
   isOver = false;
 
@@ -58,6 +64,7 @@ class TaskTicket {
       __proto__: null,
       started: (threadId) => {
         this.#threadId = threadId;
+        if (this.#isAwaited) void this.overdue();
       },
     };
   }
@@ -73,13 +80,19 @@ class TaskTicket {
     this.#pool.released();
   }
 
-  // Not started yet: it is taken out of the queue, or — sharing a thread, so
-  // with no signal of its own — ends as it starts (thread.js). Started: the
-  // thread has to answer, or is ended.
+  // Started: the thread has to answer, or is ended. Not started yet: it is
+  // taken out of the queue, or — sharing a thread, so with no signal of its
+  // own — ends as it starts (thread.js), unless its handler was ahead of that.
   async overdue() {
     if (this.isOver || this.#isSuspect) return;
-    if (this.#threadId === 0) return void this.#kill?.abort();
     this.#isSuspect = true;
+    if (this.#threadId === 0) await caughtUp();
+    if (this.isOver) return;
+    if (this.#threadId === 0) {
+      this.#isSuspect = false;
+      this.#isAwaited = true;
+      return void this.#kill?.abort();
+    }
     const isAlive = await this.#link.ping(this.#pool.stallTimeout);
     this.#isSuspect = false;
     if (isAlive || this.isOver) return;

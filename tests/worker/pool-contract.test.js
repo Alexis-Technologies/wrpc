@@ -2,12 +2,11 @@
 
 const path = require('node:path');
 
-const { Piscina } = require('piscina');
-
 const { createWorkers, serveWorker } = require('../../src/worker/index.js');
 const { createPiscinaPool } = require('../../src/worker/piscina/index.js');
 const { router } = require('./fixtures/jobs.js');
 const { runWorkerPoolContract } = require('./pool-contract.js');
+const { createPiscina } = require('./support.js');
 
 const file = path.join(__dirname, 'fixtures', 'jobs.js');
 
@@ -34,9 +33,7 @@ runWorkerPoolContract('a group in this very thread', {
 for (const atomics of ['sync', 'async', 'disabled']) {
   runWorkerPoolContract(`a group over Piscina, atomics: '${atomics}'`, {
     open: (t, { size = 1, links = 0, stallTimeout }, prepare) => {
-      const piscina = new Piscina({ minThreads: size, maxThreads: size, concurrentTasksPerWorker: 4, atomics });
-      piscina.on('error', () => {});
-      t.after(() => piscina.destroy());
+      const piscina = createPiscina(t, { minThreads: size, maxThreads: size, concurrentTasksPerWorker: 4, atomics });
       return start(t, createPiscinaPool({ piscina, file, links, ...(stallTimeout ? { stallTimeout } : {}) }), prepare);
     },
   });

@@ -12,6 +12,7 @@ const { promisify } = require('node:util');
 const { createWorkers, serveWorker, WorkerError } = require('../../src/worker/index.js');
 const { defineRouter, procedure } = require('../../index.js');
 const { waitFor } = require('../helpers/wait.js');
+const { createClock } = require('./support.js');
 
 const execute = promisify(execFile);
 const fixture = (name) => path.join(__dirname, 'fixtures', name);
@@ -217,12 +218,14 @@ describe('the ports between the threads', () => {
 
 describe('the health of a group', () => {
   it('should come back once the thread that kept dying has worked for long', async (t) => {
-    const { threads, pool, spawned } = await boot(t);
+    const clock = createClock(t);
+    const { threads, pool, spawned } = await boot(t, { restart: { min: 10, max: 60_000 } });
     for (const deaths of [1, 2]) {
       leave(spawned.at(-1));
       await waitFor(() => spawned.length === deaths + 1 && pool.stats.ready === 1, 'another thread');
     }
     assert.strictEqual(threads.healthy, false, 'it died twice in a row');
-    await waitFor(() => threads.healthy, 'the health of a thread that stays up');
+    clock.skip(60_000);
+    assert.strictEqual(threads.healthy, true, 'and has stayed up since');
   });
 });

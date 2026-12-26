@@ -21,6 +21,11 @@ const { waitFor } = require('../helpers/wait.js');
 
 const HANDLER = require.resolve('./fixtures/handler.js');
 
+const spin = (ms) => {
+  const until = performance.now() + ms;
+  while (performance.now() < until);
+};
+
 const runWorkerPoolContract = (title, harness) => {
   const threaded = { skip: harness.threads === false ? 'nothing to kill in this thread' : false };
 
@@ -135,6 +140,25 @@ const runWorkerPoolContract = (title, harness) => {
           () => false,
         );
       await waitFor(isUp, 'the group to go on');
+    });
+
+    it('should watch over a call that was given up on before anybody read that it began', threaded, async (t) => {
+      const { pool } = await serve(t, { stallTimeout: 80 });
+      await pool.run('job/where');
+      const stuck = pool.run('job/hog', { ms: 600_000 }, { timeout: 50 });
+      // This loop is held up past the deadline: its timers run first, and what
+      // the thread said meanwhile is read after them.
+      await new Promise(setImmediate);
+      spin(250);
+      await assert.rejects(stuck, { code: 408 });
+      // Its thread is ended, or — where it was slower than that — never began it.
+      await waitFor(() => pool.stats.calls === 0, 'the end of the call');
+      const isFree = () =>
+        pool.run('job/echo', { a: 1 }).then(
+          ({ a }) => a === 1,
+          () => false,
+        );
+      await waitFor(isFree, 'the group to go on');
     });
 
     it('should never start a call that was taken back in the queue', threaded, async (t) => {

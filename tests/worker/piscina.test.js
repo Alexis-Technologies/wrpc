@@ -13,16 +13,10 @@ const { connect, defineRouter, procedure, RpcServer } = require('../../index.js'
 const { router } = require('./fixtures/jobs.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { waitFor } = require('../helpers/wait.js');
+const { createPiscina } = require('./support.js');
 
 const fixture = (name) => path.join(__dirname, 'fixtures', name);
 const file = fixture('jobs.js');
-
-const pooled = (t, options = {}) => {
-  const piscina = new Piscina({ minThreads: 1, maxThreads: 1, ...options });
-  piscina.on('error', () => {});
-  t.after(() => piscina.destroy());
-  return piscina;
-};
 
 const start = async (t, groups) => {
   const workers = createWorkers(groups, { logger: false });
@@ -33,7 +27,7 @@ const start = async (t, groups) => {
 
 describe('createPiscinaPool', () => {
   it('should refuse what it cannot make a group of', async (t) => {
-    const piscina = pooled(t);
+    const piscina = createPiscina(t);
     const refused = (options, message) =>
       assert.throws(() => createPiscinaPool(options), { name: 'ConfigError', message });
     refused({}, /must be a Piscina instance/);
@@ -50,7 +44,7 @@ describe('createPiscinaPool', () => {
 
   it('should find out as it starts what it has no threads for', async (t) => {
     const missing = async (options, message, given = router) => {
-      const piscina = pooled(t, { maxThreads: 1 });
+      const piscina = createPiscina(t, { maxThreads: 1 });
       const workers = createWorkers({ cpu: createPiscinaPool({ piscina, ...options }) }, { logger: false });
       t.after(() => workers.close());
       const rpc = new RpcServer({ router: given, workers, logger: false });
@@ -62,7 +56,7 @@ describe('createPiscinaPool', () => {
     await missing({}, /it was given no file/);
     const other = defineRouter({ a: { b: procedure({ worker: true, handler: async () => 1 }) } });
     await missing({ file: pathToFileURL(file) }, /it holds no procedure 'a\/b'/, other);
-    const workers = await start(t, { cpu: createPiscinaPool({ piscina: pooled(t), file }) });
+    const workers = await start(t, { cpu: createPiscinaPool({ piscina: createPiscina(t), file }) });
     await assert.rejects(connect('worker://cpu', { transport: 'worker', workers, reconnect: false }), {
       name: 'ConfigError',
       message: /has no links: a session needs/,
@@ -70,7 +64,7 @@ describe('createPiscinaPool', () => {
   });
 
   it("should share its instance with the application's own tasks", async (t) => {
-    const piscina = pooled(t, { filename: fixture('tasks.js'), minThreads: 2, maxThreads: 2 });
+    const piscina = createPiscina(t, { filename: fixture('tasks.js'), minThreads: 2, maxThreads: 2 });
     const workers = await start(t, { cpu: createPiscinaPool({ piscina, file }) });
     const pool = workers.pool('cpu');
     const mine = Array.from({ length: 10 }, (_, n) => piscina.run({ n, ms: 5 }));
@@ -93,7 +87,7 @@ describe('createPiscinaPool', () => {
   });
 
   it('should say 503 for a queue that is full, and run a file with no router', async (t) => {
-    const piscina = pooled(t, { maxQueue: 1 });
+    const piscina = createPiscina(t, { maxQueue: 1 });
     const workers = await start(t, { cpu: createPiscinaPool({ piscina }) });
     const pool = workers.pool('cpu');
     const target = { file: fixture('handler.js'), name: 'triple' };
@@ -108,7 +102,7 @@ describe('createPiscinaPool', () => {
   });
 
   it('should hold the threads of its links, and take another for one that died', async (t) => {
-    const piscina = pooled(t, { minThreads: 2, maxThreads: 2 });
+    const piscina = createPiscina(t, { minThreads: 2, maxThreads: 2 });
     const workers = await start(t, { cpu: createPiscinaPool({ piscina, file, links: 1 }) });
     const told = [];
     workers.on('spawn', ({ group, slot, worker }) => told.push(['spawn', group, slot, worker]));
@@ -141,7 +135,7 @@ describe('createPiscinaPool', () => {
       },
       room: { watch: procedure({ access: 'public', worker: { group: 'cpu' }, handler: async () => 0 }) },
     });
-    const piscina = pooled(t);
+    const piscina = createPiscina(t);
     const front = path.join(__dirname, 'fixtures', 'front.js');
     const workers = await start(t, {
       cpu: createPiscinaPool({ piscina, file }),
