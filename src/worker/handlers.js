@@ -10,6 +10,8 @@
 // done here, by the client that is here: it has one owner, and the thread
 // asks (OPERATIONS).
 
+const { types } = require('node:util');
+
 const { ConfigError, ArgumentError, WrpcError } = require('../errors.js');
 const { checkKeys } = require('../options.js');
 const { Deque } = require('../deque.js');
@@ -73,19 +75,29 @@ const uncloneable = (payload, target, error) =>
     },
   );
 
+// Who the call runs as. Named by no function of the application's it is the
+// state of a session itself, a proxy: the very copy there is of the client's
+// own — a clone keeps the two one object, and the thread tells by that
+// (WorkerContext) — and another one of a packet's credential.
+const principalOf = ({ principal }, state, copy) => {
+  if (principal === state) return copy;
+  return types.isProxy(principal) ? plainOf(principal) : principal;
+};
+
 // What a handler reads of the client and its call, as plain values.
 const contextOf = (context) => {
   const { client, session, http } = context;
   const state = session?.state ?? null;
+  // A copy: the state of a session is a proxy, which nothing can clone.
+  const copy = state === null ? null : { ...state };
   return {
     uuid: context.uuid,
     method: context.method,
     callMeta: context.callMeta,
-    principal: context.principal,
+    principal: principalOf(context, state, copy),
     state: context.state,
     meta: context.meta,
-    // A copy: the state of a session is a proxy, which nothing can clone.
-    session: session === null ? null : { token: session.token, state: state === null ? null : { ...state } },
+    session: session === null ? null : { token: session.token, state: copy },
     client: {
       id: client.id,
       source: client.source,

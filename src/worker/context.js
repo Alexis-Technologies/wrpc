@@ -254,7 +254,6 @@ class WorkerContext {
     this.method = method;
     this.procedure = procedure;
     this.callMeta = Object.freeze(callMeta);
-    this.principal = principal;
     // A clone has the prototype every object has, and these are keyed by the peer.
     const headers = Object.freeze({ __proto__: null, ...meta.headers });
     this.meta = Object.freeze({ ...meta, headers });
@@ -264,6 +263,9 @@ class WorkerContext {
     this.request = null;
     this.session = null;
     this.renew(session);
+    // One object there is one here: what is set on it is set on the session.
+    const isOwn = session !== null && principal === session.state;
+    this.principal = isOwn ? this.session.state : principal;
   }
 
   get role() {

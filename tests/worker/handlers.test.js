@@ -336,6 +336,50 @@ describe('the state of a session between threads', () => {
     assert.deepStrictEqual((await admitted()).at(-1), { ...ada, roles: ['admin'] });
     assert.strictEqual(log.find('auth.watch'), undefined);
   });
+
+  it('should be the principal of a call no function named one for, written to as here', async (t) => {
+    const { api, held } = await signedIn(t, { auth: { authorize: () => true } });
+    assert.deepStrictEqual(await api.session.who({}), { principal: ada, isOwn: true });
+    await api.session.count({});
+    assert.strictEqual(held.session.state.visits, 1);
+    assert.strictEqual(await api.session.visit({}), 2);
+  });
+
+  it('should be no principal of a function: what that answered is a copy of its own', async (t) => {
+    // The state itself is what the same function answers for a caller with a session, in the guide.
+    const itself = await signedIn(t, { auth: { authenticate: (_context, { principal }) => principal } });
+    assert.deepStrictEqual(await itself.api.session.who({}), { principal: ada, isOwn: true });
+    const authenticate = (_context, { principal }) => (principal === null ? null : { ...principal, roles: ['admin'] });
+    const { api, held } = await signedIn(t, { auth: { authenticate } });
+    assert.deepStrictEqual(await api.session.who({}), { principal: { ...ada, roles: ['admin'] }, isOwn: false });
+    await api.session.count({});
+    assert.deepStrictEqual({ ...held.session.state }, ada);
+  });
+
+  it('should be the principal of the credential a packet brought, and not of its connection', async (t) => {
+    const { url, server } = await signedIn(t, { auth: true });
+    server.rpc.sessions.create('token-bob', { id: 'bob' });
+    const other = await connectClient(t, url, { logger: false, credential: () => 'token-bob' });
+    assert.deepStrictEqual(await other.call('session/who', {}), { principal: { id: 'bob' }, isOwn: false });
+  });
+
+  it('should start no handler for a token nobody knows', async (t) => {
+    const copied = (_context, { principal }) => (principal === null ? null : { ...principal });
+    const callers = async () => (await workers.pool('cpu').run('job/seen')).callers.length;
+    for (const auth of [true, { authorize: () => true }, { authorize: () => true, authenticate: copied }]) {
+      const { url, origin } = await signedIn(t, { auth });
+      const before = await callers();
+      const client = await connectClient(t, url, { logger: false, headers: { cookie: 'token=nobody' } });
+      await assert.rejects(client.call('session/who', {}), { code: 401, details: { reason: 'invalid' } });
+      const answer = await fetch(`${origin}/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: 'token=nobody' },
+        body: JSON.stringify({ type: 'call', id: '1', method: 'session/who', args: {} }),
+      });
+      assert.strictEqual((await answer.json()).error.code, 401);
+      assert.strictEqual(await callers(), before);
+    }
+  });
 });
 
 // The context of a call of `client`'s, as the server that has it makes one.
