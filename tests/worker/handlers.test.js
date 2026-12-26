@@ -363,6 +363,22 @@ describe('the state of a session between threads', () => {
     assert.deepStrictEqual(await other.call('session/who', {}), { principal: { id: 'bob' }, isOwn: false });
   });
 
+  it('should be written to the session it was read of, whoever its client is by then', async (t) => {
+    const { api, client, held } = await signedIn(t, { auth: true });
+    const bob = { id: 'bob', visits: 1 };
+    const { session } = held;
+    assert.strictEqual(await api.session.swap({ token: 'token-bob', id: 'bob' }), true);
+    assert.deepStrictEqual({ ...held.session.state }, bob);
+    assert.deepStrictEqual({ ...session.state }, { visits: 99, late: true }, 'the one before, which is over');
+    // Signed in by another call, while the handler waits.
+    client.respond('room/name', () => client.call('session/swap', { token: 'token-eve', id: 'eve' }));
+    await api.session.late({});
+    assert.deepStrictEqual({ ...held.session.state }, { id: 'eve', visits: 1 });
+    // Nobody's token: the client is who it was.
+    assert.strictEqual(await api.session.swap({ token: 'nobody' }), false);
+    assert.deepStrictEqual({ ...held.session.state }, { visits: 99, late: true });
+  });
+
   it('should start no handler for a token nobody knows', async (t) => {
     const copied = (_context, { principal }) => (principal === null ? null : { ...principal });
     const callers = async () => (await workers.pool('cpu').run('job/seen')).callers.length;

@@ -84,20 +84,19 @@ const principalOf = ({ principal }, state, copy) => {
   return types.isProxy(principal) ? plainOf(principal) : principal;
 };
 
-// What a handler reads of the client and its call, as plain values.
-const contextOf = (context) => {
-  const { client, session, http } = context;
-  const state = session?.state ?? null;
-  // A copy: the state of a session is a proxy, which nothing can clone.
-  const copy = state === null ? null : { ...state };
+// What a handler reads of the client and its call, as plain values; `session`
+// is the copy its job made of the client's (`Job#sessionNow`).
+const contextOf = (context, session) => {
+  const { client, http } = context;
+  const state = context.session?.state ?? null;
   return {
     uuid: context.uuid,
     method: context.method,
     callMeta: context.callMeta,
-    principal: principalOf(context, state, copy),
+    principal: principalOf(context, state, session?.state ?? null),
     state: context.state,
     meta: context.meta,
-    session: session === null ? null : { token: session.token, state: copy },
+    session,
     client: {
       id: client.id,
       source: client.source,
@@ -111,9 +110,6 @@ const contextOf = (context) => {
     instanceId: client.server?.instanceId ?? null,
   };
 };
-
-const sessionOf = ({ session }) =>
-  session === null ? null : { token: session.token, state: session.state ? { ...session.state } : null };
 
 // The recipients a broadcast of the thread's names: rooms, and clients by id.
 const broadcastOf = ({ client }, { rooms, except, isLocal }) => {
@@ -139,14 +135,14 @@ const OPERATIONS = {
   leave: ({ context }, room) => context.client.leave(room),
   joinAs: ({ context }, room) => context.join(room),
   close: ({ context }) => context.client.close(),
-  set: ({ context }, key, value) => void (context.session.state[key] = value),
-  unset: ({ context }, key) => void delete context.session.state[key],
+  set: (job, key, value, index) => void (job.stateAt(index)[key] = value),
+  unset: (job, key, index) => void delete job.stateAt(index)[key],
   header: ({ context }, name, value) => context.http.setHeader(name, value),
   status: ({ context }, code) => context.http.status(code),
-  startSession: ({ context }, token, data) => [context.client.startSession(token, data), sessionOf(context)],
-  initializeSession: ({ context }, token, data) => [context.client.initializeSession(token, data), sessionOf(context)],
-  finalizeSession: async ({ context }) => [await context.client.finalizeSession(), sessionOf(context)],
-  restoreSession: async ({ context }, token) => [await context.client.restoreSession(token), sessionOf(context)],
+  startSession: (job, token, data) => [job.context.client.startSession(token, data), job.sessionNow()],
+  initializeSession: (job, token, data) => [job.context.client.initializeSession(token, data), job.sessionNow()],
+  finalizeSession: async (job) => [await job.context.client.finalizeSession(), job.sessionNow()],
+  restoreSession: async (job, token) => [await job.context.client.restoreSession(token), job.sessionNow()],
   broadcast: ({ context }, target, name, data, options) => broadcastOf(context, target).emit(name, data, options),
   broadcastAsk: ({ context }, target, name, data, options) => broadcastOf(context, target).ask(name, data, options),
   sendTo: ({ context }, id, name, data, options) => context.server.sendTo(id, name, data, options),
@@ -249,6 +245,8 @@ class Job {
   #signal;
   #onAbort;
   #watches = new Map();
+  // The sessions the thread was handed the state of, in that order.
+  #sessions = [];
   context;
   streams = new Map();
   // What the kind of the job makes of what the handler answers.
@@ -359,6 +357,27 @@ class Job {
     }
   }
 
+  /**
+   * The session its client has now, for the thread: a copy of the state, and
+   * the index what is set on that copy comes back under.
+   */
+  sessionNow() {
+    const { session } = this.context;
+    if (session === null) return null;
+    let index = this.#sessions.indexOf(session);
+    if (index < 0) index = this.#sessions.push(session) - 1;
+    return { token: session.token, state: session.state ? { ...session.state } : null, index };
+  }
+
+  /**
+   * The state a copy was made of, whoever the client is by now: a handler that
+   * kept it across a sign-in used to write to the session of the next user. One
+   * that is over saves nothing. A thread of 4.1.0 names none: the last.
+   */
+  stateAt(index = -1) {
+    return this.#sessions.at(index).state;
+  }
+
   /** A stream of the client's the handler works with, until it is over. */
   keep(stream) {
     this.streams.set(stream.id, stream);
@@ -413,7 +432,7 @@ const runCall = async (pool, call, context, args) => {
     job.onResult = resolve;
     job.onFailure = reject;
   });
-  const { payload, moved } = payloadOf(call, contextOf(context), args);
+  const { payload, moved } = payloadOf(call, contextOf(context, job.sessionNow()), args);
   payload.trace = traceOf(context.client.otel);
   job.open(payload, call.target, moved);
   return answered;
@@ -447,7 +466,7 @@ const runFeed = async function* (pool, call, context, args, options) {
     over();
   };
   signal?.addEventListener('abort', onAbort, { once: true });
-  const { payload, moved } = payloadOf(call, contextOf(context), args, {
+  const { payload, moved } = payloadOf(call, contextOf(context, job.sessionNow()), args, {
     options: { lastEventId: options.lastEventId },
   });
   payload.trace = traceOf(context.client.otel);

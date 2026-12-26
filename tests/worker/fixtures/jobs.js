@@ -130,6 +130,24 @@ const router = defineRouter(
           return { principal, isOwn: principal === session?.state };
         },
       }),
+      // The state it began with, written to once its client is somebody else.
+      swap: procedure({
+        worker: true,
+        handler: async ({ client, principal, session: { state } }, { token, id }) => {
+          const isOther = id ? await client.startSession(token, { id, visits: 1 }) : await client.restoreSession(token);
+          state.visits = 99;
+          delete state.id;
+          if (principal !== null) principal.late = true;
+          return isOther;
+        },
+      }),
+      late: procedure({
+        worker: true,
+        handler: async ({ client, session: { state } }) => {
+          await client.ask('room/name', {});
+          state.visits = 99;
+        },
+      }),
       count: procedure({ worker: true, handler: async ({ principal }) => void principal.visits++ }),
     },
     room: {
