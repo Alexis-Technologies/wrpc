@@ -192,6 +192,8 @@ describe('an answer and its hooks', () => {
     socket.send('{"type":"call","id":"1","method":"unit/run"}');
     await waitFor(() => entered);
     socket.send('{"type":"cancel","id":"1"}');
+    await waitFor(() => answers.length > 0 && phases.length > 0);
+    // And nothing more arrives.
     await timers.setTimeout(60);
     assert.deepEqual(
       answers.map(({ id, error }) => [id, error?.code]),
@@ -478,13 +480,20 @@ describe('the phases of a feed', () => {
 
   it("should run the host's hooks for a feed that does not exist, in a slot of the connection's calls", async (t) => {
     const trace = [];
-    const { url } = await bootServer(t, { router: router(trace), maxCalls: 1 });
+    // The first holds the slot until the second was refused: the two may be
+    // read apart, however close they were sent.
+    let release = null;
+    const refused = new Promise((resolve) => (release = resolve));
+    const hooks = { onRequest: () => refused };
+    const { url } = await bootServer(t, { router: router(trace), maxCalls: 1, hooks });
     const socket = new WebSocket(url, ['wrpc.v2']);
     t.after(() => socket.close());
     const answers = [];
     socket.addEventListener('message', ({ data }) => answers.push(JSON.parse(data)));
     await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }));
     for (const id of ['1', '2']) socket.send(JSON.stringify({ type: 'subscribe', id, method: 'feed/nobody' }));
+    await waitFor(() => answers.length === 1);
+    release();
     await waitFor(() => answers.length === 2);
     assert.deepEqual(answers.map(({ type, id, error }) => [type, id, error.code]).toSorted(), [
       ['end', '1', 404],
@@ -565,6 +574,8 @@ describe('where a queue stands', () => {
       },
       routerOptions,
     );
+    const { semaphore } = router.getProcedure('unit', undefined, 'run');
+    const { mock } = t.mock.method(semaphore, 'enter');
     const { url, origin } = await bootServer(t, { router, ...host });
     const client = await connectClient(t, url);
     const call = (meta) =>
@@ -572,9 +583,9 @@ describe('where a queue stands', () => {
         ? fetch(`${origin}/api/run`, { method: 'POST', headers: meta ? { 'x-wrpc-meta-second': '1' } : {} })
         : client.call('unit/run', {}, meta ? { meta } : {});
     const first = call(null);
-    await timers.setTimeout(15);
+    await waitFor(() => mock.callCount() === 1, 'the first to take the slot');
     const second = call({ second: 1 });
-    await timers.setTimeout(25);
+    await waitFor(() => mock.callCount() === 2, 'the second to wait for it');
     const waiting = [...seen];
     release();
     await Promise.all([first, second]);

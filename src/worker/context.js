@@ -24,18 +24,19 @@ const elsewhere = (what) => new WrpcError(`${what} is not available in a worker 
 
 const needsConnection = (what) => new WrpcError(`Can't ${what} http transport`, { code: 400, expose: true });
 
-// The state of a session: what is set on it here is set on the session there
-// before the call is answered.
-const stateOf = (state, job) =>
+// The state of a session: what is set on it here is set there before the call
+// is answered — on the session it is a copy of, by its index, whichever the
+// client has by then.
+const stateOf = ({ state, index }, job) =>
   new Proxy(state, {
     set: (target, key, value) => {
-      job.say('set', [key, value]);
+      job.say('set', [key, value, index]);
       Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
       return true;
     },
     deleteProperty: (target, key) => {
       if (!Object.hasOwn(target, key)) return true;
-      job.say('unset', [key]);
+      job.say('unset', [key, index]);
       return Reflect.deleteProperty(target, key);
     },
   });
@@ -254,7 +255,6 @@ class WorkerContext {
     this.method = method;
     this.procedure = procedure;
     this.callMeta = Object.freeze(callMeta);
-    this.principal = principal;
     // A clone has the prototype every object has, and these are keyed by the peer.
     const headers = Object.freeze({ __proto__: null, ...meta.headers });
     this.meta = Object.freeze({ ...meta, headers });
@@ -264,6 +264,9 @@ class WorkerContext {
     this.request = null;
     this.session = null;
     this.renew(session);
+    // One object there is one here: what is set on it is set on the session.
+    const isOwn = session !== null && principal === session.state;
+    this.principal = isOwn ? this.session.state : principal;
   }
 
   get role() {
@@ -278,7 +281,7 @@ class WorkerContext {
   renew(session) {
     if (session === null) this.session = null;
     else {
-      const state = session.state === null ? null : stateOf(session.state, this.#job);
+      const state = session.state === null ? null : stateOf(session, this.#job);
       this.session = { token: session.token, state };
     }
   }

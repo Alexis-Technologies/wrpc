@@ -52,11 +52,13 @@ for (const [name, address] of [
 ]) {
   describe(`a client whose hooks never settle, over ${name}`, () => {
     const boot = async (t, hooks, options = {}) => {
-      const client = await connectClient(t, address(await bootServer(t, { router: router() })), {
+      const served = router();
+      const client = await connectClient(t, address(await bootServer(t, { router: served })), {
         callTimeout: 60,
         ...options,
       });
-      await client.load('u');
+      // What load() would answer, which is a call of 60 ms as any other: a busy machine took longer.
+      client.use(served.introspect());
       for (const phase of Object.keys(hooks)) client.addHook(phase, hooks[phase]);
       return client;
     };

@@ -20,6 +20,7 @@ const { receiveMessageOnPort } = require('node:worker_threads');
 const { createLoggerWriter } = require('../logging.js');
 const { ClosedError, ProtocolError } = require('../errors.js');
 const { describeError, restoreError } = require('./errors.js');
+const { plainOf } = require('./values.js');
 
 // What the two ends of a port have to agree on. They live in one process, but
 // a dependency may bring another copy of this package into it.
@@ -277,11 +278,21 @@ class Link {
     process.nextTick(this.#flush);
   }
 
-  /** A frame with a value of the application's: by itself, behind what was said before it. */
+  /**
+   * A frame with a value of the application's: by itself, behind what was said
+   * before it. One with a proxy in it — the state of a session — goes as the
+   * plain copy; looked for only once the clone was refused, which moved nothing.
+   */
   postValue(operation, id, type, value, weight, transfer = undefined) {
     if (this.closed) return;
     this.flush();
-    this.#port.postMessage([operation, id, type, value, weight], transfer);
+    try {
+      this.#port.postMessage([operation, id, type, value, weight], transfer);
+    } catch (error) {
+      const plain = error.name === 'DataCloneError' ? plainOf(value) : value;
+      if (plain === value) throw error;
+      this.#port.postMessage([operation, id, type, plain, weight], transfer);
+    }
   }
 
   /** Posts what waits for the end of the turn. */

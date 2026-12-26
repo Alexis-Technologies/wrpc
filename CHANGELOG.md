@@ -13,6 +13,35 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.1.1] - 2026-12-26
+
+### Fixed
+
+- **Every procedure with `worker` was a `500` under `auth` without an
+  `authenticate` function** — `auth: true`, or an `authorize` or a `preAuthorize`
+  alone. `context.principal` is then the state of the session, a proxy, and no
+  proxy can be cloned. In the thread it is `context.session.state` now, as it is
+  without `worker`, and what is set on it is set on the session. An
+  `authenticate` that answers a copy, the way around it, is no longer needed, and
+  works as it did.
+- **The state of a session could not leave a thread, or enter one, by any other
+  way**: answered by a handler, in an event or a value of a feed it was a `500`,
+  as it was where a hook had left it in `context.state`;
+  `context.watch(onAdmitted)` in a thread was never told of a role that changed;
+  and over `host.shared` a `startSession(token, session.state)`, a renewed token,
+  was never stored. It goes as the plain object it stands for.
+- **A handler in a thread could write to another user's session.** A
+  `session.state` it kept while its client signed in as somebody else wrote to
+  the session of the new one. It writes to the one it was read of, as without
+  `worker`: one that is over saves nothing.
+- **A client's `onTimeout` hook missed most calls that ran out of their own
+  `timeout`.** That deadline goes to the server too, whose `408` is the first to
+  arrive past a few hundred milliseconds, and the hook heard of this end's clock
+  alone. It hears of every `408` now, a procedure's own `timeout` included, as a
+  server's `onTimeout` does and as the guide said; `onError` is as it was.
+- **The guide's `authenticate` answered a `500` to a token the store does not
+  know**, where it is a `401`: it read `principal.id` of a `null`.
+
 ## [4.1.0] - 2026-12-26
 
 ### Added
@@ -6843,7 +6872,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...HEAD
+[4.1.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...v4.0.0
 [3.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...v3.1.0

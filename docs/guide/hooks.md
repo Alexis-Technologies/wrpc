@@ -334,6 +334,8 @@ What is a client's own:
   them, and its `signal` takes it back whatever a hook is doing. A `preParsing` hook
   has as long for each value of a feed (`callTimeout`): past it the feed ends with a
   `408`.
+- `onTimeout` hears of every `408`, this side's deadline and the server's answer
+  alike: a call's own `timeout` runs at both ends, and either may be the first.
 - Events wait for the hooks of the ones before them **each way**:
   `eventOrder: { in, out, limit, bytes, drop }`. An event sent with
   `unreliable: true` waits for none. The values of one feed always keep their

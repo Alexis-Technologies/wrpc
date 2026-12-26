@@ -29,11 +29,11 @@ const spin = (ms) => {
 const runWorkerPoolContract = (title, harness) => {
   const threaded = { skip: harness.threads === false ? 'nothing to kill in this thread' : false };
 
-  const serve = async (t, options = {}) => {
+  const serve = async (t, options = {}, hosted = {}) => {
     const workers = await harness.open(t, options);
-    const { url } = await bootServer(t, { router, workers });
+    const { url } = await bootServer(t, { router, workers, ...hosted });
     const client = await connectClient(t, url, { logger: false });
-    await client.load('job', 'room', 'feed', 'file');
+    await client.load('job', 'session', 'room', 'feed', 'file');
     return { workers, pool: workers.pool('cpu'), client, api: client.api };
   };
   const seen = (pool) => pool.run('job/seen');
@@ -59,6 +59,18 @@ const runWorkerPoolContract = (title, harness) => {
       await assert.rejects(pool.run('job/checked', { n: 'x' }), { code: 400 });
       await assert.rejects(pool.run('job/echo', { fn() {} }), { code: 500 });
       await waitFor(() => pool.stats.calls === 0, 'every ticket');
+    });
+
+    // Who no function of the application's named is the state of the session
+    // itself: a proxy, which structured clone refuses.
+    it('should run a handler for whoever the gate admitted, under every policy', async (t) => {
+      const allow = () => true;
+      for (const auth of [true, { preAuthorize: allow }, { authorize: allow }]) {
+        const { api } = await serve(t, {}, { auth });
+        await assert.rejects(api.session.who({}), { code: 401, details: { reason: 'missing' } });
+        await api.session.start({});
+        assert.deepStrictEqual(await api.session.who({}), { principal: { id: 'ada', visits: 0 }, isOwn: true });
+      }
     });
 
     it('should have what a handler said in front of its answer', async (t) => {

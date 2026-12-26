@@ -1455,7 +1455,7 @@ export interface ClientInvocationHooks {
   onRequestAbort?: ClientHook<ClientAnswerHead> | Array<ClientHook<ClientAnswerHead>>;
   /** Any failure, before its caller hears of it. */
   onError?: ClientHook<any> | Array<ClientHook<any>>;
-  /** This client's own deadline (a local 408), before `onError`. */
+  /** A 408, before `onError`: this client's own deadline, or the server's answer. */
   onTimeout?: ClientHook<any> | Array<ClientHook<any>>;
 }
 

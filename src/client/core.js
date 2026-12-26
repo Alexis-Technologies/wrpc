@@ -2291,7 +2291,7 @@ class WrpcClient extends Emitter {
       attempt.answered(result);
       return result;
     } catch (error) {
-      if (deadline !== null && error === deadline.expired) await attempt.failed(error, { isTimeout: true });
+      if (deadline !== null && error === deadline.expired) await attempt.failed(error);
       else await this.#endHooked(attempt, error, answer !== null, signal);
       throw error;
     }
@@ -2309,10 +2309,9 @@ class WrpcClient extends Emitter {
   // then what is not a hook's own is this side's deadline, its caller's
   // signal or a connection that is gone.
   async #endHooked(attempt, error, isAnswered, signal) {
-    const isOwn = this.#hooks.isOwn(error);
-    const isTimeout = !isAnswered && !isOwn && error.code === REQUEST_TIMEOUT_ERROR.code;
-    if (signal?.aborted || (!isAnswered && !isOwn && !isTimeout)) return void attempt.aborted(error);
-    await attempt.failed(error, { isTimeout });
+    const isFailure = isAnswered || this.#hooks.isOwn(error) || error.code === REQUEST_TIMEOUT_ERROR.code;
+    if (signal?.aborted || !isFailure) return void attempt.aborted(error);
+    await attempt.failed(error);
   }
 
   // A feed's try: from its subscribe to its end, or to the close of the
@@ -3014,7 +3013,7 @@ class WrpcClient extends Emitter {
       attempt.answered(result);
       return result;
     } catch (error) {
-      if (error === deadline.expired) await attempt.failed(error, { isTimeout: true });
+      if (error === deadline.expired) await attempt.failed(error);
       else await this.#endHooked(attempt, error, true, signal);
       throw error;
     }

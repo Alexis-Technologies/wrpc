@@ -10,7 +10,7 @@ const { defineRouter, procedure, tracked, WrpcError } = require('../../../index.
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const work = (handler, options = {}) => procedure({ access: 'public', worker: true, handler, ...options });
-const seen = { ended: [], cancelled: [], marks: [] };
+const seen = { ended: [], cancelled: [], marks: [], admitted: [], callers: [] };
 
 const spin = (ms) => {
   const until = Date.now() + ms;
@@ -114,6 +114,41 @@ const router = defineRouter(
         worker: true,
         handler: async (context) => [await context.client.finalizeSession(), context.session],
       }),
+      // The state itself, wherever a handler puts an object.
+      give: procedure({
+        worker: true,
+        handler: async ({ client, session: { state } }, { how }) => {
+          if (how === 'event') return client.sendEvent('room/tick', { state });
+          if (how === 'error') throw new WrpcError('No', { code: 409, details: { state } });
+          return how === 'nested' ? { list: [state] } : state;
+        },
+      }),
+      who: procedure({
+        worker: true,
+        handler: async ({ principal, session }) => {
+          seen.callers.push(principal?.id);
+          return { principal, isOwn: principal === session?.state };
+        },
+      }),
+      // The state it began with, written to once its client is somebody else.
+      swap: procedure({
+        worker: true,
+        handler: async ({ client, principal, session: { state } }, { token, id }) => {
+          const isOther = id ? await client.startSession(token, { id, visits: 1 }) : await client.restoreSession(token);
+          state.visits = 99;
+          delete state.id;
+          if (principal !== null) principal.late = true;
+          return isOther;
+        },
+      }),
+      late: procedure({
+        worker: true,
+        handler: async ({ client, session: { state } }) => {
+          await client.ask('room/name', {});
+          state.visits = 99;
+        },
+      }),
+      count: procedure({ worker: true, handler: async ({ principal }) => void principal.visits++ }),
     },
     room: {
       join: work(async ({ client }, { room }) => {
@@ -138,7 +173,7 @@ const router = defineRouter(
         return 'after';
       }),
       watch: work(async (context) => {
-        const { signal } = context.watch();
+        const { signal } = context.watch((principal) => seen.admitted.push(principal));
         signal.addEventListener('abort', () => seen.ended.push(signal.reason.name));
         return 'watching';
       }),
@@ -176,6 +211,13 @@ const router = defineRouter(
         process.exit(0);
       }),
       none: work(async () => 7, { kind: 'subscription' }),
+      mine: procedure.subscription({
+        worker: true,
+        handler: async function* ({ session: { state } }) {
+          yield state;
+          yield tracked(1, { state });
+        },
+      }),
     },
     file: {
       up: work(async ({ client }, { id }) => {

@@ -9,6 +9,7 @@
 // a handler of that thread's own (src/rpc/errors.js).
 
 const { WrpcError } = require('../errors.js');
+const { plainOf } = require('./values.js');
 
 // A cause of a cause of a cause: past it a chain is history nobody reads.
 const MAX_CAUSES = 3;
@@ -29,7 +30,7 @@ class WorkerError extends Error {
 // cloned would take the answer it belongs to with it.
 const cloneable = (value) => {
   try {
-    return structuredClone(value);
+    return structuredClone(plainOf(value));
   } catch {
     return undefined;
   }

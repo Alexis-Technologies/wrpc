@@ -75,6 +75,12 @@ const itemsRouter = (schemas = {}) =>
         http: { method: 'POST', path: '/hang' },
         handler: (context) => new Promise((resolve) => context.signal.addEventListener('abort', () => resolve('gone'))),
       }),
+      short: procedure({
+        ...PUBLIC,
+        http: { method: 'POST', path: '/short' },
+        timeout: 10,
+        handler: () => new Promise(() => {}),
+      }),
     },
   });
 
@@ -102,6 +108,7 @@ const carriers = {
           save: { http: { method: 'POST', path: '/items' } },
           fail: { http: { method: 'POST', path: '/fail' } },
           hang: { http: { method: 'POST', path: '/hang' } },
+          short: { http: { method: 'POST', path: '/short' } },
         },
       });
     },
@@ -214,6 +221,19 @@ describe('a call and its hooks', () => {
         ]);
       });
 
+      it("should pass the server's 408 through onTimeout as well as this end's", async (t) => {
+        const { call, trace } = await boot(t);
+        const args = argsOf({});
+        await assert.rejects(call('short', args), { code: 408 });
+        await traced(trace, [
+          ...sent('short', args),
+          ['preParsing', true, 'error'],
+          ['onTimeout', 408],
+          ['onError', 408],
+          ['onResponse', 'callback', 408, null],
+        ]);
+      });
+
       it('should end a call its caller took back with onRequestAbort', async (t) => {
         const { call, trace } = await boot(t);
         const args = argsOf({});
@@ -232,9 +252,10 @@ describe('a call and its hooks', () => {
   it('should end it on its own deadline with onTimeout, hooks included in the time', async (t) => {
     const trace = [];
     const { url } = await bootServer(t, { router: itemsRouter() });
-    const client = await connectClient(t, url, { hooks: recorder(trace) });
-    const args = { body: {} };
-    await assert.rejects(client.call('items/hang', args, { timeout: 40 }), { code: 408 });
+    // Not the call's own `timeout`: that one goes to the server as well, and
+    // whose clock is up first is anybody's guess.
+    const client = await connectClient(t, url, { callTimeout: 40, hooks: recorder(trace) });
+    await assert.rejects(client.call('items/hang', { body: {} }), { code: 408 });
     await waitFor(() => over(trace));
     assert.deepEqual(trace.slice(5), [
       ['onTimeout', 408],
@@ -253,6 +274,23 @@ describe('a call and its hooks', () => {
       trace.map(([phase]) => phase),
       ['onRequest', 'onTimeout', 'onError', 'onResponse'],
     );
+  });
+
+  it("should tell onTimeout of a call's own timeout once, whichever end's clock was up first", async (t) => {
+    const { url } = await bootServer(t, { router: itemsRouter() });
+    const heard = [];
+    const hooks = {
+      onTimeout: async () => void heard.push('onTimeout'),
+      onError: async () => void heard.push('onError'),
+    };
+    const client = await connectClient(t, url, { hooks });
+    // The bucket this end's deadline is in grows with it: past a few hundred
+    // milliseconds the server's word is nearly always the first.
+    for (const timeout of [20, 400]) {
+      heard.length = 0;
+      await assert.rejects(client.call('items/hang', { body: {} }, { timeout }), { code: 408 });
+      assert.deepEqual(heard, ['onTimeout', 'onError'], `${timeout} ms`);
+    }
   });
 
   it('should end what a closed connection carried with onRequestAbort', async (t) => {

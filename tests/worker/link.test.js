@@ -7,6 +7,7 @@ const { MessageChannel } = require('node:worker_threads');
 const { Link, Moved, HIGH_WATER_MARK, VALUE_WEIGHT } = require('../../src/worker/link.js');
 const { describeError, restoreError, unavailable } = require('../../src/worker/errors.js');
 const { WrpcError, ConfigError } = require('../../src/errors.js');
+const { createProxy } = require('../../src/rpc/sessions.js');
 const { waitFor } = require('../helpers/wait.js');
 const { recorder } = require('../helpers/recorder.js');
 
@@ -107,6 +108,24 @@ describe('Link', () => {
       [1, 3],
     );
     assert.strictEqual(opened.length, 1);
+  });
+
+  // The state of a session is a proxy, and structured clone refuses every one.
+  it('should post the plain copy of a value with a proxy in it, and move what was to be moved', async (t) => {
+    const { near, far } = linked(t);
+    far.serve.echo = (value) => ({ given: value, state: createProxy({ n: 1 }, null) });
+    const state = createProxy({ id: 'ada' }, null);
+    assert.deepStrictEqual(await near.request('echo', [state]), { given: [{ id: 'ada' }], state: { n: 1 } });
+    const opened = collect(far);
+    const bytes = new Uint8Array(1000).fill(7);
+    near.open('call', null).send(1, { state, bytes }, [bytes.buffer]);
+    await waitFor(() => opened[0]?.messages.length === 1, 'the value');
+    assert.deepStrictEqual(opened[0].messages[0][1], { state: { id: 'ada' }, bytes: new Uint8Array(1000).fill(7) });
+    assert.strictEqual(bytes.byteLength, 0, 'moved, once');
+    const kept = new Uint8Array(8);
+    const refused = () => near.open('call', { state, bytes: kept, fn() {} }, [kept.buffer]);
+    assert.throws(refused, { name: 'DataCloneError', message: /fn/ });
+    assert.strictEqual(kept.byteLength, 8, 'nothing of a value that was refused is moved');
   });
 
   it('should post a batch frame by frame where one of its frames cannot be cloned, and say which it was', async (t) => {
