@@ -98,6 +98,9 @@ narrower promise — see
 - **[Stability](./docs/reference/stability.md)** counts worker threads among the
   `@experimental` areas, six now: they may change in a minor. SECURITY.md names
   them among the surfaces where a report matters.
+- The examples of [rights](./docs/guide/auth.md#rights) with Kerberos refuse a
+  user without roles with a `403`: Kerberos throws on an empty list, which was a
+  `503`. The one for a page leaves a caller nobody signed in to the server.
 
 ### Tooling
 

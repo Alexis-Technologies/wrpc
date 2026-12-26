@@ -104,7 +104,10 @@ const server = new Server({
   sessions: { transport: bearerTransport() },
   auth: {
     // May this user do this kind of thing at all? Before the payload is parsed.
-    preAuthorize: (context, principal, authz) => kerberos.isAllowed({ principal, ...useOf(authz) }),
+    preAuthorize: (context, principal, authz) => {
+      if (principal.roles.length === 0) return false; // Kerberos throws on it: a 503, not a 403
+      return kerberos.isAllowed({ principal, ...useOf(authz) });
+    },
     // May they do it to this very record? With the validated args.
     authorize: async (context, principal, authz, args) => {
       const record = await records.findById(args.id);
@@ -221,6 +224,8 @@ Either may be left out, and both follow the same rules:
   bug or an outage: nothing runs, and the answer is a `503` `undecided` — one a
   client's [`retry`](./client) and a queue take for another try, where a `403` is
   for good. `auth.authorize.failed` says which `stage` threw, once in ten seconds.
+  A policy engine may throw where you mean a no — Kerberos does for a user
+  without roles — so answer `false` for that yourself.
   One with a `code` is the function's own answer — a `404` for a record whose
   existence is nobody's business. Inside fastify a `statusCode` counts too.
 - What `authorize` loads it can leave on `context.state` for the handler.

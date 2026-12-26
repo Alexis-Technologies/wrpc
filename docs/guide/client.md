@@ -469,8 +469,11 @@ one module serves both ends:
 
 ```js
 // shared/access.js
-export const preAuthorize = (context, principal, authz, extra) =>
-  kerberos.isAllowed({ principal, resource: resourceOf(authz, extra.args), action: authz.action });
+export const preAuthorize = (context, principal, authz, extra) => {
+  if (principal === null) return undefined; // a page nobody signed in to: the server says 401
+  if (principal.roles.length === 0) return false; // Kerberos throws on it
+  return kerberos.isAllowed({ principal, resource: resourceOf(authz, extra.args), action: authz.action });
+};
 
 // the page
 const client = await connect(url, {
@@ -478,7 +481,7 @@ const client = await connect(url, {
   // What only a page knows: the record it has loaded already.
   authorize: (context, principal, authz, args) => {
     const patient = cache.get(args.id);
-    if (patient === undefined) return undefined; // the server knows
+    if (principal === null || patient === undefined) return undefined; // the server knows
     return kerberos.isAllowed({ principal, resource: toResource(patient), action: authz.action });
   },
   principal: () => session.user,
