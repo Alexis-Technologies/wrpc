@@ -232,9 +232,10 @@ describe('a call and its hooks', () => {
   it('should end it on its own deadline with onTimeout, hooks included in the time', async (t) => {
     const trace = [];
     const { url } = await bootServer(t, { router: itemsRouter() });
-    const client = await connectClient(t, url, { hooks: recorder(trace) });
-    const args = { body: {} };
-    await assert.rejects(client.call('items/hang', args, { timeout: 40 }), { code: 408 });
+    // Not the call's own `timeout`: that one goes to the server as well, whose
+    // 408 is now and then here before this end's clock is up.
+    const client = await connectClient(t, url, { callTimeout: 40, hooks: recorder(trace) });
+    await assert.rejects(client.call('items/hang', { body: {} }), { code: 408 });
     await waitFor(() => over(trace));
     assert.deepEqual(trace.slice(5), [
       ['onTimeout', 408],
