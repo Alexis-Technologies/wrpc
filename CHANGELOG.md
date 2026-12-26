@@ -109,6 +109,7 @@ narrower promise — see
 - `src/worker` has a coverage floor, `bench/worker-link.js`,
   `bench/worker-pool.js` and `bench/worker-listen.js` measure it, and `piscina`
   is a devDependency, for the tests only.
+- **The skills are alexiskills 1.4.0**, which describe wRPC 4.0 and Kerberos 5.0.
 
 ## [4.0.0] - 2026-12-25
 
