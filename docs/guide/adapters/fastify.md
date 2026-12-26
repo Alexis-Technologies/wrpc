@@ -511,6 +511,176 @@ fastify.get('/internal/health', { config: { wrpc: false } }, handler);  // opt o
 - Mirrored calls are calls only — no subscriptions or binary streams — and
   `fastify.inject` makes this a colder path than a native procedure.
 
+## Worker threads <Badge type="warning" text="experimental" /> {#worker-threads}
+
+A handler that computes for 300 ms holds every route of the instance for as
+long, wRPC's and yours alike. [Worker threads](../workers) and fastify go
+together in two ways:
+
+| You have | Then |
+| --- | --- |
+| Handlers that wait: a database, another service | Neither. One event loop does thousands of them |
+| A few handlers that compute for more than a few milliseconds | [They go to a group](#handlers-in-a-group), and fastify stays in the one thread it has |
+| A core that is full with ordinary traffic | [Fastify in every thread](#fastify-in-every-thread), or more processes |
+
+### Handlers in a group {#handlers-in-a-group}
+
+The router is loaded twice, by fastify and by each thread. The threads have no
+fastify in them:
+
+```js
+// router.js
+const { defineRouter, procedure } = require('@alexify/wrpc');
+const { buildReport } = require('./reports.js');
+
+module.exports = defineRouter({
+  reports: {
+    build: procedure({
+      access: 'session',
+      worker: { exclusive: true }, // it computes: a thread to itself
+      timeout: 30_000,
+      handler: async (context, { year }) => buildReport(year, context.principal?.id),
+    }),
+  },
+});
+```
+
+```js
+// cpu.js: what a thread of the group is
+const { serveWorker } = require('@alexify/wrpc/worker');
+
+module.exports = serveWorker({ router: require('./router.js') });
+```
+
+```js
+// app.js
+const { bearerTransport } = require('@alexify/wrpc/auth');
+const { wrpcFastify } = require('@alexify/wrpc/fastify');
+const { createWorkers } = require('@alexify/wrpc/worker');
+const router = require('./router.js');
+const { verifyJwt } = require('./jwt.js');
+
+const fastify = require('fastify')({ logger: true });
+fastify.decorateRequest('user', null);
+fastify.decorate('authenticate', async (request) => {
+  request.user = await verifyJwt(request.headers.authorization); // { id, roles, … } or a 401
+});
+
+const threads = createWorkers(
+  { cpu: { file: require.resolve('./cpu.js'), size: 3 } },
+  { logger: fastify.log },
+);
+fastify.addHook('onReady', async () => { await threads.start(); });
+fastify.addHook('onClose', async () => { await threads.close({ drain: 5_000 }); });
+
+await fastify.register(wrpcFastify, {
+  router,
+  workers: threads,
+  drain: 10_000,
+  sessions: { transport: bearerTransport() },
+  auth: {
+    authenticate: async (context) => {
+      await fastify.authenticate(context.request);
+      return context.request.user; // context.principal, in the thread too
+    },
+  },
+});
+
+fastify.get('/health/ready', async (request, reply) => {
+  reply.code(threads.healthy ? 200 : 503);
+  return { ready: threads.healthy };
+});
+
+await fastify.listen({ port: 8000 });
+```
+
+Nothing changes for the client, and a procedure with an
+[`http` mapping](#declarative-rest-routes) runs in the group as well. In ES
+modules the file of a group is `new URL('./cpu.js', import.meta.url)`, and what
+it exports is its default export.
+
+- **Start the groups in `onReady`.** The plugin is registered by then, so a
+  procedure that `cpu.js` lacks fails `listen()` and not the first call.
+- **Close them in `onClose`.** The plugin's `drain` comes first, on `preClose`:
+  the calls of clients are over before their threads go.
+- **The instance does not come along.** In a thread
+  [`context.request`](#request-user) is `null` and there is no `fastify.db`:
+  who is calling is `context.principal`, and what a handler needs is opened in
+  `cpu.js` and closed in its [`onStop`](../workers#life). The hooks, the rights
+  and the validation stay with fastify.
+
+A route of your own gives the group the same work with
+[`run()`](../workers#run):
+
+```js
+fastify.get('/reports/:year', { onRequest: fastify.authenticate }, async (request) =>
+  threads.pool('cpu').run(
+    'reports/build',
+    { year: Number(request.params.year) },
+    { exclusive: true, timeout: 30_000 },
+  ));
+```
+
+`run()` checks the arguments and nothing else: no hook, right or session stands
+in front of it, so the route has its own `onRequest`. It does not read the
+procedure's `worker` and `timeout` either: both are said again.
+
+### Fastify in every thread {#fastify-in-every-thread}
+
+A group that [listens](../workers#network) has a fastify in each of its threads.
+The thread that created them serves nothing: it watches over them and keeps what
+they share.
+
+```js
+// main.js
+const { createWorkers } = require('@alexify/wrpc/worker');
+
+const threads = createWorkers({
+  web: { file: require.resolve('./web.js'), size: 4, listen: { port: 8000 } },
+  cpu: { file: require.resolve('./cpu.js'), size: 3 },
+});
+await threads.start();
+process.once('SIGTERM', () => threads.close({ drain: 10_000 }));
+```
+
+```js
+// web.js
+const { wrpcFastify } = require('@alexify/wrpc/fastify');
+const { serveWorker } = require('@alexify/wrpc/worker');
+const router = require('./router.js');
+
+module.exports = serveWorker(async (host) => {
+  const fastify = require('fastify')({ logger: true });
+  // your hooks, routes and `auth`, as in app.js
+  await fastify.register(wrpcFastify, {
+    router,
+    workers: host.workers, // what computes goes to `cpu` from here too
+    drain: 10_000,
+    ...host.shared, // one session store, and rooms that span the threads
+  });
+  await fastify.ready();
+  return {
+    rpc: fastify.wrpc,
+    listen: () => fastify.listen(host.listen),
+    close: () => fastify.close(),
+  };
+});
+```
+
+- **One port for all of them** takes Linux and Node.js 22.12 or later. On a
+  developer's macOS use `size: 1`, or a port for each thread:
+  `listen: { ports: [8001, 8002] }`.
+- **`host: '0.0.0.0'`** belongs in `listen` where fastify needs it, a container
+  for one: `host.listen` is what `fastify.listen()` is given.
+- **`drain` is said twice.** `fastify.close()` takes none, so the plugin has its
+  own, no longer than the group's.
+- **Options of `sessions`** go beside the shared store and not in its place:
+  `sessions: { ...host.shared.sessions, transport: bearerTransport() }`, after
+  `...host.shared`.
+
+What the threads have in common, and what each keeps to itself, is in
+[One application in several threads](../workers#shared).
+
 ## Shutdown
 
 `fastify.close()` is enough: the plugin closes the core and the engine on
@@ -518,6 +688,10 @@ fastify's `preClose` hook.
 Calls in flight get the plugin's `drain` option (milliseconds, 0 by default) to
 finish in first — [`Server#close({ drain })`](../production#graceful-shutdown)
 under fastify: `register(wrpcFastify, { router, drain: 10_000 })`.
+
+What stops the process has to wait for longer than that. Under `fastify start`
+it is `FASTIFY_CLOSE_GRACE_DELAY`, 500 ms by default: set it above the plugin's
+`drain` and that of the [groups](#handlers-in-a-group) together.
 
 ## Types
 

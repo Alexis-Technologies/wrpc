@@ -66,7 +66,7 @@ Key facts:
 - [WebTransport](https://wrpc.vercel.app/guide/wt): wRPC over HTTP/3 — streams without head-of-line blocking, unreliable events, WebSocket fallback, an injected HTTP/3 host (experimental).
 - [Wire codec](https://wrpc.vercel.app/guide/codec): Replacing the JSON framing with your own codec on both ends.
 - [uWebSockets.js](https://wrpc.vercel.app/guide/adapters/uws): The standalone engine and what it changes.
-- [Fastify](https://wrpc.vercel.app/guide/adapters/fastify): The plugin, both backends, hook ordering, handshakes through fastify's hooks, `context.request`, REST without wRPC for an emergency, shutdown.
+- [Fastify](https://wrpc.vercel.app/guide/adapters/fastify): The plugin, both backends, hook ordering, handshakes through fastify's hooks, `context.request`, REST without wRPC for an emergency, worker threads, shutdown.
 - [Express](https://wrpc.vercel.app/guide/adapters/express): Middleware that owns no listener; driving upgrades by hand.
 
 ## Operations

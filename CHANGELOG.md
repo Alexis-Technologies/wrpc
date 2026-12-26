@@ -91,7 +91,9 @@ narrower promise — see
   call leaves the connection's thread, [Production](./docs/guide/production.md)
   how such a process is stopped and what `healthy` says,
   [Telemetry](./docs/guide/telemetry.md#worker-utilization) how busy a thread
-  is, [Logging](./docs/guide/logging.md#worker-threads) the lines they write.
+  is, [Logging](./docs/guide/logging.md#worker-threads) the lines they write,
+  [Fastify](./docs/guide/adapters/fastify.md#worker-threads) both ways to use
+  them inside a fastify application.
   `examples/workers` is the whole of it in four files.
 - **[Stability](./docs/reference/stability.md)** counts worker threads among the
   `@experimental` areas, six now: they may change in a minor. SECURITY.md names

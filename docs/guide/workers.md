@@ -224,6 +224,9 @@ module.exports = serveWorker(async (host) => {
 });
 ```
 
+[Fastify](./adapters/fastify#worker-threads) has the whole of it: its
+authentication, its `drain`, its routes, and handlers in a group beside it.
+
 On four threads a call that does nothing is answered 2.2 times as often as on
 one, a call that computes for a millisecond 4.0 times (`bench/worker-listen.js`,
 a port for each thread, M3 Max).
