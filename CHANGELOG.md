@@ -13,6 +13,28 @@ narrower promise — see
 
 ### Changed (breaking)
 
+### Fixed
+
+- **Every procedure with `worker` was a `500` under `auth` without an
+  `authenticate` function** — `auth: true`, or an `authorize` or a `preAuthorize`
+  alone. `context.principal` is then the state of the session, a proxy, and no
+  proxy can be cloned. In the thread it is `context.session.state` now, as it is
+  without `worker`, and what is set on it is set on the session. An
+  `authenticate` that answers a copy, the way around it, is no longer needed, and
+  works as it did.
+- **The state of a session could not leave a thread, or enter one, by any other
+  way**: answered by a handler, in an event or a value of a feed it was a `500`,
+  as it was where a hook had left it in `context.state`;
+  `context.watch(onAdmitted)` in a thread was never told of a role that changed;
+  and over `host.shared` a `startSession(token, session.state)`, a renewed token,
+  was never stored. It goes as the plain object it stands for.
+- **A handler in a thread could write to another user's session.** A
+  `session.state` it kept while its client signed in as somebody else wrote to
+  the session of the new one. It writes to the one it was read of, as without
+  `worker`: one that is over saves nothing.
+- **The guide's `authenticate` answered a `500` to a token the store does not
+  know**, where it is a `401`: it read `principal.id` of a `null`.
+
 ## [4.1.0] - 2026-12-26
 
 ### Added

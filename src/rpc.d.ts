@@ -643,6 +643,11 @@ export interface WorkerContext {
   readonly procedure: Procedure | null;
   readonly meta: ClientMeta;
   readonly callMeta: Readonly<Record<string, unknown>>;
+  /**
+   * `session.state` itself where the call was admitted by its connection's
+   * session and no `authenticate` function answered another: what is set on it
+   * is set on the session. Else a copy.
+   */
   readonly principal: Principal | null;
   readonly request: null;
   /** What outlives the call: without one, nothing more can be said for its client once it was answered. */

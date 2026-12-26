@@ -88,13 +88,16 @@ computation of another one.
 
 The context is the call's, as copies: structured clone keeps a `Date`, a
 `Map`, a `BigInt` and bytes, and refuses a function. A value that cannot be
-cloned fails the call with a `500` that names it in your log.
+cloned fails the call with a `500` that names it in your log. The state of a
+session, a proxy, is no such value: wherever it stands — in a result, an event,
+`context.state` — it goes as the plain object it stands for.
 
 | `context` in a thread | |
 | --- | --- |
-| `args`, `callMeta`, `meta`, `principal`, `state`, `method` | Copies |
+| `args`, `callMeta`, `meta`, `state`, `method` | Copies |
 | `signal`, `log`, `uuid` | As ever; the call's trace goes on in the thread's span |
-| `session.state` | A copy. What you set on it — a key of it, not something inside one — is set on the session before the call is answered |
+| `session.state` | A copy. What you set on it — a key of it, not something inside one — is set on that session before the call is answered. Kept across a sign-in it is still the state of the one before |
+| `principal` | As here: `session.state` itself where [`auth`](./auth#who-the-caller-is) admitted the call by its connection's session and no `authenticate` function answered another. Of a function of yours, or of the credential a packet brought, a copy: what you set on it stays in the thread |
 | `client.sendEvent()`, `http.setHeader()`, `http.status()` | Done where the client is, in order, before the answer |
 | `client.ask()`, `join()`, `leave()`, `startSession()`, …, `context.join()`, `server.to(room).emit()`, `server.sendTo()` | The same, and they answer a **promise** |
 | `client.createStream()`, `getStream()` | A promise of the stream; the rest is as ever, backpressure included |

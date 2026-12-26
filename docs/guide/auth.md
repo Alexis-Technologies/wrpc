@@ -171,11 +171,17 @@ three failures in a row it is rested for the whole host and then asked once.
 ```js
 auth: {
   authenticate: async (context, { principal }) => {
+    if (principal === null) return null; // a token the store does not know
     const user = await users.findById(principal.id); // fresh roles, on every call
     return user && !user.blocked ? { id: user.id, roles: user.roles, expiresAt: principal.expiresAt } : null;
   },
 }
 ```
+
+`null` is the one answer that says nobody. Any object is somebody, an empty one
+included, and `principal` is `null` for a token the store does not know: a
+function that answers `{ ...principal }` without looking lets every such token
+in as `{}`.
 
 A packet carries a credential of its own in `auth` (the client's
 [`credential`](./client#refreshing-a-credential) option), and a [REST](./rest)
