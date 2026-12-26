@@ -13,6 +13,107 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.1.0] - 2026-12-26
+
+### Added
+
+- **The threads of a server process, `@alexify/wrpc/worker`**
+  (`@experimental`). `createWorkers({ cpu: { file, size } })` describes them
+  in one place, a group by its name, and `start()` brings them up together:
+  all of them, or none and a `WorkerError` that says what the first said.
+  What a group's file exports is `serveWorker({ router })`. Work is given to
+  the least busy thread, up to `concurrency` calls of it; an exclusive call
+  waits for one it has to itself, and a stream of shared ones cannot hold it
+  off. A thread that dies fails what it was doing at once, with a `503`
+  (`details.reason: 'worker-lost'`), and is replaced — immediately the first
+  time, after a pause that doubles when it goes on dying. One whose work is
+  overdue and that does not even answer is replaced as well. `restart()`
+  replaces the threads one by one, each once the next is ready.
+- **A handler in a group of threads**: `procedure({ worker: true })`, or
+  `worker: { group, exclusive }`, and `workers: threads` on the server. The
+  whole lifecycle stays with the connection and the handler alone is sent
+  away, with a `WorkerContext`: copies of what it reads, and events, rooms,
+  asks, streams, subscriptions, the session's state and an endpoint's headers
+  done where the client is. Calls share a thread; `exclusive: true` is for
+  one that computes, and one that should have been is named by
+  `worker.blocked`. `worker: { file, name }` runs the export of a file,
+  `transfer(value, [buffers])` hands a result over without a copy, and
+  `threads.pool('cpu').run('images/resize', args)` runs a procedure for code
+  that has no client. A group that lacks what is to run in it, a file that
+  does not load included, fails the start. Who waits for a thread does so for
+  `queue: { timeout }`, 30 s, and is a `503` past it.
+- **A group over your Piscina, `@alexify/wrpc/worker/piscina`**:
+  `createPiscinaPool({ piscina, file, links })` in the place of a group. Each
+  call is a task of the instance you hand over, beside your own; `links`
+  threads are held for subscriptions and sessions. A cancelled call is told so
+  and keeps its thread — Piscina's abort, which ends it, is left for one that
+  does not answer. `piscina` stays yours to install, configure and close.
+- **The network in every thread**: a group with `listen: { port }` has a server
+  in each of its threads, `serveWorker((host) => new Server({ router,
+  ...host.listen, ...host.shared }))` — or fastify, or express. They share one
+  port where the kernel deals connections out (Linux, Node.js 22.12 or later)
+  and take `ports`, one for each, elsewhere. They listen once every group can
+  work, stop first, are replaced by `restart()` each once the next one
+  listens, and are asked all the time whether they are alive. `Server` takes
+  `reusePort` for it.
+- **One application in several threads**: `host.shared` gives the server each
+  thread builds one session store, one backplane and an `instanceId` of its
+  own, so that a cookie, a room, an ask and a `server.rpc.revoke()` are good in
+  all of them. Both live in the thread that created the groups, and
+  `createWorkers(groups, { sessions, backplane })` puts Redis there — one
+  connection for a process, not for a thread. `generateId` makes the ids of
+  the instances. A POST for an event stream that another thread holds is
+  answered there (`rpc.streamHost`).
+- **Metrics of the groups**: `createWorkers(groups, { telemetry })` counts
+  their threads, the work they have, who waits and for how long, deaths — and
+  of what — and refusals (`wrpc.worker.*`). `pool.threads` says how busy the
+  loop of each is, and a handler, a feed and a `run()` have a span in their
+  thread, part of the trace they were asked for in.
+- **The `worker` client transport**, registered by that subpath: a client of a
+  server in another thread. `connect('worker://cpu', { transport: 'worker',
+  workers })` holds a session with one thread of the group — calls, events,
+  subscriptions, streams, a negotiated codec — and finds another when that
+  one dies; `mode: 'stateless'` sends every request to the least busy one.
+  A thread reaches the other groups through `host.workers`, over a port the
+  two are given to themselves, and `serveWorker(...)` in the place of a group
+  makes one of the thread that created them. Who a client is comes from its
+  `headers`, or from a `session` its caller vouches for.
+- **`RpcServer.attach(transport, { session })`** gives a session that comes
+  without a `token` the client's id for one, so that no two connections share
+  it: a sign-out, or a revocation, is the end of whoever has the token.
+
+### Documentation
+
+- **[Worker threads](./docs/guide/workers.md)** has a guide of its own: a handler
+  in a group, a service in a thread, a server in every thread, what the threads
+  have in common and what they do not, Piscina, which of them to take, and the
+  life of a group. [Architecture](./docs/guide/architecture.md) shows where a
+  call leaves the connection's thread, [Production](./docs/guide/production.md)
+  how such a process is stopped and what `healthy` says,
+  [Telemetry](./docs/guide/telemetry.md#worker-utilization) how busy a thread
+  is, [Logging](./docs/guide/logging.md#worker-threads) the lines they write,
+  [Fastify](./docs/guide/adapters/fastify.md#worker-threads) both ways to use
+  them inside a fastify application.
+  `examples/workers` is the whole of it in four files.
+- **[Stability](./docs/reference/stability.md)** counts worker threads among the
+  `@experimental` areas, six now: they may change in a minor. SECURITY.md names
+  them among the surfaces where a report matters.
+- The examples of [rights](./docs/guide/auth.md#rights) with Kerberos refuse a
+  user without roles with a `403`: Kerberos throws on an empty list, which was a
+  `503`. The one for a page leaves a caller nobody signed in to the server.
+
+### Tooling
+
+- **One contract for every kind of group** (`tests/worker/pool-contract.js`):
+  wRPC's own threads, the thread that made the groups, and Piscina under each of
+  its three `atomics`. The `worker` transport passes the lifecycle, hostile hooks
+  and rights contracts of every carrier, and the adapters' specification runs
+  once more with its server in a thread.
+- `src/worker` has a coverage floor, `bench/worker-link.js`,
+  `bench/worker-pool.js` and `bench/worker-listen.js` measure it, and `piscina`
+  is a devDependency, for the tests only.
+- **The skills are alexiskills 1.4.0**, which describe wRPC 4.0 and Kerberos 5.0.
+
 ## [4.0.0] - 2026-12-25
 
 ### Added
@@ -6742,7 +6843,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...HEAD
+[4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...v4.0.0
 [3.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v2.2.0...v3.0.0

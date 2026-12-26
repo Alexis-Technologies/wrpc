@@ -134,20 +134,22 @@ then gzipped):
 | Entry | min | min+gzip | budget |
 | ----- | ---:| --------:| ------:|
 | `@alexify/wrpc` — browser (client, streams, chunks) | 146.0 KB | **49.7 KB** | 50.0 KB |
-| `@alexify/wrpc` — node (client + server) | 473.5 KB | 161.9 KB | — |
+| `@alexify/wrpc` — node (client + server) | 474.9 KB | 162.4 KB | — |
 | `@alexify/wrpc/ws` (WebSocket engine) | 40.1 KB | 14.1 KB | — |
 | `@alexify/wrpc/engine` (engine port) | 40.6 KB | 14.3 KB | — |
 | `@alexify/wrpc/uws` (uWebSockets.js adapter) | 65.9 KB | 24.3 KB | — |
-| `@alexify/wrpc/fastify` | 391.2 KB | 135.3 KB | — |
-| `@alexify/wrpc/express` | 362.1 KB | 124.7 KB | — |
+| `@alexify/wrpc/fastify` | 392.7 KB | 135.8 KB | — |
+| `@alexify/wrpc/express` | 363.3 KB | 125.1 KB | — |
 | `@alexify/wrpc/scaling` (rooms backplane) | 8.3 KB | 3.2 KB | — |
-| `@alexify/wrpc/broker` (broker core, memory broker) | 285.9 KB | 99.9 KB | — |
+| `@alexify/wrpc/broker` (broker core, memory broker) | 286.4 KB | 100.1 KB | — |
 | `@alexify/wrpc/broker/redis` | 41.6 KB | 15.7 KB | — |
 | `@alexify/wrpc/broker/nats` | 39.5 KB | 14.8 KB | — |
 | `@alexify/wrpc/broker/amqp` | 43.4 KB | 16.0 KB | — |
 | `@alexify/wrpc/broker/kafka` | 36.7 KB | 13.7 KB | — |
+| `@alexify/wrpc/worker` (worker threads) | 453.7 KB | 156.0 KB | — |
+| `@alexify/wrpc/worker/piscina` | 80.0 KB | 28.7 KB | — |
 | `@alexify/wrpc/sse` — browser (client transport) | 150.2 KB | **51.3 KB** | 52.0 KB |
-| `@alexify/wrpc/sse` — node | 251.0 KB | 85.9 KB | — |
+| `@alexify/wrpc/sse` — node | 251.5 KB | 86.0 KB | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.8 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` (token strategies) | 6.2 KB | **2.7 KB** | 3.0 KB |
 | `@alexify/wrpc/auth/gate` (the per-call auth gate, for a PeerHost) | 23.6 KB | **8.5 KB** | 9.0 KB |
@@ -155,8 +157,8 @@ then gzipped):
 | `@alexify/wrpc/protoarray` (the protoarray packet codec) | 86.4 KB | **21.2 KB** | 22.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 34.4 KB | **12.4 KB** | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 48.9 KB | 17.8 KB | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 284.9 KB | **95.4 KB** | 96.0 KB |
-| `@alexify/wrpc/webrtc` — node | 299.0 KB | 99.9 KB | — |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 285.3 KB | **95.5 KB** | 96.0 KB |
+| `@alexify/wrpc/webrtc` — node | 299.5 KB | 100.0 KB | — |
 | `@alexify/wrpc/wt` (WebTransport server half) | 75.2 KB | 26.8 KB | — |
 
 The Node-only rows are reported for visibility into what each subpath pulls in
@@ -252,6 +254,7 @@ for await (const message of client.api.chat.onMessage.iterate()) {
 | **REST** | [Declarative endpoints](https://wrpc.vercel.app/guide/rest) on the same procedures — verb, path, status, fastify-shaped schemas, `/vN` version paths, OpenAPI via [`wrpc types --openapi`](https://wrpc.vercel.app/guide/cli) |
 | **Sessions & auth** | [Cookie-backed sessions](https://wrpc.vercel.app/guide/sessions) restored on reconnect, pluggable store, CSRF-aware REST dispatch; [bearer/payload token carriers, client stores and the authenticate/refresh lifecycle](https://wrpc.vercel.app/guide/auth) |
 | **Scaling** | [Rooms backplane](https://wrpc.vercel.app/guide/scaling) over any pub/sub; Redis and in-memory adapters included; [cluster layer](https://wrpc.vercel.app/guide/cluster) — replicated presence (`count` with no round-trip), `fetchClients`, cross-instance commands, node-to-node ask |
+| **Worker threads** | [Groups of threads](https://wrpc.vercel.app/guide/workers) described in one place (experimental): a handler that computes runs in another thread with the rest of its call where the connection is, a server in every thread on one port, services reached by the name of their group; wRPC's own threads or your Piscina |
 | **Message brokers** | [Broker-agnostic capabilities](https://wrpc.vercel.app/guide/brokers) (backplane, log, queue, direct) with adapters for [Redis](https://wrpc.vercel.app/guide/brokers/redis), [NATS](https://wrpc.vercel.app/guide/brokers/nats), [RabbitMQ](https://wrpc.vercel.app/guide/brokers/amqp) and [Kafka](https://wrpc.vercel.app/guide/brokers/kafka), every client injected: [durable feeds](https://wrpc.vercel.app/guide/brokers/feeds) that resume on any instance, [queue consumers](https://wrpc.vercel.app/guide/brokers/consumers) into procedures with retry and dead-lettering, and [RPC between services](https://wrpc.vercel.app/guide/brokers/rpc) over the broker (experimental) |
 | **Transports** | WebSocket, plain HTTP, [Server-Sent Events](https://wrpc.vercel.app/guide/sse), a worker `MessagePort` (Service Worker or SharedWorker), [WebRTC data channels](https://wrpc.vercel.app/guide/webrtc) between browsers (symmetric peers, mesh, built-in or pluggable signaling, stable app-level identity, [server-signed trust assertions](https://wrpc.vercel.app/guide/webrtc-trust)); [WebTransport](https://wrpc.vercel.app/guide/wt) over HTTP/3 (experimental; WebSocket as the fallback, sessions from an injected host); [pluggable wire codec](https://wrpc.vercel.app/guide/codec) and [request metadata](https://wrpc.vercel.app/guide/metadata) (`x-wrpc-meta-<key>`); [compression](https://wrpc.vercel.app/guide/compression) on every wire, off by default — performance first; deflate, Brotli, zstd or your own codec, negotiated as a preference list |
 | **Hosts** | Batteries-included [server](https://wrpc.vercel.app/guide/server), or [fastify](https://wrpc.vercel.app/guide/adapters/fastify) / [express](https://wrpc.vercel.app/guide/adapters/express) / [uWebSockets.js](https://wrpc.vercel.app/guide/adapters/uws) / bare `node:http` |

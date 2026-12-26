@@ -226,6 +226,7 @@ const RPC_OPTION_KEYS = new Set([
   'queueBefore',
   'eventOrder',
   'acceptRpc',
+  'workers',
 ]);
 
 // The transport a socket attached with `meta.kind` gets: a registered
@@ -583,6 +584,13 @@ class RpcServer extends Emitter {
    * WebTransport session — run through its hooks.
    */
   viewRequest = null;
+  /**
+   * Set by whoever runs several servers behind one port — a group of worker
+   * threads: `opened(id)` and `closed(id)` hear of this one's event streams,
+   * and `forward(id, call)` has another one answer a POST for a stream of
+   * its own, false where nobody holds it (src/worker/shared.js).
+   */
+  streamHost = null;
   handshake = null;
   // `acceptRpc`: whether packets are taken at all. Its declared REST routes
   // are not RPC, and answer either way.
@@ -639,6 +647,7 @@ class RpcServer extends Emitter {
       queueBefore,
       eventOrder,
       acceptRpc = true,
+      workers = null,
     } = options;
     // The host's level of the validator and serializer settings and of the
     // hooks (src/rpc/settings.js): under every router, unit and procedure.
@@ -653,6 +662,9 @@ class RpcServer extends Emitter {
       throw new ConfigError('RpcServer: options.acceptRpc must be a boolean or a function that answers one');
     }
     this.#acceptRpc = acceptRpc;
+    if (workers !== null && typeof workers.runner !== 'function') {
+      throw new ConfigError('RpcServer: options.workers must come from createWorkers(), or be host.workers');
+    }
     // The cap on peer-declared metadata (the ws wrpc_h query parameter and
     // the per-packet meta field), measured on the encoded input.
     this.#metaMax = Number.isInteger(metaMaxBytes) && metaMaxBytes > 0 ? metaMaxBytes : DEFAULT_META_MAX;
@@ -787,7 +799,7 @@ class RpcServer extends Emitter {
     };
     this.#maxMessage = maxMessageOf(maxMessage, 'RpcServer');
     this.#router = this.#withIntrospection(router, introspection).bindHost(
-      { settings: hostSettings, hooks },
+      { settings: hostSettings, hooks, workers },
       'RpcServer: options.hooks',
     );
     const disabled = this.#router.disabledHooks();
@@ -832,6 +844,7 @@ class RpcServer extends Emitter {
             otel: this.#otel,
             addClient,
             channelKey,
+            observe: (id, isOpen) => (isOpen ? this.streamHost?.opened(id) : this.streamHost?.closed(id)),
           });
   }
 
@@ -2023,7 +2036,8 @@ class RpcServer extends Emitter {
    * Two ways to give the client an identity, mutually exclusive:
    * - `session`: a pseudo-session object the host vouches for (a broker
    *   binding's service identity, the PeerHost `trust` pattern). Assigned
-   *   before the onConnect hooks run, so a hook already sees it.
+   *   before the onConnect hooks run, so a hook already sees it. Its
+   *   `token` is the client's id unless it brings one.
    * - `request: { headers, url, remoteAddress }`: what the peer presented,
    *   restored through the configured token carrier exactly as
    *   attachSocket does — a bearer token riding a broker header restores a
@@ -2072,7 +2086,10 @@ class RpcServer extends Emitter {
     let restore = null;
     if (session !== null) {
       restore = (client) => {
-        client.session = session;
+        // Vouched for without a token, it goes by the connection: a sign-out
+        // and a revocation look sessions up by theirs, and one that several
+        // peers share is the end of all of them.
+        client.session = session.token === undefined ? { ...session, token: client.id } : session;
         return Promise.resolve(true);
       };
     } else if (request !== null) {
@@ -2229,7 +2246,7 @@ class RpcServer extends Emitter {
   // `headers` are the same CORS-bearing response headers every other HTTP
   // answer carries: without them a browser on another origin cannot read
   // this response at all, which makes cross-origin SSE impossible.
-  #handleChannelPost(call, channelRef, headers) {
+  #handleChannelPost(call, channelRef, headers, isForwarded = false) {
     // Channel POSTs answer packet-mode bodies, so the packet codec's type.
     if (this.#codec?.contentType) headers = { ...headers, 'Content-Type': this.#codec.contentType };
     const ref = splitChannelRef(channelRef);
@@ -2238,6 +2255,13 @@ class RpcServer extends Emitter {
       const body = Buffer.from(this.#codec ? this.#codec.encode(packet) : JSON.stringify(packet));
       call.respond({ status, headers: { ...headers, 'Content-Length': body.length }, body });
     };
+    // Not this server's, where several stand behind one port: the one that
+    // holds the channel reads the secret and the cookie, and answers.
+    if (channel === null && ref !== null && this.streamHost !== null && !isForwarded) {
+      const answer = () => this.#handleChannelPost(call, channelRef, headers, true);
+      this.streamHost.forward(ref.id, call).then((isAnswered) => isAnswered || answer(), answer);
+      return;
+    }
     if (!channel || !this.#sse.holds(channel, ref.secret)) {
       // 409, matching the events endpoint: "this channel is gone" is the
       // signal the client recovers from by starting a fresh channel — and

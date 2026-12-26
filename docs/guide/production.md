@@ -47,6 +47,15 @@ it is ended by the close that follows. Size `drain` against your slowest
 
 Without `drain`, the same sequence runs with a zero-length window.
 
+A process with [worker threads](./workers#network) is stopped by the one that
+started them — signals reach no other. `threads.close({ drain })` closes the
+servers of the threads first, by the sequence above, and then the groups that
+work for them:
+
+```js
+process.once('SIGTERM', () => threads.close({ drain: 10_000 }));
+```
+
 ## Health checks
 
 Point liveness at the process and readiness at the listener. Because intake
@@ -65,6 +74,10 @@ With a [standalone engine](../reference/engine#hosted-vs-standalone)
 `null`, and `server.httpServer.address()` throws. `server.address()` covers
 both shapes.
 :::
+
+Of worker threads `threads.healthy` tells: `false` until every group is up,
+and while one has no thread that stays up. It comes back by itself once the
+thread that kept dying has worked for `restart.max`.
 
 ## Naming the instance
 
@@ -116,6 +129,8 @@ counter-based generator still starts where you expect.
 | [SSE](./sse) channel id | `generateId` on the server | Server-minted and never read from the request. An *identifier*, not a credential: the channel's secret is drawn by the server separately, so a counter is fine here |
 | Packet, subscription and stream ids on the client | `generateId` on the [client](./client) | Also the [broker transport's](./brokers/rpc) session and correlation ids |
 | Peer ids and the signaling `instance` | `generateId` on [`wrpcSignaler`](./webrtc) / `PeerHost` | |
+| The `instanceId` of [worker threads](./workers#shared) | `generateId` on `createWorkers()` | Every other id of a thread is made by the server in it: a function does not travel, so each is given its own |
+| The token of a session a worker client is [vouched for](./workers#service) with | `generateId` on the thread's server | The client's id: a name, no credential, and in no store |
 | Consumer names, inboxes, message ids, group ids | `generateId` on each [broker adapter](./brokers) | Used verbatim — wRPC never truncates it |
 | **Session token** | **`sessions.generateToken`** | A credential, not a correlation id. Deliberately a separate option so that widening one never widens the other |
 | Subscription event ids | *not pluggable* | Monotonic by design: resume depends on their order |

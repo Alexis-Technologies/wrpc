@@ -332,6 +332,27 @@ one — and bound to the remote `peer`.
 | `listener.close`, `listener.draining`, `listener.attach`, `listener.detach` | error | An application listener of a client's `close`, of the server's `close`/`draining`, or of a peer host's `attach`/`detach`, threw. The server's `close()` still resolves — it awaits its `close` listeners, and one that fails is this line |
 | `emitter.listeners` | warn | `MaxListenersExceededWarning`: one event of a server, a client, a connection or a peer has more listeners than its `maxListeners` — usually a leak, never a throw. Without a `logger` option it goes to `console.warn`; a peer host and a peer, whose `logger` is `false` unless given, stay silent |
 
+### Worker threads {#worker-threads}
+
+Written by the thread that called `createWorkers()`, under `component:
+'worker'` and the `group`. A thread writes its own lines, `context.log` of its
+handlers among them, where the server it builds writes: through the `logger`
+of its `serveWorker()` options, or of the server its function answers.
+
+| `event` | Level | Means |
+| ------- | ----- | ----- |
+| `worker.lost` | warn/error | A thread died (`slot`, `failures` in a row, `delay` — ms until another takes its place, `err` when it said why, or did not answer). `warn` for the first, which is replaced at once; `error` for one that follows another |
+| `worker.error` | error | What a thread died of (`slot`, `threadId`, `err`): an error nobody caught in it, or the memory it was given (`ERR_WORKER_OUT_OF_MEMORY`) |
+| `worker.ready` | info | A thread took the place of one that died (`slot`, `threadId`) |
+| `worker.stalled` | error | A thread whose work was overdue did not answer for `stallTimeout` (`slot`, `ms`) and is ended: a loop that no signal reaches |
+| `worker.stop` | warn | A thread asked to stop did not say it had, or failed to (`slot`, `err`): it is ended all the same |
+| `worker.blocked` | warn, then debug | Written by the thread itself: calls that share it held its loop for `ms` (`targets`, `group`, `slot`) — one of them computes, and wants [`exclusive: true`](./workers#exclusive). Aloud where it names a procedure for the first time in a while |
+| `worker.operation` | warn | Something a handler of a thread said for its client could not be done (`operation`, `method`, `err`): an event to a client that is gone |
+| `worker.missing` | error | A server made after `start()` means to run what its group does not hold (`target`, `err`). One made before it fails the start instead |
+| `link.listener` | error | What runs on a frame of another thread threw (`err`): a function of yours, as the `onAdmitted` of `context.watch()`, or a defect of wRPC's, worth a report |
+| `link.frame` | error | Something wRPC sends to another thread could not be cloned (`err`): the call it was for fails, the others beside it do not. A defect, worth a report |
+| `listener.spawn`, `listener.lost` | error | A listener of yours for that event of a group threw |
+
 ### Client events
 
 The client writes through its own `logger` — **off by default**, so none of

@@ -598,6 +598,13 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLev
    * declared REST routes, which answer either way. Default true.
    */
   acceptRpc?: boolean | (() => boolean);
+  /**
+   * The threads that run the procedures with `worker`: `createWorkers()` of
+   * `@alexify/wrpc/worker`, or `host.workers` in a thread. A router with
+   * such a procedure is refused without them.
+   * @experimental
+   */
+  workers?: import('./src/rpc.js').ProcedureWorkers | null;
   /** SSE channel options, or `false` to remove the events endpoint. */
   sse?: import('./src/sse/index.js').SseOptions | false;
   /**
@@ -799,6 +806,18 @@ export declare class RpcServer extends Emitter {
       }) => Promise<{ hostRequest: unknown } | { hostRequest?: undefined; status: number; reason: string }>)
     | null;
   /**
+   * Set by whoever runs several servers behind one port: `opened` and
+   * `closed` hear of this one's event streams by their ids, and `forward` has
+   * another one answer a POST for a stream of its own — false where nobody
+   * holds it. A group of worker threads sets it for the server it runs.
+   * @experimental
+   */
+  streamHost: {
+    opened(id: string): void;
+    closed(id: string): void;
+    forward(id: string, call: unknown): Promise<boolean>;
+  } | null;
+  /**
    * A handshake's headers as a host's own hooks are to read them: what the
    * client declared beside what arrived, and a page's Bearer offer as the
    * `authorization` it stands for. @experimental
@@ -962,6 +981,13 @@ export declare class RpcServer extends Emitter {
 export interface ServerOptions extends RpcServerOptions {
   host?: string;
   port?: number;
+  /**
+   * Shares the port with other listeners that say the same — of other
+   * threads, or processes — and the kernel gives each connection to one of
+   * them. Default false. Linux, Node.js 22.12 or later; elsewhere listening
+   * fails. The built-in listener's.
+   */
+  reusePort?: boolean;
   protocol?: string;
   /**
    * Nagle's algorithm on the sockets of the built-in listener. Default false:
@@ -1127,6 +1153,7 @@ export type AttachOptions = {
   hostRequest?: import('./src/rpc.js').HostRequest | null;
 } & (
   | { session?: null; request?: null }
+  /** Vouched for by the host. Without a `token` it goes by the client's id, one for each connection. */
   | { session: { token?: string; state?: Record<string, unknown>; [key: string]: unknown }; request?: null }
   | {
       session?: null;

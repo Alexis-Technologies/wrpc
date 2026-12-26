@@ -160,6 +160,7 @@ it is a wire status, of a `WrpcError` or of an error a handler throws.
 | `ALX_ERR_CLOSED` | `ClosedError` | What the operation needed is gone: a transport not connected, a connection closed or terminated under a call, a link, a peer, a signaler, a channel or a broker consumer closed — retried on a new connection |
 | `ALX_ERR_ABORTED` | `ClosedError` | Ended on purpose by whoever held it: a call cancelled by its caller, a subscription unsubscribed or replaced by a re-subscribe, a signaler replaced by a newer connection, a link re-dialled, a queued call whose signal aborted — the reason a handler's `ctx.signal` carries |
 | `ALX_ERR_PROTOCOL` | `ProtocolError` | A peer's packet that breaks the protocol where no status answers it: a server's packet the client cannot place, a page's message to the worker proxy, another node's unknown cluster op, a broker session frame out of order or that does not inflate |
+| `ALX_ERR_WORKER_START` | `WorkerError` | `./worker`: a group whose threads did not come up — its file does not load or exports no `serveWorker()`, its function threw, it was not ready in `readyTimeout`; the `cause` is what the first of them said |
 | `ALX_ERR_DEFLATE_TRUNCATED` | `DeflateError` | [`./deflate`](../guide/compression): the input ends before its last block does |
 | `ALX_ERR_DEFLATE_HUFFMAN` | `DeflateError` | …a Huffman code that is over-subscribed, empty or invalid, or a length or distance code out of range |
 | `ALX_ERR_DEFLATE_STORED` | `DeflateError` | …a stored block whose `NLEN` is not `LEN`'s complement |

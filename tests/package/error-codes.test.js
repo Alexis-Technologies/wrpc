@@ -81,12 +81,14 @@ const BARE_TYPE_ERRORS = {
 
 // The bare Errors that stay, each for a reason: the code of the Node.js
 // error it stands in for, set on it (`EADDRINUSE`, `ERR_STREAM_PREMATURE_CLOSE`,
-// `ERR_HTTP_HEADERS_SENT`, `ERR_UNHANDLED_ERROR`).
+// `ERR_HTTP_HEADERS_SENT`, `ERR_UNHANDLED_ERROR`) — and the error of another
+// thread, made again under the name and the code it had there.
 const BARE_ERRORS = {
   'src/adapters/common.js': 1,
   'src/adapters/uws.js': 1,
   'src/transport.js': 1,
   'src/utils.js': 1,
+  'src/worker/errors.js': 1,
 };
 
 // The RangeErrors that stay: a length an internal caller got wrong (hkdf, the

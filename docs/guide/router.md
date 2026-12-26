@@ -61,6 +61,7 @@ happens over [HTTP](./server), [SSE](./sse) and a worker port.
 | `meta` | `{}` | Free-form; surfaced by introspection. `meta.description` becomes a doc comment in generated types. |
 | `signature` | — | A descriptor for [codegen](./cli), not validation. |
 | `kind` | inferred | `'call'` or `'subscription'`; an async generator handler is detected. |
+| `worker` | — | `true` or `{ group, exclusive }`: the handler runs in [a group of threads](./workers#handlers) of the server's `workers`; `{ file, name }` in the place of a `handler`. Written with `procedure()`. |
 
 Three spellings are accepted wherever a procedure goes, so the simple case
 stays simple:

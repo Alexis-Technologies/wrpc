@@ -8,6 +8,7 @@ const { defineRouter, procedure } = require('../../index.js');
 require('../../src/sse/index.js'); // registers the sse transport
 require('../../src/webrtc/index.js'); // registers the webrtc transport
 require('../../src/broker/index.js'); // registers the broker transport
+require('../../src/worker/index.js'); // registers the worker transport
 const { runTransportContract } = require('./transport-contract.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 
@@ -19,7 +20,7 @@ const echoRouter = () =>
 describe('client transports', () => {
   it('should register every transport the entries bring', () => {
     const names = Object.keys(WrpcClient.transport);
-    assert.deepStrictEqual([...names].sort(), ['broker', 'event', 'http', 'sse', 'webrtc', 'ws', 'wt']);
+    assert.deepStrictEqual([...names].sort(), ['broker', 'event', 'http', 'sse', 'webrtc', 'worker', 'ws', 'wt']);
   });
 
   for (const name of Object.keys(WrpcClient.transport)) runTransportContract(name, WrpcClient.transport[name]);

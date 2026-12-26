@@ -59,6 +59,7 @@ with every adapter; the network half belongs to the shell.
 | `maxHeldArgs` | 1 MiB | Bytes of the args of calls that are over which the watches and rooms they left may keep, per connection: under a policy that [asks a right](./auth#what-lasts) it is asked again with them. Past it the next `context.watch()` or `context.join()` is a `429`; `Infinity` counts nothing. |
 | `eventOrder` | `'all'` | How the inbound events of one connection wait for the [hooks](./hooks.md) of the ones before them: `'all'` one queue, `'event'` one per event name, `'none'` nobody waits, a function `(name) => key` (`null`: no queue) — or `{ in, limit, bytes, drop }`, where `limit` (`1024` events) and `bytes` (`16777216`) bound what waits on a connection and `drop` (`'new'`, `'old'`) says which event goes past them. See [Event order](./hooks.md#event-order) |
 | `acceptRpc` | `true` | Whether RPC is on; a function is asked per message and per request. Off: packets, `/unit/method` calls and new connections are answered `503`, a live connection is answered once more and closed (`1013`), and the [declared REST routes](./rest.md) answer as before — the way to move clients with `transport: ['ws', 'http']` to them |
+| `workers` | — | The [groups of threads](./workers#handlers) that run the procedures with `worker`: `createWorkers()`, or `host.workers` in a thread. |
 | `queueBefore` | `'preHandler'` | Where the [queue](./router.md#timeouts-and-queues) of every procedure that does not say (`queue.before`) stands: before `'preValidation'`, `'authorize'`, `'preHandler'` or `'handler'` |
 | `sse` | `{}` | [SSE](./sse) channel options, or `false` to remove the endpoint. |
 | `http` | `{}` | The HTTP side's own options: `compression`, off by default — see [Compression](#compression) — and `hsts`, the `Strict-Transport-Security` value of every HTTP answer: `max-age=31536000` by default (the answering host alone), a string of your own, or `false` for none. |
@@ -84,6 +85,7 @@ nearest level wins field by field — see [Levels](./router#levels).
 | `host` / `port` | — | Passed to `listen()`. Port `0` binds a free one. |
 | `protocol` | `'https'` | `'http'` uses `node:http`; anything else uses `node:https`. |
 | `key` / `cert` / `SNICallback` | — | TLS material, forwarded to `https.createServer`. |
+| `reusePort` | `false` | Shares the port with other listeners that say the same, and the kernel gives each connection to one of them: a server in [each of several threads](./workers#network). Linux, Node.js 22.12 or later; elsewhere listening fails. Two copies of one application started by mistake both succeed. A standalone engine does not read it |
 | `nagle` | `false` | Nagle's algorithm on the listener's sockets. `true` holds a small message until the one before it is acknowledged, up to 40 ms on Linux. What one turn sends leaves in one write either way, so `true` can save packets only where small messages follow each other faster than a round trip — a feed of ticks to a distant phone — and pays for it in delay. A standalone engine and the adapters' own servers do not read it. |
 | `engine` | `createNodeEngine()` | The WebSocket [engine](../reference/engine). |
 | `ws` | `{}` | Forwarded to the engine's `attach()` — `path`, `protocols`, `verifyClient`, `perMessageDeflate`, … Compression is **off** until you pass `perMessageDeflate` — see [performance](./performance#compression-is-off-by-default). |
@@ -354,9 +356,9 @@ framework request.
 socket: JSON packets as strings, binary chunks as `Uint8Array`. A port has no
 handshake, so the [revision](../reference/protocol#versioning) rides its first
 `ping` — a wRPC client sends it by itself — and until then the port is sent
-no framed message. That covers a
-worker thread, an embedded peer, or a test harness that wants a real client
-against a real server with no network in between. The `Server` shell wires it
+no framed message. That covers an embedded peer, or a test harness that wants a
+real client against a real server with no network in between; for worker
+threads there are [groups](./workers) of them. The `Server` shell wires it
 to a `'port'` event, so a host can hand ports in without reaching for
 `server.rpc`:
 

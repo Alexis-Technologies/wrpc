@@ -1,6 +1,6 @@
 {
   "name": "@alexify/wrpc",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "wRPC (Web RPC): a fast, zero-dependency RPC protocol for Node.js and browsers - one router over WebSocket, HTTP, SSE, REST, WebTransport and WebRTC, plus message brokers - typed client, subscriptions, rooms, cluster, binary streams, compression and encryption",
   "type": "commonjs",
   "main": "index.js",
@@ -80,6 +80,12 @@
       ],
       "protoarray": [
         "./src/protoarray/index.d.ts"
+      ],
+      "worker": [
+        "./src/worker/index.d.ts"
+      ],
+      "worker/piscina": [
+        "./src/worker/piscina/index.d.ts"
       ]
     }
   },
@@ -184,6 +190,14 @@
       "types": "./src/protoarray/index.d.ts",
       "default": "./src/protoarray/index.js"
     },
+    "./worker": {
+      "types": "./src/worker/index.d.ts",
+      "default": "./src/worker/index.js"
+    },
+    "./worker/piscina": {
+      "types": "./src/worker/piscina/index.d.ts",
+      "default": "./src/worker/piscina/index.js"
+    },
     "./package.json": "./package.json"
   },
   "bin": {
@@ -271,7 +285,8 @@
     "queue",
     "consumer",
     "event-driven",
-    "durable-feed"
+    "durable-feed",
+    "worker-threads"
   ],
   "author": "Alex Dolid <dolid.sasha@gmail.com>",
   "license": "MIT",
@@ -281,7 +296,7 @@
   "homepage": "https://wrpc.vercel.app",
   "devDependencies": {
     "@alexify/metaschema": "^4.0.0",
-    "@alexify/metaskills": "^1.2.0",
+    "@alexify/metaskills": "^1.4.0",
     "@alexify/protoarray": "^3.1.0",
     "@confluentinc/kafka-javascript": "^1.10.1",
     "@fails-components/webtransport": "^1.6.8",
@@ -316,6 +331,7 @@
     "oxfmt": "^0.84.0",
     "oxlint": "^1.77.0",
     "pino": "^10.3.1",
+    "piscina": "^5.4.0",
     "playwright-core": "^1.63.0",
     "quico": "^0.4.0",
     "socket.io": "^4.8.3",

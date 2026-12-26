@@ -233,6 +233,8 @@ class SseChannels {
   #log;
   #otel;
   #generateId;
+  // Told of every channel by its id: `(id, isOpen)`.
+  #observe;
   // The normalized `sse.compression` option, or null (off, the default):
   // one gzip member per response, flushed after every event.
   #compression = null;
@@ -246,8 +248,10 @@ class SseChannels {
     otel = null,
     generateId = null,
     compression = null,
+    observe = null,
     ...options
   } = {}) {
+    this.#observe = observe;
     this.#compression = normalizeCompression(compression, 'SseChannels: options', { streaming: true });
     this.#failed = createFailureReporter(createLoggerWriter(log), otel);
     this.#addClient = addClient;
@@ -462,6 +466,7 @@ class SseChannels {
     const key = this.#channelKey(call.headers ?? {});
     const channel = new SseChannel({ id: channelId, secret, key, client, transport, ...this.#options });
     this.#channels.set(channelId, channel);
+    this.#observe?.(channelId, true);
     this.#byAddress.set(address, (this.#byAddress.get(address) ?? 0) + 1);
     // Every teardown path — retention timeout, close(), a dead response —
     // ends at transport.close(), which is idempotent, so this is the one
@@ -469,6 +474,7 @@ class SseChannels {
     this.#otel?.recordSseChannel(1);
     transport.once('close', () => {
       this.#channels.delete(channelId);
+      this.#observe?.(channelId, false);
       const held = this.#byAddress.get(address) ?? 0;
       if (held <= 1) this.#byAddress.delete(address);
       else this.#byAddress.set(address, held - 1);

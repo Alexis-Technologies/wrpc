@@ -713,6 +713,7 @@ const PROCEDURE_KEYS = new Set([
   'signature',
   'kind',
   'consume',
+  'worker',
   ...SETTING_KEYS,
   ...INVOCATION_PHASES,
 ]);
@@ -735,9 +736,13 @@ class Procedure {
       schema = null,
       consume = null,
       auth = null,
+      worker = null,
     } = options;
-    if (typeof handler !== 'function') {
-      throw new ConfigError('procedure() requires a handler function');
+    // What a group of threads runs may be a file's export: then there is no
+    // handler here (src/worker/handlers.js reads the rest of the option).
+    const isElsewhere = typeof worker?.file === 'string';
+    if (isElsewhere ? handler !== undefined : typeof handler !== 'function') {
+      throw new ConfigError('procedure() requires a handler function, or worker: { file } in its place');
     }
     // Anything but the two known levels used to silently mean 'session' —
     // an access model that LOOKS custom but is not is an auth bug waiting.
@@ -822,6 +827,9 @@ class Procedure {
       throw new ConfigError('procedure() consume cannot be combined with a subscription or an http mapping');
     }
     this.consume = consume ? Object.freeze({ ...consume }) : null;
+    // Where its handler runs: in a group of threads of its host's `workers`
+    // (bindHost), or here for null.
+    this.worker = worker === false ? null : worker;
   }
 
   get subscription() {
@@ -867,7 +875,8 @@ class Procedure {
     }
     if (hooks.preHandler.length > 0) await runHooks(hooks.preHandler, context, input, extra);
     if (call !== null) call.start();
-    const source = this.handler(context, input, options);
+    const run = compiled === null ? null : compiled.run;
+    const source = run === null ? this.handler(context, input, options) : run(context, input, options);
     if (!source || typeof source[Symbol.asyncIterator] !== 'function') {
       throw new WrpcError('Subscription handler must return an async iterable', { code: 500, expose: true });
     }
@@ -1038,7 +1047,8 @@ class Procedure {
       // throw becomes the rejection it would have been (bench/bench.js).
       let invocation = null;
       try {
-        invocation = Promise.resolve(this.handler(context, args));
+        const run = compiled === null ? null : compiled.run;
+        invocation = Promise.resolve(run === null ? this.handler(context, args) : run(context, args));
       } catch (error) {
         invocation = Promise.reject(error);
       }
@@ -1140,6 +1150,8 @@ class Router {
   #missing = [];
   // The host this router was bound to (bindHost): its level of the settings
   // and its hooks, above the router's own. null for a router on its own.
+  // The threads its host gives the procedures with `worker` to (bindHost).
+  #workers = null;
   #host = null;
   // `strict: true`: a schema needs its compiler at the router's own levels,
   // refused when the router is built rather than when a host binds it.
@@ -1215,14 +1227,16 @@ class Router {
    * settings (`validatorCompiler`, `serializerCompiler`, `validation`,
    * `serializer`) under every other level, and its hooks in front of every
    * other level's. What RpcServer and PeerHost dispatch against. Throws a
-   * ConfigError for a schema whose validation no level can compile.
+   * ConfigError for a schema whose validation no level can compile, and for
+   * a procedure of a group of threads where there is no `workers` to run it.
    */
-  bindHost({ settings = EMPTY_SETTINGS, hooks = null } = {}, label = 'host') {
+  bindHost({ settings = EMPTY_SETTINGS, hooks = null, workers = null } = {}, label = 'host') {
     const bound = new Router({}, { hooks: this.#hooks, rest: this.#restOptions ?? undefined });
     bound.#settings = this.#settings;
     bound.#strict = this.#strict;
     bound.#auth = this.#auth;
     bound.#hasAuth = this.#hasAuth;
+    bound.#workers = workers;
     bound.#host = Object.freeze({ settings, hooks: normalizeHooks(hooks, ROUTER_PHASES, label) });
     this.#addUnitsTo(bound, false);
     bound.#rebuildChains();
@@ -1289,9 +1303,9 @@ class Router {
   }
 
   /**
-   * The plan for one procedure: `{ input, output, serialize, settings }` —
-   * the checks its levels turned on, compiled, and the serializer of its
-   * result — or null for a procedure this router does not hold.
+   * The plan for one procedure: `{ input, output, serialize, settings, run }`
+   * — the checks its levels turned on, compiled, the serializer of its
+   * result, and what runs instead of its handler — or null for a procedure this router does not hold.
    */
   compiledFor(proc) {
     return this.#compiled.get(proc) ?? null;
@@ -1442,7 +1456,7 @@ class Router {
 
   #compileFor(proc, label, settings) {
     const schema = proc.schema;
-    const plan = { input: null, output: null, serialize: null, settings };
+    const plan = { input: null, output: null, serialize: null, settings, run: this.#runnerOf(proc, label) };
     if (!schema) {
       // A programmatic validator is the procedure's own; the switches say
       // whether it runs.
@@ -1469,6 +1483,13 @@ class Router {
       plan.serialize = compileSerializer(settings.serializerCompiler, proc, success, label);
     }
     return Object.freeze(plan);
+  }
+
+  // What runs in the place of the handler, or null for the handler itself.
+  #runnerOf(proc, label) {
+    if (proc.worker === null || this.#host === null) return null;
+    if (this.#workers !== null) return this.#workers.runner(proc, label);
+    throw new ConfigError(`${label}: a procedure with worker needs a host with workers (@alexify/wrpc/worker)`);
   }
 
   #eventSettings(origin) {

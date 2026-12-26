@@ -170,7 +170,7 @@ Checks deliberately **not** in CI — run them by hand:
 
 ## Stability and deprecation
 
-The published surface is stable under semver, with five carve-outs marked
+The published surface is stable under semver, with six carve-outs marked
 `@experimental` in the `.d.ts` files (the consumer-facing list is
 [docs/reference/stability.md](./docs/reference/stability.md#experimental-carve-outs);
 `tests/package/consistency.test.js` keeps the two counts equal):
@@ -190,7 +190,11 @@ The published surface is stable under semver, with five carve-outs marked
   every `encryption` option it feeds, `Client.encryption`,
   `encryptionKey()`/`encryptionRequired`, `attach({ encrypted })`, and the
   session-encryption, sealed-request and broker-sealing wire formats — until
-  the formats have been reviewed against real deployments.
+  the formats have been reviewed against real deployments;
+- **worker threads**, whole — `@alexify/wrpc/worker`, the contract of a group
+  of threads, the `worker` option of a procedure and the `workers` option
+  that runs it, and the `worker` client transport — until they have been
+  through real deployments.
 
 An `@experimental` API may change in a minor release, with the change
 described in the CHANGELOG. Everything else follows the usual rule: removal

@@ -131,6 +131,8 @@ backends](/guide/multiple-backends) at once.
 | [Worker port](/guide/client#workers) | one connection shared by every tab | ✅ | ✅ | ✅ | — | — |
 | [Broker, stateless](/guide/brokers/rpc) <Badge type="warning" text="exp." /> | service to service — any instance answers | ✅ | ❌ | ❌ | ✅ | sealed |
 | [Broker, session](/guide/brokers/rpc) <Badge type="warning" text="exp." /> | a long-lived conversation between services | ✅ | ✅ | ✅ | ✅ | sealed |
+| [Worker thread, session](/guide/workers) <Badge type="warning" text="exp." /> | a service in another thread of the process | ✅ | ✅ | ✅ | — | — |
+| [Worker thread, stateless](/guide/workers) <Badge type="warning" text="exp." /> | the least busy thread answers | ✅ | ❌ | ❌ | — | — |
 
 Compression and encryption are off until you turn them on; encryption here is
 the layer above TLS, never in place of it. The full matrix — how each
