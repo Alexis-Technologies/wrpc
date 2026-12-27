@@ -2888,8 +2888,7 @@ class WrpcClient extends Emitter {
   #call(target, args, options = {}, plan = undefined) {
     let attempts = 0;
     const issue = this.#renewing(() => this.#callOnce(target, args, options, plan, ++attempts), options);
-    if (!this.#retry) return issue();
-    return this.#withRetry(issue, options.signal);
+    return this.#retrying(issue, options);
   }
 
   // A call behind its renewal: refused for a credential that ran out, it goes
@@ -2899,6 +2898,11 @@ class WrpcClient extends Emitter {
     if (!this.#renewal.refreshes) return issue;
     const bounds = { deadline: timeout || this.#callTimeout, signal };
     return () => this.#renewal.guard(issue, bounds);
+  }
+
+  // A call under the client's one policy, or, by its own `retry: false`, not.
+  #retrying(issue, { retry, signal }) {
+    return this.#retry && retry !== false ? this.#withRetry(issue, signal) : issue();
   }
 
   // The retry loop around one call: coded failures in `retry.on` re-issue
@@ -3501,7 +3505,7 @@ class WrpcClient extends Emitter {
           let attempts = 0;
           const once = () => this.#restCall(info.http, args, options, target, plan, ++attempts);
           const issue = this.#renewing(once, options);
-          return this.#retry ? this.#withRetry(issue, options.signal) : issue();
+          return this.#retrying(issue, options);
         };
         // Per-call metadata, bound once: api.unit.m.withMeta({ idem })(args).
         // Works on both legs — the packet path carries it as the packet's

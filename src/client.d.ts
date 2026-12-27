@@ -1042,6 +1042,12 @@ export interface CallOptions {
    * mapped REST leg, where the connection-wide timeout semantics apply.
    */
   timeout?: number;
+  /**
+   * `false` leaves this call out of the client's `retry`: its refusal rejects
+   * at once. The only value — the policy is one, the client's. A `refresh` is
+   * no retry, and answers for a refused credential as ever.
+   */
+  retry?: false;
 }
 
 /**
@@ -1050,7 +1056,8 @@ export interface CallOptions {
  * backoff, up to `attempts` extra tries. `true` takes the defaults. Off by
  * default, and deliberately NOT a buffer: nothing is queued while offline — a
  * failure is retried on the caller's own promise, visibly. Scope
- * non-idempotent procedures away from the trigger codes.
+ * non-idempotent procedures away from the trigger codes, or make a call with
+ * `retry: false` ({@link CallOptions}).
  *
  * A subscription that ended with a listed code, when it was opened or later,
  * is opened again after the same backoff, from the last eventId it saw; its

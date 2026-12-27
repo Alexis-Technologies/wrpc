@@ -173,7 +173,8 @@ options — even for a procedure that takes nothing:
 The options slot also takes a per-call **`timeout`** (ms), overriding
 `callTimeout` for this call and riding the packet so the server shortens the
 procedure's own budget to match — the gRPC-deadline shape. Expiry rejects
-with a coded **408**.
+with a coded **408**. And `retry: false`, which leaves the call out of the
+client's [`retry`](#no-retry).
 
 Aborting `signal` sends `{ type: 'cancel', id }` and rejects the call with a
 `WrpcError` carrying code **499**. Cancellation is best-effort by nature — a
@@ -207,7 +208,8 @@ const client = await connect(url, {
 
 - **A call** goes out again with a fresh packet id, and its promise waits. It is
   never a silent offline buffer: nothing is queued, and a call may be made
-  twice — list only codes that are safe for procedures that are not idempotent.
+  twice — list only codes that are safe for procedures that are not idempotent,
+  or leave the call out with [`retry: false`](#no-retry).
 - **A subscription** that ended with a listed code — refused when it was opened,
   on the way back from a reconnect, or failed later — is opened again from the
   last eventId it saw. `onError` is called once the last attempt was refused; a
@@ -223,6 +225,31 @@ A credential that ran out is the [refresh](#refreshing-a-credential)'s first: a
 `client.close()` end the wait. So does a lost connection: the reconnect opens
 each subscription, once, and the count goes on. What a [hook](./hooks#client-hooks)
 of this client refused is not tried again.
+
+### A call that is not retried {#no-retry}
+
+The policy is one for the whole client. What suits a feed, `attempts: Infinity`,
+is wrong for a call whose caller has to hear that it was refused:
+
+```js
+await client.api.orders.push(order, { retry: false }); // a 503 rejects at once
+await client.call('orders/push', order, { retry: false }); // the same
+```
+
+`false` is the only value. A `401` is still answered by the
+[refresh](#refreshing-a-credential), which asks once more. It holds for packets
+and for endpoints alike.
+
+Under `attempts: Infinity`, give it to the calls your `authenticate` and
+`refresh` hooks make. Those have a schedule of their own, and a call that is
+tried again for ever outlives the run that made it: the next run adds another,
+and each may spend a refresh token.
+
+```js
+refresh: async (c) => {
+  tokens = await c.call('auth/refresh', { token: tokens.refresh }, { retry: false });
+},
+```
 
 ## Batching
 

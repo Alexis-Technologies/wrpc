@@ -217,6 +217,9 @@ opened again until it is let in:
 const client = await connect(url, { retry: { attempts: Infinity } });
 ```
 
+The policy holds for the client's calls too: a call whose caller must hear of the
+refusal takes [`retry: false`](./client#no-retry).
+
 ## Limits
 
 `maxSubscriptions` (256 per client by default) caps concurrent subscriptions;

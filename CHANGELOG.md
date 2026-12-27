@@ -15,6 +15,16 @@ narrower promise — see
 
 ## [4.2.0] - 2026-12-27
 
+### Added
+
+- **`retry: false` on a call** leaves it out of the client's `retry`:
+  `client.call(target, args, { retry: false })`, and the same through
+  `client.api`, `withMeta()` and an endpoint. The policy is one for the whole
+  client, and `attempts: Infinity`, right for a feed, kept a refused write from
+  its caller for ever. The refusal rejects at once; a refresh answers for a `401`
+  as before. Under `attempts: Infinity` it belongs on the calls of `authenticate`
+  and `refresh` hooks as well, which used to go on after the run that made them.
+
 ### Changed
 
 - **The client's `retry` holds for subscriptions, not for calls alone.** A feed
