@@ -13,6 +13,8 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.2.0] - 2026-12-27
+
 ### Changed
 
 - **The client's `retry` holds for subscriptions, not for calls alone.** A feed
@@ -6896,7 +6898,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...HEAD
+[4.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...v4.2.0
 [4.1.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...v4.0.0
