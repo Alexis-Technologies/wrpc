@@ -443,7 +443,9 @@ class WrpcClientProxy extends Emitter {
   // rather than its callTimeout later. So does the writer of an upload whose
   // announcement could not be — where it listens (`cancel`): the stream is
   // forgotten here, its chunks dropped, and upload() rejects, where it used
-  // to resolve with nothing sent. Anything without a caller is dropped.
+  // to resolve with nothing sent. A subscribe is answered with its `end`:
+  // dropped, it left the page a feed that looked open and never said a word —
+  // and nothing for the page's `retry` to go by. The rest has no caller.
   #refuse(data, port, error) {
     const parsed = parsePacket(data);
     const code = statusIn(error) ?? 503;
@@ -454,8 +456,9 @@ class WrpcClientProxy extends Emitter {
       const { id, type } = packet;
       const isUpload = type === 'stream' && !packet.status && this.#uploads.get(id) === port;
       if (isUpload) this.#uploads.delete(id);
-      if (type !== 'call' && !(isUpload && this.#hearing.delete(id))) continue;
-      port.postMessage(JSON.stringify({ type: 'callback', id, error: { message, code } }));
+      const isFeed = type === 'subscribe';
+      if (type !== 'call' && !isFeed && !(isUpload && this.#hearing.delete(id))) continue;
+      port.postMessage(JSON.stringify({ type: isFeed ? 'end' : 'callback', id, error: { message, code } }));
     }
   }
 
