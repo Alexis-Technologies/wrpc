@@ -377,6 +377,7 @@ They are what a "connection that works but is missing something" looks like:
 | `sse.gap` | warn | The server said this channel's replay buffer no longer holds what was missed: event loss, not a routine reconnection |
 | `heartbeat.timeout` | warn | No `pong` within the heartbeat window; the connection is terminated and reconnects |
 | `subscription.refresh` | warn | The credential `refresh` run for a subscription's retry signed the client out (`id`): the subscription ends with the refusal the feed earned — the twin of `refresh.failed` on the call side. A run that failed for now leaves the feed owed one instead |
+| `subscription.retry` | info | A subscription ended with a code of the client's [`retry`](./client#retrying) (`id`, `method`, `code`) and is opened again in `delay` ms: `attempt` counts from 1, and anew once the feed was open |
 | `encryption.failed` | warn | The session handshake did not complete, or a frame did not open; the connection is closed — never a fallback to plaintext |
 
 An error the client has no caller to hand to is **escalated**: logged at

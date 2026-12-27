@@ -73,6 +73,9 @@ Exactly one of `onEnd`/`onError` fires, and **only for an ending the caller did
 not ask for**:
 
 - The handler finished, or refused → `onEnd`, or `onError` with the code.
+- The refusal has a code of the client's [`retry`](./client#retrying) → **nothing**
+  yet. The feed is opened again from the last eventId it saw, and `onError` is
+  called once the last attempt was refused.
 - `client.close()` took the whole client down → `onEnd`.
 - You called `unsubscribe()` → **nothing**. You already know.
 - The connection dropped → **nothing**. A reconnect is not an ending; the
@@ -202,9 +205,17 @@ The client re-subscribes automatically after a reconnect, sending the last
 tracked id it saw. For a `session`-gated feed, pair this with the client's
 [`authenticate` hook](./client#authenticating), which is awaited **before**
 the re-subscribe — a re-subscribe refused for a missing session answers `end`
-with code `403`, and an `end` is **terminal**: the feed is over, and a later
+with code `403`, and such an `end` is **terminal**: the feed is over, and a later
 sign-in does not revive it. If a feed can outlive its session (a credential
 expiring mid-connection), re-subscribe from the handle's `onError`.
+
+A server that is still starting, or whose session store does not answer, refuses
+with `503`. Give the client a [`retry`](./client#retrying), and the feed is
+opened again until it is let in:
+
+```js
+const client = await connect(url, { retry: { attempts: Infinity } });
+```
 
 ## Limits
 

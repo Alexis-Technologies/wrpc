@@ -711,7 +711,7 @@ class WrpcClient extends Emitter {
   // introspection brought an `authz` of, or null for a client that has none:
   // the server asks its own regardless.
   #rights = null;
-  // Opt-in per-call retry policy (attempts, coded triggers, backoff).
+  // Opt-in retry policy of calls and feeds (attempts, coded triggers, backoff).
   #retry = null;
   // The hooks of this client (hooks.js): asked `isOn` before anything of an
   // attempt is made, and out of every path where it is not.
@@ -804,7 +804,8 @@ class WrpcClient extends Emitter {
     // exactly the calls that are not idempotent, so the application opts
     // whole-client and scopes non-idempotent procedures away from the
     // trigger codes (503 by default: the coded "connection closed /
-    // draining" refusals a reconnect heals).
+    // draining" refusals a reconnect heals). A feed that ended with a
+    // listed code is opened again by the same policy (#retryFeed).
     if (retry !== undefined && retry !== null && retry !== false) {
       const merged = {
         attempts: 2,
@@ -1273,6 +1274,12 @@ class WrpcClient extends Emitter {
       this.#stableTimer = null;
       this.#stopHeartbeat();
       this.#renewal.disconnected();
+      // The reconnect opens every feed, once and behind the credential it
+      // presents: no pause goes on, and none begins before that.
+      for (const record of this.#subscriptions.values()) {
+        this.#settleFeed(record);
+        record.isDue = true;
+      }
       // Settled before 'close' is announced: a listener reacting to the
       // close must find the calls already rejected and the streams ended,
       // not racing them.
@@ -1460,7 +1467,7 @@ class WrpcClient extends Emitter {
     const records = Array.from(this.#subscriptions.values());
     this.#subscriptions.clear();
     for (const record of records) {
-      record.onRelease?.();
+      this.#releaseFeed(record);
       const error = new WrpcError(message, { code: 400 });
       record.stream?.fail(error);
       if (record.onError) record.onError(error);
@@ -1782,7 +1789,7 @@ class WrpcClient extends Emitter {
    */
   #endSubscription(record) {
     try {
-      record.onRelease?.();
+      this.#releaseFeed(record);
       record.onEnd?.();
     } catch (error) {
       this.#escalate(error, 'subscription.listener');
@@ -2132,19 +2139,22 @@ class WrpcClient extends Emitter {
     const { type, id } = packet;
     const record = this.#subscriptions.get(id);
     if (!record) return;
+    // By the time it came: the hooks of a client may hold its `end` for a while.
+    if (type === 'end') this.#settleFeed(record);
     if (record.attempt !== null) return void this.#feedHooked(record, packet, size);
     if (type === 'data') {
       // Remembered for the resume after a reconnect. Untracked values leave
       // it alone: a feed with no ids simply has no resume point.
       if (packet.eventId !== undefined) record.lastEventId = packet.eventId;
       // A delivered value proves the credential works again: the NEXT
-      // expiry, hours from now, earns its own one-shot refresh.
+      // expiry, hours from now, earns its own one-shot refresh — and that
+      // the feed is open: its retry counts from the start.
       record.renewedAt = 0;
+      record.retries = 0;
       this.#deliver(record, this.#payloads.untyped(packet, 'd', record.target, payloadOf(packet, 'data')));
       return;
     }
-    // A credential that ran out: renewed, and the feed opened again.
-    if (packet.error && this.#renewal.feedRefused(record, toWrpcError(packet.error))) return;
+    if (packet.error && this.#goesOn(record, toWrpcError(packet.error))) return;
     this.#subscriptions.delete(id);
     if (!packet.error) return void this.#endSubscription(record);
     this.#failSubscription(record, packet.error);
@@ -2183,7 +2193,7 @@ class WrpcClient extends Emitter {
   // Terminal error delivery for one subscription — the `end`-with-error
   // shape, shared by the direct path and the failed-refresh fallback above.
   #failSubscription(record, wireError) {
-    record.onRelease?.();
+    this.#releaseFeed(record);
     const error = wireError instanceof Error ? wireError : toWrpcError(wireError);
     record.stream?.fail(error);
     if (record.onError) return void record.onError(error);
@@ -2351,6 +2361,7 @@ class WrpcClient extends Emitter {
     if (packet.type === 'data') {
       if (packet.eventId !== undefined) record.lastEventId = packet.eventId;
       record.renewedAt = 0;
+      record.retries = 0;
     }
     record.values ??= this.#hooks.values(() => {
       const error = new WrpcError('Too many values wait for the hooks', { code: 413 });
@@ -2401,7 +2412,7 @@ class WrpcClient extends Emitter {
     await attempt.failed(error);
     // Taken back, or opened again on another connection, meanwhile.
     if (!isLive() || record.attempt !== attempt) return;
-    if (!this.#hooks.isOwn(error) && this.#renewal.feedRefused(record, error)) return;
+    if (!this.#hooks.isOwn(error) && this.#goesOn(record, error)) return;
     this.#subscriptions.delete(record.id);
     this.#failSubscription(record, error);
   }
@@ -3323,7 +3334,8 @@ class WrpcClient extends Emitter {
   /**
    * Opens a subscription. `onData` receives every value; the returned handle
    * carries the last seen eventId and can stop it. The subscription is
-   * re-opened from that eventId automatically after a reconnect.
+   * re-opened from that eventId automatically after a reconnect, and after a
+   * refusal that `retry` lists.
    */
   #subscribe(target, args, options = {}, authz = undefined) {
     const id = this.#generateId();
@@ -3345,6 +3357,13 @@ class WrpcClient extends Emitter {
       renewedAt: 0,
       generation: 0,
       refusal: null,
+      // How often `retry` opened it again since it was last open, when the
+      // server was last asked for it (0: it is not), its pause, and whether it
+      // is a reconnect's to open.
+      retries: 0,
+      askedAt: 0,
+      timer: null,
+      isDue: false,
       // What is kept of one that goes through attempts: the one that is open,
       // how many there were, the order of its values, what asks its rights —
       // of every attempt — and whether the server has heard of it.
@@ -3370,6 +3389,7 @@ class WrpcClient extends Emitter {
   }
 
   #openSubscription(record) {
+    record.isDue = false;
     if (this.#isAttempted(record.permit)) return void this.#openHooked(record);
     const subscribe = { type: 'subscribe', id: record.id, method: record.target, args: record.args };
     const packet = this.#payloads.typed(subscribe, 'a', record.target, record.args);
@@ -3380,6 +3400,7 @@ class WrpcClient extends Emitter {
 
   #sendSubscribe(record, packet) {
     record.isSent = true;
+    record.askedAt = Date.now();
     record.generation = this.#renewal.generation;
     if (record.lastEventId !== undefined && record.lastEventId !== null) {
       packet.lastEventId = record.lastEventId;
@@ -3390,16 +3411,58 @@ class WrpcClient extends Emitter {
     this.send(packet);
   }
 
+  // A feed the server no longer has, or has not yet: its pause is over, and
+  // so is its time on the connection. The protocol has no word for a feed that
+  // opened. A value is one; for a quiet feed it is the time of a call without
+  // a refusal, as it is for its credential (feedRefused in renewal.js).
+  #settleFeed(record) {
+    if (record.timer !== null) clearTimeout(record.timer);
+    record.timer = null;
+    if (record.askedAt > 0 && Date.now() - record.askedAt >= this.#callTimeout) record.retries = 0;
+    record.askedAt = 0;
+  }
+
+  // Whether a feed that ended with `error` goes on: a credential that ran out
+  // is the refresh's to renew, the rest is up to `retry`.
+  #goesOn(record, error) {
+    return this.#renewal.feedRefused(record, error) || this.#retryFeed(record, error);
+  }
+
+  // A feed's half of `retry`: opened again, from the last eventId it saw,
+  // after the pause of a call's. False once the refusal is its end.
+  #retryFeed(record, { code }) {
+    const policy = this.#retry;
+    if (policy === null || record.retries >= policy.attempts || !policy.on.includes(code)) return false;
+    const delay = backoffDelay({ ...policy, attempt: record.retries++, random: this.#random });
+    // Refused on a connection that is gone: hooks may hold an `end` that long.
+    if (record.isDue) return true;
+    const { id, target: method, retries: attempt } = record;
+    this.#log.info({ event: 'subscription.retry', id, method, code, attempt, delay });
+    record.timer = setTimeout(() => {
+      record.timer = null;
+      if (this.active) this.#openSubscription(record);
+    }, delay);
+    return true;
+  }
+
+  // However a feed ends, nothing of it is left armed.
+  #releaseFeed(record) {
+    this.#settleFeed(record);
+    record.onRelease?.();
+  }
+
   #unsubscribe(id) {
     const record = this.#subscriptions.get(id);
     if (!record) return false;
+    const isPaused = record.timer !== null;
     this.#subscriptions.delete(id);
-    record.onRelease?.();
+    this.#releaseFeed(record);
     record.stream?.end();
     record.attempt?.answered();
     // The server answers with `end`, which lands on a record that is gone —
-    // ignored on purpose, the caller already knows.
-    if (this.active) this.send({ type: 'unsubscribe', id });
+    // ignored on purpose, the caller already knows. One that waits for its
+    // retry is no feed of the server's, which would answer nothing.
+    if (this.active && !isPaused) this.send({ type: 'unsubscribe', id });
     return true;
   }
 

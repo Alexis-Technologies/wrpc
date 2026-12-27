@@ -132,7 +132,7 @@ await WrpcClient.connect(url, {
 | `streamHoldTimeout` | `300000` | Milliseconds an upload may stand at **one** [limit](./streams#limit) of the server's before this client stops it with a `408` — a server that keeps repeating a limit and never moves it. Looked at on the sweeps of `streamIdleTimeout`; `Infinity` turns it off. |
 | `ws` | `{ highWaterMark: 1 MiB, lowWaterMark: 256 KiB, maxHighWaterMark: 16 MiB }` | The marks the `ws` transport [paces its writers](./streams#backpressure) by, in bytes the socket holds unsent: a stream's `write()` answers `false` above `highWaterMark`, and `'drain'` follows at `lowWaterMark`. `maxHighWaterMark` is how far the mark may grow in a tab whose timers are throttled — it comes back once they are not; equal to `highWaterMark`, it never grows. A value that is no positive integer, a low mark above the high one or a ceiling below it is a `ConfigError` from `connect()`. |
 | `batch` | off | `true` takes the defaults. |
-| `retry` | off | Opt-in per-call retry: `{ attempts, on: [503], minDelay, maxDelay, factor, jitter }`, `true` for the defaults. Coded failures re-issue with a fresh packet id after a jittered backoff — never a silent offline buffer. |
+| `retry` | off | Opt-in retry of calls **and subscriptions**: `{ attempts: 2, on: [503], minDelay: 200, maxDelay: 2000, factor: 2, jitter: true }`, `true` for the defaults — see [Retrying](#retrying). |
 | `transport` | from the URL | `'ws'`, `'http'`, `'sse'`, `'wt'`, `'webrtc'`, `'broker'`, `'worker'` or anything registered — or an ordered fallback list such as `['wt', 'ws']`. See [Transports](#transports). |
 | `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
 | `workers` | — | With `transport: 'worker'`: the groups of threads the `worker://<group>` of the URL is one of — see [Worker threads](./workers#service). |
@@ -192,6 +192,37 @@ try {
   error.message;
 }
 ```
+
+## Retrying
+
+Off by default. With `retry`, a refusal with a code of `on` is tried again
+after a jittered backoff, up to `attempts` more times — a call's, and since 4.2
+a subscription's:
+
+```js
+const client = await connect(url, {
+  retry: { attempts: Infinity, on: [503], minDelay: 200, maxDelay: 10_000 },
+});
+```
+
+- **A call** goes out again with a fresh packet id, and its promise waits. It is
+  never a silent offline buffer: nothing is queued, and a call may be made
+  twice — list only codes that are safe for procedures that are not idempotent.
+- **A subscription** that ended with a listed code — refused when it was opened,
+  on the way back from a reconnect, or failed later — is opened again from the
+  last eventId it saw. `onError` is called once the last attempt was refused; a
+  `for await` loop waits, and throws then.
+
+A subscription's attempts are counted anew once it is open. The protocol has no
+word for that, so the client goes by what it sees: the first value, or
+`callTimeout` without a refusal. A feed that says a value and fails each time is
+therefore opened again for as long as it does, whatever `attempts` says.
+
+A credential that ran out is the [refresh](#refreshing-a-credential)'s first: a
+`401` it answers for costs no attempt. `unsubscribe()`, an aborted `signal` and
+`client.close()` end the wait. So does a lost connection: the reconnect opens
+each subscription, once, and the count goes on. What a [hook](./hooks#client-hooks)
+of this client refused is not tried again.
 
 ## Batching
 
@@ -253,7 +284,8 @@ throws, `connect()` rejects and the client is closed.
 `lastEventId`) first, then re-`load()`s the units, then emits `reconnect`. A
 `restore-failed` means the `load()` failed. The client terminates that
 connection and goes round again rather than staying half-restored. A
-subscription the server refuses on the way back ends on its own, with an
+subscription the server refuses on the way back is opened again where
+[`retry`](#retrying) lists the code, and otherwise ends on its own, with an
 `end` packet carrying the error. `failed` is not final either: the browser's
 `online` event or a manual `open()` starts the cycle again.
 
@@ -355,9 +387,10 @@ calls the wire directly, so a second refusal surfaces as-is (no loop);
 calls made *inside* the `authenticate` hook never trigger a refresh (no
 recursion); and a call made *by the refresh handler itself* that is refused
 surfaces its refusal instead of joining the run that is awaiting it (no
-deadlock). A subscription refused with a code **outside** `refresh.on`
-stays terminal — re-subscribe from the handle's `onError` if such a feed
-can outlive its session.
+deadlock). A subscription refused with a code **outside** `refresh.on` is
+left to [`retry`](#retrying), and is terminal where that does not list it
+either — re-subscribe from the handle's `onError` if such a feed can outlive
+its session.
 
 A call refused for the credential **before** — it crossed the renewal on the
 wire — goes out again under the new one, with no second refresh. Aborting a
@@ -738,6 +771,12 @@ tab that died without closing its port does not hold the page beside it.
 And an upload the worker cannot take further — its connection lost, or
 never made — is answered `503` on the stream's id: its `writable.error`
 says so and `upload()` rejects, where it used to resolve with nothing sent.
+
+A subscription is answered the same way. When the worker loses its server,
+every feed of its pages ends with `503`, and so does one a page asks for while
+there is no server: with [`retry`](#retrying) on the **page's** client they
+come back by themselves. A worker of 4.1 or older drops the second kind without
+a word, so update the page and the worker together.
 
 This is also how a purely local backend — one fronting `IndexedDB`, say —
 joins a client that otherwise talks to remote services over `ws`/`http`/`wt`;

@@ -1265,6 +1265,7 @@ expectAssignable<ErrorCode>(configError.code);
   expectAssignable<wrpc.RightsContext>({} as wrpc.Context);
   expectAssignable<wrpc.RightsContext>({} as wrpc.ClientHookContext);
   expectAssignable<wrpc.WrpcClientOptions>({ refresh: { handler: async () => {}, retry: false } });
+  expectAssignable<wrpc.WrpcClientOptions>({ retry: { attempts: Infinity, on: [503] } });
   expectError<wrpc.WrpcClientOptions>({ signOut: 'logout' });
   expectType<boolean>(({} as WrpcClient).signedOut);
   expectType<Promise<void>>(({} as WrpcClient).reauthenticate());
