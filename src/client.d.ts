@@ -1042,18 +1042,30 @@ export interface CallOptions {
    * mapped REST leg, where the connection-wide timeout semantics apply.
    */
   timeout?: number;
+  /**
+   * `false` leaves this call out of the client's `retry`: its refusal rejects
+   * at once. The only value — the policy is one, the client's. A `refresh` is
+   * no retry, and answers for a refused credential as ever.
+   */
+  retry?: false;
 }
 
 /**
- * Opt-in per-call retry: a call refused with a listed code is re-issued
- * (fresh packet id) after a truncated-exponential, jittered backoff, up to
- * `attempts` extra tries. `true` takes the defaults. Off by default, and
- * deliberately NOT a buffer: nothing is queued while offline — a failure is
- * retried on the caller's own promise, visibly. Scope non-idempotent
- * procedures away from the trigger codes.
+ * Opt-in retry of calls and subscriptions: a call refused with a listed code
+ * is re-issued (fresh packet id) after a truncated-exponential, jittered
+ * backoff, up to `attempts` extra tries. `true` takes the defaults. Off by
+ * default, and deliberately NOT a buffer: nothing is queued while offline — a
+ * failure is retried on the caller's own promise, visibly. Scope
+ * non-idempotent procedures away from the trigger codes, or make a call with
+ * `retry: false` ({@link CallOptions}).
+ *
+ * A subscription that ended with a listed code, when it was opened or later,
+ * is opened again after the same backoff, from the last eventId it saw; its
+ * callbacks stay silent meanwhile. Its attempts are counted anew once it is
+ * open: a value came, or `callTimeout` passed without a refusal.
  */
 export interface RetryOptions {
-  /** Extra attempts after the first failure; default 2. */
+  /** Extra attempts after the first failure; default 2. `Infinity` for no limit. */
   attempts?: number;
   /** Codes that trigger a retry; default `[503]` (the coded dead-connection/draining refusals). */
   on?: Array<number>;
@@ -1080,7 +1092,10 @@ export interface SubscribeOptions<Data = any> {
   /** Where to resume from; the server decides what that means. */
   lastEventId?: string;
   onData?(data: Data): void;
-  /** The subscription died: the handler threw, or the server refused it. */
+  /**
+   * The subscription died: the handler threw, or the server refused it. For a
+   * code of the client's `retry`, once the last attempt was refused.
+   */
   onError?(error: WrpcError): void;
   /**
    * The subscription ended cleanly — the handler finished, or
@@ -1088,8 +1103,9 @@ export interface SubscribeOptions<Data = any> {
    *
    * Exactly one of `onEnd`/`onError` fires, and only for an ending the caller
    * did not ask for: calling `unsubscribe()` yourself is silent, because you
-   * already know. A reconnect is not an ending either — the client re-opens
-   * its subscriptions from the last eventId it saw.
+   * already know. A reconnect is not an ending either, nor is a refusal the
+   * client's `retry` goes on after — the client re-opens its subscriptions
+   * from the last eventId it saw.
    */
   onEnd?(): void;
 }
@@ -1572,7 +1588,7 @@ export interface WrpcClientOptions {
   connectTimeout?: number | false;
   /** Coalesce calls into batch frames; `true` takes the defaults. */
   batch?: BatchOptions | boolean;
-  /** Opt-in per-call retry policy; `true` takes the defaults. */
+  /** Opt-in retry policy of calls and subscriptions; `true` takes the defaults. */
   retry?: RetryOptions | boolean;
   /**
    * Which registered transport to use. Defaults to the URL scheme; 'sse'

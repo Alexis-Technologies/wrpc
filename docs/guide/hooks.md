@@ -323,9 +323,9 @@ await connect(url, { hooks: { onRequest: audit } });
 What is a client's own:
 
 - **Every try is an attempt**, with a `context` of its own and `context.attempt`
-  counting from 1: a [`retry`](./client#options), the call after a
-  [refresh](./client#refreshing-a-credential), a feed opened again after a
-  reconnect.
+  counting from 1: a [`retry`](./client#retrying), the call after a
+  [refresh](./client#refreshing-a-credential), a feed opened again — after a
+  reconnect, a refresh or a refusal `retry` lists.
 - **What this side's own hook or validator throws is final**: it is neither
   retried nor refreshed for, whatever its code.
 - `args` are a shallow copy per attempt: a field a hook sets is sent, and does

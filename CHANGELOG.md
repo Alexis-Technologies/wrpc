@@ -13,6 +13,42 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.2.0] - 2026-12-27
+
+### Added
+
+- **`retry: false` on a call** leaves it out of the client's `retry`:
+  `client.call(target, args, { retry: false })`, and the same through
+  `client.api`, `withMeta()` and an endpoint. The policy is one for the whole
+  client, and `attempts: Infinity`, right for a feed, kept a refused write from
+  its caller for ever. The refusal rejects at once; a refresh answers for a `401`
+  as before. Under `attempts: Infinity` it belongs on the calls of `authenticate`
+  and `refresh` hooks as well, which used to go on after the run that made them.
+
+### Changed
+
+- **The client's `retry` holds for subscriptions, not for calls alone.** A feed
+  that ended with a code of `retry.on` — refused on the way back from a
+  reconnect, when it was first opened, or failed later — is opened again after
+  the backoff of a call, from the last eventId it saw. It used to be closed for
+  good while the calls beside it healed. `onError` is called, and a `for await`
+  loop throws, once the last attempt was refused: a handler of yours that opened
+  the feed again on a `503` is not needed any more. The attempts are counted anew
+  once the feed is open — a value came, or `callTimeout` passed without a refusal
+  — and `attempts: Infinity` goes on for as long as it takes. A `401` stays the
+  refresh's and costs no attempt; `unsubscribe()`, `client.close()` and a lost
+  connection end the wait, and a reconnect opens the feed once. Each pause is a
+  `subscription.retry` line in the log. A client without `retry` is as it was.
+
+### Fixed
+
+- **A page's subscription vanished when its worker had no server to pass it to.**
+  `WrpcClientProxy` answered a call it could not forward and dropped a
+  `subscribe`: the feed looked open and never said a word, the server's return
+  included. It ends with the error now, a `503` for a lost connection, and with
+  `retry` on the page's client it comes back by itself. A worker of an older
+  release still drops it, so update the page and the worker together.
+
 ## [4.1.1] - 2026-12-26
 
 ### Fixed
@@ -6872,7 +6908,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...HEAD
+[4.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...v4.2.0
 [4.1.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v3.1.0...v4.0.0

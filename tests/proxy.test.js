@@ -1642,6 +1642,31 @@ describe('WrpcClientProxy', () => {
     ch.port2.close();
   });
 
+  it('should answer a subscribe it cannot forward with its end, and an unsubscribe with nothing', async (t) => {
+    savedSelf = globalThis.self;
+    globalThis.self = createSwEnv();
+    const proxy = new WrpcClientProxy();
+    proxy.open = async () => {
+      throw Object.assign(new Error('offline'), { code: 503 });
+    };
+    const ch = new MessageChannel();
+    // Closed whatever happens below: an open port keeps the process alive.
+    t.after(() => {
+      proxy.close();
+      ch.port1.close();
+      ch.port2.close();
+    });
+    globalThis.self.dispatch({ data: { type: 'wrpc:connect' }, ports: [ch.port2] });
+    const received = [];
+    ch.port1.onmessage = (e) => received.push(JSON.parse(e.data));
+    ch.port1.start();
+    ch.port1.postMessage(JSON.stringify({ type: 'unsubscribe', id: 'f0' }));
+    ch.port1.postMessage(JSON.stringify({ type: 'subscribe', id: 'f1', method: 'x/feed', args: {} }));
+    await until(() => received.length > 0);
+    await tick();
+    assert.deepStrictEqual(received, [{ type: 'end', id: 'f1', error: { message: 'offline', code: 503 } }]);
+  });
+
   it('should send none of a stream to a page that connects after it was announced', async () => {
     savedSelf = globalThis.self;
     globalThis.self = createSwEnv();

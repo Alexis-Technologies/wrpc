@@ -1265,6 +1265,11 @@ expectAssignable<ErrorCode>(configError.code);
   expectAssignable<wrpc.RightsContext>({} as wrpc.Context);
   expectAssignable<wrpc.RightsContext>({} as wrpc.ClientHookContext);
   expectAssignable<wrpc.WrpcClientOptions>({ refresh: { handler: async () => {}, retry: false } });
+  expectAssignable<wrpc.WrpcClientOptions>({ retry: { attempts: Infinity, on: [503] } });
+  // A call is left out of the policy, or has the client's: no policy of its own.
+  expectAssignable<wrpc.CallOptions>({ retry: false });
+  expectError<wrpc.CallOptions>({ retry: true });
+  expectError<wrpc.CallOptions>({ retry: { attempts: 5 } });
   expectError<wrpc.WrpcClientOptions>({ signOut: 'logout' });
   expectType<boolean>(({} as WrpcClient).signedOut);
   expectType<Promise<void>>(({} as WrpcClient).reauthenticate());
