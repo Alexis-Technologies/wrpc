@@ -13,6 +13,8 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.2.1] - 2026-12-28
+
 ### Fixed
 
 - **A Node client's `compression` did nothing for the protoarray codec's binary
@@ -30,8 +32,9 @@ narrower promise — see
   codec**, in either form: `transport: 'event'` to a server that took the port
   with `attachPort`. The port asks its far end before it goes on, and the client
   looked for the answer in JSON where it came in the codec, so the writer waited
-  for a `'drain'` that never followed. Since 4.0.0. A page behind
-  `WrpcClientProxy` was not affected: the proxy answers it in JSON.
+  for a `'drain'` that never followed. Since 4.0.0; here too the client is the end
+  to update. A page behind `WrpcClientProxy` was not affected: the proxy answers it
+  in JSON.
 
 ## [4.2.0] - 2026-12-27
 
@@ -6928,7 +6931,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...HEAD
+[4.2.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...v4.2.1
 [4.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...v4.2.0
 [4.1.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0
