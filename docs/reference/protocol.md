@@ -846,7 +846,7 @@ chunk of a stream it does not know:
 0x00  kind  payload
       1     binary attachments: u32 headerLen (big-endian), JSON `[packet, [[path, byteLength], …]]`, then the buffers back to back
       3     a packet, compressed with the codec negotiated on ping/pong (below); the receiver inflates, then reads it as a text frame
-      4     a chunk, compressed likewise; the receiver inflates, then reads it as a binary chunk
+      4     a binary frame — a chunk, or a framed message of kind 1 or 7 — compressed likewise; the receiver inflates, then reads it as that binary frame
       7     a packet, or a batch, in the binary form of a negotiated packet codec (below, since 4.0)
       other reserved — a 400 error packet
 ```

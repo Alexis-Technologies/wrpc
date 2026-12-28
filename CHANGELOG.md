@@ -13,6 +13,20 @@ narrower promise — see
 
 ### Changed (breaking)
 
+### Fixed
+
+- **A Node client's `compression` did nothing for the protoarray codec's binary
+  form.** Over a WebSocket the client could not read the `pong` that agrees on a
+  compression codec when that `pong` came in the binary form, so every packet,
+  upload chunk and attachments frame of such a connection left as it was, while
+  the server took compression for agreed. The text form was compressed all along.
+  A call with 600 rows is 5.2 KB on the wire now, where it was 81 KB, the same as
+  in the text form. Since 4.0.0; the client is the end to update, against a server
+  of any 4.x. A compressed message is held to the server's `maxMessage` once
+  inflated (16 MiB by default), like the text form and JSON: raise it if a binary
+  client sends larger calls, which the built-in engine's `maxBuffer` (100 MiB)
+  alone used to bound.
+
 ## [4.2.0] - 2026-12-27
 
 ### Added

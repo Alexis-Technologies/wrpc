@@ -4,7 +4,16 @@
 // exactly the way the SSE subpath registers its own — the registry is the
 // one seam every transport, built-in or not, goes through.
 
-const { WrpcClient, ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus } = require('./core.js');
+const {
+  WrpcClient,
+  ClientTransport,
+  WRPC_V1,
+  WRPC_V2,
+  META_MAX,
+  metaHeaders,
+  refusedStatus,
+  viewOf,
+} = require('./core.js');
 const { CODEC_PROTOCOL, CODEC_TOKEN, CODEC_HEADER, CODEC_TYPE } = require('../wire.js');
 const { jsonParse, positiveInteger, normalizeWaterMarks, WRITE_HIGH_WATER_MARK, codecOfType } = require('../utils.js');
 const { decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
@@ -71,9 +80,12 @@ const isPongText = (data) => typeof data === 'string' && data.startsWith('{"type
 
 // What the other end wrote, through the codec — null for anything it does
 // not decode (an injected codec may throw on a message it did not make).
+// A codec reads text or a view, and a WebSocket delivers an ArrayBuffer: the
+// pong in a codec's binary form was not read, so its `enc` was not either,
+// and the binary form was never compressed.
 const decodeQuietly = (codec, data) => {
   try {
-    return codec.decode(data);
+    return codec.decode(viewOf(data) ?? data);
   } catch {
     return null;
   }
