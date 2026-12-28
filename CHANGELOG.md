@@ -26,6 +26,12 @@ narrower promise — see
   inflated (16 MiB by default), like the text form and JSON: raise it if a binary
   client sends larger calls, which the built-in engine's `maxBuffer` (100 MiB)
   alone used to bound.
+- **An upload past a megabyte over a worker port never ended under the protoarray
+  codec**, in either form: `transport: 'event'` to a server that took the port
+  with `attachPort`. The port asks its far end before it goes on, and the client
+  looked for the answer in JSON where it came in the codec, so the writer waited
+  for a `'drain'` that never followed. Since 4.0.0. A page behind
+  `WrpcClientProxy` was not affected: the proxy answers it in JSON.
 
 ## [4.2.0] - 2026-12-27
 

@@ -894,8 +894,11 @@ class ClientEventTransport extends ClientTransport {
       // where the far end carries limits (`pacing`) — any other pong then
       // is the client's, the answer to its heartbeat. An end that never
       // said `pace` answers every ping at once and alike: any pong does.
+      // Written in the codec of the port as it is NOW: one agreed on by the
+      // first pong was not there when the port opened, and a writer waited
+      // for good for a pong looked for in JSON.
       if (this.#asked) {
-        const pong = readPong(codec, data);
+        const pong = readPong(this.codec, data);
         if (pong?.type === 'pong' && (pong.pace === true || !this.pacing)) {
           this.#asked = false;
           this.#posted = 0;

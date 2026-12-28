@@ -18,6 +18,7 @@ const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
+const { MIB, drain, outcome } = require('../helpers/streams.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { createFakeRtc } = require('../webrtc/fake-rtc.js');
 const { FakeSignalHub } = require('../webrtc/fake-signal-hub.js');
@@ -44,6 +45,10 @@ const router = () =>
           });
           return { id: stream.id };
         },
+      }),
+      upload: procedure({
+        access: 'public',
+        handler: async (context, { id }) => drain(context.client.getStream(id)),
       }),
       count: procedure({
         access: 'public',
@@ -107,6 +112,13 @@ describe('the protoarray codec past the WebSocket', () => {
         await exercise(client);
         assert.equal(client.codec.form, form);
         assert.deepEqual(tokensOf(server), [`pa.${form[0]}`]);
+        // Past the megabyte a port takes before its writer waits for a pong,
+        // which the far end writes in the codec.
+        const up = client.createStream('blob', 4 * MIB);
+        const answer = client.api.test.upload({ id: up.id });
+        const sent = up.writeAll(new Uint8Array(4 * MIB)).then(() => up.end());
+        const { status, value } = await outcome(Promise.all([answer, sent]), 5000);
+        assert.deepEqual([status, value?.[0]], ['fulfilled', 4 * MIB]);
       });
 
       it('should be agreed on over WebTransport through the capabilities', async (t) => {

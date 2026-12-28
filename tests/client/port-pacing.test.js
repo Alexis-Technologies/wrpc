@@ -12,6 +12,7 @@ const assert = require('node:assert/strict');
 const { WrpcClient } = require('../../src/client.js');
 const { waitFor } = require('../helpers/wait.js');
 const { KIB, MIB } = require('../helpers/streams.js');
+const { protoarrayCodec } = require('../../src/protoarray/index.js');
 
 const EventTransport = WrpcClient.transport.event;
 const PACE_PING = { type: 'ping', pace: true };
@@ -27,6 +28,7 @@ const dial = async (t, options = {}) => {
   };
   const transport = new EventTransport('fake://worker');
   if (options.codec) transport.codec = options.codec;
+  if (options.negotiated) transport.negotiated = options.negotiated;
   const state = { transport, posted: [], drains: 0, messages: [] };
   transport.on('drain', () => state.drains++);
   transport.on('message', (data) => state.messages.push(data));
@@ -114,6 +116,31 @@ describe('ClientEventTransport: write() paces on the far end of the port', () =>
     state.answer('c:{"type":"pong","pace":true}');
     await waitFor(() => state.drains === 1, 'a pong in the codec was not the drain');
   });
+
+  // A codec agreed on by the first pong is not there yet when the port
+  // opens: the pong of the pacing was looked for in JSON, and a writer past
+  // its first megabyte waited for good.
+  for (const form of ['text', 'binary']) {
+    it(`should take a pong in the ${form} form for its drain, once the port agreed on that codec`, async (t) => {
+      const negotiated = protoarrayCodec({ forms: [form] });
+      const [token] = negotiated.offers('port');
+      const codec = negotiated.open(token);
+      const state = await dial(t, { negotiated });
+      state.answer(JSON.stringify({ type: 'pong', v: 2, pace: true, codec: token }));
+      await waitFor(() => state.transport.codec?.token === token, 'the codec was never agreed on');
+      assert.strictEqual(state.transport.write(new Uint8Array(MIB)), true);
+      assert.strictEqual(state.transport.write(new Uint8Array(1)), false);
+      await waitFor(() => state.posted.length === 3, 'the ping never arrived');
+      assert.strictEqual(codec.decode(state.posted[2]).pace, true);
+      // The answer to a heartbeat asked meanwhile stays the client's.
+      state.answer(codec.encode({ type: 'pong' }));
+      await waitFor(() => state.messages.length === 1, 'a heartbeat pong was swallowed');
+      assert.strictEqual(state.drains, 0);
+      state.answer(codec.encode({ type: 'pong', pace: true }));
+      await waitFor(() => state.drains === 1, 'a pong in the codec was not the drain');
+      assert.strictEqual(state.messages.length, 1, 'the transport’s own pong was handed to the client');
+    });
+  }
 
   // A page's heartbeat is answered at once, and its pacing ping when the
   // worker's socket has room: the first pong back was taken for the drain,
