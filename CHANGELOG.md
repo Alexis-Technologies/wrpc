@@ -13,6 +13,29 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [4.2.1] - 2026-12-28
+
+### Fixed
+
+- **A Node client's `compression` did nothing for the protoarray codec's binary
+  form.** Over a WebSocket the client could not read the `pong` that agrees on a
+  compression codec when that `pong` came in the binary form, so every packet,
+  upload chunk and attachments frame of such a connection left as it was, while
+  the server took compression for agreed. The text form was compressed all along.
+  A call with 600 rows is 5.2 KB on the wire now, where it was 81 KB, the same as
+  in the text form. Since 4.0.0; the client is the end to update, against a server
+  of any 4.x. A compressed message is held to the server's `maxMessage` once
+  inflated (16 MiB by default), like the text form and JSON: raise it if a binary
+  client sends larger calls, which the built-in engine's `maxBuffer` (100 MiB)
+  alone used to bound.
+- **An upload past a megabyte over a worker port never ended under the protoarray
+  codec**, in either form: `transport: 'event'` to a server that took the port
+  with `attachPort`. The port asks its far end before it goes on, and the client
+  looked for the answer in JSON where it came in the codec, so the writer waited
+  for a `'drain'` that never followed. Since 4.0.0; here too the client is the end
+  to update. A page behind `WrpcClientProxy` was not affected: the proxy answers it
+  in JSON.
+
 ## [4.2.0] - 2026-12-27
 
 ### Added
@@ -6908,7 +6931,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...HEAD
+[4.2.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...v4.2.1
 [4.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...v4.2.0
 [4.1.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...v4.1.1
 [4.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.0.0...v4.1.0

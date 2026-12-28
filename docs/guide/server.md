@@ -278,8 +278,10 @@ answers with the first of them it holds as the `enc` of its `pong`, and
 from then on the client sends every packet or chunk past the threshold as a binary
 frame under a `0x00` marker (a stream chunk never starts with one) that
 the server inflates before dispatch. Off on both ends by default; a lone
-end stays plain. A browser never needs it — it compresses both directions
-itself under `perMessageDeflate`.
+end stays plain. A packet written by the
+[protoarray codec](./protoarray) is compressed in either of its forms. A
+browser never needs it — it compresses both directions itself under
+`perMessageDeflate`.
 
 ```js
 new Server({ router, compression: true });                   // accept them

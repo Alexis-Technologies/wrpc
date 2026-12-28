@@ -8,6 +8,7 @@ const { RpcServer, defineRouter, procedure, WrpcClient } = require('../../index.
 const { FRAME_MARK, FRAME_PACKET_COMPRESSED, FRAME_CHUNK_COMPRESSED } = require('../../src/wire.js');
 const { ProtocolClient } = require('../websocket/protocol-client.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { spyInbound, binaryFrames, markedFrames } = require('../helpers/frames.js');
 const { recorder } = require('../helpers/recorder.js');
 const { createMetrics, point } = require('../helpers/metrics.js');
 const { suiteScope } = require('../helpers/scope.js');
@@ -31,25 +32,6 @@ const router = defineRouter({
     }),
   },
 });
-
-// Every frame the server's socket receives from a client, and the server
-// Client it was attached as — through the one public seam every upgrade
-// goes through.
-const spyInbound = (server) => {
-  const frames = [];
-  const clients = [];
-  const attachSocket = server.rpc.attachSocket.bind(server.rpc);
-  server.rpc.attachSocket = (socket, meta) => {
-    socket.on('message', (data, isBinary) => frames.push({ isBinary, bytes: Buffer.from(data) }));
-    const client = attachSocket(socket, meta);
-    clients.push(client);
-    return client;
-  };
-  return { frames, clients };
-};
-
-const binaryFrames = (frames) => frames.filter((f) => f.isBinary);
-const markedFrames = (frames) => binaryFrames(frames).filter((f) => f.bytes[0] === FRAME_MARK);
 
 describe('ws compression', () => {
   it('should be off by default — a Node client sends text frames, nothing negotiated', async (t) => {

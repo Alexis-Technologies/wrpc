@@ -194,5 +194,8 @@ of a rollout whose first put the codec on every instance.
   only when a server said it read none of it — a `415`, or the answers of an
   instance without the codec, which name no call — and once. A gateway's
   own answer sends nothing again: the call fails with its status.
+- `compression` compresses both forms. From a Node client over a WebSocket
+  ([its frames](./server#node-client-frames)) the binary form needs a client
+  later than 4.2: an earlier one sends it uncompressed.
 - A stateless broker request stays JSON; a session negotiates.
 - `WrpcClientProxy` posts its pages JSON whatever its own uplink speaks.
