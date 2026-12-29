@@ -1311,6 +1311,34 @@ describe('WrpcClientProxy', () => {
       }
     });
 
+    it('should say nothing for a page that held a stream and went silent, once the page beside it left', async (t) => {
+      const { pages, upstream, close } = await stage(2);
+      try {
+        t.mock.timers.enable({ apis: ['Date'] });
+        upstream.dispatchMessage(
+          JSON.stringify({ type: 'stream', id: 'd-9', name: 'big.bin', size: 1 << 20, pace: true }),
+        );
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-9', 500));
+        await until(() => limitsSent(upstream, 'd-9').length === 1);
+        pages[1].port1.postMessage(limitOf('d-9', 9000));
+        await until(() => limitsSent(upstream, 'd-9').length === 2);
+        // The page whose limit holds the stream has said nothing since, and
+        // the worker's own clock was not there to look (a worker that slept).
+        // Now the reader beside it leaves: nobody is left whose word to say.
+        t.mock.timers.setTime(Date.now() + 31_000);
+        pages[1].port1.postMessage({ type: 'wrpc:close' });
+        for (let i = 0; i < 4; i++) await tick();
+        assert.deepStrictEqual(limitsSent(upstream, 'd-9'), [500, 500]);
+        // And it comes back with its next word.
+        pages[0].port1.postMessage(limitOf('d-9', 700));
+        await until(() => limitsSent(upstream, 'd-9').length === 3);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-9'), [500, 500, 700]);
+      } finally {
+        close();
+      }
+    });
+
     it('should tell the writer of an upload that upstream is lost, where it listens', async () => {
       const { pages, received, upstream, close } = await stage(2);
       try {

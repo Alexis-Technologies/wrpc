@@ -633,7 +633,7 @@ class WrpcClientProxy extends Emitter {
     for (const page of this.#away) this.#part(page);
     this.#pages.clear();
     this.#away.clear();
-    clearTimeout(this.#idler);
+    if (this.#idler !== null) clearTimeout(this.#idler);
     this.#idler = null;
   }
 

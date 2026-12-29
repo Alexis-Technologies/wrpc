@@ -519,11 +519,12 @@ describe('a router beside a worker’s proxy', () => {
     });
 
     it('should hold what waits within the bounds of the host', async (t) => {
-      const { open } = await boot(t, { host: { maxStreams: 2, maxStreamBuffer: MIB, streamIdleTimeout: 40 } });
+      const { proxy, open } = await boot(t, { host: { maxStreams: 2, maxStreamBuffer: MIB, streamIdleTimeout: 40 } });
       const { client: page } = await open();
       const streams = [1, 2, 3].map((i) => page.createStream(`s${i}`, 4 * MIB));
       await waitFor(() => streams[2].closed, 'the third one was held as well');
       assert.strictEqual(streams[2].error.code, 429);
+      assert.strictEqual(proxy.held.streams, 2);
       // Written before any call names it: past what the host lets a page's streams hold.
       await streams[0].writeAll(new Uint8Array(4 * MIB)).catch(() => {});
       await waitFor(() => streams[0].closed, 'held whole, as under the default');

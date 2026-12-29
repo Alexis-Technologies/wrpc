@@ -136,7 +136,7 @@ class Holds {
   clear() {
     this.#entries.clear();
     this.#bytes = 0;
-    clearTimeout(this.#timer);
+    if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = null;
   }
 

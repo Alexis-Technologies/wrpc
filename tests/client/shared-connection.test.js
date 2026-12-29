@@ -866,6 +866,35 @@ describe('a proxy on a client it was handed', () => {
 });
 
 describe('a proxy that dials for itself', () => {
+  it('should not keep a connection that came of a dial it was closed during', async (t) => {
+    const { server, url } = await bootServer(t, { router: createRouter({ streams: [], started: [], cancelled: [] }) });
+    const worker = workerScope(t);
+    const proxy = new WrpcClientProxy({ url, logger: false, reconnect: false, heartbeat: false });
+    t.after(() => proxy.close());
+    const opening = proxy.open();
+    proxy.close();
+    await assert.rejects(opening, { code: 'ALX_ERR_CLOSED' });
+    await sleep(30);
+    assert.strictEqual(server.rpc.clients.size, 0, 'the connection it dialled was left open');
+    // And back with open().
+    await proxy.open();
+    const b = await openPage(t, worker);
+    assert.strictEqual(await b.client.call('chat/echo', 'back'), 'back');
+  });
+
+  it('should take no client that stands behind a proxy of another worker', async (t) => {
+    const { url } = await bootServer(t, { router: createRouter({ streams: [], started: [], cancelled: [] }) });
+    const client = await connectClient(t, url);
+    workerScope(t);
+    const first = new WrpcClientProxy({ client, logger: false });
+    t.after(() => first.close());
+    // Another worker scope: one process is two workers only in a test.
+    workerScope(t);
+    assert.throws(() => new WrpcClientProxy({ client }), { code: 'ALX_ERR_CONFIG', message: /stands behind another/ });
+    first.close();
+    new WrpcClientProxy({ client, logger: false }).close();
+  });
+
   it('should give the server the answer of the page that has one, not the first 501', async (t) => {
     const { url } = await bootServer(t, { router: createRouter({ streams: [], started: [], cancelled: [] }) });
     const worker = workerScope(t);

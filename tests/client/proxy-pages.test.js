@@ -46,12 +46,19 @@ const units = (make, seen) => {
       for await (const chunk of context.client.streams.get(id)) size += chunk.length;
       return size;
     }),
+    // A stream its reader takes its time with: written a little at a time.
+    download: open(async (context) => {
+      const stream = context.client.createStream('slow', 1 << 20);
+      seen.streams.push(stream);
+      stream.writeAll(new Uint8Array(16)).catch(() => {});
+      return { id: stream.id };
+    }),
   };
 };
 
 // A worker with a proxy on a client of its own, or (`dials`) one that dials.
 const boot = async (t, { pages, dials = false, router = undefined } = {}) => {
-  const seen = { started: [], cancelled: [], ended: [] };
+  const seen = { started: [], cancelled: [], ended: [], streams: [] };
   const { server, url } = await bootServer(t, { router: defineRouter({ chat: units(procedure, seen) }) });
   const worker = workerScope(t);
   const log = recorder();
@@ -164,12 +171,24 @@ describe('a page that said nothing for too long', () => {
     const hanging = quiet.client.call('chat/hang', { name: 'quiet' });
     const alive = codeOf(lively.client.call('chat/hang', { name: 'lively' }, { timeout: 400 }));
     hanging.catch(() => {});
+    // And its streams: one it reads, one it writes.
+    const { id } = await quiet.client.call('chat/download');
+    const reading = (async () => {
+      for await (const chunk of quiet.client.getStream(id)) void chunk;
+    })();
+    const writing = quiet.client.createStream('up', 1 << 20);
     await waitFor(() => seen.started.length === 2, 'never started');
     await assert.rejects(hanging, { code: 503, message: 'The worker let go of a page that said nothing' });
     await waitFor(() => ended.length === 1, 'its feed was left open');
     assert.deepStrictEqual(ended, [503]);
+    await assert.rejects(reading, { code: 499 });
+    await waitFor(() => writing.closed, 'the writer of its upload was not told');
+    assert.strictEqual(writing.error.code, 503);
+    await waitFor(() => seen.streams[0].error?.code === 499, 'the server goes on writing to a page that was let go of');
     await waitFor(() => seen.cancelled.includes('quiet') && seen.ended.length === 1, 'it ran on at the server');
-    assert.deepStrictEqual([proxy.pages, log.find('proxy.page.idle').ms], [1, 80]);
+    // (A page that is there answers what it is told of its streams, and is a
+    // page again with that word: only one that is gone stays away.)
+    assert.strictEqual(log.find('proxy.page.idle').ms, 80);
     // The page that spoke was left alone: its call ends by its own clock.
     assert.strictEqual(await alive, 408);
     assert.strictEqual(seen.cancelled.filter((name) => name === 'lively').length, 1);
@@ -180,7 +199,7 @@ describe('a page that said nothing for too long', () => {
   });
 
   it('should close its half of a router, and make another when it is back', async (t) => {
-    const mine = { started: [], cancelled: [], ended: [] };
+    const mine = { started: [], cancelled: [], ended: [], streams: [] };
     const host = local.createRouterHost(local.defineRouter({ db: units(local.procedure, mine) }), { logger: false });
     const { proxy, page } = await boot(t, { pages: { idleTimeout: 60 }, router: host });
     const a = await page();
