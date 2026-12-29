@@ -513,6 +513,20 @@ describe('a router beside a worker’s proxy', () => {
       assert.strictEqual(stream.error.code, 499);
     });
 
+    it('should hold what waits within the bounds of the host', async (t) => {
+      const { open } = await boot(t, { host: { maxStreams: 2, maxStreamBuffer: MIB, streamIdleTimeout: 40 } });
+      const { client: page } = await open();
+      const streams = [1, 2, 3].map((i) => page.createStream(`s${i}`, 4 * MIB));
+      await waitFor(() => streams[2].closed, 'the third one was held as well');
+      assert.strictEqual(streams[2].error.code, 429);
+      // Written before any call names it: past what the host lets a page's streams hold.
+      await streams[0].writeAll(new Uint8Array(4 * MIB)).catch(() => {});
+      await waitFor(() => streams[0].closed, 'held whole, as under the default');
+      assert.strictEqual(streams[0].error.code, 413);
+      await waitFor(() => streams[1].closed, 'held for half a minute all the same');
+      assert.strictEqual(streams[1].error.code, 408);
+    });
+
     it('should tell the writer of an upload that is one too many', async (t) => {
       const { open } = await boot(t);
       const { client: page } = await open({ maxOutboundStreams: 1000 });

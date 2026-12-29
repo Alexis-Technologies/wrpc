@@ -106,6 +106,10 @@ const checkShared = (options) => {
 // answers of the first for its own.
 const TAKEN = new WeakSet();
 
+// As a server refuses an id that is in flight: a generator that repeats is a
+// bug worth seeing, for a page and for the worker's own code alike.
+const inFlight = (id) => new WrpcError(`Call ${shown(id)} is already in flight`, { code: 400 });
+
 const checkClient = (client) => {
   if (typeof client?.[RELAY] === 'function') return;
   throw new ConfigError('WrpcClientProxy: options.client takes a WrpcClient, or a function that answers one');
@@ -192,6 +196,9 @@ class WrpcClientProxy extends Emitter {
   #isClosed = false;
   // The packets of the pages that wait for that client to have connected.
   #parked = [];
+  // How many streams of the server's there may be at once, held and handed
+  // on: the client's own `maxStreams`, where the connection is a client's.
+  #maxStreams = MAX_STREAMS;
   // The streams of the server's nobody was told of yet, on a connection the
   // worker's own code reads streams of too.
   #holds = new Holds((id, { message, code, isTold }) => {
@@ -326,6 +333,7 @@ class WrpcClientProxy extends Emitter {
       claims: (id) => {
         if (this.#holds.has(id)) this.#hand(id, null);
       },
+      taken: (id) => (this.#pending.has(id) || this.#uploads.has(id) ? inFlight(id) : null),
       moved: () => this.#settle(),
     });
     if (link.isTyped) {
@@ -335,6 +343,9 @@ class WrpcClientProxy extends Emitter {
       );
     }
     TAKEN.add(client);
+    // What is held for this client is held within what it holds itself.
+    this.#holds.bound(link.limits);
+    this.#maxStreams = link.limits.maxStreams;
     this.#link = link;
     this.#client = client;
     this.#connection = client;
@@ -729,7 +740,7 @@ class WrpcClientProxy extends Emitter {
 
   // As a server refuses it: a generator that repeats is a bug worth seeing.
   #checkId(id, page) {
-    if (this.#isTaken(id, page)) throw new WrpcError(`Call ${shown(id)} is already in flight`, { code: 400 });
+    if (this.#isTaken(id, page)) throw inFlight(id);
   }
 
   // An upload is refused where its writer listens for it.
@@ -1079,7 +1090,7 @@ class WrpcClientProxy extends Emitter {
   // is handed to nobody, and a sender that asked to hear is answered as a
   // page would answer it.
   #isFull({ id, cancel }) {
-    if (this.#downloads.size + this.#holds.size < MAX_STREAMS) return false;
+    if (this.#downloads.size + this.#holds.size < this.#maxStreams) return false;
     if (cancel === true) this.#answer(id, 'Too many open streams', 429);
     return true;
   }

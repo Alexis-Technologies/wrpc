@@ -21,8 +21,11 @@ pages, workers and servers of an older release go on as they are.
   uses as well, where a proxy could only dial a connection of its own: a worker with a
   local database had two sockets. Answers, feeds and
   [binary streams](./docs/guide/browser.md#shared-connection) go to whoever asked —
-  a stream is held until a packet names it, and no other page is sent a byte of it —
-  and an event reaches the pages and the worker's listeners. The connection stays the
+  a stream is held until a packet names it, within the client's own `maxStreamBuffer`,
+  `maxStreams` and `streamIdleTimeout`, and no other page is sent a byte of it —
+  and an event reaches the pages and the worker's listeners. The id is found as text,
+  so a server behind such a worker keeps the default UUID for its stream ids, or another
+  that occurs nowhere else: [not a counter](./docs/guide/production.md#identifiers). The connection stays the
   client's, with all its options: `authenticate`, `headers` and a codec work behind a
   worker for the first time. `client` also takes a function that answers one.
 - **Procedures that run in the worker**

@@ -16,7 +16,12 @@
 
 const { ATTACH, RouterHost } = require('../rpc/host.js');
 const { ServerTransport } = require('../rpc/server-transport.js');
-const { buildMeta } = require('../rpc/client.js');
+const {
+  buildMeta,
+  DEFAULT_MAX_STREAMS,
+  DEFAULT_MAX_STREAM_BUFFER,
+  DEFAULT_STREAM_IDLE_TIMEOUT,
+} = require('../rpc/client.js');
 const { DEFAULT_META_MAX } = require('../rpc/meta.js');
 const { parseTarget, sanitizeMeta } = require('../rpc/dispatcher.js');
 const { defineRouter, procedure } = require('../rpc/router.js');
@@ -99,6 +104,9 @@ class WorkerRouterHost extends RouterHost {
   #metaMax;
   // What introspection says of this router, or null where it says nothing.
   #introspection = null;
+  // What a page's streams may hold here, for the proxy: an upload waits in it
+  // until a call names it, and waits within the same bounds.
+  #holds;
 
   constructor(router, options) {
     // `codec` and `instanceId` are a RouterHost's and not a worker's: a port
@@ -113,6 +121,11 @@ class WorkerRouterHost extends RouterHost {
     }
     this.#trust = trust;
     this.#metaMax = rest.metaMaxBytes ?? DEFAULT_META_MAX;
+    this.#holds = Object.freeze({
+      maxStreamBuffer: rest.maxStreamBuffer ?? DEFAULT_MAX_STREAM_BUFFER,
+      maxStreams: rest.maxStreams ?? DEFAULT_MAX_STREAMS,
+      streamIdleTimeout: rest.streamIdleTimeout ?? DEFAULT_STREAM_IDLE_TIMEOUT,
+    });
     const { access = true, ...shown } = plainOr(introspection) ?? { access: introspection };
     const isShown = access === 'session' ? trust !== 'none' : access !== false;
     if (isShown) this.#introspection = { schemas: shown.schemas !== false, snapshots: shown.snapshots === true };
@@ -132,6 +145,7 @@ class WorkerRouterHost extends RouterHost {
       },
       introspect: (units) => (this.#introspection === null ? {} : this.router.introspect(units, this.#introspection)),
       open: (post, revision, about) => this.#openPage(post, revision, about),
+      limits: this.#holds,
     };
   }
 

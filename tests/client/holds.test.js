@@ -125,6 +125,33 @@ describe('Holds', () => {
     holds.clear();
   });
 
+  it('should hold within the bounds of whoever it holds for', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { holds, open, dropped } = setup();
+    holds.bound({ maxStreamBuffer: 2000, streamIdleTimeout: 50 });
+    open('big');
+    holds.push('big', new Uint8Array(1000), null);
+    assert.deepStrictEqual(dropped, []);
+    holds.push('big', new Uint8Array(1000), null);
+    assert.deepStrictEqual(dropped, [['big', 413, true]]);
+    open('quiet');
+    for (let i = 0; i < 2; i++) t.mock.timers.tick(50);
+    assert.deepStrictEqual(dropped.at(-1), ['quiet', 408, true]);
+    holds.clear();
+    // A wait that has no end arms no clock, as a client arms none.
+    holds.bound({ streamIdleTimeout: Infinity });
+    open('kept');
+    t.mock.timers.tick(10 * STREAM_IDLE_TIMEOUT);
+    assert.strictEqual(dropped.length, 2);
+    assert.strictEqual(holds.has('kept'), true);
+    // And what it was not told is the default of a stream's two ends.
+    holds.push('kept', new Uint8Array(MAX_STREAM_BUFFER - 256 - 1), null);
+    assert.strictEqual(dropped.length, 2);
+    holds.push('kept', new Uint8Array(1), null);
+    assert.deepStrictEqual(dropped.at(-1), ['kept', 413, true]);
+    holds.clear();
+  });
+
   it('should tell the senders of what it holds when it is closed, and nobody when it is cleared', () => {
     const { holds, open, dropped } = setup();
     open('s1');

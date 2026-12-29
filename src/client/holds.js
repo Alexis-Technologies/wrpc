@@ -7,8 +7,11 @@
 // here, and the first packet that NAMES the stream decides — whoever is told
 // the id is the one who can read it, and nobody else could.
 //
-// What is kept is bounded like what a page would have held in its place: the
-// bytes of all of them together, and the time one waits without a byte.
+// What is kept is bounded like what its reader would have held in the proxy's
+// place: the bytes of all of them together, and the time one waits without a
+// byte — the reader's own `maxStreamBuffer` and `streamIdleTimeout` (bound),
+// where it has said them. How many there may be is the proxy's to count: it
+// counts them with the streams it has handed on.
 //
 // Browser-budgeted.
 
@@ -30,12 +33,21 @@ class Holds {
   #bytes = 0;
   #timer = null;
   #onDrop;
+  #maxBytes = MAX_STREAM_BUFFER;
+  #idleTimeout = STREAM_IDLE_TIMEOUT;
 
   // `onDrop(id, { message, code, isTold, owner })` hears of every stream that is
   // given up. `isTold`: its sender is still sending it and asked to hear
   // (`cancel`).
   constructor(onDrop) {
     this.#onDrop = onDrop;
+  }
+
+  // The bounds of whoever these streams are held for; the defaults of a
+  // stream's two ends for what it does not say.
+  bound({ maxStreamBuffer = MAX_STREAM_BUFFER, streamIdleTimeout = STREAM_IDLE_TIMEOUT } = {}) {
+    this.#maxBytes = maxStreamBuffer;
+    this.#idleTimeout = streamIdleTimeout;
   }
 
   get size() {
@@ -70,7 +82,7 @@ class Holds {
     entry.isIdle = false;
     if (packet === null) {
       const cost = data.length + CHUNK_COST;
-      if (this.#bytes + cost > MAX_STREAM_BUFFER) return void this.#fail(id, entry, 'Too many unread bytes', 413);
+      if (this.#bytes + cost > this.#maxBytes) return void this.#fail(id, entry, 'Too many unread bytes', 413);
       entry.bytes += cost;
       this.#bytes += cost;
     } else {
@@ -151,7 +163,8 @@ class Holds {
   // Each tick gives up what got no byte since the one before it, and forgets
   // it with the next one: the two waits sweepStreams gives a reader.
   #watch() {
-    if (this.#timer !== null) return;
+    // No clock for a wait that has no end, as a client arms none.
+    if (this.#timer !== null || !(this.#idleTimeout <= 2 ** 31 - 1)) return;
     this.#timer = setTimeout(() => {
       this.#timer = null;
       for (const pair of this.#entries) {
@@ -161,7 +174,7 @@ class Holds {
         else this.#fail(pair[0], entry, 'Stream is read by nobody', 408);
       }
       if (this.#entries.size > 0) this.#watch();
-    }, STREAM_IDLE_TIMEOUT);
+    }, this.#idleTimeout);
     // Node: not a reason to keep a process alive. A worker's timer has none.
     this.#timer.unref?.();
   }

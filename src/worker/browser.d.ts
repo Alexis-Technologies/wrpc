@@ -20,6 +20,11 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
    * the calls, feeds and streams of the worker and of every page, each its
    * own, and an event of the server's reaches them all.
    *
+   * A stream of the server's is handed to whoever is first sent a packet that
+   * contains its id, and held until then within this client's
+   * `maxStreamBuffer`, `maxStreams` and `streamIdleTimeout`. The id is looked
+   * for as text: the server's `generateId` must not be a counter.
+   *
    * The connection stays the client's: `close()` of the proxy leaves it
    * open, and every option of a connection — `url`, `reconnect`,
    * `heartbeat`, `encryption`, `authenticate`, … — is given to the client. Beside

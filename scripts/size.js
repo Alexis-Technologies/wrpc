@@ -232,7 +232,11 @@ const ENTRIES = [
   // from the server's, their uploads held like the server's streams, and one
   // answer of the two to load() — 36,790 B. The router itself is the entry
   // below, a value the proxy knows by a symbol.
-  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 37 },
+  // 37 -> 38 for a proxy that is the one of its worker and ends with close()
+  // (the listeners of a worker scope, a page's port closed and noticed), what
+  // it holds bounded by its client's limits, and its state kept by page
+  // (Page, Limits, Local: three modules where there was one) — 38,060 B.
+  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 38 },
   // The procedures a worker runs beside its proxy: the router, the dispatcher
   // and the server's Client — RouterHost, what a WebRTC peer is without its
   // peers. For a worker that has some.

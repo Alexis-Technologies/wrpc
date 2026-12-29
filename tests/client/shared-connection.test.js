@@ -44,6 +44,10 @@ const createRouter = (seen) => {
         for await (const chunk of context.client.streams.get(id)) size += chunk.length;
         return size;
       }),
+      // A stream nobody is told of.
+      orphan: open(async (context) => {
+        seen.streams.push(context.client.createStream('nobody', 10));
+      }),
       announce: open(async (context, { size }) => {
         const stream = context.client.createStream('file', size);
         context.client.sendEvent('files/ready', { id: stream.id });
@@ -386,6 +390,60 @@ describe('a proxy on a client it was handed', () => {
     await proxy.open();
     await a.client.open();
     assert.strictEqual(await a.client.call('chat/echo', 'back'), 'back');
+  });
+
+  it('should refuse the worker’s own id that a page holds, as it refuses a page’s', async (t) => {
+    const generateId = () => 'same-id';
+    const { client, page } = await boot(t, { client: { generateId, callTimeout: 500 } });
+    const a = await page({ generateId });
+    const values = [];
+    const errors = [];
+    const options = { onData: (value) => values.push(value), onError: (error) => errors.push(error) };
+    const feed = a.client.api.chat.ticks.subscribe({}, options);
+    await waitFor(() => values.length > 0, 'the feed never opened');
+    // Sent, the server refused it — and told the page, whose feed's values the
+    // worker was handed for an answer.
+    const taken = { code: 400, message: /same-id is already in flight/ };
+    await assert.rejects(client.call('chat/echo', 'for the worker'), taken);
+    assert.throws(() => client.api.chat.ticks.subscribe({}, {}), taken);
+    assert.throws(() => client.createStream('up', 1), taken);
+    const before = values.length;
+    await waitFor(() => values.length > before, 'the page’s feed ended with it');
+    assert.deepStrictEqual(errors, []);
+    feed.unsubscribe();
+    await waitFor(async () => (await client.call('chat/echo', 'free').catch(() => null)) === 'free', 'never free');
+  });
+
+  describe('what it holds of the client’s streams', () => {
+    it('should hold no more bytes than the client lets its streams hold', async (t) => {
+      // The whole stream is written before the answer names it: held whole
+      // under the default of a stream's two ends, given up past a megabyte for
+      // a client that holds no more of its own.
+      for (const [maxStreamBuffer, given] of [
+        [undefined, []],
+        [MIB, [413]],
+      ]) {
+        const log = recorder();
+        const { client, proxy } = await boot(t, { client: { maxStreamBuffer }, proxy: { logger: log.writer } });
+        const { id } = await client.call('files/download', { size: 8 * MIB, late: true });
+        const codes = log.all('proxy.stream.unclaimed').map(({ code }) => code);
+        assert.deepStrictEqual(codes, given);
+        if (given.length === 0) {
+          let size = 0;
+          for await (const chunk of client.getStream(id)) size += chunk.length;
+          assert.strictEqual(size, 8 * MIB);
+        }
+        proxy.close();
+      }
+    });
+
+    it('should hold no more streams than the client takes, and none for longer than it waits', async (t) => {
+      const { seen, client } = await boot(t, { client: { maxStreams: 2, streamIdleTimeout: 40 } });
+      for (let i = 0; i < 3; i++) await client.call('files/orphan');
+      const codes = () => seen.streams.map((stream) => stream.error?.code);
+      await waitFor(() => codes()[2] === 429, 'the third was held as well');
+      await waitFor(() => codes()[0] === 408 && codes()[1] === 408, 'held for half a minute all the same');
+    });
   });
 
   it('should be the one proxy of its worker until it is closed', async (t) => {

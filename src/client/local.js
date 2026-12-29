@@ -55,6 +55,7 @@ class Local {
   // The uploads of the pages nobody was told of yet: a call names the stream
   // it takes, and only the call says whether it runs here or at the server.
   #uploading;
+  #maxStreams = MAX_STREAMS;
   // What the router has of the units a page asked the server for, by the id
   // of the page's call.
   #merges = new Map();
@@ -70,6 +71,12 @@ class Local {
       host.log.debug({ event: 'proxy.stream.unclaimed', id: shown(id), code });
       if (isTold) owner.post(JSON.stringify({ type: 'callback', id, error: { message, code } }));
     });
+    // An upload that waits is held within what the router's host lets a
+    // page's streams hold: it is the one that would have read it.
+    const { limits } = face;
+    if (limits === undefined) return;
+    this.#uploading.bound(limits);
+    this.#maxStreams = limits.maxStreams;
   }
 
   // Whether what a packet asks for is the router's own.
@@ -176,7 +183,7 @@ class Local {
     if (this.#uploading.has(id)) return void (status && this.#uploading.push(id, data, packet));
     // Of an upload that went up; the router knows what to make of the rest.
     if (status) return this.#host.sends(id, page) ? this.#host.relay(data, packet, page) : void half.packet(data);
-    if (this.#uploading.size < MAX_STREAMS) return void this.#uploading.open(id, data, packet, page);
+    if (this.#uploading.size < this.#maxStreams) return void this.#uploading.open(id, data, packet, page);
     this.#host.deny(packet, page, 'Too many open streams', 429);
   }
 

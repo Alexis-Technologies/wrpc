@@ -1083,6 +1083,13 @@ class WrpcClient extends Emitter {
       // The payloads this connection types are typed for the pages' calls as
       // well, and a page holds none of their schemas.
       isTyped: this.#payloads.isOffered,
+      // What this client lets its streams hold: a stream the relay keeps for
+      // it until somebody names it is held within the same.
+      limits: {
+        maxStreamBuffer: this.#maxStreamBuffer,
+        maxStreams: this.#maxStreams,
+        streamIdleTimeout: this.#streamIdleTimeout,
+      },
       phase: () => this.#phase,
       // What the relay held for this client, handled as if it came now.
       receive: (data, packet) => {
@@ -1101,6 +1108,14 @@ class WrpcClient extends Emitter {
   #move(phase) {
     this.#phase = phase;
     this.#relay?.moved();
+  }
+
+  // The refusal of an id this client made that is a page's already, behind
+  // a proxy (the relay's to word, as it refuses a page's): an answer goes by
+  // its id alone, and under one id the page was told what the server refused
+  // this client, while this client was handed the page's answer.
+  #taken(id) {
+    return this.#relay?.taken(id);
   }
 
   // An answer, a chunk or a stream's end that nobody here waits for: a
@@ -2142,6 +2157,8 @@ class WrpcClient extends Emitter {
       throw new WrpcError('Too many open streams', { code: 429 });
     }
     const id = this.#generateId();
+    const taken = this.#taken(id);
+    if (taken) throw taken;
     // The binary chunk header stores the id length in one byte, so a custom
     // generator emitting more than 255 UTF-8 bytes would only fail later,
     // deep inside chunkEncode — refuse it here, where the cause is visible.
@@ -2852,6 +2869,8 @@ class WrpcClient extends Emitter {
 
   #callOnce(target, args, options, plan, number) {
     const id = this.#generateId();
+    const taken = this.#taken(id);
+    if (taken) return Promise.reject(taken);
     const { signal } = options;
     const packet = { type: 'call', id, method: target, args };
     const isAttempted = this.#isAttempted(plan?.permit ?? null);
@@ -3239,6 +3258,8 @@ class WrpcClient extends Emitter {
    */
   #subscribe(target, args, options = {}, authz = undefined) {
     const id = this.#generateId();
+    const taken = this.#taken(id);
+    if (taken) throw taken;
     const record = {
       id,
       target,

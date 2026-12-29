@@ -125,7 +125,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 88.7 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 106.3 KB | **36.0 KB** | +6.8 KB | 37.0 KB |
+| `@alexify/wrpc/worker` — browser | 109.7 KB | **37.2 KB** | +7.9 KB | 38.0 KB |
 | `@alexify/wrpc/worker/router` | 163.5 KB | **56.1 KB** | +46.8 KB | 57.0 KB |
 | `@alexify/wrpc/webrtc` — browser | 273.5 KB | **91.4 KB** | +65.3 KB | 92.0 KB |
 | `@alexify/wrpc/wt` — browser | 98.3 KB | **33.8 KB** | +7.7 KB | 34.0 KB |
@@ -293,10 +293,19 @@ the call that asked for it, and the announcement names nobody. So the worker
 holds the stream until a packet that carries its id is on its way to somebody —
 the answer of the call, a value of a feed, an event — and hands it over in front
 of that packet. No other page is sent a byte of it. A handler that writes the
-whole stream before it answers has it wait in the worker, up to 64 MiB for all
-that wait at once; a stream no packet named for half a minute is given up, and
-its sender is told (`408`). An id that travels some other way, a
-`BroadcastChannel` say, is one the worker never sees. A proxy with a `url` goes on
+whole stream before it answers has it wait in the worker, within what the client
+itself may hold: its [`maxStreamBuffer`](./client#options) for all that wait at once
+(64 MiB), its `maxStreams`, and its `streamIdleTimeout` — a stream no packet named
+for that long (half a minute) is given up, and its sender is told (`408`). An id
+that travels some other way, a `BroadcastChannel` say, is one the worker never sees.
+
+The id is looked for as text, anywhere in a packet. So it has to be a text that
+occurs nowhere else: the default UUID is, a cuid or a ulid is, and a
+[counter](./production#identifiers) on the server is not — `5` is in almost every
+packet, and the stream goes to whoever is sent one first. It is also all it takes to
+read the stream: a page that can make the server say an id back is handed what the id
+names. The same holds for the ids of the calls: a worker and its pages that count
+from one each would ask under the same id, which is refused with `400`. A proxy with a `url` goes on
 sending every tab a copy, as described above.
 
 **The connection stays the client's.** Its options — `reconnect`, `heartbeat`,
@@ -371,7 +380,8 @@ A unit that is split between the two and loaded without a server has only the
 worker's half, until the page loads it again.
 
 **Binary streams run both ways.** An upload waits in the worker for the call that
-names it, and goes where that call goes; up to 64 MiB wait at once. A download of the
+names it, and goes where that call goes; what waits is held within the host's
+`maxStreamBuffer`, `maxStreams` and `streamIdleTimeout`, the defaults of a server. A download of the
 worker's own goes to the page that asked, no faster than the page takes it.
 
 **The worker speaks to its pages** through the host: `host.broadcast('drafts/changed',
