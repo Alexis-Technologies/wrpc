@@ -180,6 +180,34 @@ await WrpcClient.connect(url, {
 | `logger` | off | A Console or pino-shaped logger; observes errors in addition to the `'error'` event. |
 | `telemetry` | off | `createTelemetry({ api })` of `@alexify/wrpc/telemetry` — see [Telemetry](./telemetry). |
 
+## Starting without a server {#start}
+
+`connect()` resolves with a connected client, and rejects when the first
+connection cannot be made. `WrpcClient.start()` takes the same arguments and
+answers the client itself, at once:
+
+```js
+import { WrpcClient } from '@alexify/wrpc';
+
+const client = WrpcClient.start('wss://api.example.com/api', {
+  retry: { attempts: Infinity },
+});
+client.on('open', () => client.load('chat'));
+```
+
+The first connection is made behind it, by the cycle that makes every later one:
+a server that is down is a [reconnect](#reconnecting) to come, with its backoff, its
+`'reconnecting'` and its `'reconnect-failed'`. It is for what has to start without a
+server — a page opened offline, a [worker](./browser#shared-connection).
+
+Until `'open'` the client is one during an outage. A call is refused with `503`, or
+waits its turn under [`retry`](#retrying); a subscription is opened with the
+connection. `load()` needs the server, `use()` with a
+[static introspection](./typed-client) does not. A fallback list is gone through once
+per attempt, from its first transport, until one of them opened. An `authenticate`
+that fails is run again, and one that is refused for good is a
+[sign-out](#signing-out). Options that are wrong throw from `start()` itself.
+
 ## Calls
 
 ```js
@@ -762,11 +790,14 @@ const shared = new SharedWorker('/wrpc-worker.js', { name: 'wrpc' });
 const client = await connect(url, { transport: ClientEventTransport, worker: shared });
 ```
 
-A dedicated `Worker` or a raw `MessagePort` work the same way. The proxy takes
-every client option plus `url`, the server it connects to; without it the URL
-is derived from the worker's own `location` — right for a Service Worker on
-the site it serves, and what a SharedWorker proxying to another origin
-overrides.
+A dedicated `Worker` or a raw `MessagePort` work the same way. `url` is the
+server the proxy connects to; without it the URL is derived from the worker's own
+`location` — right for a Service Worker on the site it serves, and what a
+SharedWorker proxying to another origin overrides. Of the client's options such a
+proxy reads `callTimeout`, `reconnect`, `heartbeat`, `ws`, `encryption`, `telemetry`
+and `logger`. For any other — `authenticate`, `headers`, a codec — make the client
+yourself and hand it over: `new WrpcClientProxy({ client })`, which is also how the
+worker's own code [uses the same connection](./browser#shared-connection).
 
 ### A worker that is replaced {#a-worker-that-is-replaced}
 

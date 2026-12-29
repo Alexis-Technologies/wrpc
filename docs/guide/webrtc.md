@@ -652,9 +652,9 @@ commands):
   the relay's word, [trust assertions](./webrtc-trust) verify the server's
   signed word about a peer at issue time — neither is revocable while a
   link is open, other than by closing it.
-- **The worker proxy.** `WrpcClientProxy` connects to a URL (its `url`
-  option, or one built from the worker's location); a data channel cannot
-  be reached through it.
+- **The worker proxy.** `WrpcClientProxy` connects to a URL, or stands on a
+  client the worker made (`client`); a SharedWorker and a Service Worker have no
+  `RTCPeerConnection`, so a data channel cannot be reached through either.
 
 ## Bundle size
 

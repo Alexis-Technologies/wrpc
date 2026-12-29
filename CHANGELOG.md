@@ -11,6 +11,31 @@ narrower promise — see
 
 ## [Unreleased]
 
+One connection for a worker and the pages behind it. The wire has not changed: pages,
+workers and servers of an older release go on as they are.
+
+### Added
+
+- **`new WrpcClientProxy({ client })`** stands on a `WrpcClient` the worker's own code
+  uses as well, where a proxy could only dial a connection of its own: a worker with a
+  local database had two sockets. Answers, feeds and
+  [binary streams](./docs/guide/browser.md#shared-connection) go to whoever asked —
+  a stream is held until a packet names it, and no other page is sent a byte of it —
+  and an event reaches the pages and the worker's listeners. The connection stays the
+  client's, with all its options: `authenticate`, `headers` and a codec work behind a
+  worker for the first time. `client` also takes a function that answers one.
+- **[`WrpcClient.start(url, options)`](./docs/guide/client.md#start)** answers a client at
+  once and makes its first connection behind it, by the reconnect cycle: for a worker or
+  a page that has to start without a server, where `connect()` rejects.
+
+### Fixed
+
+- **A question of the server's (`client.ask()`) that reached several tabs behind a worker
+  was answered by the wrong one.** Every tab gets it, one without a `respond()` says `501`
+  at once, and the first word won: with two tabs open the server heard that nobody could
+  answer. The worker now passes on the first real answer, and the `501` only once every
+  tab has said it.
+
 ### Changed (breaking)
 
 ## [5.0.1] - 2026-12-29

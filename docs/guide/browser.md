@@ -78,7 +78,7 @@ const client = await connect('https://api.example/api', {
 | --- | --- | ---: |
 | `ClientSseTransport` of `/sse` | [Server-Sent Events](./sse) | 1.5 KB |
 | `ClientWtTransport` of `/wt` | [WebTransport](./wt), and compression per message on it | 7.7 KB |
-| `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 3.5 KB |
+| `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 5.6 KB |
 | `defineHooks` of `/hooks` | [the lifecycle of a client](./hooks#client-hooks), the [rights](./client#checking-a-right-before-calling) it asks | 8.2 KB |
 | `createTelemetry` of `/telemetry` | [spans and metrics](./telemetry#in-a-browser) | 1.8 KB |
 
@@ -115,20 +115,20 @@ the run — it is a ratchet, and it runs in CI's lint job.
 
 | Entry | min | min+gzip | over main | budget |
 | --- | ---: | ---: | ---: | ---: |
-| `@alexify/wrpc` — browser | 84.1 KB | **29.0 KB** | — | 30.0 KB |
-| `@alexify/wrpc/sse` — browser | 77.6 KB | **26.9 KB** | +1.5 KB | 27.0 KB |
+| `@alexify/wrpc` — browser | 85.5 KB | **29.5 KB** | — | 30.0 KB |
+| `@alexify/wrpc/sse` — browser | 78.9 KB | **27.4 KB** | +1.5 KB | 28.0 KB |
 | `@alexify/wrpc/query` | 3.8 KB | **1.4 KB** | +0.8 KB | 2.0 KB |
 | `@alexify/wrpc/auth` | 6.2 KB | **2.7 KB** | +1.4 KB | 3.0 KB |
-| `@alexify/wrpc/hooks` | 96.5 KB | **33.5 KB** | +8.2 KB | 34.0 KB |
-| `@alexify/wrpc/telemetry` | 5.0 KB | **2.0 KB** | +1.8 KB | 3.0 KB |
+| `@alexify/wrpc/hooks` | 97.9 KB | **34.0 KB** | +8.2 KB | 34.0 KB |
+| `@alexify/wrpc/telemetry` | 5.0 KB | **2.0 KB** | +1.7 KB | 3.0 KB |
 | `@alexify/wrpc/auth/gate` | 23.6 KB | **8.5 KB** | +7.6 KB | 9.0 KB |
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
-| `@alexify/wrpc/protoarray` | 88.6 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
+| `@alexify/wrpc/protoarray` | 88.7 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 94.3 KB | **32.1 KB** | +3.5 KB | 33.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 271.7 KB | **90.7 KB** | +65.1 KB | 91.0 KB |
-| `@alexify/wrpc/wt` — browser | 96.8 KB | **33.3 KB** | +7.7 KB | 34.0 KB |
-| `@alexify/wrpc` — node | 431.3 KB | 147.9 KB | — | — |
+| `@alexify/wrpc/worker` — browser | 102.2 KB | **34.8 KB** | +5.6 KB | 35.0 KB |
+| `@alexify/wrpc/webrtc` — browser | 273.1 KB | **91.2 KB** | +65.1 KB | 92.0 KB |
+| `@alexify/wrpc/wt` — browser | 98.2 KB | **33.8 KB** | +7.7 KB | 34.0 KB |
+| `@alexify/wrpc` — node | 432.7 KB | 148.4 KB | — | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping
 cost; they are measured so a regression is *visible*, not gated.
@@ -217,6 +217,13 @@ sequenceDiagram
   P->>S: unsubscribe / cancel what tab A had open
 ```
 
+::: tip Make the proxy in the worker's first turn
+A SharedWorker is told of a page by its `connect` event, and a page that arrives
+while the worker is still at an `await` is told to nobody: its calls run into
+their timeout, and only the second tab works. Construct `WrpcClientProxy` before
+the first `await` of the script, as above — `open()` may take its time.
+:::
+
 The packets are identical on both hops, so nothing above the transport changes
 — [binary attachments](./streams#attachments) included: a frame crosses the
 port as bytes and is routed by the packet inside it, an answer to the tab
@@ -249,6 +256,66 @@ the two sweeps a server gives a receiver that went silent — with the default
 stops the stream first. And a reading tab whose own copy ends — it failed
 there, or its reader let go — is taken out of the stream alone, while
 another tab reads it.
+
+### One connection for the worker as well {#shared-connection}
+
+A worker often has work of its own on the server: a local database that
+synchronizes, a cache it warms. Hand the proxy the client that work uses, and
+there is still one socket:
+
+```js
+// wrpc-worker.js
+import { WrpcClient } from '@alexify/wrpc';
+import { WrpcClientProxy } from '@alexify/wrpc/worker';
+
+const client = WrpcClient.start('wss://api.example.com/api', { authenticate });
+new WrpcClientProxy({ client });
+
+client.on('open', async () => {
+  await client.load('sync');
+  client.api.sync.changes.subscribe({}, { onData: apply });
+});
+```
+
+The server sees one client. What it says goes to whoever it is for:
+
+| From the server | Goes to |
+| --- | --- |
+| an answer, a feed's value | the page — or the worker's code — that asked |
+| an event | every page, and the worker's listeners |
+| a [question](./client#answering-the-server) | the worker, if it has a `respond()` for it; the pages otherwise |
+| a [binary stream](./streams) | whoever is told its id |
+
+**A stream is one reader's.** The server announces a stream before it answers
+the call that asked for it, and the announcement names nobody. So the worker
+holds the stream until a packet that carries its id is on its way to somebody —
+the answer of the call, a value of a feed, an event — and hands it over in front
+of that packet. No other page is sent a byte of it. A handler that writes the
+whole stream before it answers has it wait in the worker, up to 64 MiB for all
+that wait at once; a stream no packet named for half a minute is given up, and
+its sender is told (`408`). An id that travels some other way, a
+`BroadcastChannel` say, is one the worker never sees. A proxy with a `url` goes on
+sending every tab a copy, as described above.
+
+**The connection stays the client's.** Its options — `reconnect`, `heartbeat`,
+`encryption`, `authenticate`, `headers` and the rest — are the client's, and next to
+`client` the proxy takes none of them: `new WrpcClientProxy({ client, heartbeat })`
+is a `ConfigError`. `proxy.close()` stops what the pages had running and leaves the
+client open. While the client is making a connection a page's call waits for it, past
+`authenticate` too; between two attempts it is refused at once with `503`, and
+[`retry`](./client#retrying) on the page's client brings it back. So it is with a
+feed.
+
+**It starts without a server.** [`WrpcClient.start()`](./client#start) is there at
+once and connects when it can. `client` also takes a function, asked for a client
+when a page first needs the server, and again after it failed:
+`new WrpcClientProxy({ client: () => connect(url) })`.
+
+One connection is one session: a page that signs in signs in the worker and every
+other page. And it is one connection to the server's
+[limits](./security#resource-limits): the calls, feeds and streams of all of them count together.
+
+### When the worker is replaced
 
 A Service Worker is replaced under a page that stays open — an update
 installs and takes over. The client [follows it](./client#a-worker-that-is-replaced):

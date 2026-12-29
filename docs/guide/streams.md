@@ -379,6 +379,9 @@ Three things are worth knowing about it:
   setting, and the [protocol page](../reference/protocol#stream-both-directions)
   has the packets.
 
+A worker that [shares its connection](./browser#shared-connection) hands a stream of
+the server's to the one page that is told its id, and holds it until then.
+
 Behind a [worker proxy](./browser) the word crosses the worker both ways,
 routed like the stream it is about. Over [WebTransport](./wt) it
 travels on the control stream, and the sender answers by resetting the
