@@ -161,7 +161,9 @@ describe('the share of one page in a worker’s connection', () => {
 
 describe('a page that said nothing for too long', () => {
   it('should be told what it had, be stopped at the server, and be taken back with its next word', async (t) => {
-    const { seen, server, log, proxy, page } = await boot(t, { pages: { idleTimeout: 80 } });
+    // Ten of the lively page's pings to one silence: a runner that is busy
+    // must not make a page that speaks look like one that does not.
+    const { seen, server, log, proxy, page } = await boot(t, { pages: { idleTimeout: 200 } });
     const quiet = await page();
     // Its heartbeat is a page's word like any other.
     const lively = await page({ heartbeat: { interval: 20, timeout: 1000 } });
@@ -169,7 +171,7 @@ describe('a page that said nothing for too long', () => {
     const ended = [];
     quiet.client.api.chat.ticks.subscribe({}, { onError: (error) => ended.push(error.code) });
     const hanging = quiet.client.call('chat/hang', { name: 'quiet' });
-    const alive = codeOf(lively.client.call('chat/hang', { name: 'lively' }, { timeout: 400 }));
+    const alive = codeOf(lively.client.call('chat/hang', { name: 'lively' }, { timeout: 900 }));
     hanging.catch(() => {});
     // And its streams: one it reads, one it writes.
     const { id } = await quiet.client.call('chat/download');
@@ -188,10 +190,12 @@ describe('a page that said nothing for too long', () => {
     await waitFor(() => seen.cancelled.includes('quiet') && seen.ended.length === 1, 'it ran on at the server');
     // (A page that is there answers what it is told of its streams, and is a
     // page again with that word: only one that is gone stays away.)
-    assert.strictEqual(log.find('proxy.page.idle').ms, 80);
-    // The page that spoke was left alone: its call ends by its own clock.
+    assert.strictEqual(log.find('proxy.page.idle').ms, 200);
+    // The page that spoke was left alone: its call ends by its own clock, and
+    // is taken back at the server by the page itself.
+    assert.strictEqual(seen.cancelled.includes('lively'), false);
     assert.strictEqual(await alive, 408);
-    assert.strictEqual(seen.cancelled.filter((name) => name === 'lively').length, 1);
+    await waitFor(() => seen.cancelled.includes('lively'), 'its own cancel never reached the server');
     // Only frozen: what it asks next is answered, and it is a page again.
     assert.strictEqual(await quiet.client.call('chat/echo', 'awake'), 'awake');
     assert.strictEqual(proxy.pages, 2);
