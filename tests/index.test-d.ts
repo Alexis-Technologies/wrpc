@@ -4,7 +4,7 @@ import * as wrpc from '../index.js';
 import { ConfigError, ArgumentError } from '../index.js';
 import type { ErrorCode } from '../index.js';
 
-// A type only: the wt transport is reached through WrpcClient.transport.wt.
+// The wt transport is its own subpath's (tests/wt.test-d.ts), never the main entry's.
 expectError(wrpc.ClientWtTransport);
 import type {
   Emitter,
@@ -415,7 +415,10 @@ expectAssignable<wrpc.Compressor>({
 });
 expectError<wrpc.Compressor>({ encode: (b: Uint8Array) => b, decode: (b: Uint8Array) => b });
 expectAssignable<wrpc.CompressionOptions>({ threshold: 2048 });
-expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: 'wt', compression: true });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
+  transport: wrpc.ClientWsTransport,
+  compression: true,
+});
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { compression: { threshold: 4096 } } });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { maxBackpressure: 0 } });
 // The marks the ws transport paces its writers by, on connect() and on the
@@ -1132,7 +1135,7 @@ expectError(wrpc.readHandshake(upgradeRequest, { metaMaxBytes: '4096' }));
 
 // How a client transport carries `options.encryption`: the static the client
 // checks before anything opens, and the field a session transport sets.
-expectType<boolean | 'request' | 'keys' | undefined>(wrpc.WrpcClient.transport.wt.encrypts);
+expectType<boolean | 'request' | 'keys' | undefined>(wrpc.ClientWsTransport.encrypts);
 expectAssignable<object | null | undefined>(clientWs.encryption);
 
 // The protocol revision of a connection, on both ends and on the server.

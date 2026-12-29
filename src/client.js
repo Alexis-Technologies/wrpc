@@ -1,14 +1,12 @@
 'use strict';
 
 // The barrel the rest of the package (and the sse subpath) requires: the
-// core, the built-in transports (their require registers them — the
-// WebTransport one included, so `transport: ['wt', 'ws']` needs no extra
-// import), and the Service Worker proxy. Splitting the modules changed no require path —
-// this file kept the old one.
+// core, the transports a url's scheme picks (ws and http), and the Service
+// Worker proxy. Every other transport is a subpath's own: a page pays for it
+// only where it imports it.
 
 const { WrpcClient, WrpcError, ClientTransport, isClientTransport, metaHeaders } = require('./client/core.js');
 const { ClientWsTransport, ClientHttpTransport } = require('./client/transports.js');
-require('./client/webtransport.js');
 const { WrpcClientProxy } = require('./client/proxy.js');
 
 WrpcClient.initialize();

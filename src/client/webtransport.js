@@ -1,10 +1,10 @@
 'use strict';
 
-// The WebTransport client transport — `transport: 'wt'`. In the base client
-// entry next to ws/http/event rather than in the '@alexify/wrpc/wt' subpath,
-// so that the fallback list a browser app wants, `transport: ['wt', 'ws']`,
-// needs no extra import: the subpath is the SERVER half (the session
-// contract, the socket shim, the host adapters), which a page never loads.
+// The WebTransport client transport, and what '@alexify/wrpc/wt' is in a
+// browser — `transport: [ClientWtTransport, ClientWsTransport]`: a page that
+// does not import it pays for none of it. In Node the subpath is this and
+// the SERVER half (the session contract, the socket shim, the host
+// adapters), which a page never loads.
 //
 // One client-opened bidirectional stream — the control stream — carries
 // every packet and every stream chunk under the length-prefixed framing of
@@ -31,7 +31,7 @@ const INIT_KEYS = ['serverCertificateHashes', 'congestionControl', 'allowPooling
 
 const UNAVAILABLE =
   'WebTransport is not available here: pass options.wt.WebTransport (an implementation), ' +
-  "or name a fallback — transport: ['wt', 'ws']";
+  'or give a fallback — transport: [ClientWtTransport, ClientWsTransport]';
 
 // The channel itself — framing, the capabilities exchange, compression, the
 // stream mux, the datagrams, flow control — is src/webtransport/channel.js,
@@ -345,4 +345,4 @@ class ClientWtTransport extends ClientTransport {
 
 WrpcClient.transport.wt = ClientWtTransport;
 
-module.exports = { UNAVAILABLE, ClientWtTransport };
+module.exports = { ClientWtTransport };

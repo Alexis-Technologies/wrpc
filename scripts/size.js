@@ -198,7 +198,10 @@ const ENTRIES = [
   // 49 -> 50 for hooks that never settle: `observerTimeout`, and the hooks
   // of an answer and of a feed's values held to the time of a call —
   // 50,198 B against 50,176.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 50 },
+  // 50 -> 43 (5.0), the ratchet turned the other way: the WebTransport client
+  // and the per-message compression it brought are the wt subpath's, which a
+  // page that dials no WebTransport does not import.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 43 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -307,7 +310,8 @@ const ENTRIES = [
   // main entry's — 42,020 B against 41,984. 42 -> 51: the client's hooks,
   // as the main entry's — 50,990 B. 51 -> 52: the client's `authorize` and
   // its `principal`, over by 41 (the main entry stands at 49.5 KB of 50).
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 52 },
+  // 52 -> 44 (5.0) with the main entry's 50 -> 43.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 44 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -572,9 +576,14 @@ const ENTRIES = [
   // (`maxHeldArgs`), and an option nobody reads refused — 97,678 B against 97,280.
   { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 96 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
-  // The server half of WebTransport (session contract, socket shim, host
-  // adapters); the client transport is in the main entry, so this never
-  // reaches a browser.
+  // The client transport, in the main entry until 5.0: the client core and
+  // the framing, the stream mux and the per-message compression over it.
+  {
+    label: 'webtransport — browser (@alexify/wrpc/wt)',
+    entry: 'src/client/webtransport.js',
+    platform: 'browser',
+    budget: 44,
+  },
   { label: 'webtransport — node (@alexify/wrpc/wt)', entry: 'src/webtransport/index.js', platform: 'node' },
 ];
 

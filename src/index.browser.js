@@ -1,7 +1,7 @@
 'use strict';
 
 const { Emitter, createEventStream, EventStream, isCodec, isNegotiatedCodec } = require('./utils.js');
-const { isCompressor } = require('./compression/index.js');
+const { isCompressor } = require('./compression/ids.js');
 const {
   WrpcClient,
   ClientWsTransport,

@@ -2,15 +2,21 @@
 
 // End to end over the fake: a real Server (WebSocket engine on TCP), a
 // WebTransport session attached beside it, and the ordinary WrpcClient on
-// `transport: 'wt'` with the fake's constructor injected.
+// `transport: ClientWtTransport` with the fake's constructor injected.
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const timers = require('node:timers/promises');
 
-const { WrpcClient, defineRouter, procedure, tracked, createEventLog } = require('../../index.js');
+const { defineRouter, procedure, tracked, createEventLog } = require('../../index.js');
 const { bearerAuth, bearerTransport, memoryStore } = require('../../src/auth/index.js');
-const { attachSession, acceptSessions, fromFails, isWtSession } = require('../../src/webtransport/index.js');
+const {
+  attachSession,
+  acceptSessions,
+  fromFails,
+  isWtSession,
+  ClientWtTransport,
+} = require('../../src/webtransport/index.js');
 const { createFakeWt } = require('./fake-web-transport.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
@@ -74,7 +80,7 @@ const attachAll = (t, server, options = {}) => {
 };
 
 const wtClient = (t, world, url, options = {}) =>
-  connectClient(t, url, { transport: 'wt', wt: { WebTransport: world.WebTransport }, ...options });
+  connectClient(t, url, { transport: ClientWtTransport, wt: { WebTransport: world.WebTransport }, ...options });
 
 describe('wt attach', () => {
   it('should settle the revision from the capabilities — bytes as bytes only between two ends that read frames', async (t) => {
@@ -443,10 +449,6 @@ describe('wt attach', () => {
     assert.strictEqual(await client.api.chat.hello({ name: 'bob' }), 'hi bob over wt');
     assert.strictEqual(sessions.length, 2);
     await timers.setImmediate();
-  });
-
-  it('should construct WrpcClient.transport.wt in connect()', () => {
-    assert.strictEqual(typeof WrpcClient.transport.wt, 'function');
   });
 
   it('should send unreliable events as datagrams on wt, on the control stream when too big, and on the socket on ws', async (t) => {

@@ -15,7 +15,7 @@ const { RpcServer, defineRouter, procedure } = require('../../index.js');
 const { MemoryBroker, attachBrokerRpc, ClientBrokerTransport } = require('../../src/broker/index.js');
 const { ClientSseTransport } = require('../../src/sse/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { MIB, drain, outcome } = require('../helpers/streams.js');
@@ -127,7 +127,7 @@ describe('the protoarray codec past the WebSocket', () => {
         const acceptor = acceptSessions(server, world.sessions);
         t.after(() => acceptor.stop());
         const client = await connectClient(t, url, {
-          transport: 'wt',
+          transport: ClientWtTransport,
           wt: { WebTransport: world.WebTransport },
           codec: protoarrayCodec(),
         });

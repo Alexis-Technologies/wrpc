@@ -84,7 +84,11 @@ const boot = async (t, options = {}) => {
   const sessions = [];
   const acceptor = acceptSessions(server, world.sessions, { onClient: (_c, session) => sessions.push(session) });
   t.after(() => acceptor.stop());
-  const client = await connectClient(t, url, { transport: 'wt', wt: { WebTransport: world.WebTransport }, ...options });
+  const client = await connectClient(t, url, {
+    transport: ClientWtTransport,
+    wt: { WebTransport: world.WebTransport },
+    ...options,
+  });
   await client.load('files');
   await waitFor(() => sessions.length === 1, 'attached');
   return { server, client, world, session: sessions[0], clientSession: client.transport?.session ?? null };
@@ -435,7 +439,10 @@ describe('wt streams', () => {
     world.uniQuota = 0;
     const acceptor = acceptSessions(server, world.sessions);
     t.after(() => acceptor.stop());
-    const client = await connectClient(t, url, { transport: 'wt', wt: { WebTransport: world.WebTransport } });
+    const client = await connectClient(t, url, {
+      transport: ClientWtTransport,
+      wt: { WebTransport: world.WebTransport },
+    });
     await client.load('files');
     // Client -> server: the open fails, the held chunks and the end replay on
     // the control stream — the upload completes, and later streams skip the

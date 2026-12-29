@@ -60,7 +60,7 @@ const boot = async (t, serverOptions = {}) => {
   t.after(() => acceptor.stop());
   const serverKey = await server.rpc.encryptionKey();
   const connect = (options = {}) =>
-    connectClient(t, url, { transport: 'wt', wt: { WebTransport: world.WebTransport }, ...options });
+    connectClient(t, url, { transport: ClientWtTransport, wt: { WebTransport: world.WebTransport }, ...options });
   return { server, url, world, sessions, frames, serverKey, connect };
 };
 

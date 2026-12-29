@@ -12,7 +12,7 @@ const { Schema } = require('@alexify/metaschema');
 const { defineRouter } = require('../../index.js');
 const { ClientSseTransport } = require('../../src/sse/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { attachConsumers } = require('../../src/broker/index.js');
 const { createWorkers, serveWorker, ClientWorkerTransport } = require('../../src/worker/index.js');
@@ -170,7 +170,7 @@ const carriers = {
       const acceptor = acceptSessions(server, world.sessions);
       t.after(() => acceptor.stop());
       const wt = { WebTransport: world.WebTransport };
-      return overClient(await connectClient(t, url, { transport: 'wt', wt }));
+      return overClient(await connectClient(t, url, { transport: ClientWtTransport, wt }));
     },
   },
   'a WebRTC peer': {

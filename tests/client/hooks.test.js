@@ -15,7 +15,7 @@ const { Schema } = require('@alexify/metaschema');
 const { WrpcClient, defineRouter, procedure, tracked, ClientHttpTransport } = require('../../index.js');
 const { ClientSseTransport } = require('../../src/sse/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder: logRecorder } = require('../helpers/recorder.js');
@@ -130,7 +130,7 @@ const carriers = {
       const world = createFakeWt();
       const acceptor = acceptSessions(server, world.sessions);
       t.after(() => acceptor.stop());
-      return connectClient(t, url, { transport: 'wt', wt: { WebTransport: world.WebTransport }, hooks });
+      return connectClient(t, url, { transport: ClientWtTransport, wt: { WebTransport: world.WebTransport }, hooks });
     },
   },
   'a WebRTC peer': {

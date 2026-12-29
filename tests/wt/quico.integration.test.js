@@ -19,7 +19,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { defineRouter, procedure } = require('../../index.js');
-const { attachSession, fromQuico } = require('../../src/webtransport/index.js');
+const { attachSession, fromQuico, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
 const enabled = process.env.WRPC_WT === 'quico';
@@ -72,7 +72,7 @@ describe('wt quico', () => {
     t.after(() => h3.close?.());
 
     const client = await connectClient(t, `https://127.0.0.1:${PORT}/api`, {
-      transport: 'wt',
+      transport: ClientWtTransport,
       wt: {
         WebTransport,
         serverCertificateHashes: [{ algorithm: 'sha-256', value: Buffer.from(info.hash, 'base64') }],

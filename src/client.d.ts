@@ -770,34 +770,6 @@ export interface WtTransportOptions {
   compression?: boolean | CompressionOptions;
 }
 
-/**
- * @experimental The WebTransport client transport — `transport: 'wt'`,
- * registered in the base entry. One client-opened bidirectional stream (the
- * control stream) carries every packet and stream chunk under a
- * length-prefixed framing; the session comes from `globalThis.WebTransport`
- * or `options.wt.WebTransport`. Declared headers and meta ride the connect
- * URL exactly as on ws (the CONNECT request cannot carry them), and cookies
- * do not travel at all — a WebTransport CONNECT sends no credentials, so
- * sessions need a bearer or payload token transport.
- */
-declare class ClientWtTransport extends ClientTransport {
-  constructor(url: string, options?: WtTransportOptions);
-  /** The WebTransport session spoken on; null before open() and after close. */
-  readonly session: unknown;
-  /** The codecs in effect — null until the two lists share one. */
-  readonly compression: NegotiatedCompression | null;
-  /** The facts of this session's encryption once established, or null. */
-  encryption: EncryptionInfo | null;
-  /** The largest datagram the session carries; 0 when it carries none. */
-  readonly maxDatagramSize: number;
-  /** Bytes handed to the session and not yet taken by it; 0 between sessions. */
-  readonly bufferedAmount: number;
-  writeUnreliable(data: string): boolean;
-}
-// A type, not a value: the class is reached through `WrpcClient.transport.wt`
-// and connect({ transport: 'wt' }), never imported (the barrels export none).
-export type { ClientWtTransport };
-
 export class WrpcClient<Api = UntypedApi> extends Emitter {
   /**
    * `'rooms-left'`: the server took the connection out of rooms a call joined
@@ -832,11 +804,6 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
     };
     /** Registered by `@alexify/wrpc/webrtc`; `connect('webrtc:<peer>', { transport: 'webrtc', link })`. */
     webrtc?: new (url: string, options?: object) => ClientTransport;
-    /**
-     * @experimental WebTransport (HTTP/3), in the base entry: `connect(url,
-     * { transport: ['wt', 'ws'], wt: { serverCertificateHashes } })`.
-     */
-    wt: typeof ClientWtTransport;
     /** Late registration — how the sse subpath (and tests) add transports. */
     [name: string]: unknown;
   };

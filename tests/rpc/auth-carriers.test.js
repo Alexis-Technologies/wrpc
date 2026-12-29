@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const { defineRouter, procedure, RpcServer, WrpcClient, WrpcClientProxy } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { MemoryBroker, attachBrokerRpc, attachConsumers, ClientBrokerTransport } = require('../../src/broker/index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 // Registers the client transport.
 const { ClientSseTransport } = require('../../src/sse/index.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
@@ -81,7 +81,7 @@ describe('per-call auth over the other carriers', () => {
     const acceptor = acceptSessions(server, world.sessions);
     t.after(() => acceptor.stop());
     const wt = { WebTransport: world.WebTransport };
-    await holds(server.rpc, (extra) => connectClient(t, url, { transport: 'wt', wt, ...extra }));
+    await holds(server.rpc, (extra) => connectClient(t, url, { transport: ClientWtTransport, wt, ...extra }));
   });
 
   it("should hold on a broker's RPC binding, which the server's auth reaches", async (t) => {

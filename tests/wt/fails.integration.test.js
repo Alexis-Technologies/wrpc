@@ -18,7 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { defineRouter, procedure, tracked, createEventLog } = require('../../index.js');
-const { acceptSessions, failsRequestCallback } = require('../../src/webtransport/index.js');
+const { acceptSessions, failsRequestCallback, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { bearerAuth, bearerTransport, memoryStore } = require('../../src/auth/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
@@ -95,7 +95,7 @@ const boot = async (t, options = {}) => {
 describe('wt fails', () => {
   it('should carry calls, subscriptions and binary streams over a real HTTP/3 session', { skip }, async (t) => {
     const { server, errors, url, wt } = await boot(t);
-    const client = await connectClient(t, url, { transport: 'wt', wt, headers: { 'x-device': 'node' } });
+    const client = await connectClient(t, url, { transport: ClientWtTransport, wt, headers: { 'x-device': 'node' } });
     await client.load('chat');
     assert.strictEqual(await client.api.chat.hello({ name: 'ann' }), 'hi ann over wt');
     await waitFor(() => server.rpc.clients.size === 1, 'attached');
@@ -125,7 +125,7 @@ describe('wt fails', () => {
     const { server, url, wt } = await boot(t, { sessions: { transport: bearerTransport() } });
     const store = memoryStore();
     const client = await connectClient(t, url, {
-      transport: 'wt',
+      transport: ClientWtTransport,
       wt,
       reconnect: { minDelay: 5, maxDelay: 20, jitter: false, retries: 5 },
       ...bearerAuth({ store, signIn: (c) => c.call('chat/login', { user: 'ann' }) }),

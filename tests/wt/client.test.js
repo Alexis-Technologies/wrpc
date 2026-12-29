@@ -6,7 +6,8 @@ const timers = require('node:timers/promises');
 
 const { WrpcClient } = require('../../src/client.js');
 const { defineRouter, procedure } = require('../../src/rpc/router.js');
-const { ClientWtTransport, UNAVAILABLE } = require('../../src/client/webtransport.js');
+const { ClientWtTransport } = require('../../src/client/webtransport.js');
+
 const {
   StreamParser,
   frame,
@@ -21,8 +22,11 @@ const { createFakeWt } = require('./fake-web-transport.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 const { runChannelContract, peerEnd } = require('./channel-contract.js');
 const { runTransportContract } = require('../client/transport-contract.js');
+
+const UNAVAILABLE = /WebTransport is not available here/;
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { keepAlive } = require('../helpers/wait.js');
+const { ClientWsTransport } = require('../../index.js');
 
 // Its tests await unref'd close and idle timers over a fake: see keepAlive.
 keepAlive();
@@ -69,15 +73,14 @@ const opened = async (t, world, options = {}) => {
 describe('wt transport', () => {
   runTransportContract('wt', ClientWtTransport);
 
-  it('should be registered in the base client entry, and start with no session', async () => {
-    assert.strictEqual(WrpcClient.transport.wt, ClientWtTransport);
+  it('should start with no session, and refuse to open without a WebTransport', async () => {
     const bare = new ClientWtTransport('x://host/wt');
     assert.strictEqual(bare.heartbeat, true);
     assert.strictEqual(bare.persistent, true);
     assert.strictEqual(bare.session, null);
     // No global WebTransport in Node, nothing injected: a clear refusal.
     assert.strictEqual(typeof globalThis.WebTransport, 'undefined');
-    await assert.rejects(bare.open(), { message: UNAVAILABLE });
+    await assert.rejects(bare.open(), { message: UNAVAILABLE, code: 'ALX_ERR_CONFIG' });
     assert.throws(() => bare.write('x'), /Not connected/);
     bare.close(); // never opened: a no-op
     bare.terminate();
@@ -245,7 +248,8 @@ describe('wt transport', () => {
     const world = createFakeWt();
     const acceptor = acceptSessions(server, world.sessions);
     t.after(() => acceptor.stop());
-    const connect = (wt) => connectClient(t, url, { transport: 'wt', wt: { WebTransport: world.WebTransport, ...wt } });
+    const connect = (wt) =>
+      connectClient(t, url, { transport: ClientWtTransport, wt: { WebTransport: world.WebTransport, ...wt } });
     // connect() builds the transport itself, with no options: these used to
     // be read from the constructor's alone, so the documented `wt` bag was
     // ignored for all four.
@@ -364,14 +368,17 @@ describe('wt transport', () => {
     const { url, server } = await bootServer(t, { router });
     const fallbacks = [];
     const client = await connectClient(t, url, {
-      transport: ['wt', 'ws'],
+      transport: [ClientWtTransport, ClientWsTransport],
       reconnect: { retries: 0 },
     });
     client.on('transport-fallback', (info) => fallbacks.push(info));
     assert.strictEqual(client.active, true);
     await waitFor(() => server.rpc.clients.size === 1, 'connected over ws');
     // The last candidate's failure is connect()'s.
-    await assert.rejects(WrpcClient.connect(url, { transport: ['wt'], reconnect: false }), { message: UNAVAILABLE });
+    await assert.rejects(WrpcClient.connect(url, { transport: [ClientWtTransport], reconnect: false }), {
+      message: UNAVAILABLE,
+      code: 'ALX_ERR_CONFIG',
+    });
   });
 
   it('should send an unreliable packet as one datagram, deliver inbound datagrams as messages, and fall back for a big one', async (t) => {

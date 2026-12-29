@@ -25,12 +25,12 @@
 // promise: CompressionStream can only, and the Sequencer (src/sequencer.js)
 // keeps messages in order around that.
 //
-// Browser-budgeted: this file lands in the main and webrtc browser entries
+// Browser-budgeted: this file lands in the wt and webrtc browser entries
 // through the client transports. Manual checks, no spread on a hot path.
 
 const { nativeCompressor, NATIVE_ID } = require('./native.js');
 
-const { dictionaryId, DICTIONARY_ID_PREFIX, isPromise } = require('./ids.js');
+const { dictionaryId, DICTIONARY_ID_PREFIX, isPromise, isCompressor } = require('./ids.js');
 
 // The ordering queue is a leaf of its own (the encryption entry needs it
 // without this file's negotiation); it stays an export of this one.
@@ -58,19 +58,6 @@ const DEFAULT_ASYNC_THRESHOLD = 256 * 1024;
 // A peer's list is peer-controlled: only so many entries are looked at, and
 // an id is only ever COMPARED with ours — never a key into anything.
 const MAX_PEER_IDS = 16;
-
-/**
- * `{ id, encode(bytes) -> bytes | Promise<bytes>, decode(bytes, maxOutput)
- * -> bytes | Promise<bytes>, threshold? }`. `id` is what the two ends
- * compare: a peer compresses only for a peer that named the same codec.
- */
-const isCompressor = (value) =>
-  typeof value === 'object' &&
-  value !== null &&
-  typeof value.encode === 'function' &&
-  typeof value.decode === 'function' &&
-  typeof value.id === 'string' &&
-  value.id.length > 0;
 
 /**
  * `async: true | { threshold }` into the byte threshold, `null` for off in
@@ -206,11 +193,11 @@ module.exports = {
   DICTIONARY_ID_PREFIX,
   isPromise,
   dictionaryId,
+  isCompressor,
   Sequencer,
   INFLIGHT_LIMIT,
   DEFAULT_THRESHOLD,
   DEFAULT_ASYNC_THRESHOLD,
-  isCompressor,
   normalizeAsync,
   normalizeCompression,
   codecById,
