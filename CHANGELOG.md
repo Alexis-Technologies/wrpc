@@ -11,6 +11,10 @@ narrower promise — see
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+## [5.0.0] - 2026-12-29
+
 The main browser entry is **29 KB** min+gzip where it was 50. What a page may never
 use — WebTransport, the hooks of a client, its OpenTelemetry writer, the proxy of a
 worker — is a subpath of its own now, handed to `connect()` as a value, and a page
@@ -7016,7 +7020,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.0...HEAD
+[5.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...v5.0.0
 [4.2.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...v4.2.1
 [4.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...v4.2.0
 [4.1.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.0...v4.1.1
