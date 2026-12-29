@@ -13,6 +13,8 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [5.0.1] - 2026-12-29
+
 ### Fixed
 
 - **`connect(url, { worker })` without its transport named the wrong class.** The
@@ -7031,7 +7033,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.1...HEAD
+[5.0.1]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.0...v5.0.1
 [5.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...v5.0.0
 [4.2.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...v4.2.1
 [4.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...v4.2.0
