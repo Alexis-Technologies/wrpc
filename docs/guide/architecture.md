@@ -348,18 +348,18 @@ flowchart LR
   wrk["@alexify/wrpc/worker"]
   opt["/scaling · /auth<br>/encryption · /deflate"]
   both["/hooks · /telemetry"]
-  ctt["client option<br>transport: a class, or a list<br>ws · http by the URL"]
-  copt["client options<br>hooks · telemetry · authenticate<br>encryption · compression"]
+  ctt["client option transport<br>ClientSseTransport,<br>ClientWtTransport, …"]
+  copt["client options<br>hooks · telemetry · auth<br>encryption · compression"]
   stt["server registry<br>ServerTransport.transport<br>http · ws · event built in"]
   ent["RpcServer<br>entry points"]
   sopt["RpcServer options<br>backplane · sessions<br>encryption · compression"]
   shell["Server<br>engine option"]
-  sse -- "ClientSseTransport" --> ctt
-  rtc -- "ClientRtcTransport" --> ctt
-  brk -- "ClientBrokerTransport" --> ctt
-  wt -- "ClientWtTransport" --> ctt
-  wrk -- "ClientEventTransport<br>ClientWorkerTransport" --> ctt
-  wt -- "ServerWtTransport" --> stt
+  sse --> ctt
+  wrk --> ctt
+  rtc --> ctt
+  brk --> ctt
+  wt --> ctt
+  wt --> stt
   wt -- "attachSession" --> ent
   rtc -- "attachChannel" --> ent
   brk -- "attachBrokerRpc<br>attachConsumers" --> ent
