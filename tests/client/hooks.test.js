@@ -1072,7 +1072,7 @@ describe('one function at both ends', () => {
 describe('defineHooks', () => {
   const needed = (name) => ({
     code: 'ALX_ERR_CONFIG',
-    message: new RegExp(`${name} needs (a client with )?hooks: defineHooks\\(\\{ … \\}\\) \\('@alexify/wrpc/hooks'\\)`),
+    message: new RegExp(`${name} needs hooks made by defineHooks\\(\\) \\('@alexify/wrpc/hooks'\\)`),
   });
 
   it('should be what a client takes, and nothing else', async () => {

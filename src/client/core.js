@@ -96,7 +96,7 @@ const NO_HOOKS = Object.freeze({
   closed: noop,
   disconnected: noop,
   add() {
-    throw new ConfigError("addHook needs a client with hooks: defineHooks({ … }) ('@alexify/wrpc/hooks')");
+    throw new ConfigError("addHook needs hooks made by defineHooks() ('@alexify/wrpc/hooks')");
   },
 });
 // The options only the hooks of a client read: refused without them, and not
@@ -106,7 +106,7 @@ const hasHooks = (options) => {
   if (typeof options.hooks?.client === 'function') return true;
   for (const name of HOOKED) {
     if (options[name] === undefined || options[name] === null) continue;
-    throw new ConfigError(`WrpcClient: options.${name} needs hooks: defineHooks({ … }) ('@alexify/wrpc/hooks')`);
+    throw new ConfigError(`WrpcClient: options.${name} needs hooks made by defineHooks() ('@alexify/wrpc/hooks')`);
   }
   return false;
 };
