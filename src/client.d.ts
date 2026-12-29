@@ -601,6 +601,12 @@ export interface WrpcMethodInfo {
 
 declare class ClientTransport extends Emitter {
   /**
+   * What the transport is called where one is named: a log line, the `from`
+   * and `to` of `'transport-fallback'`, `extra.transport` of a hook.
+   * `'custom'` for a class that does not say.
+   */
+  static readonly kind?: string;
+  /**
    * @experimental How this transport carries `options.encryption`, checked
    * for every candidate before anything opens — plaintext is never a
    * fallback. `true`: a session transport (ws, wt), which runs the
@@ -665,6 +671,30 @@ declare class ClientTransport extends Emitter {
   offline(): void;
 }
 export type { ClientTransport };
+
+/** A transport as connect() takes it: the class, which connect() constructs. */
+export interface ClientTransportClass {
+  new (url: string, options?: any): ClientTransport;
+  readonly kind?: string;
+  /** @experimental See `ClientTransport.encrypts`. */
+  readonly encrypts?: boolean | 'request' | 'keys';
+}
+
+/** The WebSocket transport: what connect() takes for a `ws://` or `wss://` url unless it is given another. */
+export class ClientWsTransport extends ClientTransport {
+  static readonly kind: 'ws';
+  /** The subprotocol the server selected, once open. */
+  protocol: string;
+}
+
+/**
+ * Plain requests: what connect() takes for an `http://` or `https://` url
+ * unless it is given another. Carries calls, batches and mapped endpoints;
+ * no events, subscriptions or streams.
+ */
+export class ClientHttpTransport extends ClientTransport {
+  static readonly kind: 'http';
+}
 
 /** @experimental Delivery options of a fire-and-forget event. */
 export interface SendEventOptions {
@@ -1600,7 +1630,7 @@ export interface WrpcClientOptions {
    * takes over ('transport-fallback' fires) and only the last exhausting
    * emits 'reconnect-failed'. No default order — the list is yours.
    */
-  transport?: 'ws' | 'http' | 'sse' | 'webrtc' | 'wt' | 'broker' | 'worker' | string | Array<string>;
+  transport?: string | ClientTransportClass | Array<string | ClientTransportClass>;
   reconnect?: ReconnectOptions | false;
   /**
    * Presents this connection's credential. Awaited inside `open()` on the

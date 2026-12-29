@@ -12,8 +12,8 @@ const protoarray = require('@alexify/protoarray');
 const binary = require('@alexify/protoarray/binary');
 const { Schema } = require('@alexify/metaschema');
 
-const { WrpcClient, defineRouter, procedure, tracked } = require('../../index.js');
-require('../../src/sse/index.js');
+const { WrpcClient, defineRouter, procedure, tracked, ClientHttpTransport } = require('../../index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
@@ -97,12 +97,12 @@ const Saved = new Schema('Saved', { n: 'number' });
 
 const carriers = {
   'a WebSocket': overServer({}),
-  'plain requests': overServer({ transport: 'http' }),
-  'an event stream': overServer({ transport: 'sse' }),
+  'plain requests': overServer({ transport: ClientHttpTransport }),
+  'an event stream': overServer({ transport: ClientSseTransport }),
   'an endpoint': {
     part: 'body',
     async open(t, hooks) {
-      const client = await overServer({ transport: 'http' }).open(t, hooks);
+      const client = await overServer({ transport: ClientHttpTransport }).open(t, hooks);
       return client.use({
         items: {
           save: { http: { method: 'POST', path: '/items' } },
@@ -1032,8 +1032,7 @@ describe('one function at both ends', () => {
     const connect = (hooks) => WrpcClient.connect('ws://127.0.0.1:1', { hooks });
     await assert.rejects(connect({ onRequets: async () => {} }), /WrpcClient: unknown hook phase 'onRequets'/);
     await assert.rejects(connect({ onRequest: 1 }), /hooks\.onRequest must be a function/);
-    const HttpTransport = WrpcClient.transport.http;
-    const client = new WrpcClient('http://127.0.0.1:1', new HttpTransport('http://127.0.0.1:1'));
+    const client = new WrpcClient('http://127.0.0.1:1', new ClientHttpTransport('http://127.0.0.1:1'));
     assert.throws(() => client.addHook('nope', () => {}), /unknown hook phase 'nope'/);
     assert.throws(() => client.addHook('onSend', null), /must be a function/);
     assert.equal(

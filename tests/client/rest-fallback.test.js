@@ -6,7 +6,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { WrpcClient, defineRouter, procedure } = require('../../index.js');
+const { WrpcClient, defineRouter, procedure, ClientHttpTransport, ClientWsTransport } = require('../../index.js');
 const { bearerAuth, bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
@@ -33,7 +33,13 @@ const boot = async (t, { units = {}, client = {}, server = {} } = {}) => {
     ...units,
   });
   const booted = await bootServer(t, { router, acceptRpc: () => isOn, ...server });
-  const options = { reconnect: FAST, heartbeat: false, transport: ['ws', 'http'], logger: false, ...client };
+  const options = {
+    reconnect: FAST,
+    heartbeat: false,
+    transport: [ClientWsTransport, ClientHttpTransport],
+    logger: false,
+    ...client,
+  };
   const connected = await connectClient(t, booted.url, options);
   const fall = async () => {
     isOn = false;

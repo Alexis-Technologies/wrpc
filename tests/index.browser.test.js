@@ -10,6 +10,8 @@ describe('browser barrel', () => {
   it('should expose only browser-safe exports', () => {
     assert.deepStrictEqual(Object.keys(wrpcBrowser).sort(), [
       'ArgumentError',
+      'ClientHttpTransport',
+      'ClientWsTransport',
       'ClosedError',
       'ConfigError',
       'Emitter',

@@ -3,7 +3,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure, WrpcClient } = require('../../index.js');
+const { defineRouter, procedure, WrpcClient, ClientHttpTransport } = require('../../index.js');
 const { createEncryption, generateKey, fetchServerKey, createReplayCache } = require('../../src/encryption/index.js');
 const { pack, unpack, isSealedType, sealedFetch, CONTENT_TYPE } = require('../../src/encryption/http.js');
 const { createHpke, dhKem } = require('../../src/encryption/hpke.js');
@@ -104,7 +104,7 @@ const secure = async (t, encryption = {}) => {
   const serverKey = await booted.server.rpc.encryptionKey();
   const connect = async (options = {}) => {
     const client = await WrpcClient.connect(endpoint, {
-      transport: 'http',
+      transport: ClientHttpTransport,
       encryption: createEncryption({ serverKey }),
       logger: false,
       ...options,
@@ -285,7 +285,7 @@ describe('http encryption', () => {
     const pinned = await booted.server.rpc.encryptionKey();
     const connect = async (serverKey) => {
       const client = await WrpcClient.connect(endpoint, {
-        transport: 'http',
+        transport: ClientHttpTransport,
         encryption: createEncryption({ serverKey }),
         reconnect: false,
         logger: false,
@@ -417,7 +417,7 @@ describe('http encryption', () => {
     const endpoint = `${booted.origin}${booted.server.rpc.basePath}`;
     const serverKey = await booted.server.rpc.encryptionKey();
     const client = await WrpcClient.connect(endpoint, {
-      transport: 'http',
+      transport: ClientHttpTransport,
       encryption: createEncryption({ serverKey }),
       logger: false,
       headers: { 'x-app': 'x'.repeat(17 * 1024) },
@@ -452,7 +452,7 @@ describe('http encryption', () => {
     const serverKey = await booted.server.rpc.encryptionKey();
     const spy = spyingFetch();
     const client = await WrpcClient.connect(endpoint, {
-      transport: 'http',
+      transport: ClientHttpTransport,
       encryption: createEncryption({ serverKey }),
       logger: false,
       fetch: spy.fetch,
@@ -475,7 +475,7 @@ describe('http encryption', () => {
     const endpoint = `${bare.origin}${bare.server.rpc.basePath}`;
     const encryption = createEncryption({ serverKey: `0:${'A'.repeat(43)}:${'B'.repeat(43)}` });
     await assert.rejects(
-      WrpcClient.connect(endpoint, { transport: 'http', encryption, logger: false }).then((client) =>
+      WrpcClient.connect(endpoint, { transport: ClientHttpTransport, encryption, logger: false }).then((client) =>
         client.load('data'),
       ),
       /./,
@@ -486,7 +486,7 @@ describe('http encryption', () => {
     const anonymous = createEncryption({ pattern: 'NN' });
     assert.strictEqual(anonymous.fetch, null);
     await assert.rejects(
-      WrpcClient.connect(endpoint, { transport: 'http', encryption: anonymous, logger: false }),
+      WrpcClient.connect(endpoint, { transport: ClientHttpTransport, encryption: anonymous, logger: false }),
       /has no serverKey to seal a request to/,
     );
   });
@@ -579,7 +579,7 @@ describe('http encryption', () => {
     const serverKey = await full.server.rpc.encryptionKey();
     const spy = spyingFetch();
     const client = await WrpcClient.connect(endpoint, {
-      transport: 'http',
+      transport: ClientHttpTransport,
       encryption: createEncryption({ serverKey }),
       logger: false,
       fetch: spy.fetch,
@@ -612,7 +612,7 @@ describe('http encryption', () => {
       encryption: { keys: generateKey(), replay: { max: 1, overflow: 'evict' } },
     });
     const other = await WrpcClient.connect(`${evicting.origin}${evicting.server.rpc.basePath}`, {
-      transport: 'http',
+      transport: ClientHttpTransport,
       encryption: createEncryption({ serverKey: await evicting.server.rpc.encryptionKey() }),
       logger: false,
       reconnect: false,
@@ -659,7 +659,7 @@ describe('http encryption', () => {
       const endpoint = `http://127.0.0.1:${instance.port}/api`;
       const serverKey = await fetchServerKey(endpoint);
       const client = await WrpcClient.connect(endpoint, {
-        transport: 'http',
+        transport: ClientHttpTransport,
         encryption: createEncryption({ serverKey }),
         logger: false,
       });

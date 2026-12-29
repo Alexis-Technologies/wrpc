@@ -8,7 +8,7 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
 
-const { defineRouter, procedure, effectiveSchema } = require('../../index.js');
+const { defineRouter, procedure, effectiveSchema, ClientHttpTransport } = require('../../index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { suiteScope } = require('../helpers/scope.js');
 
@@ -274,7 +274,7 @@ describe('client REST leg: mapped procedures travel as real REST requests', () =
   });
 
   it('should keep the same args shape and a plain result, honouring the status', async (t) => {
-    const client = await connectClient(t, base, { transport: 'http' });
+    const client = await connectClient(t, base, { transport: ClientHttpTransport });
     await client.load('projects');
     const created = await client.api.projects.create({
       params: { orgId: '7' },
@@ -286,7 +286,7 @@ describe('client REST leg: mapped procedures travel as real REST requests', () =
   });
 
   it('should reject a wire error with WrpcError carrying code and details', async (t) => {
-    const client = await connectClient(t, base, { transport: 'http' });
+    const client = await connectClient(t, base, { transport: ClientHttpTransport });
     await client.load('projects');
     await assert.rejects(client.api.projects.boom({ params: { id: '1' } }), (error) => {
       assert.strictEqual(error.code, 404);
@@ -297,20 +297,20 @@ describe('client REST leg: mapped procedures travel as real REST requests', () =
   });
 
   it('should fail a missing path param locally with 400', async (t) => {
-    const client = await connectClient(t, base, { transport: 'http' });
+    const client = await connectClient(t, base, { transport: ClientHttpTransport });
     await client.load('projects');
     await assert.rejects(client.api.projects.findById({ query: {} }), (error) => error.code === 400);
   });
 
   it('should keep packet mode for unmapped procedures', async (t) => {
-    const client = await connectClient(t, base, { transport: 'http' });
+    const client = await connectClient(t, base, { transport: ClientHttpTransport });
     await client.load('projects');
     assert.deepStrictEqual(await client.api.projects.plain({ n: 1 }), { plain: true, args: { n: 1 } });
   });
 
   it('should build the query with the injected client querystring serializer', async (t) => {
     const client = await connectClient(t, base, {
-      transport: 'http',
+      transport: ClientHttpTransport,
       querystring: { stringify: () => 'x=custom' },
     });
     await client.load('projects');
@@ -762,7 +762,7 @@ describe('rest.version', () => {
       const info = server.rpc.router.introspect()['auth.v1'];
       assert.strictEqual(info.signIn.http.method, 'POST');
       assert.strictEqual(info.signIn.http.path, '/v1/auth/signIn');
-      const client = await connectClient(t, base, { transport: 'http' });
+      const client = await connectClient(t, base, { transport: ClientHttpTransport });
       await client.load('auth.v1');
       // Hitting the UNprefixed path would answer { version: 'default' } — the
       // assertion below is exactly the versioned-URL proof.
@@ -786,7 +786,7 @@ describe('withMeta', () => {
 
     const over = async (metaFormat) => {
       const client = await connectClient(t, `${origin}/api`, {
-        transport: ['http'],
+        transport: [ClientHttpTransport],
         metaFormat,
         meta: { tenant: 'acme', traceId: 'connection' },
       });

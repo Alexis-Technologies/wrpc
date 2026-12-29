@@ -7,7 +7,7 @@
 // this file kept the old one.
 
 const { WrpcClient, WrpcError, ClientTransport, isClientTransport, metaHeaders } = require('./client/core.js');
-require('./client/transports.js');
+const { ClientWsTransport, ClientHttpTransport } = require('./client/transports.js');
 require('./client/webtransport.js');
 const { WrpcClientProxy } = require('./client/proxy.js');
 
@@ -23,5 +23,15 @@ const connect = (url, options) => WrpcClient.connect(url, options);
 
 // ClientTransport is exported for transports that live in their own subpath
 // (see src/sse/client.js); it is deliberately NOT re-exported from the
-// package barrel, where transports stay type-only.
-module.exports = { WrpcClient, WrpcError, ClientTransport, isClientTransport, metaHeaders, WrpcClientProxy, connect };
+// package barrel, where the base class stays type-only.
+module.exports = {
+  WrpcClient,
+  WrpcError,
+  ClientTransport,
+  isClientTransport,
+  metaHeaders,
+  ClientWsTransport,
+  ClientHttpTransport,
+  WrpcClientProxy,
+  connect,
+};

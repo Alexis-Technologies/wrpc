@@ -12,8 +12,8 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { RpcServer, defineRouter, procedure } = require('../../index.js');
-const { MemoryBroker, attachBrokerRpc } = require('../../src/broker/index.js');
-require('../../src/sse/index.js');
+const { MemoryBroker, attachBrokerRpc, ClientBrokerTransport } = require('../../src/broker/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
@@ -151,7 +151,7 @@ describe('the protoarray codec past the WebSocket', () => {
           await rpc.close();
         });
         const client = await connectClient(t, 'broker://calc', {
-          transport: 'broker',
+          transport: ClientBrokerTransport,
           broker,
           mode: 'session',
           codec: protoarrayCodec(),
@@ -204,7 +204,7 @@ describe('the protoarray codec past the WebSocket', () => {
       router: router(),
       codec: protoarrayCodec({ forms: ['binary', 'text'] }),
     });
-    const client = await connectClient(t, `${origin}/api`, { transport: 'sse', codec: protoarrayCodec() });
+    const client = await connectClient(t, `${origin}/api`, { transport: ClientSseTransport, codec: protoarrayCodec() });
     await exercise(client, { streams: false, bytes: false });
     assert.equal(client.codec.form, 'text');
     assert.deepEqual(tokensOf(server), ['pa.t']);

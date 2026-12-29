@@ -6,7 +6,7 @@ const zlib = require('node:zlib');
 
 const { RpcServer } = require('../../src/rpc/core.js');
 const { defineRouter, procedure, WrpcClient, tracked } = require('../../index.js');
-const { MemoryBroker, attachBrokerRpc } = require('../../src/broker/index.js');
+const { MemoryBroker, attachBrokerRpc, ClientBrokerTransport } = require('../../src/broker/index.js');
 const { HEADER_ENC, HEADER_KIND, KIND } = require('../../src/broker/rpc/frames.js');
 const { quiet, waitFor } = require('./support.js');
 const { suiteScope } = require('../helpers/scope.js');
@@ -73,7 +73,7 @@ const boot = async (t, serverOptions = {}) => {
 
 const connect = (t, broker, options = {}) =>
   WrpcClient.connect('broker://calc', {
-    transport: 'broker',
+    transport: ClientBrokerTransport,
     broker,
     heartbeat: false,
     reconnect: false,
@@ -283,7 +283,12 @@ describe('broker compression', () => {
     );
     await assert.rejects(attachBrokerRpc(rpc, broker, { service: 'x', maxMessage: 0 }), /maxMessage/);
     await assert.rejects(
-      WrpcClient.connect('broker://x', { transport: 'broker', broker, compression: { threshold: -1 }, logger: false }),
+      WrpcClient.connect('broker://x', {
+        transport: ClientBrokerTransport,
+        broker,
+        compression: { threshold: -1 },
+        logger: false,
+      }),
       /threshold/,
     );
     // A synchronous injected codec works, and it is the one named on the wire.
@@ -301,7 +306,7 @@ describe('broker compression', () => {
     });
     t.after(() => handle.stop());
     const client = await WrpcClient.connect('broker://x', {
-      transport: 'broker',
+      transport: ClientBrokerTransport,
       broker: spiedBroker,
       mode: 'session',
       compression: { codec: mine },

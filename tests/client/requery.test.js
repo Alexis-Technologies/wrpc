@@ -51,6 +51,7 @@ class PageSocket {
 globalThis.WebSocket = PageSocket;
 
 const { WrpcClient } = require('../../src/client.js');
+const { ClientWsTransport } = require('../../index.js');
 
 const recorder = () => {
   const lines = [];
@@ -61,8 +62,7 @@ const open = async (t, select, options = {}) => {
   PageSocket.opened = [];
   PageSocket.select = select;
   const { lines, logger } = recorder();
-  const WsTransport = WrpcClient.transport.ws;
-  const client = new WrpcClient('ws://page.test/api', new WsTransport('ws://page.test/api'), {
+  const client = new WrpcClient('ws://page.test/api', new ClientWsTransport('ws://page.test/api'), {
     heartbeat: false,
     reconnect: false,
     logger,

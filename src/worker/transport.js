@@ -54,6 +54,8 @@ const headersOf = ({ headers, meta }) => {
 };
 
 class ClientWorkerTransport extends ClientTransport {
+  static kind = 'worker';
+
   mode = 'session';
 
   #pool = null;

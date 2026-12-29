@@ -10,7 +10,7 @@ const http = require('node:http');
 const timers = require('node:timers/promises');
 
 const { defineRouter, procedure, WrpcClient, RpcServer } = require('../../index.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { wrpcFastify } = require('../../src/adapters/fastify.js');
 const { acceptSessions } = require('../../src/webtransport/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
@@ -185,7 +185,10 @@ describe('context.request inside fastify', () => {
       const rest = await fetch(`${origin}/api/me`, { headers: { authorization: 'Bearer grace' } });
       assert.equal(await rest.json(), 'grace');
       assert.equal((await fetch(`${origin}/api/me`)).status, 401);
-      const stream = await connect(t, `${origin}/api`, { transport: 'sse', headers: { authorization: 'Bearer ada' } });
+      const stream = await connect(t, `${origin}/api`, {
+        transport: ClientSseTransport,
+        headers: { authorization: 'Bearer ada' },
+      });
       assert.equal(await stream.call('me/who'), 'ada');
 
       const world = createFakeWt();

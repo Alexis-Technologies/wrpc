@@ -21,7 +21,13 @@ const boot = async (t, groups = { cpu: { file: service, size: 1 } }) => {
 };
 
 const dial = async (t, workers, options = {}, url = 'worker://cpu') => {
-  const client = await connect(url, { transport: 'worker', workers, reconnect: false, logger: false, ...options });
+  const client = await connect(url, {
+    transport: ClientWorkerTransport,
+    workers,
+    reconnect: false,
+    logger: false,
+    ...options,
+  });
   t.after(() => client.close());
   return client;
 };

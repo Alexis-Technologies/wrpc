@@ -4,7 +4,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const timers = require('node:timers/promises');
 
-const { defineRouter, procedure, WrpcClient } = require('../../index.js');
+const { defineRouter, procedure, WrpcClient, ClientHttpTransport, ClientWsTransport } = require('../../index.js');
 const { createEncryption, generateKey } = require('../../src/encryption/index.js');
 const { DEFAULT_REKEY_AFTER, MAX_HELD, MAX_HELD_BYTES } = require('../../src/encryption/session.js');
 const { normalizeServerEncryption } = require('../../src/encryption/server.js');
@@ -278,17 +278,16 @@ describe('ws encryption', () => {
     assert.ok(await refused(url, { encryption: createEncryption({ serverKey: other.serverKey }) }));
     // A transport that cannot carry it is refused before anything is opened — fallback candidates included
     const encryption = createEncryption({ serverKey: other.serverKey });
-    class PlainTransport extends WrpcClient.transport.ws {
+    class PlainTransport extends ClientWsTransport {
+      static kind = 'plain';
       static encrypts = false;
     }
-    WrpcClient.transport.plain = PlainTransport;
-    t.after(() => delete WrpcClient.transport.plain);
     await assert.rejects(
-      WrpcClient.connect(url, { encryption, transport: 'plain' }),
+      WrpcClient.connect(url, { encryption, transport: PlainTransport }),
       /'plain' cannot carry options\.encryption/,
     );
     await assert.rejects(
-      WrpcClient.connect(url, { encryption, transport: ['ws', 'plain'] }),
+      WrpcClient.connect(url, { encryption, transport: [ClientWsTransport, PlainTransport] }),
       /'plain' cannot carry options\.encryption — and plaintext is not a fallback/,
     );
     await assert.rejects(WrpcClient.connect(url, { encryption: { keys: 'x' } }), /must come from createEncryption/);
@@ -300,18 +299,16 @@ describe('ws encryption', () => {
     const { url, server, serverKey } = await secure(t);
     const wire = spyWire(server);
     // The static is inherited; the open() is its own, and drops the option.
-    class Lying extends WrpcClient.transport.ws {
+    class Lying extends ClientWsTransport {
       open(options) {
         return super.open({ ...options, encryption: undefined });
       }
     }
-    WrpcClient.transport.lying = Lying;
-    t.after(() => delete WrpcClient.transport.lying);
     const before = new Set(WrpcClient.connections);
     let presented = 0;
     const announced = [];
     const options = {
-      transport: 'lying',
+      transport: Lying,
       encryption: createEncryption({ serverKey }),
       heartbeat: false,
       logger: false,
@@ -331,7 +328,11 @@ describe('ws encryption', () => {
       'and not one packet left on it',
     );
     // In a fallback list the next candidate is tried — one that does seal.
-    const client = await WrpcClient.connect(url, { ...options, transport: ['lying', 'ws'], reconnect: false });
+    const client = await WrpcClient.connect(url, {
+      ...options,
+      transport: [Lying, ClientWsTransport],
+      reconnect: false,
+    });
     t.after(() => client.close());
     client.on('transport-fallback', (event) => announced.push(event));
     assert.strictEqual(presented, 1);
@@ -344,19 +345,19 @@ describe('ws encryption', () => {
     // NNpsk0 has no server key: fine for a session, nothing for HPKE to seal to.
     const encryption = createEncryption({ pattern: 'NNpsk0', psk });
     await assert.rejects(
-      WrpcClient.connect(url, { encryption, transport: ['ws', 'http'], logger: false }),
+      WrpcClient.connect(url, { encryption, transport: [ClientWsTransport, ClientHttpTransport], logger: false }),
       (error) =>
         error instanceof TypeError &&
         /no serverKey to seal a request to — the http transport needs one/.test(error.message),
     );
     // By itself the session transport carries it.
-    const client = await connectClient(t, url, { encryption, transport: ['ws'] });
+    const client = await connectClient(t, url, { encryption, transport: [ClientWsTransport] });
     assert.strictEqual(client.encryption.pattern, 'NNpsk0');
     // And with a server key every candidate can.
     const pinned = await secure(t);
     const all = await connectClient(t, pinned.url, {
       encryption: createEncryption({ serverKey: pinned.serverKey }),
-      transport: ['ws', 'http'],
+      transport: [ClientWsTransport, ClientHttpTransport],
     });
     assert.strictEqual(all.encryption.pattern, 'NK');
   });
@@ -520,9 +521,8 @@ describe('ws encryption', () => {
     const wire = spyWire(booted.server);
     const serverKey = await booted.server.rpc.encryptionKey();
     // Built by hand so the listener is there before the first frame is
-    const Transport = WrpcClient.transport.ws;
     const options = { encryption: createEncryption({ serverKey }), heartbeat: false, reconnect: false, logger: false };
-    const client = new WrpcClient(booted.url, new Transport(booted.url), options);
+    const client = new WrpcClient(booted.url, new ClientWsTransport(booted.url), options);
     t.after(() => void client.close());
     const greetings = [];
     client.on('unhandled-event', ({ name, data }) => greetings.push([name, data.i]));

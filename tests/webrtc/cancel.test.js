@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
 const { RpcServer } = require('../../src/rpc/core.js');
 const { defineRouter, procedure } = require('../../src/rpc/router.js');
 const { WrpcClient } = require('../../src/client/core.js');
-const { attachChannel } = require('../../src/webrtc/index.js');
+const { attachChannel, ClientRtcTransport } = require('../../src/webrtc/index.js');
 const { rawChannelPair } = require('./raw-channel.js');
 const { waitFor } = require('../helpers/wait.js');
 
@@ -47,7 +47,7 @@ describe('cancellation over webrtc', () => {
     const attached = attachChannel(rpc, b, { peer: 'client' });
 
     const client = await WrpcClient.connect('webrtc:host', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       channel: a,
       heartbeat: false,
       reconnect: false,

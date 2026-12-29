@@ -445,18 +445,21 @@ const connectUrl = (url, headers, meta, log) => {
   return params.length > 0 ? `${url}${at < 0 ? '?' : '&'}${params.join('&')}` : url;
 };
 
+// What a transport is called where one is named — a log line, a fallback's
+// `from` and `to`, `extra.transport` of a hook: its class says so.
+const kindOf = (Transport) => Transport.kind ?? 'custom';
+
 // ws and http spell the same endpoint with different schemes; a fallback
 // list crosses that line, so the URL is re-spelled per candidate.
-const mapScheme = (url, name) => {
-  if (name === 'ws') return url.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+const mapScheme = (url, Transport) => {
+  if (Transport.kind === 'ws') return url.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
   return url.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:');
 };
 
-// The structural check every registered transport must pass — the ONE
-// injection seam third parties are told to add into, and (before this) the
-// only one with neither a validator nor a contract test. Prototype-level:
-// what connect() constructs is the class, so the class's prototype is what
-// can answer for every future instance.
+// The structural check every transport handed to connect() must pass, wrpc's
+// own and an application's alike. Prototype-level: what connect() constructs
+// is the class, so the class's prototype is what can answer for every future
+// instance.
 const isClientTransport = (Transport) => {
   if (typeof Transport !== 'function') return false;
   const proto = Transport.prototype;
@@ -670,7 +673,7 @@ class WrpcClient extends Emitter {
   #answerSchemas = new Map();
   #answerShapes = new Map();
   // The ordered fallback list (null without one) and the live candidate.
-  #transportNames = null;
+  #transports = null;
   #transportIndex = 0;
   #boundHandlers = null;
   #codec = null;
@@ -906,7 +909,7 @@ class WrpcClient extends Emitter {
     this.#checks = checksOf(validation);
     this.#validation = compilerOf(validatorCompiler, 'validatorCompiler');
     this.#serializer = compilerOf(options.serializerCompiler, 'serializerCompiler');
-    if (Array.isArray(options.transport)) this.#transportNames = [...options.transport];
+    if (Array.isArray(options.transport)) this.#transports = WrpcClient.#candidates(options.transport);
     // The wire codec — the client half of the server's `codec` option. The
     // packet half must produce single-line text (SSE frames by line); the
     // optional `rest` section frames REST-leg bodies and may be binary.
@@ -976,12 +979,21 @@ class WrpcClient extends Emitter {
 
   // The name of the transport in use, as a server's hooks are told it.
   #transportKind() {
-    const names = this.#transportNames;
-    if (names) return names[this.#transportIndex];
-    for (const name of Object.keys(WrpcClient.transport)) {
-      if (this.#transport instanceof WrpcClient.transport[name]) return name;
+    return kindOf(this.#transport.constructor);
+  }
+
+  // The transports a client was handed, in their order.
+  static #candidates(list) {
+    const candidates = [];
+    for (const candidate of list) {
+      const Transport = typeof candidate === 'string' ? WrpcClient.transport[candidate] : candidate;
+      if (Transport === undefined) throw new ConfigError(`Unknown transport '${candidate}'`);
+      if (!isClientTransport(Transport)) {
+        throw new ConfigError('options.transport does not satisfy the ClientTransport contract');
+      }
+      candidates.push(Transport);
     }
-    return this.#transport.kind ?? 'custom';
+    return candidates;
   }
 
   // A rejected open (an authenticate hook that failed, a refused socket)
@@ -1018,7 +1030,7 @@ class WrpcClient extends Emitter {
   // A client that was handed `encryption` never speaks plaintext: every
   // transport it may use — the fallback candidates included, checked up
   // front like their names — must be one that carries it (`static encrypts`).
-  static #checkEncryption(options, name, Transport) {
+  static #checkEncryption(options, Transport) {
     const { encryption } = options;
     if (encryption === undefined || encryption === null) return;
     // A transport over a shared carrier (the broker binding) seals under a
@@ -1033,11 +1045,13 @@ class WrpcClient extends Emitter {
     if (Transport.encrypts === 'request') {
       if (typeof encryption.fetch === 'function') return;
       throw new ConfigError(
-        `options.encryption has no serverKey to seal a request to — the ${name} transport needs one`,
+        `options.encryption has no serverKey to seal a request to — the ${kindOf(Transport)} transport needs one`,
       );
     }
     if (Transport.encrypts !== true) {
-      throw new ConfigError(`Transport '${name}' cannot carry options.encryption — and plaintext is not a fallback`);
+      throw new ConfigError(
+        `Transport '${kindOf(Transport)}' cannot carry options.encryption — and plaintext is not a fallback`,
+      );
     }
   }
 
@@ -1083,39 +1097,22 @@ class WrpcClient extends Emitter {
       const client = new WrpcClient(url, transport, options);
       return WrpcClient.#openOrClose(client);
     }
-    // The scheme picks the transport unless one is named. 'sse' only exists
-    // once '@alexify/wrpc/sse' has been required, which is what registers it.
-    // A list is an ordered fallback: candidates are tried in the given
-    // order, each with its own reconnect budget — there is deliberately no
-    // default order, the application names its own. All names are checked
-    // UP FRONT: a fallback that fails at fall-back time is a fallback
-    // nobody tested.
-    if (Array.isArray(options.transport)) {
-      if (options.transport.length === 0) throw new ConfigError('transport list must not be empty');
-      for (const candidate of options.transport) {
-        if (candidate === 'event') throw new ConfigError("transport list cannot contain 'event' — pass options.worker");
-        if (WrpcClient.transport[candidate] === undefined) {
-          throw new ConfigError(`Unknown transport '${candidate}'`);
-        }
-        if (!isClientTransport(WrpcClient.transport[candidate])) {
-          throw new ConfigError(`Transport '${candidate}' does not satisfy the ClientTransport contract`);
-        }
-        WrpcClient.#checkEncryption(options, candidate, WrpcClient.transport[candidate]);
+    // The scheme picks the transport unless one is given. A list is an
+    // ordered fallback: candidates are tried in the given order, each with
+    // its own reconnect budget — there is deliberately no default order, the
+    // application gives its own. All of them are checked UP FRONT: a fallback
+    // that fails at fall-back time is a fallback nobody tested.
+    const transport = options.transport ?? (url.startsWith('http') ? 'http' : 'ws');
+    const candidates = WrpcClient.#candidates(Array.isArray(transport) ? transport : [transport]);
+    if (candidates.length === 0) throw new ConfigError('transport list must not be empty');
+    for (const Transport of candidates) {
+      if (Transport.kind === 'event') {
+        throw new ConfigError("transport list cannot contain 'event' — pass options.worker");
       }
+      WrpcClient.#checkEncryption(options, Transport);
     }
-    const name = Array.isArray(options.transport)
-      ? options.transport[0]
-      : (options.transport ?? (url.startsWith('http') ? 'http' : 'ws'));
-    const Transport = WrpcClient.transport[name];
-    if (Transport === undefined) {
-      throw new ConfigError(`Unknown transport '${name}'`);
-    }
-    if (!isClientTransport(Transport)) {
-      throw new ConfigError(`Transport '${name}' does not satisfy the ClientTransport contract`);
-    }
-    WrpcClient.#checkEncryption(options, name, Transport);
-    const transport = new Transport(mapScheme(url, name));
-    const client = new WrpcClient(url, transport, options);
+    const Transport = candidates[0];
+    const client = new WrpcClient(url, new Transport(mapScheme(url, Transport)), options);
     return WrpcClient.#openOrClose(client);
   }
 
@@ -1480,18 +1477,18 @@ class WrpcClient extends Emitter {
   // not double-drive the new one), the URL is re-spelled for the new
   // scheme, and capability loss is loud rather than silent.
   #advanceTransport() {
-    if (!this.#transportNames || this.#transportIndex >= this.#transportNames.length - 1) return false;
-    const from = this.#transportNames[this.#transportIndex];
+    const Transport = this.#transports?.[this.#transportIndex + 1];
+    if (Transport === undefined) return false;
     this.#transportIndex++;
-    const to = this.#transportNames[this.#transportIndex];
+    const from = this.#transportKind();
+    const to = kindOf(Transport);
     this.#unbindTransport();
     try {
       this.#transport.terminate();
     } catch {
       // Already dead — that is why we are here.
     }
-    const Transport = WrpcClient.transport[to];
-    this.#transport = new Transport(mapScheme(this.url, to));
+    this.#transport = new Transport(mapScheme(this.url, Transport));
     this.#bindTransport();
     if (this.#transport.persistent === false) {
       this.#failSubscriptions(`Transport fell back to '${to}', which cannot carry subscriptions`);

@@ -422,6 +422,8 @@ class ChannelCodec {
 }
 
 class ClientRtcTransport extends ClientTransport {
+  static kind = 'webrtc';
+
   // A data channel can die silently exactly like a socket (ICE stalls, the
   // peer's tab is suspended): the client's app-level ping/pong is the
   // detector, and the core owns every timer of it.

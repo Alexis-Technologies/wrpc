@@ -112,6 +112,8 @@ const readPong = (codec, data) => {
 };
 
 class ClientWsTransport extends ClientTransport {
+  static kind = 'ws';
+
   // Carries `options.encryption` (@alexify/wrpc/encryption): the handshake
   // runs inside open(), and every frame after it is sealed.
   static encrypts = true;
@@ -502,6 +504,8 @@ const namesNoCall = (parsed) => {
 };
 
 class ClientHttpTransport extends ClientTransport {
+  static kind = 'http';
+
   // Carries `options.encryption`: no session here, so every request is
   // sealed to the pinned server key on its own (HPKE) — by wrapping fetch.
   // Per request, not per session: checked up front against the option's
@@ -772,6 +776,8 @@ class ClientHttpTransport extends ClientTransport {
 }
 
 class ClientEventTransport extends ClientTransport {
+  static kind = 'event';
+
   static instance = null;
 
   // A port has no handshake, so the revision rides the first ping and its

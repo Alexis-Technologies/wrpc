@@ -8,9 +8,9 @@ const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure } = require('../../index.js');
+const { defineRouter, procedure, ClientHttpTransport } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { createMetrics, point } = require('../helpers/metrics.js');
 const { RemoteStore } = require('../helpers/store.js');
@@ -323,7 +323,7 @@ describe('Context#watch: its bounds', () => {
 
   it('should end with its HTTP request', async (t) => {
     const booted = await boot(t);
-    await watching(t, booted, { ...bearer('t'), transport: 'http' });
+    await watching(t, booted, { ...bearer('t'), transport: ClientHttpTransport });
     await waitFor(() => booted.seen.ended.length === 1);
     assert.deepEqual(booted.seen.ended, ['closed']);
   });
@@ -332,7 +332,7 @@ describe('Context#watch: its bounds', () => {
     const booted = await boot(t);
     const client = await connectClient(t, `${booted.origin}${booted.server.rpc.basePath}`, {
       ...bearer('t'),
-      transport: 'sse',
+      transport: ClientSseTransport,
     });
     await client.call('p/watch');
     await booted.server.rpc.revoke({ subject: 'u1' });

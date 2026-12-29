@@ -60,8 +60,8 @@ const onceEvent = (emitter, name) => new Promise((resolve) => emitter.once(name,
 describe('webrtc transport', () => {
   runTransportContract('webrtc', ClientRtcTransport);
 
-  it('should be registered, and start with no link', async () => {
-    assert.strictEqual(WrpcClient.transport.webrtc, ClientRtcTransport);
+  it('should start with no link', async () => {
+    assert.strictEqual(ClientRtcTransport.kind, 'webrtc');
     const bare = new ClientRtcTransport('webrtc:peer');
     assert.strictEqual(bare.link, null);
     assert.strictEqual(bare.heartbeat, true);
@@ -330,7 +330,7 @@ describe('webrtc transport', () => {
   it('should accept a link through connect() options, like the event transport takes worker', async (t) => {
     const { a } = await linkPair(t);
     const client = await WrpcClient.connect('webrtc:b', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       link: a,
       heartbeat: false,
       reconnect: false,
@@ -612,7 +612,7 @@ describe('webrtc transport', () => {
     const packets = [];
     host.on('packet', (text) => packets.push(text));
     const client = await WrpcClient.connect('webrtc:host', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       channel: a,
       maxMessageSize: 1024,
       heartbeat: false,

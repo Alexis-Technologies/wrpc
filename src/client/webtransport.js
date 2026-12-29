@@ -39,6 +39,8 @@ const UNAVAILABLE =
 // transport: the open lifecycle, one channel per session, the wire codec
 // and the session-encryption seam.
 class ClientWtTransport extends ClientTransport {
+  static kind = 'wt';
+
   // Carries `options.encryption`: the handshake runs over the control
   // stream inside open(), and every message after it is sealed.
   static encrypts = true;

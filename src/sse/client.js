@@ -133,6 +133,8 @@ class SseParser {
 }
 
 class ClientSseTransport extends ClientTransport {
+  static kind = 'sse';
+
   // Carries `options.encryption`, per request like http — see open().
   // Sealed per request, like http: needs the option's `fetch`.
   static encrypts = 'request';

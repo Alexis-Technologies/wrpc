@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { MessageChannel } = require('node:worker_threads');
 
-const { createWorkers, serveWorker } = require('../../src/worker/index.js');
+const { createWorkers, serveWorker, ClientWorkerTransport } = require('../../src/worker/index.js');
 const { Shared, sharedOf } = require('../../src/worker/shared.js');
 const { Link } = require('../../src/worker/link.js');
 const { MemoryBackplane } = require('../../src/scaling/index.js');
@@ -189,7 +189,11 @@ describe('servers of several threads', () => {
     t.after(() => workers.close());
     await workers.start();
     const portOf = async (group) => {
-      const client = await connect(`worker://${group}`, { transport: 'worker', workers, reconnect: false });
+      const client = await connect(`worker://${group}`, {
+        transport: ClientWorkerTransport,
+        workers,
+        reconnect: false,
+      });
       try {
         return await client.call('info/port', {});
       } finally {

@@ -76,11 +76,10 @@ globalThis.WebSocket = class {
   }
 };
 
-const { WrpcClient, defineRouter, procedure } = require('../../index.js');
+const { defineRouter, procedure, ClientWsTransport } = require('../../index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { KIB, MIB } = require('../helpers/streams.js');
 
-const WsTransport = WrpcClient.transport.ws;
 const URL = 'ws://page.test/api';
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -90,7 +89,7 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
 const opened = async (t, ws, options = {}) => {
   Socket = FakeSocket;
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const transport = new WsTransport(URL);
+  const transport = new ClientWsTransport(URL);
   const state = { transport, socket: null, drains: 0 };
   transport.on('drain', () => state.drains++);
   await transport.open({ ws, ...options });
@@ -320,7 +319,7 @@ describe('ClientWsTransport: the ws option', () => {
     it(`should refuse ${title} with a ConfigError, before a socket is opened`, async () => {
       Socket = FakeSocket;
       const before = FakeSocket.opened.length;
-      const transport = new WsTransport(URL);
+      const transport = new ClientWsTransport(URL);
       await assert.rejects(transport.open({ ws }), { name: 'ConfigError', code: 'ALX_ERR_CONFIG' });
       assert.strictEqual(FakeSocket.opened.length, before);
     });

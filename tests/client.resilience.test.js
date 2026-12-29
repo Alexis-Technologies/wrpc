@@ -6,8 +6,9 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { WebsocketServer } = require('#ws');
-const { Server, WrpcClient, defineRouter, procedure } = require('../index.js');
+const { Server, WrpcClient, defineRouter, procedure, ClientHttpTransport, ClientWsTransport } = require('../index.js');
 const { backoffDelay, jsonParse } = require('../src/utils.js');
+const { ClientEventTransport } = require('../src/client/transports.js');
 const { waitFor } = require('./helpers/wait.js');
 
 const noop = () => {};
@@ -110,8 +111,7 @@ describe('reconnect', () => {
     const { server, port } = await createServer(router());
     t.after(() => server.close());
 
-    const { ws: WsTransport } = WrpcClient.transport;
-    const transport = new WsTransport(`ws://127.0.0.1:${port}/api`);
+    const transport = new ClientWsTransport(`ws://127.0.0.1:${port}/api`);
     t.after(() => transport.close());
     await transport.open();
 
@@ -389,9 +389,9 @@ describe('heartbeat', () => {
   // that has waited in its queue all along: a port to a worker that answered
   // at once was closed for it.
   it('should ask once more when the deadline of its pong was slept through, and close on a second miss', async (t) => {
-    const fake = registerFake('fake-sleeper');
+    const fake = createFake('fake-sleeper');
     const sent = [];
-    WrpcClient.transport['fake-sleeper'] = class extends WrpcClient.transport['fake-sleeper'] {
+    class Sleeper extends fake.Transport {
       constructor(url) {
         super(url);
         this.heartbeat = true;
@@ -401,14 +401,13 @@ describe('heartbeat', () => {
         sent.push(packet);
         return true;
       }
-    };
-    t.after(() => fake.teardown());
+    }
     // The clock alone is the test's: the timers are real, and short. (Node
     // 22.0.0's mocked clearTimeout throws on a timer that is null, which is
     // what a client clears on its first open.)
     t.mock.timers.enable({ apis: ['Date'] });
     const client = await WrpcClient.connect('ws://x/api', {
-      transport: 'fake-sleeper',
+      transport: Sleeper,
       heartbeat: { interval: 20, timeout: 40 },
       reconnect: false,
       logger: false,
@@ -435,10 +434,9 @@ describe('heartbeat', () => {
   // A port to a worker dies silently too: a worker that was terminated, a
   // ServiceWorker its browser stopped. It used to be given none.
   it('should be given only to a transport that can die silently', () => {
-    const { ws: WsTransport, http: HttpTransport, event: EventTransport } = WrpcClient.transport;
-    assert.strictEqual(new WsTransport('ws://127.0.0.1:1').heartbeat, true);
-    assert.strictEqual(new HttpTransport('http://127.0.0.1:1').heartbeat, false);
-    assert.strictEqual(new EventTransport('http://127.0.0.1:1').heartbeat, true);
+    assert.strictEqual(new ClientWsTransport('ws://127.0.0.1:1').heartbeat, true);
+    assert.strictEqual(new ClientHttpTransport('http://127.0.0.1:1').heartbeat, false);
+    assert.strictEqual(new ClientEventTransport('http://127.0.0.1:1').heartbeat, true);
   });
 });
 
@@ -746,13 +744,14 @@ describe('the connection lifecycle settles everything deterministically', () => 
 
 const { Emitter } = require('../src/utils.js');
 
-// A fake client transport on the ClientTransport contract, registered under
-// a throwaway name (the pattern the heartbeat test above set). `kill()`
-// makes every further open() reject the way a dead socket does — an error
+// A fake client transport on the ClientTransport contract, called `kind`
+// where a transport is named. `kill()` makes every further open() reject the way a dead socket does — an error
 // plus a 'close' on the next microtask.
-const registerFake = (name, { persistent = true } = {}) => {
+const createFake = (kind, { persistent = true } = {}) => {
   const instances = [];
   class Fake extends Emitter {
+    static kind = kind;
+
     constructor(url) {
       super();
       this.url = url;
@@ -802,27 +801,25 @@ const registerFake = (name, { persistent = true } = {}) => {
 
     offline() {}
   }
-  WrpcClient.transport[name] = Fake;
-  return { instances, teardown: () => delete WrpcClient.transport[name] };
+  return { Transport: Fake, instances };
 };
 
 describe('fallback', () => {
   it('should validate the candidate list up front', async () => {
     await assert.rejects(WrpcClient.connect('ws://x/api', { transport: [] }), /must not be empty/);
-    await assert.rejects(WrpcClient.connect('ws://x/api', { transport: ['ws', 'nope'] }), /Unknown transport 'nope'/);
+    await assert.rejects(
+      WrpcClient.connect('ws://x/api', { transport: [ClientWsTransport, 'nope'] }),
+      /Unknown transport 'nope'/,
+    );
     await assert.rejects(WrpcClient.connect('ws://x/api', { transport: ['ws', 'event'] }), /cannot contain 'event'/);
   });
 
   it('should hand a dying candidate over to the next, and the old one goes inert', async (t) => {
-    const first = registerFake('fake-a');
-    const second = registerFake('fake-b');
-    t.after(() => {
-      first.teardown();
-      second.teardown();
-    });
+    const first = createFake('fake-a');
+    const second = createFake('fake-b');
 
     const client = await WrpcClient.connect('http://host/api', {
-      transport: ['fake-a', 'fake-b'],
+      transport: [first.Transport, second.Transport],
       reconnect: { retries: 2, minDelay: 1, maxDelay: 1, jitter: false },
       heartbeat: false,
     });
@@ -851,15 +848,11 @@ describe('fallback', () => {
   });
 
   it('should emit reconnect-failed only when the LAST candidate is exhausted', async (t) => {
-    const first = registerFake('fake-a');
-    const second = registerFake('fake-b');
-    t.after(() => {
-      first.teardown();
-      second.teardown();
-    });
+    const first = createFake('fake-a');
+    const second = createFake('fake-b');
 
     const client = await WrpcClient.connect('http://host/api', {
-      transport: ['fake-a', 'fake-b'],
+      transport: [first.Transport, second.Transport],
       reconnect: { retries: 1, minDelay: 1, maxDelay: 1, jitter: false },
       heartbeat: false,
     });
@@ -879,10 +872,9 @@ describe('fallback', () => {
   });
 
   it('should re-spell the URL per candidate scheme', async (t) => {
-    const first = registerFake('fake-a');
-    t.after(() => first.teardown());
+    const first = createFake('fake-a');
     const client = await WrpcClient.connect('wss://host/api', {
-      transport: ['fake-a', 'http'],
+      transport: [first.Transport, ClientHttpTransport],
       reconnect: { retries: 0 },
       heartbeat: false,
     });
@@ -903,7 +895,7 @@ describe('fallback', () => {
     });
     const { server, port } = await createServer(router({ feed }));
     const client = await WrpcClient.connect(`ws://127.0.0.1:${port}/api`, {
-      transport: ['ws', 'http'],
+      transport: [ClientWsTransport, ClientHttpTransport],
       reconnect: { retries: 0, minDelay: 1, maxDelay: 1, jitter: false },
       heartbeat: false,
     });
@@ -1097,12 +1089,10 @@ describe('authenticate', () => {
 
       offline() {}
     }
-    WrpcClient.transport.lateclose = LateClose;
-    t.after(() => delete WrpcClient.transport.lateclose);
 
     let allow = true;
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['lateclose'],
+      transport: [LateClose],
       heartbeat: false,
       logger: false,
       reconnect: { minDelay: 10, maxDelay: 1000, factor: 2, jitter: false, retries: 3 },
@@ -1170,17 +1160,13 @@ describe('authenticate', () => {
   });
 
   it('should reject connect() when the hook refuses the FIRST candidate — not resolve unauthenticated on the next', async (t) => {
-    const a = registerFake('authfirst-a');
-    const b = registerFake('authfirst-b');
-    t.after(() => {
-      a.teardown();
-      b.teardown();
-    });
+    const a = createFake('authfirst-a');
+    const b = createFake('authfirst-b');
     const connectionsBefore = WrpcClient.connections.size;
     let calls = 0;
     await assert.rejects(
       WrpcClient.connect('fake://x', {
-        transport: ['authfirst-a', 'authfirst-b'],
+        transport: [a.Transport, b.Transport],
         heartbeat: false,
         logger: false,
         reconnect: { minDelay: 5, maxDelay: 10, jitter: false, retries: 2 },
@@ -1203,18 +1189,14 @@ describe('authenticate', () => {
 
     // A candidate that never OPENS, on the other hand, hands over — and the
     // hook is awaited on the one that did before connect() resolves.
-    const dead = registerFake('deadfirst-a');
-    const live = registerFake('deadfirst-b');
-    t.after(() => {
-      dead.teardown();
-      live.teardown();
-    });
-    WrpcClient.transport['deadfirst-a'].prototype.open = async function open() {
+    const dead = createFake('deadfirst-a');
+    const live = createFake('deadfirst-b');
+    dead.Transport.prototype.open = async function open() {
       throw new Error('unreachable');
     };
     let authenticated = false;
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['deadfirst-a', 'deadfirst-b'],
+      transport: [dead.Transport, live.Transport],
       heartbeat: false,
       logger: false,
       reconnect: { minDelay: 5, maxDelay: 10, jitter: false, retries: 1 },
@@ -1230,15 +1212,11 @@ describe('authenticate', () => {
   });
 
   it('should fall through to the next transport candidate on exhausted retries', async (t) => {
-    const a = registerFake('authfba');
-    const b = registerFake('authfbb');
-    t.after(() => {
-      a.teardown();
-      b.teardown();
-    });
+    const a = createFake('authfba');
+    const b = createFake('authfbb');
     let calls = 0;
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['authfba', 'authfbb'],
+      transport: [a.Transport, b.Transport],
       heartbeat: false,
       logger: false,
       reconnect: { minDelay: 5, maxDelay: 10, factor: 2, jitter: false, retries: 1 },
@@ -1331,10 +1309,12 @@ const refreshBoot = async (t) => {
 // raced. Here the test delivers the refusals and holds the run open itself,
 // so the precondition is established rather than hoped for. The real-socket
 // refresh path stays covered by the server-backed tests around these.
-const registerScripted = (name) => {
+const createScripted = (kind) => {
   const sent = [];
   let live = null;
   class Scripted extends Emitter {
+    static kind = kind;
+
     constructor(url) {
       super();
       this.url = url;
@@ -1371,8 +1351,8 @@ const registerScripted = (name) => {
 
     offline() {}
   }
-  WrpcClient.transport[name] = Scripted;
   return {
+    Transport: Scripted,
     sent,
     calls: () => sent.filter((packet) => packet.type === 'call'),
     deliver: (packet) => void live.emit('message', JSON.stringify(packet)),
@@ -1381,7 +1361,6 @@ const registerScripted = (name) => {
         'message',
         JSON.stringify({ type: 'callback', id: packet.id, error: { message: 'expired', code } }),
       ),
-    teardown: () => delete WrpcClient.transport[name],
   };
 };
 
@@ -1409,13 +1388,12 @@ describe('refresh', () => {
   });
 
   it('should produce exactly one refresh for ten concurrent 401s', async (t) => {
-    const wire = registerScripted('scripted-join');
-    t.after(wire.teardown);
+    const wire = createScripted('scripted-join');
     let refreshes = 0;
     let release;
     const held = new Promise((resolve) => (release = resolve));
     const client = await WrpcClient.connect('ws://scripted/api', {
-      transport: 'scripted-join',
+      transport: wire.Transport,
       heartbeat: false,
       logger: false,
       reconnect: false,
@@ -1525,11 +1503,10 @@ describe('refresh', () => {
 
 describe('connection metadata: headers, meta, declared and metaFormat', () => {
   it('should re-evaluate the function form of headers on every open', async (t) => {
-    const fake = registerFake('hdrfake');
-    t.after(() => fake.teardown());
+    const fake = createFake('hdrfake');
     let version = 0;
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['hdrfake'],
+      transport: [fake.Transport],
       heartbeat: false,
       logger: false,
       reconnect: { minDelay: 5, maxDelay: 10, factor: 2, jitter: false, retries: 3 },
@@ -1545,11 +1522,10 @@ describe('connection metadata: headers, meta, declared and metaFormat', () => {
   });
 
   it('should carry the connection-phase meta option on open() alongside headers', async (t) => {
-    const fake = registerFake('metafake');
-    t.after(() => fake.teardown());
+    const fake = createFake('metafake');
     let n = 0;
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['metafake'],
+      transport: [fake.Transport],
       heartbeat: false,
       logger: false,
       reconnect: { minDelay: 5, maxDelay: 10, factor: 2, jitter: false, retries: 3 },
@@ -1563,15 +1539,16 @@ describe('connection metadata: headers, meta, declared and metaFormat', () => {
   });
 
   it('should throw loudly at construction on an invalid headers option', async () => {
-    const WsTransport = WrpcClient.transport.ws;
-    assert.throws(() => new WrpcClient('ws://x', new WsTransport('ws://x'), { headers: ['nope'] }), /options\.headers/);
+    assert.throws(
+      () => new WrpcClient('ws://x', new ClientWsTransport('ws://x'), { headers: ['nope'] }),
+      /options\.headers/,
+    );
   });
 
   it('should kebab-normalize declared keys before any transport sees them', async (t) => {
-    const fake = registerFake('kebabfake');
-    t.after(() => fake.teardown());
+    const fake = createFake('kebabfake');
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['kebabfake'],
+      transport: [fake.Transport],
       heartbeat: false,
       logger: false,
       headers: { xAppVersion: '2', 'x-already': 'kebab', numeric: 7, nested: { a: 1 }, missing: null },
@@ -1597,11 +1574,10 @@ describe('connection metadata: headers, meta, declared and metaFormat', () => {
   });
 
   it('should drop an unsendable declared header value with a warning, not fail', async (t) => {
-    const fake = registerFake('warnfake');
-    t.after(() => fake.teardown());
+    const fake = createFake('warnfake');
     const warnings = [];
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['warnfake'],
+      transport: [fake.Transport],
       heartbeat: false,
       logger: {
         warn: (entry) => warnings.push(entry),
@@ -1622,10 +1598,9 @@ describe('connection metadata: headers, meta, declared and metaFormat', () => {
   });
 
   it("should flatten values with metaFormat 'prefixed' on EVERY transport, not just the header legs", async (t) => {
-    const fake = registerFake('pfxfake');
-    t.after(() => fake.teardown());
+    const fake = createFake('pfxfake');
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['pfxfake'],
+      transport: [fake.Transport],
       heartbeat: false,
       logger: false,
       metaFormat: 'prefixed',
@@ -1647,13 +1622,12 @@ describe('connection metadata: headers, meta, declared and metaFormat', () => {
   });
 
   it('should throw loudly at construction on an invalid metaFormat', async () => {
-    const WsTransport = WrpcClient.transport.ws;
     assert.throws(
-      () => new WrpcClient('ws://x', new WsTransport('ws://x'), { metaFormat: 'nope' }),
+      () => new WrpcClient('ws://x', new ClientWsTransport('ws://x'), { metaFormat: 'nope' }),
       /options\.metaFormat/,
     );
     // The default is untouched by the option's absence.
-    const fine = new WrpcClient('ws://x', new WsTransport('ws://x'), { meta: { a: 1 } });
+    const fine = new WrpcClient('ws://x', new ClientWsTransport('ws://x'), { meta: { a: 1 } });
     assert.ok(fine);
   });
 });
@@ -1767,10 +1741,9 @@ describe('the reconnect/refresh edges', () => {
   });
 
   it('should climb the reconnect backoff for an accept-then-drop peer instead of pinning at minDelay', async (t) => {
-    const fake = registerFake('acceptdrop');
-    t.after(fake.teardown);
+    const fake = createFake('acceptdrop');
     const client = await WrpcClient.connect('fake://x', {
-      transport: ['acceptdrop'],
+      transport: [fake.Transport],
       heartbeat: false,
       logger: false,
       reconnect: { minDelay: 10, maxDelay: 1000, factor: 2, jitter: false, retries: 3 },
@@ -1943,14 +1916,13 @@ describe('the reconnect/refresh edges', () => {
   });
 
   it('should log a failing refresh run and emit refresh-failed, once for all joined callers', async (t) => {
-    const wire = registerScripted('scripted-failing');
-    t.after(wire.teardown);
+    const wire = createScripted('scripted-failing');
     const failures = [];
     let started = 0;
     let release;
     const held = new Promise((resolve) => (release = resolve));
     const client = await WrpcClient.connect('ws://scripted/api', {
-      transport: 'scripted-failing',
+      transport: wire.Transport,
       heartbeat: false,
       logger: false,
       reconnect: false,

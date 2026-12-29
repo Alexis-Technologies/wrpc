@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-const { createWorkers, serveWorker, transfer } = require('../../src/worker/index.js');
+const { createWorkers, serveWorker, transfer, ClientWorkerTransport } = require('../../src/worker/index.js');
 const { PeerHost } = require('../../src/webrtc/host.js');
 const { RpcServer, Server, connect, defineRouter, procedure, WrpcError } = require('../../index.js');
 const { router, hooks } = require('./fixtures/jobs.js');
@@ -640,7 +640,12 @@ describe('what a group is held to', () => {
       defineRouter({ job: { where: procedure({ access: 'public', worker: { group }, handler }) } });
     t.after(() => workers.close());
     await workers.start();
-    const client = await connect('worker://front', { transport: 'worker', workers, reconnect: false, logger: false });
+    const client = await connect('worker://front', {
+      transport: ClientWorkerTransport,
+      workers,
+      reconnect: false,
+      logger: false,
+    });
     t.after(() => client.close());
     assert.strictEqual(await client.call('job/where', {}), workers.pool('cpu').threads[0].threadId);
     await assert.rejects(client.call('job/missing', {}), WrpcError);

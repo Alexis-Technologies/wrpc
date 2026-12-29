@@ -53,6 +53,8 @@ const serviceOf = (url) => {
 };
 
 class ClientBrokerTransport extends ClientTransport {
+  static kind = 'broker';
+
   // `options.encryption` here is the KEYRING form — `{ keys, … }`, shared
   // with the service — not the session object of createEncryption().
   static encrypts = 'keys';

@@ -12,7 +12,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { WrpcClientProxy, defineRouter, procedure, tracked } = require('../../index.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
 
@@ -219,7 +219,7 @@ describe('client: retry of a feed', () => {
 
   it('should be the same over SSE', async (t) => {
     const { origin, state } = await boot(t);
-    const client = await dial(t, `${origin}/api`, { transport: 'sse', retry: { attempts: 3, ...FAST } });
+    const client = await dial(t, `${origin}/api`, { transport: ClientSseTransport, retry: { attempts: 3, ...FAST } });
     state.codes = [503, 503];
     const { seen, ended } = listen(client);
     await waitFor(() => seen.length === 1, 'the feed never opened');

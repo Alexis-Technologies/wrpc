@@ -4,11 +4,13 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { WrpcClient, ClientTransport, isClientTransport } = require('../../src/client.js');
-const { defineRouter, procedure } = require('../../index.js');
-require('../../src/sse/index.js'); // registers the sse transport
-require('../../src/webrtc/index.js'); // registers the webrtc transport
-require('../../src/broker/index.js'); // registers the broker transport
-require('../../src/worker/index.js'); // registers the worker transport
+const { defineRouter, procedure, ClientWsTransport, ClientHttpTransport } = require('../../index.js');
+const { ClientEventTransport } = require('../../src/client/transports.js');
+const { ClientWtTransport } = require('../../src/client/webtransport.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
+const { ClientRtcTransport } = require('../../src/webrtc/index.js');
+const { ClientBrokerTransport } = require('../../src/broker/index.js');
+const { ClientWorkerTransport } = require('../../src/worker/index.js');
 const { runTransportContract } = require('./transport-contract.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 
@@ -17,44 +19,47 @@ const echoRouter = () =>
     echo: { ping: procedure({ access: 'public', handler: async () => 'pong' }) },
   });
 
+// Every transport wrpc brings, by the name it says of itself.
+const TRANSPORTS = {
+  ws: ClientWsTransport,
+  http: ClientHttpTransport,
+  sse: ClientSseTransport,
+  wt: ClientWtTransport,
+  webrtc: ClientRtcTransport,
+  broker: ClientBrokerTransport,
+  worker: ClientWorkerTransport,
+  event: ClientEventTransport,
+};
+
 describe('client transports', () => {
-  it('should register every transport the entries bring', () => {
-    const names = Object.keys(WrpcClient.transport);
-    assert.deepStrictEqual([...names].sort(), ['broker', 'event', 'http', 'sse', 'webrtc', 'worker', 'ws', 'wt']);
-  });
+  for (const [name, Transport] of Object.entries(TRANSPORTS)) {
+    runTransportContract(name, Transport);
 
-  for (const name of Object.keys(WrpcClient.transport)) runTransportContract(name, WrpcClient.transport[name]);
+    it(`should have ${Transport.name} say it is called '${name}'`, () => {
+      assert.strictEqual(Transport.kind, name);
+    });
+  }
 
-  it('should keep the registry null-prototyped and assigned into', () => {
-    // A peer-influenced name must not answer with Object.prototype's function.
-    assert.strictEqual(WrpcClient.transport.toString, undefined);
-    assert.strictEqual(Object.getPrototypeOf(WrpcClient.transport), null);
-  });
-
-  it('should refuse a malformed registrant with the port-shaped TypeError', async (t) => {
+  it('should refuse a class that is no transport, alone and in a list, before anything opens', async () => {
     class Broken {} // no open/close/write
-    WrpcClient.transport.broken = Broken;
-    t.after(() => delete WrpcClient.transport.broken);
     assert.strictEqual(isClientTransport(Broken), false);
-    await assert.rejects(
-      WrpcClient.connect('x://host', { transport: 'broken' }),
-      (error) => error instanceof TypeError && /ClientTransport contract/.test(error.message),
-    );
-    await assert.rejects(
-      WrpcClient.connect('x://host', { transport: ['broken', 'ws'] }),
-      (error) => error instanceof TypeError && /ClientTransport contract/.test(error.message),
-    );
+    for (const transport of [Broken, [Broken, ClientWsTransport], [ClientWsTransport, Broken]]) {
+      await assert.rejects(
+        WrpcClient.connect('x://host', { transport }),
+        (error) => error instanceof TypeError && /ClientTransport contract/.test(error.message),
+      );
+    }
     // The bare base class does NOT qualify: open/write are exactly what a
-    // subclass exists to provide, and a registrant that forgot them must fail
+    // subclass exists to provide, and a class that forgot them must fail
     // here, not on the first connect.
     assert.strictEqual(isClientTransport(ClientTransport), false);
   });
 
-  // A transport named explicitly gets the url as written and the whole
+  // A transport given explicitly gets the url as written and the whole
   // connect() options bag in open(): that is how a peer-to-peer transport
   // receives its link (the same way the event transport receives `worker`),
   // and 'webrtc:<peer>' is a scheme mapScheme leaves alone.
-  it('should hand a named transport the raw url and the options bag on open()', async (t) => {
+  it('should hand a transport of an application the raw url and the options bag on open()', async (t) => {
     const seen = { urls: [], options: [] };
     class Recording extends ClientTransport {
       constructor(url) {
@@ -72,22 +77,20 @@ describe('client transports', () => {
       }
       write() {}
     }
-    WrpcClient.transport.webrtc = Recording;
-    t.after(() => delete WrpcClient.transport.webrtc);
     const link = { token: 'link' };
-    const client = await WrpcClient.connect('webrtc:peer-42', { transport: 'webrtc', link, heartbeat: false });
+    const client = await WrpcClient.connect('webrtc:peer-42', { transport: Recording, link, heartbeat: false });
     t.after(() => client.close());
     assert.deepStrictEqual(seen.urls, ['webrtc:peer-42']);
     assert.strictEqual(seen.options[0].link, link);
-    assert.strictEqual(seen.options[0].transport, 'webrtc');
+    assert.strictEqual(seen.options[0].transport, Recording);
   });
 
   // The http/sse transports must call an injected `fetch`, never the global
   // one — the seam that lets a Node app hand in undici's fetch bound to a
   // tuned Agent/Pool (keep-alive, proxying, a caching interceptor) for
   // server-to-server wrpc traffic without wrpc depending on undici itself.
-  for (const transportName of ['http', 'sse']) {
-    it(`should have the ${transportName} transport call an injected fetch, not the global one`, async (t) => {
+  for (const transport of [ClientHttpTransport, ClientSseTransport]) {
+    it(`should have the ${transport.kind} transport call an injected fetch, not the global one`, async (t) => {
       const { origin } = await bootServer(t, { router: echoRouter() });
       const globalFetch = globalThis.fetch;
       globalThis.fetch = async () => {
@@ -99,7 +102,7 @@ describe('client transports', () => {
         calls++;
         return globalFetch(...args);
       };
-      const client = await connectClient(t, `${origin}/api`, { transport: transportName, fetch: injected });
+      const client = await connectClient(t, `${origin}/api`, { transport, fetch: injected });
       await client.load('echo');
       assert.strictEqual(await client.api.echo.ping(), 'pong');
       assert.ok(calls > 0, 'the injected fetch was never called');
@@ -116,7 +119,6 @@ describe('client transports', () => {
         probe.close(() => resolve(free));
       });
     });
-    const { ws: ClientWsTransport } = WrpcClient.transport;
     const transport = new ClientWsTransport(`ws://127.0.0.1:${port}/api`);
     const emitted = [];
     transport.on('error', (error) => void emitted.push(error));

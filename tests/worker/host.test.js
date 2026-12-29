@@ -14,7 +14,7 @@ const { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } = requi
 const { AsyncLocalStorageContextManager } = require('@opentelemetry/context-async-hooks');
 const { W3CTraceContextPropagator } = require('@opentelemetry/core');
 
-const { createWorkers, serveWorker } = require('../../src/worker/index.js');
+const { createWorkers, serveWorker, ClientWorkerTransport } = require('../../src/worker/index.js');
 const { RemoteWorkers } = require('../../src/worker/remote.js');
 const { Link, Moved } = require('../../src/worker/link.js');
 const JOB = require('../../src/worker/job.js');
@@ -77,7 +77,7 @@ describe('what a thread is told to serve', () => {
     const calls = [];
     const bare = { listen: () => void calls.push('listen'), close: ({ drain }) => void calls.push(drain) };
     const workers = await start(t, () => bare);
-    const connecting = connect('worker://here', { transport: 'worker', workers, reconnect: false });
+    const connecting = connect('worker://here', { transport: ClientWorkerTransport, workers, reconnect: false });
     await assert.rejects(connecting, { message: /the worker group 'here' has no router/i });
     await assert.rejects(workers.pool('here').run('a/b'), { message: /./ });
     await workers.close({ drain: 5 });
@@ -218,7 +218,12 @@ describe('the handlers of a file', () => {
       },
     });
     const workers = await start(t, { router, logger: false });
-    const client = await connect('worker://here', { transport: 'worker', workers, reconnect: false, logger: false });
+    const client = await connect('worker://here', {
+      transport: ClientWorkerTransport,
+      workers,
+      reconnect: false,
+      logger: false,
+    });
     t.after(() => client.close());
     assert.deepStrictEqual(await client.call('own/plain', { n: 1 }), { by: 'default', args: { n: 1 } });
     assert.strictEqual((await client.call('own/moved', { size: 3 })).bytes.length, 3);

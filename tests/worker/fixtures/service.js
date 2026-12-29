@@ -5,7 +5,7 @@
 
 const { threadId } = require('node:worker_threads');
 
-const { serveWorker } = require('../../../src/worker/index.js');
+const { serveWorker, ClientWorkerTransport } = require('../../../src/worker/index.js');
 const { defineRouter, procedure, connect } = require('../../../index.js');
 
 const open = (handler, options) => procedure({ access: 'public', handler, ...options });
@@ -80,7 +80,11 @@ const routerOf = (host, seen = { cancelled: 0, events: [] }) =>
     relay: {
       // From this thread to one of another group, as its client.
       where: open(async (_context, { group, mode = 'session' }) => {
-        const client = await connect(`worker://${group}`, { transport: 'worker', workers: host.workers, mode });
+        const client = await connect(`worker://${group}`, {
+          transport: ClientWorkerTransport,
+          workers: host.workers,
+          mode,
+        });
         try {
           return await client.call('info/where', {});
         } finally {

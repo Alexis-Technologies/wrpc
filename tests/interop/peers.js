@@ -19,7 +19,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const next = require('../../index.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 
 const optional = (name) => {
   try {
@@ -51,6 +51,8 @@ if (!last && process.env.WRPC_INTEGRATION_STRICT) {
     'wrpc-v3 (the published 3.0.0) is not installed — WRPC_INTEGRATION_STRICT is set: a skip would hide a broken environment',
   );
 }
+
+const TRANSPORTS = { sse: ClientSseTransport };
 
 // The downloads a connection opened and has not written yet (`hold`).
 const held = new WeakMap();
@@ -175,12 +177,17 @@ const boot = async (t, lib, options = {}) => {
   return { server, ws: `ws://127.0.0.1:${port}${basePath}`, http: `http://127.0.0.1:${port}${basePath}` };
 };
 
+// A transport is a class here and was a name in every release before 5.0:
+// a case says the name, for either.
+const transportsOf = (lib, name) => (lib === next ? TRANSPORTS[name] : name);
+
 /** Connects `lib`'s client (no heartbeat, no reconnect) with `echo` loaded. */
-const connect = async (t, lib, url, options = {}) => {
+const connect = async (t, lib, url, { transport, ...options } = {}) => {
   // 1.0's worker transport is ONE instance per process (2.0 builds one per
   // connect): without this an earlier test's closed client still hears a
   // later one's answers, and says so on the console.
   if (options.worker && lib === legacy) lib.WrpcClient.transport.event.instance = null;
+  if (transport !== undefined) options.transport = transportsOf(lib, transport);
   const client = await lib.WrpcClient.connect(url, { heartbeat: false, reconnect: false, ...options });
   t.after(() => void client.close());
   await client.load('echo');

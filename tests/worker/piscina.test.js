@@ -7,7 +7,7 @@ const { pathToFileURL } = require('node:url');
 
 const { Piscina } = require('piscina');
 
-const { createWorkers } = require('../../src/worker/index.js');
+const { createWorkers, ClientWorkerTransport } = require('../../src/worker/index.js');
 const { createPiscinaPool } = require('../../src/worker/piscina/index.js');
 const { connect, defineRouter, procedure, RpcServer } = require('../../index.js');
 const { router } = require('./fixtures/jobs.js');
@@ -57,7 +57,7 @@ describe('createPiscinaPool', () => {
     const other = defineRouter({ a: { b: procedure({ worker: true, handler: async () => 1 }) } });
     await missing({ file: pathToFileURL(file) }, /it holds no procedure 'a\/b'/, other);
     const workers = await start(t, { cpu: createPiscinaPool({ piscina: createPiscina(t), file }) });
-    await assert.rejects(connect('worker://cpu', { transport: 'worker', workers, reconnect: false }), {
+    await assert.rejects(connect('worker://cpu', { transport: ClientWorkerTransport, workers, reconnect: false }), {
       name: 'ConfigError',
       message: /has no links: a session needs/,
     });
@@ -145,7 +145,12 @@ describe('createPiscinaPool', () => {
     const client = await connectClient(t, url, { logger: false });
     await assert.rejects(client.call('room/watch', {}), { code: 500 });
     const direct = await client.call('job/where', {});
-    const far = await connect('worker://front', { transport: 'worker', workers, reconnect: false, logger: false });
+    const far = await connect('worker://front', {
+      transport: ClientWorkerTransport,
+      workers,
+      reconnect: false,
+      logger: false,
+    });
     t.after(() => far.close());
     // From a thread to a task of Piscina's, twice: a port for each.
     assert.strictEqual(await far.call('job/where', {}), direct);
