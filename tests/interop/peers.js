@@ -62,105 +62,104 @@ const held = new WeakMap();
 
 // One router, defined with the library that serves it: `echo/say` answers
 // its arguments, `echo/nudge` sends them back as an event first.
-const routerOf = (lib) =>
-  lib.defineRouter({
-    echo: {
-      say: lib.procedure({ access: 'public', handler: async (_context, args) => args }),
-      // What the server observed of the connection: one declared header, the
-      // declared data, and the connect URL (where a query carrier shows).
-      seen: lib.procedure({
-        access: 'public',
-        handler: async (context) => {
-          const { headers, data, url } = context.client.meta;
-          return { tenant: headers['x-tenant'] ?? null, data: { ...data }, url };
-        },
-      }),
-      nudge: lib.procedure({
-        access: 'public',
-        handler: async (context, args) => {
-          context.client.sendEvent('echo/poke', args);
-          return true;
-        },
-      }),
-      // A binary stream each way: an upload read to its end, a download
-      // of `size` bytes written a microtask after the id is answered.
-      upload: lib.procedure({
-        access: 'public',
-        handler: async (context, { id }) => {
-          const stream = context.client.getStream(id);
-          let size = 0;
-          for await (const chunk of stream) size += chunk.length;
-          return { name: stream.name, size };
-        },
-      }),
-      download: lib.procedure({
-        access: 'public',
-        handler: async (context, { size, pieces = 1 }) => {
-          const stream = context.client.createStream('down', size);
-          queueMicrotask(() => {
-            for (let i = 0; i < pieces; i++) stream.write(new Uint8Array(size / pieces).fill(i + 1));
-            stream.end();
-          });
-          return stream.id;
-        },
-      }),
-      // A download announced and held until its caller says that it reads —
-      // then written in ONE burst, as a release that keeps to no limit
-      // writes: `download` above is all sent before its id is answered, so
-      // it reaches a stream nobody reads yet and never a reader.
-      hold: lib.procedure({
-        access: 'public',
-        handler: async (context, { size }) => {
-          const stream = context.client.createStream('held', size);
-          if (!held.has(context.client)) held.set(context.client, new Map());
-          held.get(context.client).set(stream.id, stream);
-          return stream.id;
-        },
-      }),
-      flood: lib.procedure({
-        access: 'public',
-        handler: async (context, { id, size, pieces }) => {
-          const stream = held.get(context.client).get(id);
-          for (let i = 0; i < pieces; i++) stream.write(new Uint8Array(size / pieces).fill(i + 1));
-          stream.end();
-          return true;
-        },
-      }),
-      // A reader that lets go of an upload, and a download written a piece
-      // a turn for as long as the writable takes one (`closed` is in 1.0).
-      refuse: lib.procedure({
-        access: 'public',
-        handler: async (context, { id }) => {
-          await context.client.getStream(id).terminate();
-          return true;
-        },
-      }),
-      pour: lib.procedure({
-        access: 'public',
-        handler: async (context, { size, piece = 16 * 1024 }) => {
-          const stream = context.client.createStream('pour', size);
-          queueMicrotask(async () => {
-            for (let sent = 0; sent < size && !stream.closed; sent += piece) {
-              stream.write(new Uint8Array(piece));
-              await new Promise((resolve) => setImmediate(resolve));
-            }
-            stream.end();
-          });
-          return stream.id;
-        },
-      }),
-      // Bytes MADE on the server, in a result and in an event — what a 1.0
-      // client's own bytes never are: they reach the server as 1.0 JSON.
-      make: lib.procedure({ access: 'public', handler: async () => ({ blob: Uint8Array.of(1, 2, 3) }) }),
-      blast: lib.procedure({
-        access: 'public',
-        handler: async (context) => {
-          context.client.sendEvent('echo/poke', { blob: Uint8Array.of(1, 2, 3) });
-          return true;
-        },
-      }),
+const unitOf = (lib) => ({
+  say: lib.procedure({ access: 'public', handler: async (_context, args) => args }),
+  // What the server observed of the connection: one declared header, the
+  // declared data, and the connect URL (where a query carrier shows).
+  seen: lib.procedure({
+    access: 'public',
+    handler: async (context) => {
+      const { headers, data, url } = context.client.meta;
+      return { tenant: headers['x-tenant'] ?? null, data: { ...data }, url };
     },
-  });
+  }),
+  nudge: lib.procedure({
+    access: 'public',
+    handler: async (context, args) => {
+      context.client.sendEvent('echo/poke', args);
+      return true;
+    },
+  }),
+  // A binary stream each way: an upload read to its end, a download
+  // of `size` bytes written a microtask after the id is answered.
+  upload: lib.procedure({
+    access: 'public',
+    handler: async (context, { id }) => {
+      const stream = context.client.getStream(id);
+      let size = 0;
+      for await (const chunk of stream) size += chunk.length;
+      return { name: stream.name, size };
+    },
+  }),
+  download: lib.procedure({
+    access: 'public',
+    handler: async (context, { size, pieces = 1 }) => {
+      const stream = context.client.createStream('down', size);
+      queueMicrotask(() => {
+        for (let i = 0; i < pieces; i++) stream.write(new Uint8Array(size / pieces).fill(i + 1));
+        stream.end();
+      });
+      return stream.id;
+    },
+  }),
+  // A download announced and held until its caller says that it reads —
+  // then written in ONE burst, as a release that keeps to no limit
+  // writes: `download` above is all sent before its id is answered, so
+  // it reaches a stream nobody reads yet and never a reader.
+  hold: lib.procedure({
+    access: 'public',
+    handler: async (context, { size }) => {
+      const stream = context.client.createStream('held', size);
+      if (!held.has(context.client)) held.set(context.client, new Map());
+      held.get(context.client).set(stream.id, stream);
+      return stream.id;
+    },
+  }),
+  flood: lib.procedure({
+    access: 'public',
+    handler: async (context, { id, size, pieces }) => {
+      const stream = held.get(context.client).get(id);
+      for (let i = 0; i < pieces; i++) stream.write(new Uint8Array(size / pieces).fill(i + 1));
+      stream.end();
+      return true;
+    },
+  }),
+  // A reader that lets go of an upload, and a download written a piece
+  // a turn for as long as the writable takes one (`closed` is in 1.0).
+  refuse: lib.procedure({
+    access: 'public',
+    handler: async (context, { id }) => {
+      await context.client.getStream(id).terminate();
+      return true;
+    },
+  }),
+  pour: lib.procedure({
+    access: 'public',
+    handler: async (context, { size, piece = 16 * 1024 }) => {
+      const stream = context.client.createStream('pour', size);
+      queueMicrotask(async () => {
+        for (let sent = 0; sent < size && !stream.closed; sent += piece) {
+          stream.write(new Uint8Array(piece));
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        stream.end();
+      });
+      return stream.id;
+    },
+  }),
+  // Bytes MADE on the server, in a result and in an event — what a 1.0
+  // client's own bytes never are: they reach the server as 1.0 JSON.
+  make: lib.procedure({ access: 'public', handler: async () => ({ blob: Uint8Array.of(1, 2, 3) }) }),
+  blast: lib.procedure({
+    access: 'public',
+    handler: async (context) => {
+      context.client.sendEvent('echo/poke', { blob: Uint8Array.of(1, 2, 3) });
+      return true;
+    },
+  }),
+});
+
+const routerOf = (lib) => lib.defineRouter({ echo: unitOf(lib) });
 
 /** Boots `lib`'s Server on a free port; teardown is registered before anything can fail. */
 const boot = async (t, lib, options = {}) => {
@@ -250,4 +249,4 @@ const browserBuild = () => {
   return bundled;
 };
 
-module.exports = { next, legacy, previous, last, boot, connect, routerOf, browserBuild, sip };
+module.exports = { next, legacy, previous, last, boot, connect, unitOf, routerOf, browserBuild, sip };
