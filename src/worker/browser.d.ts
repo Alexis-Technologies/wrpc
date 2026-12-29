@@ -45,6 +45,26 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
    * server's; every other goes on to the server. They answer without one.
    */
   router?: RouterHost;
+  /**
+   * What ONE page may have on the connection, which the server counts as one
+   * for the worker and all of them, and how long a page may say nothing.
+   * Nothing of it applies unless it is said.
+   */
+  pages?: {
+    /** Calls in flight; one more is a `429`, answered in the worker. */
+    maxCalls?: number;
+    /** Open subscriptions; one more ends with a `429`. */
+    maxSubscriptions?: number;
+    /** Uploads at once; the writer of one more is told a `429`. */
+    maxStreams?: number;
+    /**
+     * Milliseconds a page may say nothing — no packet, no ping of its
+     * heartbeat — before it is let go of: what it had is stopped at the server
+     * and answered `503`, and its next packet brings it back. `0` (default):
+     * never.
+     */
+    idleTimeout?: number;
+  };
 }
 
 /**

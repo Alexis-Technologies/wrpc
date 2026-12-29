@@ -36,6 +36,14 @@ pages, workers and servers of an older release go on as they are.
   one answer, and errors, checks, timeouts, hooks and the per-call `auth` gate are the
   server's own. A page is nobody until the host says otherwise (`trust: 'port'`). The
   router is 47 KB min+gzip in the worker that has one, and nothing in any other.
+- **[`pages`](./docs/guide/browser.md#pages) of a `WrpcClientProxy`**, with a `url` or a
+  `client`: what one tab may have on the connection — `maxCalls`, `maxSubscriptions`,
+  `maxStreams`, refused with a `429` in the worker — so that a tab cannot take the share of
+  the worker's own work on a connection the server counts as one; and `idleTimeout`, after
+  which a tab that said nothing is let go of: told `503` for what it had, stopped at the
+  server, and taken back with its next packet. A tab that vanished without a goodbye, on a
+  browser that does not report a closed port, kept its calls and feeds until the worker
+  ended. Nothing of it applies unless it is said.
 - **`proxy.pages` and `proxy.held`** of a `WrpcClientProxy`: how many pages are connected,
   and the streams and bytes that wait in the worker until a packet says whose they are —
   [two readings for a gauge](./docs/guide/telemetry.md#proxy). What a proxy gives up or

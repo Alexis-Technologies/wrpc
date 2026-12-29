@@ -125,7 +125,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 88.7 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 109.7 KB | **37.2 KB** | +7.9 KB | 38.0 KB |
+| `@alexify/wrpc/worker` — browser | 113.0 KB | **38.3 KB** | +9.0 KB | 39.0 KB |
 | `@alexify/wrpc/worker/router` | 163.5 KB | **56.1 KB** | +46.8 KB | 57.0 KB |
 | `@alexify/wrpc/webrtc` — browser | 273.5 KB | **91.4 KB** | +65.3 KB | 92.0 KB |
 | `@alexify/wrpc/wt` — browser | 98.3 KB | **33.8 KB** | +7.7 KB | 34.0 KB |
@@ -325,7 +325,47 @@ past them the pages that waited are refused with `503`, and the next packet asks
 
 One connection is one session: a page that signs in signs in the worker and every
 other page. And it is one connection to the server's
-[limits](./security#resource-limits): the calls, feeds and streams of all of them count together.
+[limits](./security#resource-limits): the calls, feeds and streams of all of them count
+together — which is what [`pages`](#pages) gives each tab a share of.
+
+### A share for each tab, and a tab that went silent {#pages}
+
+`pages` is the proxy's own option, with a `url` or with a `client`. Nothing of it
+applies unless it is said.
+
+```js
+new WrpcClientProxy({
+  client,
+  pages: { maxCalls: 100, maxSubscriptions: 32, maxStreams: 8, idleTimeout: 120_000 },
+});
+```
+
+| Option | What one tab may have on the connection |
+| --- | --- |
+| `maxCalls` | Calls in flight. One more is refused with `429 Too many calls`, in the worker: it never reaches the server |
+| `maxSubscriptions` | Open subscriptions; one more ends with `429 Too many subscriptions` |
+| `maxStreams` | Uploads at once; the writer of one more is told `429 Too many open streams` |
+| `idleTimeout` | Milliseconds a tab may say nothing before it is let go of. `0`, the default, never |
+
+The server counts one connection, so without a share a tab that asks for a thousand
+things leaves none for the worker's own work — its sync feed is refused by the
+server's `maxCalls`. A share is counted from the moment a tab asks, not from the moment
+the packet goes up: what it asks while the worker is connecting is its as well. Calls
+that run in the [worker](#worker-procedures) are not the connection's, and are bounded
+by their host.
+
+**A tab that went silent** is one the worker cannot tell from one that is gone: a
+page says goodbye when its client is closed, and a browser tells the worker that a
+tab's port closed — but not every browser does. Such a tab kept its calls and feeds at
+the server, and beside a router its client, its feeds and its rooms in the worker,
+until the worker itself ended. With `idleTimeout` a tab that said nothing for that
+long — no packet, no ping of its [heartbeat](./client#heartbeat) — is released as one
+that left, with two differences. It is told: every call it had is answered `503`,
+every feed ended with it. And it is still listened to: a tab that was only frozen
+reads that when it wakes, its [`retry`](./client#retrying) asks again, and its next
+packet makes it a page of the worker once more. Keep the heartbeat of the pages on (it
+is, by default, every thirty seconds) and the timeout well above it: `120_000` is a
+tab that missed three.
 
 ### Procedures in the worker {#worker-procedures}
 
@@ -396,7 +436,10 @@ is no session: only procedures with `access: 'public'` answer, and the default,
 `access: 'session'`, is a `403`. `trust: 'port'` says that being a page of this worker
 is enough, and gives each page a frozen session of its own,
 `{ token, data: { page } }`. What a page declares about itself (`headers`, `meta`) is in
-`context.meta`, and is its own word.
+`context.meta`, and is its own word: every header is listed in `context.meta.declared`,
+where a server lists only the ones that came beside its real request. Headers are
+strings under lower-case names, and they share the `metaMaxBytes` of `meta` (16 KiB):
+anything else a page puts there is dropped.
 
 Where a procedure has to know the user, give the host the same
 [per-call gate](./auth#per-call-checks) a server has: `auth: createAuthGate(policy, {

@@ -57,6 +57,11 @@ const define = (where, seen) => {
       return { id: stream.id };
     }),
     bytes: open(async (_context, { data }) => ({ where, data })),
+    meta: open(async ({ meta }) => ({
+      headers: { ...meta.headers },
+      declared: [...meta.declared],
+      data: { ...meta.data },
+    })),
     ask: open(async (context) => context.client.ask('any/name', {}, { timeout: 1000 })),
     on: {
       ping: open(async (_context, data) => void seen.push(`${where} heard ${data}`)),
@@ -581,6 +586,36 @@ describe('a router beside a worker’s proxy', () => {
     assert.strictEqual(host.clients.size, 0);
     await assert.rejects(page.call('db/where'), { code: 503 });
     assert.strictEqual(host.clients.size, 0, 'a closed proxy took the page back');
+  });
+
+  it('should take of what a page declares of itself what a handler may read as a header', async (t) => {
+    const { worker, open } = await boot(t);
+    const declared = { Authorization: 'Bearer of-a-page', 'X-Forwarded-For': '10.0.0.1', xUser: 'me' };
+    const { client: page } = await open({ headers: declared, meta: { tab: 7 } });
+    // The page's own word, and said to be: nothing under a port vouches for it.
+    assert.deepStrictEqual(await page.call('db/meta'), {
+      headers: { authorization: 'Bearer of-a-page', 'x-forwarded-for': '10.0.0.1', 'x-user': 'me' },
+      declared: ['authorization', 'x-forwarded-for', 'x-user'],
+      data: { tab: 7 },
+    });
+    // A port carries whatever structured clone does: of a page that is not
+    // wRPC's client, only strings under names are kept, and a megabyte is none.
+    const ask = async (connect) => {
+      const { port1, port2 } = new MessageChannel();
+      t.after(() => port1.close());
+      const answers = [];
+      port1.on('message', (text) => answers.push(JSON.parse(text)));
+      worker.postMessage({ type: 'wrpc:connect', ...connect }, [port2]);
+      port1.postMessage(JSON.stringify({ type: 'ping', v: 2 }));
+      port1.postMessage(JSON.stringify({ type: 'call', id: 'c1', method: 'db/meta' }));
+      await waitFor(() => answers.some(({ id }) => id === 'c1'), 'never answered');
+      return answers.find(({ id }) => id === 'c1').result;
+    };
+    const odd = { 'x-forwarded-for': ['a', { deep: [1] }], count: 42, ['__proto__']: 'x', ok: 'yes', nothing: null };
+    assert.deepStrictEqual(await ask({ headers: odd }), { headers: { ok: 'yes' }, declared: ['ok'], data: {} });
+    const large = await ask({ headers: { ok: 'yes', big: 'x'.repeat(MIB) } });
+    assert.deepStrictEqual(large, { headers: {}, declared: [], data: {} });
+    assert.deepStrictEqual(await ask({ headers: 'none', meta: [1] }), { headers: {}, declared: [], data: {} });
   });
 
   it('should say what a handler threw in the worker, unless it is told not to', async (t) => {

@@ -6,7 +6,7 @@
 // worker's own code uses as well (`client`), which it stands on through the
 // client's RELAY method and nothing else.
 
-const { Emitter, jsonParse } = require('../utils.js');
+const { Emitter, jsonParse, checkLimit } = require('../utils.js');
 const {
   WrpcClient,
   CALL_TIMEOUT,
@@ -93,7 +93,48 @@ const within = async (pending, ms) => {
 
 // The options of a proxy that is handed its connection: the rest are the
 // connection's, and the client has them already.
-const SHARED_KEYS = new Set(['client', 'router', 'logger']);
+const SHARED_KEYS = new Set(['client', 'router', 'logger', 'pages']);
+
+// What ONE page may have on the connection at a time (`pages`): its calls in
+// flight, its open subscriptions, its uploads — the connection is one for the
+// worker and every page, the server counts them together, and a page that
+// took all of it took it from the worker's own work. And how long a page may
+// say nothing before it is let go of (`idleTimeout`, 0 for never): one that
+// went without a goodbye, on an engine that does not say so, had its calls
+// and feeds — and beside a router its client and its rooms there — until the
+// worker ended. Nothing of it unless asked for.
+const PAGE_LIMITS = ['maxCalls', 'maxSubscriptions', 'maxStreams', 'idleTimeout'];
+const NO_LIMITS = Object.freeze({ maxCalls: Infinity, maxSubscriptions: Infinity, maxStreams: Infinity });
+
+const limitsOf = (pages) => {
+  if (pages === undefined) return { quota: NO_LIMITS, idleTimeout: 0 };
+  if (pages === null || typeof pages !== 'object' || Array.isArray(pages)) {
+    throw new ConfigError('WrpcClientProxy: options.pages must be an object');
+  }
+  const quota = { ...NO_LIMITS };
+  let idleTimeout = 0;
+  for (const key of Object.keys(pages)) {
+    if (!PAGE_LIMITS.includes(key)) {
+      throw new ConfigError(`WrpcClientProxy: options.pages.${key} is not an option: ${PAGE_LIMITS.join(', ')}`);
+    }
+    if (pages[key] === undefined) continue;
+    const value = checkLimit('WrpcClientProxy', `options.pages.${key}`, pages[key]);
+    if (key === 'idleTimeout') idleTimeout = value <= 2 ** 31 - 1 ? value : 0;
+    else quota[key] = value;
+  }
+  return { quota, idleTimeout };
+};
+
+// What a page that was let go of for its silence is told of all it had: the
+// worker is there, and its next packet brings it back.
+const QUIET = Object.freeze({ message: 'The worker let go of a page that said nothing', code: 503 });
+// As a server says each: a page over its share is refused in a server's words.
+const OVER = Object.freeze({
+  __proto__: null,
+  call: 'Too many calls',
+  subscribe: 'Too many subscriptions',
+  stream: 'Too many open streams',
+});
 
 const checkShared = (options) => {
   for (const key of Object.keys(options)) {
@@ -209,6 +250,14 @@ class WrpcClientProxy extends Emitter {
   // The level of a line about what a page or the server made this worker do
   // (#line).
   #levels = lineLevels();
+  // What one page may have upstream at a time, how long it may say nothing,
+  // and the timer that looks (`pages`, limitsOf).
+  #quota = NO_LIMITS;
+  #idleTimeout = 0;
+  #idler = null;
+  // The pages let go of for their silence: off the list, their ports still
+  // listened to — what close() has to close as well.
+  #away = new Set();
   // The router that runs beside this proxy (`router`), or null: what of a
   // page's packets is its own never waits for a server (Local in ./local.js).
   // Each page has a half of it, made with its first message, over what the
@@ -232,6 +281,9 @@ class WrpcClientProxy extends Emitter {
       send: (packet) => this.#connection.send(packet),
       isLive: () => this.#isLive(),
     });
+    const { quota, idleTimeout } = limitsOf(options.pages);
+    this.#quota = quota;
+    this.#idleTimeout = idleTimeout;
     if (callTimeout) this.#callTimeout = callTimeout;
     this.#reconnect = normalizeReconnect(options);
     this.#heartbeat = heartbeat;
@@ -588,13 +640,21 @@ class WrpcClientProxy extends Emitter {
     this.#local?.close();
     if (this.#isShared) this.#leave();
     else this.#hangUp();
-    for (const page of this.#pages.values()) {
-      page.isGone = true;
-      page.port.removeEventListener('message', page.onMessage);
-      page.port.removeEventListener('close', page.onClose);
-      page.port.close();
-    }
+    for (const page of this.#pages.values()) this.#part(page);
+    for (const page of this.#away) this.#part(page);
     this.#pages.clear();
+    this.#away.clear();
+    clearTimeout(this.#idler);
+    this.#idler = null;
+  }
+
+  // The end of a page's port, with this proxy.
+  #part(page) {
+    page.isGone = true;
+    page.isAway = false;
+    page.port.removeEventListener('message', page.onMessage);
+    page.port.removeEventListener('close', page.onClose);
+    page.port.close();
   }
 
   // The end of a connection this proxy dialled for itself.
@@ -645,6 +705,7 @@ class WrpcClientProxy extends Emitter {
     if (this.#local !== null) page.about = event.data;
     this.#pages.set(port, page);
     page.onMessage = (messageEvent) => {
+      if (this.#idleTimeout > 0) this.#heard(page);
       // The page's transport says goodbye before it closes its port: a
       // MessagePort's own `close` is what older engines never fire.
       if (messageEvent.data?.type === 'wrpc:close') return void this.#release(page);
@@ -656,10 +717,67 @@ class WrpcClientProxy extends Emitter {
     // Best effort: the page half closing fires `close` here in current
     // engines (and in Node), so a closed tab does not pin its port — or
     // the answers it was still waiting for — for the life of the worker.
-    page.onClose = () => this.#release(page);
+    page.onClose = () => {
+      this.#away.delete(page);
+      this.#release(page);
+    };
     port.addEventListener('message', page.onMessage);
     port.addEventListener('close', page.onClose);
     port.start();
+    if (this.#idleTimeout > 0) this.#heard(page);
+  }
+
+  // A page said something: it is there. One that was let go of for its
+  // silence is back, with nothing of what it had — it was told so.
+  #heard(page) {
+    page.heardAt = Date.now();
+    if (page.isAway) {
+      page.isAway = false;
+      page.isGone = false;
+      this.#away.delete(page);
+      this.#pages.set(page.port, page);
+    }
+    this.#watchPages();
+  }
+
+  // Armed while there are pages and `pages.idleTimeout` asks for it: each
+  // tick lets go of the pages that said nothing for that long — not a ping
+  // of their heartbeat, not a word on a stream they read.
+  #watchPages() {
+    if (this.#idler !== null || this.#pages.size === 0) return;
+    this.#idler = setTimeout(
+      () => {
+        this.#idler = null;
+        const now = Date.now();
+        for (const page of this.#pages.values()) if (now - page.heardAt >= this.#idleTimeout) this.#letGo(page);
+        this.#watchPages();
+      },
+      Math.ceil(this.#idleTimeout / 2),
+    );
+    // Node: not a reason to keep a process alive. A worker's timer has none.
+    this.#idler.unref?.();
+  }
+
+  // A page that said nothing for too long is released as one that left —
+  // what it had upstream is stopped, its half of a router closed — but for
+  // two things: it is TOLD, of every call, feed and stream it had, because a
+  // tab that was only frozen reads that when it wakes, and its `retry` goes
+  // by it; and its port stays listened to, so its next message brings it back.
+  #letGo(page) {
+    const error = QUIET;
+    for (const id of page.feeds) page.post(JSON.stringify({ type: 'end', id, error }));
+    for (const id of page.calls) page.post(JSON.stringify(this.#merged({ type: 'callback', id, error })));
+    for (const entry of this.#uploads) {
+      const id = entry[0];
+      if (entry[1] === page && this.#hearing.has(id)) page.post(JSON.stringify({ type: 'callback', id, error }));
+    }
+    for (const entry of this.#downloads) {
+      if (entry[1].has(page)) page.post(JSON.stringify({ type: 'stream', id: entry[0], status: 'terminate' }));
+    }
+    this.#line('proxy.page.idle', { ms: this.#idleTimeout });
+    this.#release(page);
+    page.isAway = true;
+    this.#away.add(page);
   }
 
   async #handleMessage(event, page) {
@@ -723,7 +841,14 @@ class WrpcClientProxy extends Emitter {
     // out its callTimeout.
     if (Array.isArray(packet)) {
       for (const element of packet) if (element?.id) this.#checkId(element.id, page);
-      await this.#upstream();
+      let admitted = 0;
+      try {
+        for (; admitted < packet.length; admitted++) this.#admit(packet[admitted] ?? {}, page);
+        await this.#upstream();
+      } catch (error) {
+        while (admitted-- > 0) this.#dismiss(packet[admitted] ?? {}, page);
+        throw error;
+      }
       if (page.isGone) return;
       for (const element of packet) if (element?.id) this.#track(element, page);
       return void this.#forward(data, packet);
@@ -741,6 +866,7 @@ class WrpcClientProxy extends Emitter {
       if (packet.status === 'limit') return this.#limit(packet, page);
       if (!packet.status) {
         if (this.#isTaken(packet.id, page)) return this.#deny(packet, page, 'The id of the stream is taken', 400);
+        if (this.#isOver(page)) return this.#deny(packet, page, OVER.stream, 429);
         this.#uploads.set(packet.id, page);
         if (packet.cancel === true) this.#hearing.add(packet.id);
       } else if (this.#uploads.get(packet.id) === page) {
@@ -753,12 +879,46 @@ class WrpcClientProxy extends Emitter {
     // alone while another one reads it (#parted): not the server's to hear.
     if (packet.type === 'callback' && packet.error && this.#parted(packet.id, page)) return;
     if (packet.type === 'call' || packet.type === 'subscribe') this.#checkId(packet.id, page);
-    await this.#upstream();
+    this.#admit(packet, page);
+    try {
+      await this.#upstream();
+    } catch (error) {
+      this.#dismiss(packet, page);
+      throw error;
+    }
     // The page left while the connection was being made: nobody would hear the
     // answer, and nothing would stop what it asked for.
     if (page.isGone) return;
     this.#track(packet, page);
     this.#forward(data, packet);
+  }
+
+  // One call or subscription more of a page's, within its share of the
+  // connection (`pages`) — and its from here on, not from the moment it goes
+  // up: a page that asked a thousand things while the worker dialled had them
+  // all sent the moment it connected. Refused as a server refuses one too many.
+  #admit({ type, id }, page) {
+    if (type !== 'call' && type !== 'subscribe') return;
+    const isCall = type === 'call';
+    const asked = isCall ? page.calls : page.feeds;
+    const max = isCall ? this.#quota.maxCalls : this.#quota.maxSubscriptions;
+    if (asked.size >= max) throw new WrpcError(OVER[type], { code: 429 });
+    asked.add(id);
+  }
+
+  // What was admitted did not go up after all.
+  #dismiss({ type, id }, page) {
+    if (type === 'call') page.calls.delete(id);
+    else if (type === 'subscribe') page.feeds.delete(id);
+  }
+
+  // Whether a page has as many uploads on the connection as it may.
+  #isOver(page) {
+    const max = this.#quota.maxStreams;
+    if (max === Infinity) return false;
+    let count = 0;
+    for (const owner of this.#uploads.values()) if (owner === page) count++;
+    return count >= max;
   }
 
   // Whether an id a page made is somebody else's on a connection that is

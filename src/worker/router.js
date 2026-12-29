@@ -27,7 +27,7 @@ const { parseTarget, sanitizeMeta } = require('../rpc/dispatcher.js');
 const { defineRouter, procedure } = require('../rpc/router.js');
 const { tracked, createEventLog } = require('../rpc/subscriptions.js');
 const { NO_KEYS, checkKeys } = require('../options.js');
-const { WRITE_HIGH_WATER_MARK } = require('../utils.js');
+const { WRITE_HIGH_WATER_MARK, toKebab } = require('../utils.js');
 const { ConfigError } = require('../errors.js');
 const { PAGES } = require('../client/pages.js');
 
@@ -92,6 +92,27 @@ class PageTransport extends ServerTransport {
 
 const plainOr = (value) => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined);
 
+// The headers a page declared of itself with its connect, as a handler reads
+// a server's: string values under lower-case names, and within `limit` bytes
+// — a port carries whatever structured clone does, and a megabyte under a
+// name was kept for the life of the page. All of them or none: a bag that is
+// too large is no bag, as a meta that is.
+const declaredOf = (headers, limit) => {
+  if (headers === undefined) return null;
+  const bag = { __proto__: null };
+  let size = 0;
+  for (const key of Object.keys(headers)) {
+    const value = headers[key];
+    if (typeof value !== 'string') continue;
+    const name = toKebab(key);
+    if (name === '__proto__') continue;
+    size += name.length + value.length;
+    if (size > limit) return null;
+    bag[name] = value;
+  }
+  return size === 0 ? null : bag;
+};
+
 // `trust: 'port'`: a session that says which page this is, and nothing more.
 // `state` is what a per-call gate takes for the principal.
 const sessionOf = ({ id }) => {
@@ -154,13 +175,23 @@ class WorkerRouterHost extends RouterHost {
 
   #openPage(post, revision, { headers, meta } = {}) {
     const transport = new PageTransport(post, revision);
+    const declared = declaredOf(plainOr(headers), this.#metaMax);
     const data = sanitizeMeta(plainOr(meta), this.#metaMax);
     const client = this[ATTACH](transport, {
-      meta: buildMeta({ headers: plainOr(headers), data }),
+      // Every header of a page is its own word, and `meta.declared` says so:
+      // there is no request under a port for one to have come with.
+      meta: buildMeta({
+        headers: declared ?? undefined,
+        data,
+        declared: declared === null ? undefined : Object.freeze(Object.keys(declared)),
+      }),
       sessionOf: this.#trust === 'port' ? sessionOf : null,
     });
     transport.client = client;
     return {
+      // What was kept of what the page said: the proxy holds this from here
+      // on, for the half it may have to make again, and lets go of the rest.
+      about: { headers: declared ?? undefined, meta: data ?? undefined },
       packet: (text) => void transport.emit('packet', text),
       chunk: (view) => void transport.emit('chunk', view),
       pong: () => transport.answered(),

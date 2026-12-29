@@ -27,6 +27,11 @@ class Page {
     this.isWaiting = false;
     // Released: its port said goodbye, or closed.
     this.isGone = false;
+    // Let go of because it said nothing for too long (`pages.idleTimeout`), its
+    // port left listened to: its next message brings it back. And when it was
+    // last heard, where that is asked.
+    this.isAway = false;
+    this.heardAt = 0;
     // What the proxy listens to its port with, kept to be taken off.
     this.onMessage = null;
     this.onClose = null;

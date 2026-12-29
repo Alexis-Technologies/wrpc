@@ -95,6 +95,9 @@ class Local {
   halfOf(page) {
     if (page.half === null || page.half.isGone) {
       page.half = this.#face.open((data) => page.post(data), page.isModern ? 2 : 1, page.about ?? undefined);
+      // What the host kept of the page's word, where it says: the rest — a
+      // port carries anything — is let go of.
+      page.about = page.half.about ?? page.about;
     }
     return page.half;
   }
