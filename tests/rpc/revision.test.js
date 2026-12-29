@@ -13,6 +13,7 @@ const { MessageChannel } = require('node:worker_threads');
 
 const { RpcServer, defineRouter, procedure } = require('../../index.js');
 const { WebsocketServer } = require('#ws');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
 const { createMetrics, point } = require('../helpers/metrics.js');
@@ -344,7 +345,11 @@ describe('revision', () => {
   const overPort = async (t, serverOptions = {}, clientOptions = {}) => {
     const { server, seen } = await boot(t, serverOptions);
     const worker = workerOf(server.rpc);
-    const client = await connectClient(t, 'ws://unused.invalid/api', { worker, ...clientOptions });
+    const client = await connectClient(t, 'ws://unused.invalid/api', {
+      transport: ClientEventTransport,
+      worker,
+      ...clientOptions,
+    });
     await client.load('files');
     return { client, seen, peer: worker.attached[0] };
   };
@@ -483,7 +488,7 @@ describe('revision', () => {
 
     // A port settles after attach: counted under 1, then moved to 2 by the ping.
     const worker = workerOf(server.rpc);
-    const page = await connectClient(t, 'ws://unused.invalid/api', { worker });
+    const page = await connectClient(t, 'ws://unused.invalid/api', { transport: ClientEventTransport, worker });
     await page.load('files');
     const port = async (revision) =>
       point(

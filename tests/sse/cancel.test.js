@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 
 const { Server, WrpcClient, defineRouter, procedure } = require('../../index.js');
 const { waitFor } = require('../helpers/wait.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 
 describe('cancellation over SSE', () => {
   // registers the sse transport
@@ -42,7 +42,7 @@ describe('cancellation over SSE', () => {
     await server.listen();
     t.after(() => server.close());
     const client = await WrpcClient.connect(`http://127.0.0.1:${server.address().port}/api`, {
-      transport: 'sse',
+      transport: ClientSseTransport,
       heartbeat: false,
     });
     t.after(() => void client.close());

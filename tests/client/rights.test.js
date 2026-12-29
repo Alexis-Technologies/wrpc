@@ -9,8 +9,9 @@ const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure } = require('../../index.js');
+const { defineRouter, procedure, ClientWsTransport, ClientHttpTransport } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
+const { defineHooks } = require('../../src/client/hooks.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { RemoteStore } = require('../helpers/store.js');
 
@@ -56,8 +57,13 @@ const boot = async (t, { auth = {}, client: options = {}, transport = {} } = {})
   store.rows.set('t', ADA);
   const sessions = { store, transport: bearerTransport() };
   const booted = await bootServer(t, { router, sessions, auth, introspection: { authz: true } });
-  const url = transport.transport === 'http' ? `${booted.origin}/api` : booted.url;
-  const client = await connectClient(t, url, { ...bearer, ...transport, ...options });
+  const url = transport.transport === ClientHttpTransport ? `${booted.origin}/api` : booted.url;
+  const client = await connectClient(t, url, {
+    ...bearer,
+    ...transport,
+    ...options,
+    hooks: defineHooks(options.hooks),
+  });
   await client.load('orgs', 'plain');
   heard.length = 0;
   return { ...booted, client, heard };
@@ -102,8 +108,8 @@ describe('the rights of a client', () => {
     assert.deepEqual(heard, [], 'nothing on the wire');
   });
 
-  for (const transport of ['ws', 'http']) {
-    it(`should refuse by anything but true and undefined, over ${transport}`, async (t) => {
+  for (const transport of [ClientWsTransport, ClientHttpTransport]) {
+    it(`should refuse by anything but true and undefined, over ${transport.kind}`, async (t) => {
       for (const stage of ['preAuthorize', 'authorize']) {
         let word = null;
         const world = await boot(t, { client: { [stage]: () => word() }, transport: { transport } });

@@ -3,7 +3,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { RpcServer, WrpcClient, defineRouter, procedure } = require('../../index.js');
+const { RpcServer, WrpcClient, defineRouter, procedure, ClientWsTransport } = require('../../index.js');
 const { bootServer } = require('../helpers/server.js');
 const { suiteScope } = require('../helpers/scope.js');
 const { Server } = require('../../index.js');
@@ -169,8 +169,7 @@ describe('logger', () => {
     it('should log open and close with the url', async (t) => {
       const url = await boot(t, { logger: false });
       const { logger, entries } = collector();
-      const WsTransport = WrpcClient.transport.ws;
-      const transport = new WsTransport(url);
+      const transport = new ClientWsTransport(url);
       const client = new WrpcClient(url, transport, { reconnect: false, logger });
       await client.open();
       const open = entries.find((entry) => entry.event === 'open');
@@ -189,8 +188,7 @@ describe('logger', () => {
     it('should log AND emit a client error, not one or the other', async (t) => {
       const url = await boot(t, { logger: false });
       const { logger, entries } = collector();
-      const WsTransport = WrpcClient.transport.ws;
-      const transport = new WsTransport(url);
+      const transport = new ClientWsTransport(url);
       const client = new WrpcClient(url, transport, { reconnect: false, logger });
       await client.open();
       const seen = [];

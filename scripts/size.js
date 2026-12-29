@@ -8,6 +8,9 @@
  *   - min:      fully minified (whitespace + identifier mangling + syntax,
  *               comments stripped)
  *   - min+gzip: the number that matters for shipping to browsers
+ *   - over main: what a page that has the main entry pays for this one
+ *               beside it. An entry over the client core repeats it in its
+ *               own number, and a page's bundle holds one copy
  *
  * The Node-only subpaths (ws/engine/uws/fastify/express) never ship to a
  * browser — they are reported for visibility into how much each one pulls
@@ -198,7 +201,14 @@ const ENTRIES = [
   // 49 -> 50 for hooks that never settle: `observerTimeout`, and the hooks
   // of an answer and of a feed's values held to the time of a call —
   // 50,198 B against 50,176.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 50 },
+  // 50 -> 30 (5.0), the ratchet turned the other way. What a page may never
+  // use is a subpath's own, and only a page that imports it pays for it: the
+  // WebTransport client with the per-message compression it brought (wt), the
+  // worker's proxy and the transport to it (worker), the hooks of a client
+  // (hooks), its OpenTelemetry writer (telemetry) and its typed payloads
+  // (protoarray). 51,191 B before, 29,665 B after; tests/package/
+  // browser-bundle.test.js holds the main entry to what it left out.
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 30 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -213,7 +223,10 @@ const ENTRIES = [
   { label: 'nats broker (@alexify/wrpc/broker/nats)', entry: 'src/broker/nats/index.js', platform: 'node' },
   { label: 'amqp broker (@alexify/wrpc/broker/amqp)', entry: 'src/broker/amqp/index.js', platform: 'node' },
   { label: 'kafka broker (@alexify/wrpc/broker/kafka)', entry: 'src/broker/kafka/index.js', platform: 'node' },
-  { label: 'worker threads (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
+  // One connection for every tab: the proxy a worker runs and the transport of
+  // its pages, in the main entry until 5.0, over the client core.
+  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 33 },
+  { label: 'worker threads — node (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
   {
     label: 'worker threads over Piscina (@alexify/wrpc/worker/piscina)',
     entry: 'src/worker/piscina/index.js',
@@ -307,7 +320,9 @@ const ENTRIES = [
   // main entry's — 42,020 B against 41,984. 42 -> 51: the client's hooks,
   // as the main entry's — 50,990 B. 51 -> 52: the client's `authorize` and
   // its `principal`, over by 41 (the main entry stands at 49.5 KB of 50).
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 52 },
+  // 52 -> 27 (5.0): with the main entry's, and without the ws and http
+  // transports it used to bundle for the registry they were in.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 27 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -318,6 +333,13 @@ const ENTRIES = [
   // which this entry loads for its one ConfigError. Measured 2,083 B against
   // 2,048 — 35 B over a budget that had 11 B left.
   { label: 'auth strategies (@alexify/wrpc/auth)', entry: 'src/auth/index.js', platform: 'browser', budget: 3 },
+  // The hooks of a client, in the main entry until 5.0: the lifecycle it
+  // shares with a server, the order of events, messages read with their
+  // payload left as text, and the attempts over the client core.
+  { label: 'hooks (@alexify/wrpc/hooks)', entry: 'src/client/hooks.js', platform: 'browser', budget: 34 },
+  // The client's OpenTelemetry writer, in the main entry until 5.0: only a
+  // page that measures its calls imports it.
+  { label: 'telemetry (@alexify/wrpc/telemetry)', entry: 'src/telemetry/client.js', platform: 'browser', budget: 3 },
   // The per-call auth gate (src/auth/gate.js + its policy), a subpath of its
   // own: a host that is handed one — a WebRTC PeerHost in a page — imports
   // it, and the token stores of `./auth` do not carry its 4 KB. 5 -> 6 for
@@ -373,11 +395,13 @@ const ENTRIES = [
   // offer (58 KiB a connection became 0.15) — 20,488 B against 20,480.
   // 21 -> 22: a packet read with its payload left as it arrived, in both
   // forms, for a host with a preParsing hook — 21,702 B against 21,504.
+  // 22 -> 23 (5.0): the client's half of typed payloads, which was the main
+  // entry's until then — 22,616 B against 22,528.
   {
     label: 'protoarray codec (@alexify/wrpc/protoarray)',
     entry: 'src/protoarray/index.js',
     platform: 'browser',
-    budget: 22,
+    budget: 23,
   },
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',
@@ -570,11 +594,18 @@ const ENTRIES = [
   // client's own two — 96,276 B, over by 20.
   // 95 -> 96: a slot of a queue with one owner, the args a room keeps counted
   // (`maxHeldArgs`), and an option nobody reads refused — 97,678 B against 97,280.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 96 },
+  // 96 -> 91 (5.0): the client core of a peer without the hooks and the
+  // telemetry of a client, which `options.client` takes as values.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 91 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
-  // The server half of WebTransport (session contract, socket shim, host
-  // adapters); the client transport is in the main entry, so this never
-  // reaches a browser.
+  // The client transport, in the main entry until 5.0: the client core and
+  // the framing, the stream mux and the per-message compression over it.
+  {
+    label: 'webtransport — browser (@alexify/wrpc/wt)',
+    entry: 'src/client/webtransport.js',
+    platform: 'browser',
+    budget: 34,
+  },
   { label: 'webtransport — node (@alexify/wrpc/wt)', entry: 'src/webtransport/index.js', platform: 'node' },
 ];
 
@@ -595,9 +626,15 @@ const selfContained = {
   },
 };
 
-const bundle = async (entry, platform, minify) => {
+const MAIN = 'src/index.browser.js';
+
+// One entry, or several in one bundle, as a page that imports them has them.
+const bundle = async (entries, platform, minify) => {
+  const contents = `module.exports = [${entries.map((entry) => `require('./${entry}')`).join(', ')}];`;
   const result = await esbuild.build({
-    entryPoints: [path.join(ROOT, entry)],
+    ...(entries.length === 1
+      ? { entryPoints: [path.join(ROOT, entries[0])] }
+      : { stdin: { contents, resolveDir: ROOT, sourcefile: 'page.js' } }),
     bundle: true,
     minify,
     platform,
@@ -613,16 +650,21 @@ const kb = (bytes) => {
   return `${(bytes / 1024).toFixed(1)} KB`;
 };
 
+const gzipped = (bytes) => gzipSync(bytes, { level: 9 }).length;
+
 const main = async () => {
   const rows = [];
   const over = [];
+  const mainGzip = gzipped(await bundle([MAIN], 'browser', true));
   for (const { label, entry, platform, budget } of ENTRIES) {
     // The browser entries are bundled through the self-contained plugin, so an
     // import that does not belong fails the build here rather than inflating a
     // number nobody reads.
-    const raw = await bundle(entry, platform, false);
-    const min = await bundle(entry, platform, true);
-    const gzip = gzipSync(min, { level: 9 }).length;
+    const raw = await bundle([entry], platform, false);
+    const min = await bundle([entry], platform, true);
+    const gzip = gzipped(min);
+    const isBeside = platform === 'browser' && entry !== MAIN;
+    const beside = isBeside ? gzipped(await bundle([MAIN, entry], platform, true)) - mainGzip : 0;
     // A budget only makes sense where the number is a real shipping cost, so
     // only the browser-reachable entries carry one. It is a ratchet against
     // accidental bloat, not a target: raise it deliberately, in the same
@@ -637,14 +679,15 @@ const main = async () => {
       raw: kb(raw.length),
       min: kb(min.length),
       gzip: kb(gzip),
+      beside: isBeside ? `+${kb(beside)}` : '—',
       budget: budget === undefined ? '—' : `${budget}.0 KB`,
     });
   }
 
-  console.log('| Entry | raw | min | min+gzip | budget |');
-  console.log('| ----- | ---:| ---:| --------:| ------:|');
+  console.log('| Entry | raw | min | min+gzip | over main | budget |');
+  console.log('| ----- | ---:| ---:| --------:| ---------:| ------:|');
   for (const row of rows) {
-    console.log(`| ${row.label} | ${row.raw} | ${row.min} | ${row.gzip} | ${row.budget} |`);
+    console.log(`| ${row.label} | ${row.raw} | ${row.min} | ${row.gzip} | ${row.beside} | ${row.budget} |`);
   }
 
   // Reported after the table: seeing every number is what makes a budget

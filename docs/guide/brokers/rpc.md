@@ -12,9 +12,9 @@ await attachBrokerRpc(server, broker, { service: 'billing' });
 
 // a caller
 const { connect } = require('@alexify/wrpc');
-require('@alexify/wrpc/broker');           // registers the 'broker' transport
+const { ClientBrokerTransport } = require('@alexify/wrpc/broker');
 
-const billing = await connect('broker://billing', { transport: 'broker', broker });
+const billing = await connect('broker://billing', { transport: ClientBrokerTransport, broker });
 await billing.load('invoices');
 await billing.api.invoices.create({ orderId });
 ```
@@ -50,7 +50,7 @@ feed, or streams a file to it.
 
 ```js
 const reports = await connect('broker://reports', {
-  transport: 'broker',
+  transport: ClientBrokerTransport,
   broker,
   mode: 'session',
   headers: { authorization: `Bearer ${serviceToken}` },
@@ -162,7 +162,7 @@ nothing: that is the client's timeout, and the broker's own metrics.
 
 ## Client options
 
-`connect('broker://<service>', { transport: 'broker', ... })` takes the usual
+`connect('broker://<service>', { transport: ClientBrokerTransport, ... })` takes the usual
 [client options](../client) plus:
 
 | Option | Default | |
@@ -186,7 +186,11 @@ and negotiated so a client and a service can be upgraded in any order:
 
 ```js
 await attachBrokerRpc(server, broker, { service: 'billing', compression: true });
-const billing = await connect('broker://billing', { transport: 'broker', broker, compression: true });
+const billing = await connect('broker://billing', {
+  transport: ClientBrokerTransport,
+  broker,
+  compression: true,
+});
 ```
 
 - A **session** names its codecs on `hello` (`wrpc-enc: zstd,deflate-raw`,

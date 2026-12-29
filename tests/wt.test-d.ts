@@ -7,6 +7,7 @@ import type {
   WtSocket,
   WtStream,
 } from '../src/webtransport/index.js';
+import { ClientWsTransport } from '../index.js';
 import type { Client, Server, WrpcClientOptions } from '../index.js';
 
 expectType<typeof WtSocket>(wt.WtSocket);
@@ -97,13 +98,15 @@ expectError(wt.frame(5, new Uint8Array(2)));
 expectType<Uint8Array>(wt.frameCaps('{"streams":true}'));
 expectType<2>(wt.KIND_CAPS);
 
-// The client side lives in the base entry and is named at connect time
+// The client side is the class itself, handed to connect()
+expectType<'wt'>(wt.ClientWtTransport.kind);
+expectType<boolean | 'request' | 'keys' | undefined>(wt.ClientWtTransport.encrypts);
 expectAssignable<WrpcClientOptions>({
-  transport: ['wt', 'ws'],
+  transport: [wt.ClientWtTransport, ClientWsTransport],
   wt: { serverCertificateHashes: [{ algorithm: 'sha-256', value: 'x' }] },
 });
-expectAssignable<WrpcClientOptions>({ transport: 'wt', wt: { WebTransport: class {} } });
-expectError<WrpcClientOptions>({ transport: 'wt', wt: { congestionControl: 'fast' } });
+expectAssignable<WrpcClientOptions>({ transport: wt.ClientWtTransport, wt: { WebTransport: class {} } });
+expectError<WrpcClientOptions>({ transport: wt.ClientWtTransport, wt: { congestionControl: 'fast' } });
 
 // Unreliable delivery is an option on every event send, never a new API
 declare const wsClient: import('../index.js').WrpcClient;

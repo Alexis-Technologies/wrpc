@@ -47,7 +47,8 @@ class MockWebSocket {
 
 globalThis.WebSocket = MockWebSocket;
 
-const { WrpcClient, WrpcClientProxy } = require('../src/client.js');
+const { WrpcClient } = require('../src/client.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../src/worker/index.js');
 const { encodeAttachments, decodeAttachments } = require('../src/attachments.js');
 const { chunkEncode, chunkDecode } = require('../src/chunks.js');
 const { waitFor } = require('./helpers/wait.js');
@@ -942,7 +943,12 @@ describe('WrpcClientProxy', () => {
       globalThis.self = createSwEnv();
       const proxy = new WrpcClientProxy();
       const worker = { postMessage: (data, transfer) => globalThis.self.dispatch({ data, ports: transfer ?? [] }) };
-      const page = await WrpcClient.connect('ws://page.test', { worker, heartbeat: false, reconnect: false });
+      const page = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
+        worker,
+        heartbeat: false,
+        reconnect: false,
+      });
       try {
         await proxy.open();
         const upstream = MockWebSocket.last;
@@ -1327,7 +1333,12 @@ describe('WrpcClientProxy', () => {
       globalThis.self = createSwEnv();
       const proxy = new WrpcClientProxy();
       const worker = { postMessage: (data, transfer) => globalThis.self.dispatch({ data, ports: transfer ?? [] }) };
-      const page = await WrpcClient.connect('ws://page.test', { worker, heartbeat: false, reconnect: false });
+      const page = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
+        worker,
+        heartbeat: false,
+        reconnect: false,
+      });
       try {
         await proxy.open();
         const upstream = MockWebSocket.last;
@@ -1708,7 +1719,13 @@ describe('WrpcClientProxy', () => {
     // A ServiceWorker as a page sees it: postMessage reaches the worker's `self`.
     const worker = { postMessage: (data, transfer = []) => globalThis.self.dispatch({ data, ports: transfer }) };
     const connect = (options) =>
-      WrpcClient.connect('ws://unused', { worker, heartbeat: false, reconnect: false, ...options });
+      WrpcClient.connect('ws://unused', {
+        transport: ClientEventTransport,
+        worker,
+        heartbeat: false,
+        reconnect: false,
+        ...options,
+      });
     const reader = await connect({});
     const bystander = await connect({ streamIdleTimeout: 20 });
     const escalated = [];

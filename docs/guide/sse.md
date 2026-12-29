@@ -9,13 +9,14 @@ the packets are identical.
 ## Using it
 
 The server half is built into `RpcServer` and configured through its `sse`
-option; it is on by default. On the client, requiring the subpath registers the
-transport:
+option; it is on by default. On the client the transport is a class to import and
+hand over:
 
 ```js
-require('@alexify/wrpc/sse');
+import { connect } from '@alexify/wrpc';
+import { ClientSseTransport } from '@alexify/wrpc/sse';
 
-const client = await WrpcClient.connect('https://host/api', { transport: 'sse' });
+const client = await connect('https://host/api', { transport: ClientSseTransport });
 await client.load('chat');
 
 await client.api.chat.send({ text: 'hi' });
@@ -25,6 +26,12 @@ for await (const message of client.api.chat.onMessage.iterate({ room: 'a' })) {}
 
 In a browser bundle the subpath resolves to the client half alone — the channel
 registry never ships to a browser.
+
+::: tip An `https:` URL alone is plain requests
+Without `transport` the URL picks, and `https:` picks `ClientHttpTransport`: calls
+work, and a subscription is refused with `400`. The client cannot tell that you
+meant SSE, so this is the one transport whose absence is not an error.
+:::
 
 ## How a channel works
 

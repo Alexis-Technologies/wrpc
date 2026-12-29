@@ -1,6 +1,6 @@
 # Stability & deprecation
 
-What 4.x promises, in one place — the consumer-facing copy of the policy
+What 5.x promises, in one place — the consumer-facing copy of the policy
 [CONTRIBUTING.md](https://github.com/Alexis-Technologies/wrpc/blob/main/CONTRIBUTING.md#stability-and-deprecation)
 holds for contributors.
 
@@ -8,7 +8,7 @@ holds for contributors.
 
 **The `exports` subpaths are the public API.** Everything reachable through
 `@alexify/wrpc` and its subpaths (`/ws`, `/engine`, `/uws`, `/fastify`,
-`/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/auth/gate`, `/deflate`, `/webrtc`,
+`/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/auth/gate`, `/hooks`, `/telemetry`, `/deflate`, `/webrtc`,
 `/wt`, `/protoarray`, `/encryption`, `/broker`, `/broker/redis`, `/broker/nats`,
 `/broker/amqp`, `/broker/kafka`, `/worker`, `/worker/piscina`), as typed by the hand-maintained `.d.ts`
 beside each entry, is stable under semver — except where a subpath is listed
@@ -32,12 +32,13 @@ there from a shim at the package root).
 Six areas are marked `@experimental` in the `.d.ts` files and may change in
 a **minor** (described in the CHANGELOG):
 
-- the **telemetry** writer shapes and metric set (the `telemetry` option,
+- the **telemetry** writer shapes and metric set (the `telemetry` option and
+  `createTelemetry()` of `@alexify/wrpc/telemetry`,
   and the `RpcServer#otel` getter) — the signals will keep improving;
 - the **engine port** internals beyond the documented `WrpcSocket` contract
   (`capabilities` in particular);
-- **WebTransport**, whole: the `wt` client transport and its `wt` connect
-  option, the `@alexify/wrpc/wt` subpath, and the
+- **WebTransport**, whole: the `@alexify/wrpc/wt` subpath, its
+  `ClientWtTransport` and the `wt` connect option, and the
   [control-stream framing](./protocol#webtransport) it speaks — Node has no
   WebTransport of its own yet, and the carrier will follow what lands.
 - the **message-broker family**, whole: `@alexify/wrpc/broker` and every
@@ -58,8 +59,11 @@ a **minor** (described in the CHANGELOG):
   platform's;
 - **worker threads**, whole: the `@alexify/wrpc/worker` subpath and
   its `/piscina` adapter, the contract of a group of threads, the `worker` option of a procedure and
-  the `workers` option that runs it, and the `worker` client transport —
-  until they have been through real deployments.
+  the `workers` option that runs it, and `ClientWorkerTransport` —
+  until they have been through real deployments. **Not** in this list are the two
+  classes a browser gets of that subpath, `WrpcClientProxy` and
+  `ClientEventTransport`: one connection for every tab has been stable since 1.0,
+  and moving there in 5.0 changed nothing about that.
 
 ## The wire protocol's own, stronger promise
 

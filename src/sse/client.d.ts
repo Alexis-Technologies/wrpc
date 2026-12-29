@@ -33,8 +33,8 @@ export declare class SseParser {
 }
 
 /**
- * The client half: a `fetch`-based transport, registered as
- * `WrpcClient.transport.sse` on require. Deliberately not `EventSource`,
+ * The client half: a `fetch`-based transport — `connect(url, { transport:
+ * ClientSseTransport })`. Deliberately not `EventSource`,
  * which cannot set headers, cannot be aborted cleanly, and reconnects on its
  * own schedule instead of the client's.
  *
@@ -44,6 +44,7 @@ export declare class SseParser {
  * over with a fresh one.
  */
 export declare class ClientSseTransport extends ClientTransport {
+  static readonly kind: 'sse';
   constructor(url: string);
   readonly eventsUrl: string;
 }

@@ -12,7 +12,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { defineRouter, procedure } = require('../../index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { createFakeWt } = require('./fake-web-transport.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
@@ -44,7 +44,10 @@ describe('cancellation over WebTransport', () => {
     const world = createFakeWt();
     const acceptor = acceptSessions(server, world.sessions);
     t.after(() => acceptor.stop());
-    const client = await connectClient(t, url, { transport: 'wt', wt: { WebTransport: world.WebTransport } });
+    const client = await connectClient(t, url, {
+      transport: ClientWtTransport,
+      wt: { WebTransport: world.WebTransport },
+    });
     await client.load('slow');
 
     const controller = new AbortController();

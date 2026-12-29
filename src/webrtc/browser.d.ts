@@ -5,6 +5,7 @@
 // router and Client types come from src/rpc.d.ts, the client's from src/client.d.ts.
 import {
   ClientTransport,
+  DefinedHooks,
   Emitter,
   WrpcClient,
   WrpcClientOptions,
@@ -12,6 +13,7 @@ import {
   WrpcNegotiatedCodec,
   WrpcLogger,
   WrpcLogWriter,
+  WrpcTelemetry,
   WrpcTelemetryOptions,
   WrpcWritable,
 } from '../client.js';
@@ -326,8 +328,8 @@ export type ChannelSource = RtcDataChannelLike | (() => RtcDataChannelLike | Pro
 
 /**
  * The client half over a link's clientChannel — or over a raw data channel
- * — registered as `WrpcClient.transport.webrtc`: `connect('webrtc:<peer>',
- * { transport: 'webrtc', link })` or `{ transport: 'webrtc', channel }`.
+ * — `connect('webrtc:<peer>', { transport: ClientRtcTransport, link })`, or
+ * `channel` in place of `link`.
  * Over a link, close() ends the LINK (goodbye, no redial) and terminate()
  * is local — the client's reconnect cycle re-opens on the link once it is
  * connected again. Over a raw channel both close the channel; a factory
@@ -335,6 +337,7 @@ export type ChannelSource = RtcDataChannelLike | (() => RtcDataChannelLike | Pro
  * once closed.
  */
 export declare class ClientRtcTransport extends ClientTransport {
+  static readonly kind: 'webrtc';
   /** The codecs in effect — null until the two lists share one. */
   readonly compression: import('../client.js').NegotiatedCompression | null;
   constructor(url: string, options?: RtcTransportOptions & { link?: RtcLink | null; channel?: ChannelSource | null });
@@ -376,7 +379,7 @@ export declare class RtcPeerTransport extends Emitter {
 export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLevel {
   router: Router;
   /** The host's hooks: in front of every router's, unit's and procedure's. */
-  hooks?: RouterHooks;
+  hooks?: RouterHooks | DefinedHooks<RouterHooks>;
   codec?: WrpcCodec | WrpcNegotiatedCodec | null;
   /** Binary attachments in packets (see RpcServerOptions.attachments). Default true; off under a codec. */
   attachments?: boolean;
@@ -436,7 +439,7 @@ export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLeve
   auth?: AuthGate | null;
   instanceId?: string | null;
   /** The same injection RpcServer takes: spans for answered calls, the connection gauge, the rtc instruments. */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
 }
 
 /**
@@ -778,7 +781,7 @@ export interface WrpcPeerOptions {
    * `wrpc.rtc.ice_restarts`). The client half of each link takes its own
    * through `client.telemetry`.
    */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
 }
 
 export type PeerLinkState = 'connecting' | 'open' | 'reconnecting' | 'closed';

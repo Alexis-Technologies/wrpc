@@ -66,7 +66,7 @@ describe('webrtc raw channel', () => {
     const { RpcServer } = require('../../src/rpc/core.js');
     const { defineRouter, procedure } = require('../../src/rpc/router.js');
     const { WrpcClient } = require('../../src/client/core.js');
-    const { attachChannel } = require('../../src/webrtc/index.js');
+    const { attachChannel, ClientRtcTransport } = require('../../src/webrtc/index.js');
     const { connectPair, opened, within } = require('./port-contract.js');
     const adapter = createW3cAdapter(w3c);
     const a = adapter.createPeerConnection({ iceServers: [] });
@@ -88,7 +88,7 @@ describe('webrtc raw channel', () => {
     t.after(() => rpc.close());
     const attached = attachChannel(rpc, channels.b, { peer: 'real' });
     const client = await WrpcClient.connect('webrtc:server', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       channel: channels.a,
       heartbeat: false,
       reconnect: false,

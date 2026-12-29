@@ -1,10 +1,10 @@
 'use strict';
 
-// The WebTransport client transport — `transport: 'wt'`. In the base client
-// entry next to ws/http/event rather than in the '@alexify/wrpc/wt' subpath,
-// so that the fallback list a browser app wants, `transport: ['wt', 'ws']`,
-// needs no extra import: the subpath is the SERVER half (the session
-// contract, the socket shim, the host adapters), which a page never loads.
+// The WebTransport client transport, and what '@alexify/wrpc/wt' is in a
+// browser — `transport: [ClientWtTransport, ClientWsTransport]`: a page that
+// does not import it pays for none of it. In Node the subpath is this and
+// the SERVER half (the session contract, the socket shim, the host
+// adapters), which a page never loads.
 //
 // One client-opened bidirectional stream — the control stream — carries
 // every packet and every stream chunk under the length-prefixed framing of
@@ -21,7 +21,7 @@
 // exists open() throws, and connect() moves on to the next candidate of a
 // fallback list at once — that is the whole reason the list exists.
 
-const { WrpcClient, ClientTransport, connectUrl } = require('./core.js');
+const { ClientTransport, connectUrl } = require('./core.js');
 const { normalizeCompression } = require('../compression/index.js');
 const { WtChannel, closeQuietly, normalizeBackpressure } = require('../webtransport/channel.js');
 const { ConfigError, ClosedError } = require('../errors.js');
@@ -31,7 +31,7 @@ const INIT_KEYS = ['serverCertificateHashes', 'congestionControl', 'allowPooling
 
 const UNAVAILABLE =
   'WebTransport is not available here: pass options.wt.WebTransport (an implementation), ' +
-  "or name a fallback — transport: ['wt', 'ws']";
+  'or give a fallback — transport: [ClientWtTransport, ClientWsTransport]';
 
 // The channel itself — framing, the capabilities exchange, compression, the
 // stream mux, the datagrams, flow control — is src/webtransport/channel.js,
@@ -39,6 +39,8 @@ const UNAVAILABLE =
 // transport: the open lifecycle, one channel per session, the wire codec
 // and the session-encryption seam.
 class ClientWtTransport extends ClientTransport {
+  static kind = 'wt';
+
   // Carries `options.encryption`: the handshake runs over the control
   // stream inside open(), and every message after it is sealed.
   static encrypts = true;
@@ -341,6 +343,4 @@ class ClientWtTransport extends ClientTransport {
   }
 }
 
-WrpcClient.transport.wt = ClientWtTransport;
-
-module.exports = { UNAVAILABLE, ClientWtTransport };
+module.exports = { ClientWtTransport };

@@ -3,7 +3,9 @@ import { MessagePort, Worker } from 'node:worker_threads';
 
 import { MemorySessionStore, RpcServer, Server, connect, defineRouter, procedure } from '../index.js';
 import {
+  ClientEventTransport,
   ClientWorkerTransport,
+  WrpcClientProxy,
   createWorkers,
   isWorkerPool,
   serveWorker,
@@ -14,6 +16,7 @@ import { fastify } from 'fastify';
 import { wrpcFastify } from '../src/adapters/fastify.js';
 import { MemoryBackplane } from '../src/scaling/index.js';
 import type {
+  WrpcClientProxyOptions,
   WorkerContext,
   WorkerEntry,
   WorkerPool,
@@ -107,9 +110,14 @@ if (isWorkerPool(value)) expectType<WorkerPoolLike>(value);
 expectAssignable<Error>(new WorkerError('x', { cause: new Error('y') }));
 expectType<'ALX_ERR_WORKER_START'>(new WorkerError('x').code);
 
-void connect('worker://cpu', { transport: 'worker', workers: threads, mode: 'stateless', requestTimeout: 100 });
+void connect('worker://cpu', {
+  transport: ClientWorkerTransport,
+  workers: threads,
+  mode: 'stateless',
+  requestTimeout: 100,
+});
 serveWorker((host) => {
-  void connect('worker://cpu', { transport: 'worker', workers: host.workers, session: { id: 'web' } });
+  void connect('worker://cpu', { transport: ClientWorkerTransport, workers: host.workers, session: { id: 'web' } });
   expectType<RemoteWorkerPool>(host.workers.pool('cpu'));
   return { router };
 });
@@ -139,3 +147,10 @@ expectError(new Server({ router, workers: {} }));
 expectType<Promise<number>>(threads.pool('cpu').run<number>('math/add', { a: 1 }, { timeout: 100, exclusive: true }));
 void threads.pool('cpu').run({ file: '/x.js', name: 'y' });
 expectError(threads.pool('cpu').run(7));
+
+// One connection for every tab: what a browser gets of this subpath, in Node too
+expectType<WrpcClientProxy>(new WrpcClientProxy({ url: 'wss://api.example.com', callTimeout: 7000 }));
+expectAssignable<WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
+expectType<'event'>(ClientEventTransport.kind);
+declare const tab: SharedWorker;
+connect('wss://api.example.com', { transport: ClientEventTransport, worker: tab });

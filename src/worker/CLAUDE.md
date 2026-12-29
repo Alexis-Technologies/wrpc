@@ -2,7 +2,7 @@
 
 Cross-cutting rules — the protocol revision, no runtime dependencies, commands, the package layout — are in the root `CLAUDE.md`; the layering of `src/` and the hot-path conventions are in `src/CLAUDE.md`. A rule lives in ONE file: add to the file of the folder it is about.
 
-`@alexify/wrpc/worker` and `/worker/piscina`, both Node-only and `@experimental`. `src/rpc/` never requires this folder: the core has three seams, all structural — `run` in a procedure's plan (`#runnerOf` in `src/rpc/router.js`, given by the `workers` option), `streamHost` on `RpcServer` and `observe` of `SseChannels`.
+`@alexify/wrpc/worker` and `/worker/piscina`, both `@experimental`. In a browser `/worker` is something else, and stable: `browser.js`, the `WrpcClientProxy` and `ClientEventTransport` of `src/client/`, which the Node entry re-exports (TypeScript without the `browser` condition reads the Node types for a page too, and a client over a `MessagePort` needs them in Node). `ClientWorkerTransport` reaches a server in a THREAD, `ClientEventTransport` the worker that holds a page's connection. `src/rpc/` never requires this folder: the core has three seams, all structural — `run` in a procedure's plan (`#runnerOf` in `src/rpc/router.js`, given by the `workers` option), `streamHost` on `RpcServer` and `observe` of `SseChannels`.
 
 ## Who does what
 

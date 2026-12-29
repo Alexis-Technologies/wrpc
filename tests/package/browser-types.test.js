@@ -30,7 +30,6 @@ const run = (command, args, options) =>
 const FIXTURE = `
 import {
   WrpcClient,
-  WrpcClientProxy,
   WrpcError,
   WrpcReadable,
   WrpcWritable,
@@ -41,6 +40,8 @@ import {
   chunkEncode,
   chunkDecode,
 } from '${ROOT}/src/index.browser.js';
+import { WrpcClientProxy, ClientEventTransport } from '${ROOT}/src/worker/browser.js';
+import { ClientWtTransport } from '${ROOT}/src/client/webtransport.js';
 import { ClientSseTransport, SseParser, CHANNEL_HEADER } from '${ROOT}/src/sse/client.js';
 import { WrpcPeer, wrpcSignaler, createW3cAdapter, defineRouter, procedure } from '${ROOT}/src/webrtc/browser.js';
 import { createSealer, createOpener, createIdentity, aead } from '${ROOT}/src/encryption/browser.js';
@@ -58,6 +59,8 @@ async function main() {
   answer.ok satisfies boolean;
   void WrpcClient;
   void WrpcClientProxy;
+  void ClientEventTransport;
+  void ClientWtTransport;
   void createSealer;
   void createOpener;
   void createIdentity;

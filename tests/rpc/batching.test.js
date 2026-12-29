@@ -4,7 +4,7 @@ const timers = require('node:timers/promises');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server, WrpcClient, Emitter, defineRouter, procedure } = require('../../index.js');
+const { Server, WrpcClient, Emitter, defineRouter, procedure, ClientHttpTransport } = require('../../index.js');
 const { jsonParse } = require('../../src/utils.js');
 const { waitFor } = require('../helpers/wait.js');
 
@@ -503,7 +503,7 @@ describe('batching', () => {
     const { port } = server.address();
 
     const client = await WrpcClient.connect(`http://127.0.0.1:${port}/api`, {
-      transport: ['http'],
+      transport: [ClientHttpTransport],
       heartbeat: false,
       reconnect: false,
       logger: false,
@@ -558,7 +558,7 @@ describe('batching', () => {
     t.after(() => server.close());
     const { port } = server.address();
     const client = await WrpcClient.connect(`http://127.0.0.1:${port}/api`, {
-      transport: ['http'],
+      transport: [ClientHttpTransport],
       heartbeat: false,
       reconnect: false,
       logger: false,
@@ -591,7 +591,7 @@ describe('batching', () => {
     t.after(() => server.close());
     const { port } = server.address();
     const client = await WrpcClient.connect(`http://127.0.0.1:${port}/api`, {
-      transport: ['http'],
+      transport: [ClientHttpTransport],
       heartbeat: false,
       reconnect: false,
       batch: true,

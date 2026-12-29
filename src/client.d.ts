@@ -158,6 +158,11 @@ export interface WrpcNegotiatedCodec {
   why?(source: object): unknown;
   /** A client's schemas of the payloads it may type, by key. */
   contract?(): Map<string, WrpcCompiledPayload | null>;
+  /**
+   * What types the payloads of one client: made as the client is, over what
+   * it says of its connection. A codec without it types none on a client.
+   */
+  clientPayloads?(host: object): object;
   /** The host's level of the `codec` setting. */
   readonly settings?: object;
 }
@@ -601,6 +606,12 @@ export interface WrpcMethodInfo {
 
 declare class ClientTransport extends Emitter {
   /**
+   * What the transport is called where one is named: a log line, the `from`
+   * and `to` of `'transport-fallback'`, `extra.transport` of a hook.
+   * `'custom'` for a class that does not say.
+   */
+  static readonly kind?: string;
+  /**
    * @experimental How this transport carries `options.encryption`, checked
    * for every candidate before anything opens — plaintext is never a
    * fallback. `true`: a session transport (ws, wt), which runs the
@@ -665,6 +676,43 @@ declare class ClientTransport extends Emitter {
   offline(): void;
 }
 export type { ClientTransport };
+
+/**
+ * A transport as connect() takes it: the class, which connect() constructs.
+ * wrpc's own and an application's alike — what it has to have is checked
+ * structurally, and extending one of the exported classes is the short way
+ * to all of it.
+ */
+export interface ClientTransportClass {
+  new (
+    url: string,
+    options?: any,
+  ): {
+    open(options?: any): Promise<void>;
+    close(): void;
+    write(data: any, ...rest: Array<any>): unknown;
+    on(eventName: any, listener: (...args: Array<any>) => void): unknown;
+  };
+  readonly kind?: string;
+  /** @experimental See `ClientTransport.encrypts`. */
+  readonly encrypts?: boolean | 'request' | 'keys';
+}
+
+/** The WebSocket transport: what connect() takes for a `ws://` or `wss://` url unless it is given another. */
+export class ClientWsTransport extends ClientTransport {
+  static readonly kind: 'ws';
+  /** The subprotocol the server selected, once open. */
+  protocol: string;
+}
+
+/**
+ * Plain requests: what connect() takes for an `http://` or `https://` url
+ * unless it is given another. Carries calls, batches and mapped endpoints;
+ * no events, subscriptions or streams.
+ */
+export class ClientHttpTransport extends ClientTransport {
+  static readonly kind: 'http';
+}
 
 /** @experimental Delivery options of a fire-and-forget event. */
 export interface SendEventOptions {
@@ -740,34 +788,6 @@ export interface WtTransportOptions {
   compression?: boolean | CompressionOptions;
 }
 
-/**
- * @experimental The WebTransport client transport — `transport: 'wt'`,
- * registered in the base entry. One client-opened bidirectional stream (the
- * control stream) carries every packet and stream chunk under a
- * length-prefixed framing; the session comes from `globalThis.WebTransport`
- * or `options.wt.WebTransport`. Declared headers and meta ride the connect
- * URL exactly as on ws (the CONNECT request cannot carry them), and cookies
- * do not travel at all — a WebTransport CONNECT sends no credentials, so
- * sessions need a bearer or payload token transport.
- */
-declare class ClientWtTransport extends ClientTransport {
-  constructor(url: string, options?: WtTransportOptions);
-  /** The WebTransport session spoken on; null before open() and after close. */
-  readonly session: unknown;
-  /** The codecs in effect — null until the two lists share one. */
-  readonly compression: NegotiatedCompression | null;
-  /** The facts of this session's encryption once established, or null. */
-  encryption: EncryptionInfo | null;
-  /** The largest datagram the session carries; 0 when it carries none. */
-  readonly maxDatagramSize: number;
-  /** Bytes handed to the session and not yet taken by it; 0 between sessions. */
-  readonly bufferedAmount: number;
-  writeUnreliable(data: string): boolean;
-}
-// A type, not a value: the class is reached through `WrpcClient.transport.wt`
-// and connect({ transport: 'wt' }), never imported (the barrels export none).
-export type { ClientWtTransport };
-
 export class WrpcClient<Api = UntypedApi> extends Emitter {
   /**
    * `'rooms-left'`: the server took the connection out of rooms a call joined
@@ -788,28 +808,6 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    * with a type argument.
    */
   static connect<Api = UntypedApi>(url: string, options?: WrpcClientOptions): Promise<WrpcClient<Api>>;
-  static transport: {
-    ws: new (url: string) => ClientTransport;
-    http: new (url: string) => ClientTransport;
-    /** The worker transport; `connect(url, { worker })` builds one per client. */
-    event: (new (url: string) => ClientTransport) & {
-      /**
-       * @deprecated A class-level singleton that `connect()` no longer uses —
-       * each `connect({ worker })` builds its own transport, so the one
-       * returned here belongs to no client. Use `new WrpcClient.transport.event(url)`.
-       */
-      getInstance(url: string): ClientTransport;
-    };
-    /** Registered by `@alexify/wrpc/webrtc`; `connect('webrtc:<peer>', { transport: 'webrtc', link })`. */
-    webrtc?: new (url: string, options?: object) => ClientTransport;
-    /**
-     * @experimental WebTransport (HTTP/3), in the base entry: `connect(url,
-     * { transport: ['wt', 'ws'], wt: { serverCertificateHashes } })`.
-     */
-    wt: typeof ClientWtTransport;
-    /** Late registration — how the sse subpath (and tests) add transports. */
-    [name: string]: unknown;
-  };
 
   url: string;
   /**
@@ -1503,13 +1501,30 @@ export interface ClientHooks extends ClientInvocationHooks {
   onDisconnect?: ClientDisconnectHook | Array<ClientDisconnectHook>;
 }
 
+/**
+ * What `defineHooks()` of `@alexify/wrpc/hooks` makes of the phases it is
+ * given: the `hooks` option of a client — of any number of them — and of a
+ * server just as well.
+ */
+export interface DefinedHooks<Phases extends object = ClientHooks> {
+  readonly phases: Readonly<Phases>;
+  /** The hooks of one client: what `connect()` asks for. */
+  client(options: object, host: object): object;
+}
+
 export interface WrpcClientOptions {
   /**
-   * Lifecycle hooks: the phases a server's invocations have, for what this
-   * client calls and what it answers. An error one of them throws fails the
-   * call it was run for, and is neither retried nor refreshed for.
+   * Lifecycle hooks, `defineHooks({ … })` of `@alexify/wrpc/hooks`: the
+   * phases a server's invocations have, for what this client calls and what
+   * it answers. An error one of them throws fails the call it was run for,
+   * and is neither retried nor refreshed for.
+   *
+   * `preAuthorize`, `authorize`, `principal`, `eventOrder` and
+   * `observerTimeout` are read by them: without phases of its own a client
+   * that has one of these takes `hooks: defineHooks()`, and so does one that
+   * calls `addHook()`.
    */
-  hooks?: ClientHooks;
+  hooks?: DefinedHooks<ClientHooks>;
   /**
    * How events wait for the hooks of the ones before them, where there are
    * hooks: `'all'` (default) one queue a direction, `'event'` one per event
@@ -1591,16 +1606,19 @@ export interface WrpcClientOptions {
   /** Opt-in retry policy of calls and subscriptions; `true` takes the defaults. */
   retry?: RetryOptions | boolean;
   /**
-   * Which registered transport to use. Defaults to the URL scheme; 'sse'
-   * exists once '@alexify/wrpc/sse' has been required.
-   */
-  /**
-   * A single registered transport name, or an ORDERED fallback list: each
+   * The transport, as its class, or an ORDERED fallback list of them: each
    * candidate gets its own reconnect budget; when one exhausts, the next
    * takes over ('transport-fallback' fires) and only the last exhausting
    * emits 'reconnect-failed'. No default order — the list is yours.
+   *
+   * Without it the url's scheme picks: {@link ClientWsTransport} for `ws:`
+   * and `wss:`, {@link ClientHttpTransport} for `http:` and `https:`. Every
+   * other one is a subpath's own: `ClientSseTransport`
+   * (`@alexify/wrpc/sse`), `ClientWtTransport` (`/wt`),
+   * `ClientEventTransport` and `ClientWorkerTransport` (`/worker`),
+   * `ClientRtcTransport` (`/webrtc`), `ClientBrokerTransport` (`/broker`).
    */
-  transport?: 'ws' | 'http' | 'sse' | 'webrtc' | 'wt' | 'broker' | 'worker' | string | Array<string>;
+  transport?: ClientTransportClass | Array<ClientTransportClass>;
   reconnect?: ReconnectOptions | false;
   /**
    * Presents this connection's credential. Awaited inside `open()` on the
@@ -1845,7 +1863,7 @@ export interface WrpcClientOptions {
   reconnectTimeout?: number;
   heartbeat?: HeartbeatOptions | false;
   /**
-   * Selects the `event` transport: the connection lives in the worker, the
+   * With `ClientEventTransport` (`@alexify/wrpc/worker`): the connection lives in the worker, the
    * page talks to it over a private `MessagePort`. A `ServiceWorker`
    * (`navigator.serviceWorker.controller`), a `SharedWorker` (reached
    * through its `port`), a dedicated `Worker`, or a raw `MessagePort` — the
@@ -1865,7 +1883,7 @@ export interface WrpcClientOptions {
    * over — once the page has one.
    */
   worker?: WorkerSource;
-  /** The RtcLink a `transport: 'webrtc'` client speaks over (`@alexify/wrpc/webrtc`). */
+  /** The RtcLink a `ClientRtcTransport` speaks over (`@alexify/wrpc/webrtc`). */
   link?: import('./webrtc/browser.js').RtcLink;
   /**
    * Instead of a link: a data channel the application negotiated itself,
@@ -1923,27 +1941,27 @@ export interface WrpcClientOptions {
    */
   workers?: { pool(name: string): object } | object;
   /**
-   * With `transport: 'worker'` and `mode: 'session'`: who this client is to
+   * With `ClientWorkerTransport` and `mode: 'session'`: who this client is to
    * the thread, vouched for by the caller — the state of its session.
    */
   session?: Record<string, unknown>;
   /**
-   * With `transport: 'broker'` or `'worker'`: request/response or a
+   * With `ClientBrokerTransport` or `ClientWorkerTransport`: request/response or a
    * full-protocol session. A broker's default is `'stateless'`, a thread's
    * `'session'`.
    */
   mode?: 'stateless' | 'session';
-  /** With `transport: 'broker'`: the service address; default `wrpc.<host of broker://host>`. */
+  /** With `ClientBrokerTransport`: the service address; default `wrpc.<host of broker://host>`. */
   address?: string;
   /**
-   * With `transport: 'broker'`: how long the broker may hold a request nobody
-   * took (ms). With `transport: 'worker'` and `mode: 'stateless'`: how long
+   * With `ClientBrokerTransport`: how long the broker may hold a request nobody
+   * took (ms). With `ClientWorkerTransport` and `mode: 'stateless'`: how long
    * one request may take; default 30 000.
    */
   requestTimeout?: number;
   /**
-   * @experimental With `transport: 'broker'`: the largest inflated frame
-   * accepted (default 16 MiB). With `transport: 'sse'`: the characters one
+   * @experimental With `ClientBrokerTransport`: the largest inflated frame
+   * accepted (default 16 MiB). With `ClientSseTransport`: the characters one
    * event of the stream may hold while it is put together (default 16 MiB)
    * — past it the stream is an error and the connection reconnects.
    */
@@ -1956,11 +1974,12 @@ export interface WrpcClientOptions {
    */
   logger?: WrpcLogger | boolean;
   /**
-   * Off unless a tracer, a meter, or the OTel api module is supplied. With a
+   * `createTelemetry({ api })` of `@alexify/wrpc/telemetry`. Off without it,
+   * and unless a tracer, a meter, or the OTel api module is supplied. With a
    * propagator, outgoing packets carry `tp`/`ts` so the server's span becomes
    * a child of this client's.
    */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | null;
   /** Jitter source; injectable so tests can pin the backoff schedule. */
   random?: () => number;
   /**
@@ -1982,21 +2001,6 @@ export interface WrpcClientOptions {
    */
   protocols?: Array<string>;
   proxy?: (data: string, packet: object | null) => void;
-}
-
-export interface WrpcClientProxyOptions extends WrpcClientOptions {
-  /**
-   * The server the worker connects to. Defaults to `self.location`'s origin
-   * with the matching `ws:`/`wss:` scheme — right for a Service Worker on
-   * the site it serves; a SharedWorker proxying to another origin names it.
-   */
-  url?: string;
-}
-
-export class WrpcClientProxy extends Emitter {
-  constructor(options?: WrpcClientProxyOptions);
-  open(): Promise<void>;
-  close(): void;
 }
 
 /**
@@ -2130,6 +2134,17 @@ export interface WrpcTelemetryApi {
   metrics?: { getMeter(name: string, version?: string): WrpcMeter };
   propagation?: WrpcPropagation;
   context?: WrpcContextApi;
+}
+
+/**
+ * @experimental What `createTelemetry()` of `@alexify/wrpc/telemetry` makes of
+ * {@link WrpcTelemetryOptions}: the `telemetry` option of a client, and of a
+ * server just as well.
+ */
+export interface WrpcTelemetry {
+  readonly options: WrpcTelemetryOptions;
+  /** The writer of one client: what `connect()` asks for. */
+  client(): object;
 }
 
 /**

@@ -312,6 +312,23 @@ describe('typed payloads', () => {
     await assert.rejects(client.api.users.hello({ name: 'D', age: 4 }), (error) => error.code === 400);
   });
 
+  // The client's half comes with the codec: one of an application's own that
+  // has none still speaks the envelope, its payloads JSON.
+  it('should type nothing for a client whose codec brings no typed payloads', async (t) => {
+    const { server, url } = await bootServer(t, {
+      router: router(),
+      codec: codecOf(['text']),
+      introspection: { snapshots: true },
+    });
+    const codec = { ...codecOf(['text']), clientPayloads: undefined };
+    const client = await connectClient(t, url, { codec });
+    await client.load('users');
+    assert.match(client.codec.token, /^pa\.t\./);
+    assert.deepEqual(await client.api.users.hello({ name: 'Ada', age: 36 }), { greeting: 'hi Ada 36', at: 1 });
+    const [peer] = server.rpc.clients;
+    assert.equal(peer.codec.payloads.size, 0);
+  });
+
   it('should refuse a contract that is no contract', () => {
     assert.throws(() => protoarrayCodec({ contract: [] }), /contract must be an object/);
     assert.throws(() => protoarrayCodec({ contract: { hello: protoarray.Schema.from(In) } }), /is no payload key/);

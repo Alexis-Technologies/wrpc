@@ -13,6 +13,7 @@ const assert = require('node:assert/strict');
 
 const { defineRouter, procedure, WrpcClient, WrpcError } = require('../../index.js');
 const { bearerAuth, bearerTransport } = require('../../src/auth/index.js');
+const { defineHooks } = require('../../src/client/hooks.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
 const coded = (code) => new WrpcError('refused', { code });
@@ -528,8 +529,16 @@ describe('client: the options of a renewal', () => {
     ['a signOut that is no mode', { signOut: 'logout' }, /signOut must be 'anonymous' or 'close'/],
     ['an onSignOut that is no function', { onSignOut: true }, /onSignOut must be a function/],
     ['a credential that is no function', { credential: 'token' }, /credential must be a function/],
-    ['a preAuthorize that is no function', { preAuthorize: true }, /options\.preAuthorize must be a function/],
-    ['an authorize that is no function', { authorize: {} }, /options\.authorize must be a function/],
+    [
+      'a preAuthorize that is no function',
+      { hooks: defineHooks(), preAuthorize: true },
+      /options\.preAuthorize must be a function/,
+    ],
+    [
+      'an authorize that is no function',
+      { hooks: defineHooks(), authorize: {} },
+      /options\.authorize must be a function/,
+    ],
     ['a refresh without a handler', { refresh: { on: [401] } }, /refresh must be a function or/],
     ['fatal codes that are no list', { refresh: { handler, fatal: 401 } }, /refresh\.fatal must be an array/],
     ['no attempts', { refresh: { handler, retry: { attempts: 0 } } }, /retry\.attempts must be a positive integer/],

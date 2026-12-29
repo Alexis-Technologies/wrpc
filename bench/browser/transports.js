@@ -2,9 +2,9 @@
 
 // The page half of the browser transport benchmark (`pnpm bench:browser
 // transports` — scripts/bench-browser.js serves this page from
-// http://127.0.0.1, a secure context, with one bundle as `wrpc`: the
-// browser entry plus the WebRTC browser barrel as `wrpc.webrtc`, so both
-// share one transport registry). wrpc's client in Chrome over:
+// http://127.0.0.1, a secure context, with one bundle as `wrpc`: the main
+// browser entry and the browser halves of /wt and /webrtc). wrpc's client in
+// Chrome over:
 //
 //   ws      the browser's WebSocket to the Node Server
 //   wt      the browser's WebTransport to the same Server's HTTP/3 host
@@ -65,7 +65,7 @@ const drain = async (readable) => {
 // The in-page host the webrtc row calls: the same three procedures the Node
 // Server answers (bench/support/transport-api.js), on a PeerHost.
 const pageRouter = () => {
-  const { defineRouter, procedure } = wrpc.webrtc;
+  const { defineRouter, procedure } = wrpc;
   return defineRouter({
     bench: {
       echo: procedure({ access: 'public', handler: async (_context, args) => args }),
@@ -139,6 +139,13 @@ const rtcPair = async () => {
   };
 };
 
+// What connect() takes for a transport: a name in a tree from before 5.0
+// (WRPC_ROOT), its class since.
+const transportOf = (kind) => {
+  if (wrpc.ClientWsTransport === undefined) return kind;
+  return kind === 'wt' ? wrpc.ClientWtTransport : wrpc.ClientRtcTransport;
+};
+
 const connector = (kind, config) => {
   if (kind === 'ws') {
     return async () => ({ client: await wrpc.connect(config.wsUrl, { heartbeat: false }), close() {} });
@@ -147,18 +154,18 @@ const connector = (kind, config) => {
     const value = Uint8Array.from(atob(config.wtHash), (c) => c.charCodeAt(0));
     const wt = { serverCertificateHashes: [{ algorithm: 'sha-256', value }] };
     return async () => ({
-      client: await wrpc.connect(config.wtUrl, { transport: 'wt', wt, heartbeat: false }),
+      client: await wrpc.connect(config.wtUrl, { transport: transportOf('wt'), wt, heartbeat: false }),
       close() {},
     });
   }
-  const host = new wrpc.webrtc.PeerHost({ router: pageRouter() });
+  const host = new wrpc.PeerHost({ router: pageRouter() });
   let n = 0;
   return async () => {
     const pair = await rtcPair();
     const peer = `peer-${n++}`;
-    host.attach(new wrpc.webrtc.RtcPeerTransport(pair.host, { peer }), { peer });
+    host.attach(new wrpc.RtcPeerTransport(pair.host, { peer }), { peer });
     const client = await wrpc.connect('webrtc:host', {
-      transport: 'webrtc',
+      transport: transportOf('webrtc'),
       channel: pair.client,
       reconnect: false,
       heartbeat: false,

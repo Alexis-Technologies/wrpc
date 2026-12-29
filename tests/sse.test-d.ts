@@ -1,7 +1,7 @@
 import { expectAssignable, expectError, expectType } from 'tsd';
 import * as sse from '../src/sse/index.js';
 import type { ClientSseTransport, SseChannels, SseEvent, SseOptions, SseParser, SseWriter } from '../src/sse/index.js';
-import type { HttpCall, RpcServerOptions, Router } from '../index.js';
+import type { HttpCall, RpcServerOptions, Router, WrpcClientOptions } from '../index.js';
 
 expectType<typeof SseParser>(sse.SseParser);
 expectType<typeof ClientSseTransport>(sse.ClientSseTransport);
@@ -20,13 +20,15 @@ expectType<string | null>(event.id);
 expectType<string>(event.event);
 expectType<string>(event.data);
 
-// The client transport is registered on require, and named at connect time.
+// The client transport is a class, handed to connect().
 // No channelId property: the id is server-minted and learned from the
 // `ready` frame, never generated (or exposed) client-side.
 const transport = new sse.ClientSseTransport('https://host/api');
 expectType<string>(transport.eventsUrl);
 expectType<boolean>(transport.active);
-expectAssignable<{ transport?: string }>({ transport: 'sse' });
+expectType<'sse'>(sse.ClientSseTransport.kind);
+expectAssignable<WrpcClientOptions>({ transport: sse.ClientSseTransport });
+expectError<WrpcClientOptions>({ transport: 'sse' });
 expectError(new sse.ClientSseTransport());
 
 // SSE is configured through the core's `sse` option, or turned off

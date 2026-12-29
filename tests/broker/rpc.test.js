@@ -100,7 +100,7 @@ const instance = async (t, broker, app, options = {}) => {
 
 const connect = async (t, broker, options = {}) => {
   const client = await WrpcClient.connect('broker://calc', {
-    transport: 'broker',
+    transport: ClientBrokerTransport,
     broker,
     heartbeat: false,
     reconnect: false,
@@ -130,8 +130,8 @@ const recording = () => {
 describe('ClientBrokerTransport', () => {
   runTransportContract('broker', ClientBrokerTransport);
 
-  it('should be the registered broker transport', () => {
-    assert.strictEqual(WrpcClient.transport.broker, ClientBrokerTransport);
+  it('should be called broker where a transport is named', () => {
+    assert.strictEqual(ClientBrokerTransport.kind, 'broker');
   });
 });
 
@@ -435,7 +435,7 @@ describe('broker rpc', () => {
       // Nobody listening at all.
       await assert.rejects(
         WrpcClient.connect('broker://calc', {
-          transport: 'broker',
+          transport: ClientBrokerTransport,
           broker,
           mode: 'session',
           reconnect: false,
@@ -447,7 +447,7 @@ describe('broker rpc', () => {
       await instance(t, broker, app, { attach: { sessions: false } });
       await assert.rejects(
         WrpcClient.connect('broker://calc', {
-          transport: 'broker',
+          transport: ClientBrokerTransport,
           broker,
           mode: 'session',
           reconnect: false,
@@ -575,11 +575,16 @@ describe('broker rpc', () => {
     await custom.stop();
     await custom.stop();
     await assert.rejects(
-      WrpcClient.connect('broker://calc', { transport: 'broker', broker, mode: 'duplex', reconnect: false }),
+      WrpcClient.connect('broker://calc', {
+        transport: ClientBrokerTransport,
+        broker,
+        mode: 'duplex',
+        reconnect: false,
+      }),
       /mode must be 'stateless' or 'session'/,
     );
     await assert.rejects(
-      WrpcClient.connect('not-a-broker-url', { transport: 'broker', broker, reconnect: false }),
+      WrpcClient.connect('not-a-broker-url', { transport: ClientBrokerTransport, broker, reconnect: false }),
       /service must be a non-empty string/,
     );
   });
@@ -650,7 +655,7 @@ describe('broker rpc', () => {
     for (let i = 0; i < 3; i++) {
       await assert.rejects(
         WrpcClient.connect('broker://calc', {
-          transport: 'broker',
+          transport: ClientBrokerTransport,
           broker,
           mode: 'session',
           reconnect: false,
@@ -801,7 +806,7 @@ describe('broker rpc', () => {
       const broker = new MemoryBroker();
       await instance(t, broker, app, { rpc });
       const peer = await WrpcClient.connect('broker://calc', {
-        transport: 'broker',
+        transport: ClientBrokerTransport,
         broker,
         mode,
         heartbeat: false,

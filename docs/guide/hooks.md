@@ -9,18 +9,25 @@ call.
 
 ```js
 const { defineRouter, WrpcError } = require('@alexify/wrpc');
+const { defineHooks } = require('@alexify/wrpc/hooks');
 
 const router = defineRouter(units, {
-  hooks: {
+  hooks: defineHooks({
     onRequest: async (context, head) => {
       if (blocked.has(context.client.source)) throw new WrpcError('Blocked', { code: 403 });
     },
     preHandler: async (context) => {
       context.state.user = await loadUser(context.session);
     },
-  },
+  }),
 });
 ```
+
+`defineHooks()` checks the phases and answers a value for the `hooks` option of a
+server, a router and a [client](#client-hooks) alike: one may be given to all of
+them. A client takes nothing else — in a browser the value is what brings the
+machinery, so a page without hooks does not carry it. A server has its own, and
+takes the bare object of phases too.
 
 Since 4.0 there is **one lifecycle**. A call over a WebSocket, an HTTP request, a
 [REST endpoint](./rest), a batch, an event stream, WebTransport, a WebRTC peer, a
@@ -181,7 +188,7 @@ Every hook of the phase is started whatever the one before it did, works on past
 the bound, and is said once in `hook.stalled`.
 
 ```js
-new Server({ router, observerTimeout: 250, hooks: { onError: reportToSentry } });
+new Server({ router, observerTimeout: 250, hooks: defineHooks({ onError: reportToSentry }) });
 ```
 
 ## Subscriptions and events {#subscriptions-and-events}
@@ -235,7 +242,7 @@ slow work out of its hooks.
 ## Four levels, one flat pipeline {#levels}
 
 ```js
-new Server({ router, hooks: { onRequest: audit } });   // every router of the server
+new Server({ router, hooks: defineHooks({ onRequest: audit }) });   // every router of the server
 
 const router = defineRouter(
   {
@@ -253,7 +260,7 @@ const router = defineRouter(
       }),
     },
   },
-  { hooks: { onRequest: rateLimit } },         // every procedure
+  { hooks: defineHooks({ onRequest: rateLimit }) },   // every procedure
 );
 
 router.addHook('onError', reportToSentry);     // additive, after the fact
@@ -261,7 +268,8 @@ router.addHook('onError', reportToSentry);     // additive, after the fact
 
 The server's hooks run first, then the router's, the unit's and the procedure's.
 A procedure takes its phases as keys of its own, beside `handler`; the other three
-take them under `hooks`. A phase in the wrong place is a `ConfigError` that says
+take them under `hooks` — a unit as the bare object, which is where a phase may be
+`false`. A phase in the wrong place is a `ConfigError` that says
 where it goes, as is any option nobody reads: a guard that looks set and never runs
 is the one thing a hook must not be.
 Any level may name any phase of a call; `onConnect` and `onDisconnect` belong to
@@ -285,18 +293,28 @@ server — moves it.
 ## Client hooks {#client-hooks}
 
 ```js
+import { connect } from '@alexify/wrpc';
+import { defineHooks } from '@alexify/wrpc/hooks';
+
 const client = await connect('wss://api.example.com', {
-  hooks: {
+  hooks: defineHooks({
     onRequest: async (context, head) => {
       if (context.attempt > 1) metrics.retry(head.method);
     },
     onError: async (context, error) => report(context.method, error),
-  },
+  }),
 });
 client.addHook('onResponse', async (context, head, extra) => log(context.method, head.error, extra.result));
 ```
 
-The same phases, with the same arguments, in a browser as in Node. A client has
+The same phases, with the same arguments, in a browser as in Node. Hooks are not
+in the main entry ([8 KB](./browser#what-a-page-adds) of a page that imports
+them), so the value is all a client takes: bare phases are a `ConfigError`, and so
+is what only hooks read — `observerTimeout`, `eventOrder`, `principal`, the local
+[rights](./client#checking-a-right-before-calling) — or `addHook()` on a client
+without `hooks`. Where you have no phases to give yet, pass `defineHooks()`.
+
+A client has
 two parts to play, and `context.role` says which one a hook is called for:
 
 | | `'caller'`: what it calls, subscribes to, sends | `'handler'`: an ask it answers, an event it hears |
@@ -316,8 +334,10 @@ So one function can serve both ends — `context.method`, `context.principal`,
 const audit = async (context, head) =>
   context.log.info({ event: 'rpc', role: context.role, method: context.method, type: head.type });
 
-new Server({ router, hooks: { onRequest: audit } });
-await connect(url, { hooks: { onRequest: audit } });
+const hooks = defineHooks({ onRequest: audit });
+
+new Server({ router, hooks });
+await connect(url, { hooks });
 ```
 
 What is a client's own:
@@ -352,12 +372,12 @@ What is a client's own:
 
 ```js
 const client = await connect(url, {
-  hooks: {
+  hooks: defineHooks({
     onConnect: async (client, { reconnected, attempts }) => {
       settings = await client.call('app/settings');
     },
     onDisconnect: (client, { reconnecting }) => banner.show(reconnecting ? 'Reconnecting…' : 'Offline'),
-  },
+  }),
 });
 // `settings` is there.
 ```
@@ -389,7 +409,7 @@ disconnect), the quota cannot leak:
 ```js
 const held = new WeakMap();
 
-const hooks = {
+const hooks = defineHooks({
   onSubscribe: async (context) => {
     const used = held.get(context.client) ?? 0;
     if (used >= 10) throw new WrpcError('Subscription quota exceeded', { code: 429, expose: true });
@@ -398,7 +418,7 @@ const hooks = {
   onUnsubscribe: async (context) => {
     held.set(context.client, (held.get(context.client) ?? 1) - 1);
   },
-};
+});
 ```
 
 ## Recipe: a sealed payload {#recipe-sealed-payload}
@@ -412,8 +432,10 @@ const seal = async (context, head, payload) =>
   payload === undefined ? undefined : JSON.stringify(await encrypt(payload));
 const open = async (context, raw) => (raw === null ? null : decrypt(JSON.parse(raw)));
 
-await connect(url, { hooks: { onSend: seal, preParsing: open } });
-new Server({ router, hooks: { preParsing: open, onSend: seal } });
+const hooks = defineHooks({ onSend: seal, preParsing: open });
+
+await connect(url, { hooks });
+new Server({ router, hooks });
 ```
 
 The payload stands inside a JSON packet, so what `onSend` answers must itself be

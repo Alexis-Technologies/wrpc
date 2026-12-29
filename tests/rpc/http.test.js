@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 
-const { Server, defineRouter, procedure } = require('../../index.js');
+const { Server, defineRouter, procedure, ClientHttpTransport } = require('../../index.js');
 const { ProtocolClient } = require('../websocket/protocol-client.js');
 const { suiteScope } = require('../helpers/scope.js');
 
@@ -846,8 +846,8 @@ describe('request carriers: meta, declared headers, tokens', () => {
     // The whole point of the kebab rule: whatever carried it, ONE spelling
     // addresses the value. ws keeps JSON types; a header carrier cannot.
     const ws = await seen({});
-    const httpJson = await seen({ transport: ['http'] });
-    const httpPrefixed = await seen({ transport: ['http'], metaFormat: 'prefixed' });
+    const httpJson = await seen({ transport: [ClientHttpTransport] });
+    const httpPrefixed = await seen({ transport: [ClientHttpTransport], metaFormat: 'prefixed' });
 
     const keys = (bag) => Object.keys(bag).sort();
     assert.deepStrictEqual(keys(ws), ['trace-id', 'user-id']);

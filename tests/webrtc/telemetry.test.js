@@ -16,7 +16,7 @@ const { AsyncLocalStorageContextManager } = require('@opentelemetry/context-asyn
 const { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-base');
 
 const { defineRouter, procedure } = require('../../index.js');
-const { SCOPE_NAME } = require('../../src/telemetry/index.js');
+const { SCOPE_NAME, createTelemetry } = require('../../src/telemetry/index.js');
 const { WrpcPeer, PeerHost } = require('../../src/webrtc/index.js');
 const { createFakeRtc } = require('./fake-rtc.js');
 const { FakeSignalHub } = require('./fake-signal-hub.js');
@@ -65,7 +65,11 @@ describe('telemetry', () => {
         logger: quiet,
         telemetry,
         ...(trusted ? { assertions: { issuer: 'hub.test' }, host: { trust: 'assertion' } } : {}),
-        client: { heartbeat: false, telemetry, reconnect: { minDelay: 5, maxDelay: 20, jitter: false } },
+        client: {
+          heartbeat: false,
+          telemetry: createTelemetry(telemetry),
+          reconnect: { minDelay: 5, maxDelay: 20, jitter: false },
+        },
         connectTimeout: 500,
         restartTimeout: 30,
         redial: { minDelay: 5, maxDelay: 20, jitter: false, retries: 1 },
@@ -170,7 +174,11 @@ describe('peer telemetry', () => {
         rtc: fake.adapter,
         logger: quiet,
         telemetry,
-        client: { heartbeat: false, telemetry, reconnect: { minDelay: 5, maxDelay: 20, jitter: false } },
+        client: {
+          heartbeat: false,
+          telemetry: createTelemetry(telemetry),
+          reconnect: { minDelay: 5, maxDelay: 20, jitter: false },
+        },
         connectTimeout: 500,
         restartTimeout: 30,
         // A redial window wide enough for the metric collects between the

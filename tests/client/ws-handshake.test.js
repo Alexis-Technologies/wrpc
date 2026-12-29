@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 const node = require('../../src/client/ws-handshake.js');
 const browser = require('../../src/client/ws-handshake.browser.js');
-const { readHandshake } = require('../../index.js');
+const { readHandshake, ClientWsTransport } = require('../../index.js');
 
 // A constructor that records what it was handed. `strict` behaves like a
 // browser (and Deno): anything but a string or an array of tokens as the
@@ -205,8 +205,7 @@ describe('wsHandshake in a browser', () => {
 describe('wsHandshake', () => {
   it('should validate the `carrier` option at construction', () => {
     const { WrpcClient } = require('../../index.js');
-    const WsTransport = WrpcClient.transport.ws;
-    const build = (options) => new WrpcClient(URL, new WsTransport(URL), options);
+    const build = (options) => new WrpcClient(URL, new ClientWsTransport(URL), options);
     for (const carrier of ['auto', 'protocol', 'query']) assert.ok(build({ carrier }));
     assert.throws(() => build({ carrier: 'headers' }), /options\.carrier must be 'auto', 'protocol' or 'query'/);
     // A token needs an offer the server can answer next to it.

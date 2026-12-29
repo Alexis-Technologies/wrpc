@@ -27,12 +27,14 @@ Two mechanisms, both declared in `package.json`:
 | --- | --- | --- |
 | `index.js` | `src/index.browser.js` | The browser barrel excludes the server half entirely. |
 | `src/sse/index.js` | `src/sse/client.js` | A browser needs the [SSE](./sse) client transport, never the channel registry. |
+| `src/webtransport/index.js` | `src/client/webtransport.js` | A page dials [WebTransport](./wt); accepting its sessions is a server's. |
+| `src/worker/index.js` | `src/worker/browser.js` | In a browser a worker is what holds [one connection for every tab](#workers-service-worker-and-sharedworker); [threads](./workers) are a server's. |
 | `src/webrtc/index.js` | `src/webrtc/browser.js` | A browser peer needs the [WebRTC](./webrtc) peer, link and signaler client, never the server-side signaling unit. |
 | `src/encryption/index.js` | `src/encryption/browser.js` | The [encryption](./encryption) primitives over `crypto.subtle`, without the Node-only sealed store and replay cache. |
 | `src/chunks.js` | `src/chunks.browser.js` | `Buffer` vs `TextEncoder`/`TextDecoder` for [binary framing](./streams). |
 | `src/runtime/node.js` | `src/runtime/browser.js` | `node:crypto` vs `globalThis.crypto` for id generation. |
 
-The first four are the `browser` condition of each entry in `exports` — every
+The first six are the `browser` condition of each entry in `exports` — every
 subpath resolves straight to its file under `src/`, nothing at the package root
 but the main entry. The legacy `browser` field carries the main entry and the
 halves inside `src/` that a file requires (which `exports` cannot reach), so a
@@ -42,14 +44,49 @@ themselves need one that reads `exports`, as every bundler named above does.
 ## What is in the browser entry
 
 ```js
-Emitter, WrpcClient, WrpcClientProxy, WrpcError, connect,
+connect, WrpcClient, ClientWsTransport, ClientHttpTransport,
 WrpcReadable, WrpcWritable, chunkEncode, chunkDecode,
-EventStream, createEventStream
+Emitter, EventStream, createEventStream,
+isCodec, isNegotiatedCodec, isCompressor,
+WrpcError, ConfigError, ArgumentError, ClosedError, ProtocolError, TransportError
 ```
 
 That is the whole runtime surface — and it contains **no Node builtins**, so
 nothing pulls in a polyfill for `node:http`, `node:crypto`, `node:zlib` or
 `Buffer`.
+
+## What a page adds {#what-a-page-adds}
+
+The main entry is a client over a WebSocket or plain requests. Everything a page
+may never use is a subpath of its own, handed to `connect()` as a value, so that
+only the page that imports it downloads it:
+
+```js
+import { connect, ClientWsTransport } from '@alexify/wrpc';
+import { ClientWtTransport } from '@alexify/wrpc/wt';
+import { defineHooks } from '@alexify/wrpc/hooks';
+import { createTelemetry } from '@alexify/wrpc/telemetry';
+
+const client = await connect('https://api.example/api', {
+  transport: [ClientWtTransport, ClientWsTransport],
+  hooks: defineHooks({ onError: report }),
+  telemetry: createTelemetry({ api }),
+});
+```
+
+| Import | Brings | Over the main entry |
+| --- | --- | ---: |
+| `ClientSseTransport` of `/sse` | [Server-Sent Events](./sse) | 1.5 KB |
+| `ClientWtTransport` of `/wt` | [WebTransport](./wt), and compression per message on it | 7.7 KB |
+| `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 3.5 KB |
+| `defineHooks` of `/hooks` | [the lifecycle of a client](./hooks#client-hooks), the [rights](./client#checking-a-right-before-calling) it asks | 8.2 KB |
+| `createTelemetry` of `/telemetry` | [spans and metrics](./telemetry#in-a-browser) | 1.8 KB |
+
+Forgetting one is an error that names it: `hooks` as a bare object, a `worker`
+without its transport or a `webrtc:` URL without `ClientRtcTransport` is a
+`ConfigError` with the import to add. The rule is the same in Node.js, so a test
+there fails as the page would. A page that takes all five weighs 52.1 KB; in 4.2
+the main entry alone was 50.
 
 ::: warning Server exports are not in the browser build
 `Server`, `RpcServer`, `defineRouter`, `procedure`, `RoomRegistry`,
@@ -76,24 +113,29 @@ Measured with `pnpm size`, which bundles each entry with esbuild and reports
 min+gzip. Browser-reachable entries carry a **budget**, and exceeding one fails
 the run — it is a ratchet, and it runs in CI's lint job.
 
-| Entry | min | min+gzip | budget |
-| --- | ---: | ---: | ---: |
-| `@alexify/wrpc` — browser | 146.7 KB | **50.0 KB** | 50.0 KB |
-| `@alexify/wrpc/sse` — browser | 150.9 KB | **51.5 KB** | 52.0 KB |
-| `@alexify/wrpc/query` | 3.8 KB | **1.4 KB** | 2.0 KB |
-| `@alexify/wrpc/auth` | 6.2 KB | **2.7 KB** | 3.0 KB |
-| `@alexify/wrpc/auth/gate` | 23.6 KB | **8.5 KB** | 9.0 KB |
-| `@alexify/wrpc/deflate` | 12.2 KB | **4.8 KB** | 5.0 KB |
-| `@alexify/wrpc/protoarray` | 86.4 KB | **21.2 KB** | 22.0 KB |
-| `@alexify/wrpc/encryption` — browser | 34.4 KB | **12.4 KB** | 13.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 286.0 KB | **95.8 KB** | 96.0 KB |
-| `@alexify/wrpc` — node | 475.7 KB | 162.6 KB | — |
+| Entry | min | min+gzip | over main | budget |
+| --- | ---: | ---: | ---: | ---: |
+| `@alexify/wrpc` — browser | 84.1 KB | **29.0 KB** | — | 30.0 KB |
+| `@alexify/wrpc/sse` — browser | 77.5 KB | **26.8 KB** | +1.5 KB | 27.0 KB |
+| `@alexify/wrpc/query` | 3.8 KB | **1.4 KB** | +0.8 KB | 2.0 KB |
+| `@alexify/wrpc/auth` | 6.2 KB | **2.7 KB** | +1.4 KB | 3.0 KB |
+| `@alexify/wrpc/hooks` | 96.5 KB | **33.5 KB** | +8.2 KB | 34.0 KB |
+| `@alexify/wrpc/telemetry` | 5.0 KB | **2.0 KB** | +1.8 KB | 3.0 KB |
+| `@alexify/wrpc/auth/gate` | 23.6 KB | **8.5 KB** | +7.6 KB | 9.0 KB |
+| `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
+| `@alexify/wrpc/protoarray` | 88.6 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
+| `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
+| `@alexify/wrpc/worker` — browser | 94.2 KB | **32.1 KB** | +3.5 KB | 33.0 KB |
+| `@alexify/wrpc/webrtc` — browser | 271.7 KB | **90.7 KB** | +65.1 KB | 91.0 KB |
+| `@alexify/wrpc/wt` — browser | 96.8 KB | **33.3 KB** | +7.7 KB | 34.0 KB |
+| `@alexify/wrpc` — node | 431.3 KB | 147.9 KB | — | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping
 cost; they are measured so a regression is *visible*, not gated.
 
-The SSE entry is the browser entry **plus** the SSE transport — you pay the
-extra kilobyte only if you import it. [`@alexify/wrpc/deflate`](./compression#deflate)
+**Over main** is what a page that has the main entry pays for the entry beside
+it: `/hooks`, `/wt`, `/worker`, `/sse` and `/webrtc` stand on the client core,
+which their own numbers repeat and a page's bundle holds once. [`@alexify/wrpc/deflate`](./compression#deflate)
 and [`@alexify/wrpc/encryption`](./encryption) sit outside every other entry:
 only a page that imports them pays for them. The [WebRTC](./webrtc) entry is a client
 **and** a server (a peer serves a router), which is what its budget buys.
@@ -112,15 +154,14 @@ comment saying why.
 | --- | --- |
 | `ws` (default) | Normal. Full duplex, binary streams, every feature a connection carries. |
 | `http` | One-shot calls with no connection — no events, no subscriptions, no streams. |
-| `sse` | WebSockets are blocked by a proxy or corporate network. Text only. |
-| `wt` | [WebTransport](./wt) over HTTP/3 (experimental): binary streams that do not block each other or the calls, unreliable events; `['wt', 'ws']` falls back where the browser has none. In the main entry — nothing to import. |
-| `event` | The connection lives in a worker — a Service Worker or a SharedWorker; the page talks over a `MessagePort`. |
+| `sse` | WebSockets are blocked by a proxy or corporate network. Text only. `ClientSseTransport` of `/sse`. |
+| `wt` | [WebTransport](./wt) over HTTP/3 (experimental): binary streams that do not block each other or the calls, unreliable events; `[ClientWtTransport, ClientWsTransport]` falls back where the browser has none. |
+| `event` | The connection lives in a worker — a Service Worker or a SharedWorker; the page talks over a `MessagePort`. `ClientEventTransport` of `/worker`. |
 | `webrtc` | Peer to peer: the other end is another browser (or a Node process), reached through a [`WrpcPeer`](./webrtc)'s `link` or a data `channel` you negotiated yourself — not a URL. |
 
-`WrpcClient.transport` is a plain lookup table on purpose, and a subpath
-entrypoint registers into it at require time — which is how `@alexify/wrpc/sse`
-adds `'sse'` without the core knowing it exists. Registering your own works the
-same way.
+The names are what logs, `'transport-fallback'` and hooks call them. What
+`connect()` takes is the class, and a URL alone picks between the first two — see
+[Client → Transports](./client#transports).
 
 ## Workers: Service Worker and SharedWorker
 
@@ -131,11 +172,19 @@ kind of worker it is.
 
 ```js
 // in the Service Worker
+import { WrpcClientProxy } from '@alexify/wrpc/worker';
+
 const proxy = new WrpcClientProxy({ callTimeout: 7000 });
 await proxy.open();
 
 // in the page
-const client = await WrpcClient.connect(url, { worker: navigator.serviceWorker.controller });
+import { connect } from '@alexify/wrpc';
+import { ClientEventTransport } from '@alexify/wrpc/worker';
+
+const client = await connect(url, {
+  transport: ClientEventTransport,
+  worker: navigator.serviceWorker.controller,
+});
 ```
 
 ```js
@@ -145,7 +194,7 @@ await proxy.open();
 
 // in the page
 const worker = new SharedWorker('/wrpc-worker.js', { name: 'wrpc' });
-const client = await WrpcClient.connect(url, { worker });
+const client = await connect(url, { transport: ClientEventTransport, worker });
 ```
 
 ```mermaid

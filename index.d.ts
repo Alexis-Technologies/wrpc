@@ -33,7 +33,9 @@ import {
   WrpcWritable,
   WrpcLogger,
   WrpcLogWriter,
+  WrpcTelemetry,
   WrpcTelemetryOptions,
+  DefinedHooks,
   WrpcCodec,
   WrpcNegotiatedCodec,
   WrpcConnectionCodec,
@@ -471,9 +473,10 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLev
   router: Router;
   /**
    * The host's hooks: in front of every router's, unit's and procedure's,
-   * the system router's (`system/introspect`) included.
+   * the system router's (`system/introspect`) included. The phases, or
+   * `defineHooks()` of them (`@alexify/wrpc/hooks`), which a client takes too.
    */
-  hooks?: RouterHooks;
+  hooks?: RouterHooks | DefinedHooks<RouterHooks>;
   sessions?: SessionsOptions;
   cors?: CorsOptions | null;
   /** Default '/api'; '' serves from the root. */
@@ -481,7 +484,7 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLev
   /** Defaults to the global console; `false` silences the server. */
   logger?: WrpcLogger | boolean;
   /** Off unless a tracer, a meter, or the OTel api module is supplied. */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
   /**
    * Carries room events between instances. Optional: without one, rooms
    * work identically inside a single instance.

@@ -22,11 +22,11 @@ import type { Client, HttpCall, HttpEncoding, WrpcLogger } from '../../index.js'
  * down the stream. A POST answers `202` with no body — every reply,
  * callbacks included, travels on the stream.
  *
- * Requiring this module registers the client transport:
+ * The client's transport is handed to connect():
  *
  * ```js
- * require('@alexify/wrpc/sse');
- * const client = await WrpcClient.connect('https://host/api', { transport: 'sse' });
+ * const { ClientSseTransport } = require('@alexify/wrpc/sse');
+ * const client = await connect('https://host/api', { transport: ClientSseTransport });
  * ```
  *
  * The server half is built into `RpcServer` and configured through its `sse`

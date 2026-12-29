@@ -15,8 +15,8 @@ through `attach(transport)` and never pass through an engine.
 const { createNodeEngine, isEngine } = require('@alexify/wrpc/engine');
 ```
 
-This port covers the **server** side only. Client-side extensibility is the
-`WrpcClient.transport` registry — see [Client](../guide/client#transports).
+This port covers the **server** side only. A client is extended by a transport
+class of your own in its `transport` option — see [Client](../guide/client#transports).
 
 ## `Engine`
 

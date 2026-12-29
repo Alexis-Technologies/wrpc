@@ -531,7 +531,7 @@ describe('wt compression (e2e)', () => {
     t.after(() => acceptor.stop());
     const spy = spied(world);
     const client = await connectClient(t, url, {
-      transport: 'wt',
+      transport: ClientWtTransport,
       wt: { WebTransport: spy.WebTransport },
       compression: true,
     });
@@ -566,7 +566,7 @@ describe('wt compression (e2e)', () => {
     t.after(() => acceptor.stop());
     const spy = spied(world);
     const client = await connectClient(t, url, {
-      transport: 'wt',
+      transport: ClientWtTransport,
       wt: { WebTransport: spy.WebTransport },
       compression: true,
     });
@@ -594,7 +594,7 @@ describe('wt compression (e2e)', () => {
     t.after(() => acceptor.stop());
     const spy = spied(world);
     const client = await connectClient(t, url, {
-      transport: 'wt',
+      transport: ClientWtTransport,
       wt: { WebTransport: spy.WebTransport },
       compression: true,
     });
@@ -618,7 +618,7 @@ describe('wt compression (e2e)', () => {
     })();
     const spy = spied(world);
     const client = await connectClient(t, url, {
-      transport: 'wt',
+      transport: ClientWtTransport,
       wt: { WebTransport: spy.WebTransport },
       compression: true,
     });

@@ -4,7 +4,7 @@ const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Server, WrpcClient, defineRouter, procedure } = require('../index.js');
+const { Server, WrpcClient, defineRouter, procedure, ClientHttpTransport } = require('../index.js');
 const {
   isTokenStore,
   memoryStore,
@@ -265,7 +265,7 @@ describe('bearerAuth end to end', () => {
 // meta spellings — the drift this matrix exists to catch is a token that
 // restores on ws but silently 403s on http/sse under metaFormat 'prefixed'.
 
-require('../src/sse/index.js'); // registers the 'sse' client transport
+const { ClientSseTransport } = require('../src/sse/index.js');
 
 const payloadBoot = async (t) => {
   const definition = defineRouter({
@@ -316,10 +316,10 @@ describe('the carrier matrix', () => {
       ['ws token prefixed', `ws://127.0.0.1:${port}/api`, { carrier: 'protocol', metaFormat: 'prefixed' }],
       ['ws query json', `ws://127.0.0.1:${port}/api`, { carrier: 'query' }],
       ['ws query prefixed', `ws://127.0.0.1:${port}/api`, { carrier: 'query', metaFormat: 'prefixed' }],
-      ['http json', `http://127.0.0.1:${port}/api`, { transport: 'http' }],
-      ['http prefixed', `http://127.0.0.1:${port}/api`, { transport: 'http', metaFormat: 'prefixed' }],
-      ['sse json', `http://127.0.0.1:${port}/api`, { transport: 'sse' }],
-      ['sse prefixed', `http://127.0.0.1:${port}/api`, { transport: 'sse', metaFormat: 'prefixed' }],
+      ['http json', `http://127.0.0.1:${port}/api`, { transport: ClientHttpTransport }],
+      ['http prefixed', `http://127.0.0.1:${port}/api`, { transport: ClientHttpTransport, metaFormat: 'prefixed' }],
+      ['sse json', `http://127.0.0.1:${port}/api`, { transport: ClientSseTransport }],
+      ['sse prefixed', `http://127.0.0.1:${port}/api`, { transport: ClientSseTransport, metaFormat: 'prefixed' }],
     ];
     for (const [label, url, extra] of cases) {
       const client = await WrpcClient.connect(url, {

@@ -396,7 +396,7 @@ describe('rtc compression (raw channel)', () => {
     host.on('packet', (text) => packets.push(text));
     const sent = spy(pair.a);
     const client = await WrpcClient.connect('webrtc:x', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       channel: pair.a,
       compression: true,
       heartbeat: false,
@@ -627,7 +627,7 @@ describe('rtc compression (attachChannel)', () => {
     const attached = attachChannel(rpc, pair.b, { peer: 'client', compression: true, maxMessageSize: 4096 });
     assert.ok(attached);
     const client = await WrpcClient.connect('webrtc:server', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       channel: pair.a,
       compression: true,
       heartbeat: false,

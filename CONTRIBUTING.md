@@ -175,12 +175,13 @@ The published surface is stable under semver, with six carve-outs marked
 [docs/reference/stability.md](./docs/reference/stability.md#experimental-carve-outs);
 `tests/package/consistency.test.js` keeps the two counts equal):
 
-- the **telemetry** writer shapes and metric set (`telemetry` option) — the
+- the **telemetry** writer shapes and metric set (the `telemetry` option and
+  `createTelemetry()` of `@alexify/wrpc/telemetry`) — the
   signals will keep improving in minors;
 - the **engine port** internals beyond the documented `WrpcSocket` contract
   (`capabilities` in particular);
-- **WebTransport**, whole — the `wt` client transport, the `@alexify/wrpc/wt`
-  subpath and the control-stream framing — until Node has a WebTransport of
+- **WebTransport**, whole — the `@alexify/wrpc/wt` subpath, its
+  `ClientWtTransport` and the control-stream framing — until Node has a WebTransport of
   its own to settle the carrier against;
 - the **message-broker family**, whole — `@alexify/wrpc/broker` and the
   `@alexify/wrpc/broker/*` adapters, their capability contracts, the broker
@@ -193,8 +194,9 @@ The published surface is stable under semver, with six carve-outs marked
   the formats have been reviewed against real deployments;
 - **worker threads**, whole — `@alexify/wrpc/worker`, the contract of a group
   of threads, the `worker` option of a procedure and the `workers` option
-  that runs it, and the `worker` client transport — until they have been
-  through real deployments.
+  that runs it, and `ClientWorkerTransport` — until they have been
+  through real deployments; not `WrpcClientProxy` and `ClientEventTransport`,
+  which a browser gets of the same subpath and which are stable.
 
 An `@experimental` API may change in a minor release, with the change
 described in the CHANGELOG. Everything else follows the usual rule: removal

@@ -7,6 +7,7 @@ const timers = require('node:timers/promises');
 const { Emitter } = require('../../src/utils.js');
 const { defineRouter, procedure } = require('../../src/rpc/router.js');
 const { PeerHost, isInboundTransport } = require('../../src/webrtc/host.js');
+const { defineHooks } = require('../../src/client/hooks.js');
 const { packetText } = require('../../src/rpc/server-transport.js');
 const { chunkEncode } = require('../../src/chunks.js');
 const { waitFor } = require('../helpers/wait.js');
@@ -349,6 +350,26 @@ describe('peer host', () => {
     transport.close();
     await waitFor(() => events.length === 2);
     assert.deepStrictEqual(events[1], ['disconnect', 'them', ['joined-by-hook']]);
+  });
+
+  it("should run the host's own hooks, bare phases and the value of defineHooks alike", async () => {
+    for (const wrap of [(phases) => phases, defineHooks]) {
+      const events = [];
+      const hooks = wrap({
+        onConnect: async (client) => void events.push(['connect', client.source]),
+        onRequest: async (context) => void events.push(['request', context.method]),
+      });
+      const host = new PeerHost({ router: routerOf([]), logger: quiet, hooks });
+      const transport = new FakePeerTransport('them');
+      host.attach(transport, { peer: 'them' });
+      transport.packet({ type: 'call', id: '1', method: 'no/such', args: {} });
+      await waitFor(() => transport.sent.length === 1);
+      assert.deepStrictEqual(events, [
+        ['connect', 'them'],
+        ['request', 'no/such'],
+      ]);
+      transport.close();
+    }
   });
 
   it('should re-frame the wire with a packet codec, compiled serializers beside it', async () => {

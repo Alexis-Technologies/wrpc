@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { MessageChannel } = require('node:worker_threads');
 
 const { RpcServer, Server, defineRouter, procedure } = require('../../index.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { hasBytes, encodeAttachments, decodeAttachments, isAttachmentsFrame } = require('../../src/attachments.js');
 const { FRAME_MARK, FRAME_ATTACHMENTS } = require('../../src/wire.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
@@ -359,7 +359,7 @@ describe('attachments', () => {
 
     it('should speak revision 1 to every sse client — bytes travel as the JSON 1.0 made of them, both ways', async (t) => {
       const { server, port } = await bootServer(t, { router });
-      const client = await connectClient(t, `http://127.0.0.1:${port}/api`, { transport: 'sse' });
+      const client = await connectClient(t, `http://127.0.0.1:${port}/api`, { transport: ClientSseTransport });
       await client.load('files');
       assert.strictEqual(client.revision, 1);
       assert.deepStrictEqual(

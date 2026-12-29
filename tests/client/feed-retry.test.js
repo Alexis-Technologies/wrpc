@@ -11,8 +11,10 @@ const path = require('node:path');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { WrpcClientProxy, defineRouter, procedure, tracked } = require('../../index.js');
-require('../../src/sse/index.js');
+const { defineRouter, procedure, tracked } = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
+const { defineHooks } = require('../../src/client/hooks.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
 
@@ -85,7 +87,11 @@ describe('client: retry of a feed', () => {
   ]) {
     it(`should open again a feed refused on the way back, from where it was${name}`, async (t) => {
       const { url, state, drop } = await boot(t);
-      const client = await dial(t, url, { hooks, reconnect: RECONNECT, retry: { attempts: 5, ...FAST } });
+      const client = await dial(t, url, {
+        hooks: defineHooks(hooks),
+        reconnect: RECONNECT,
+        retry: { attempts: 5, ...FAST },
+      });
       const { handle, seen, ended } = listen(client);
       await waitFor(() => seen.length === 1, 'the feed never opened');
       state.codes = [503, 503, 503];
@@ -100,7 +106,7 @@ describe('client: retry of a feed', () => {
     it(`should end with the refusal once its attempts are over${name}`, async (t) => {
       const { url, state } = await boot(t);
       state.always = 503;
-      const client = await dial(t, url, { hooks, retry: { attempts: 2, ...FAST } });
+      const client = await dial(t, url, { hooks: defineHooks(hooks), retry: { attempts: 2, ...FAST } });
       const { handle, seen, ended } = listen(client);
       await waitFor(() => ended.length > 0, 'the feed never ended');
       await lull();
@@ -219,7 +225,7 @@ describe('client: retry of a feed', () => {
 
   it('should be the same over SSE', async (t) => {
     const { origin, state } = await boot(t);
-    const client = await dial(t, `${origin}/api`, { transport: 'sse', retry: { attempts: 3, ...FAST } });
+    const client = await dial(t, `${origin}/api`, { transport: ClientSseTransport, retry: { attempts: 3, ...FAST } });
     state.codes = [503, 503];
     const { seen, ended } = listen(client);
     await waitFor(() => seen.length === 1, 'the feed never opened');
@@ -235,7 +241,7 @@ describe('client: the pause of a feed', () => {
     const booted = await boot(t);
     const { url, state } = booted;
     const log = recorder();
-    const client = await dial(t, url, { logger: log.writer, hooks, retry, ...options });
+    const client = await dial(t, url, { logger: log.writer, hooks: defineHooks(hooks), retry, ...options });
     const sent = t.mock.method(client, 'send');
     state.codes = [503];
     const feed = listen(client);
@@ -307,7 +313,13 @@ describe('client: the pause of a feed', () => {
       },
     };
     const authenticate = options.authenticate?.(booted.state, release);
-    const settings = { observerTimeout: Infinity, reconnect: RECONNECT, ...options, hooks, authenticate };
+    const settings = {
+      observerTimeout: Infinity,
+      reconnect: RECONNECT,
+      ...options,
+      hooks: defineHooks(hooks),
+      authenticate,
+    };
     const client = await dial(t, booted.url, settings);
     booted.state.codes = [503];
     const feed = listen(client);
@@ -395,7 +407,7 @@ describe('client: retry of a feed beside what else opens it', () => {
       onRequest: async (context) => void trace.push(['onRequest', context.attempt]),
       onError: async (context, error) => void trace.push(['onError', context.attempt, error.code]),
     };
-    const client = await dial(t, url, { hooks, retry: { attempts: 2, ...FAST } });
+    const client = await dial(t, url, { hooks: defineHooks(hooks), retry: { attempts: 2, ...FAST } });
     state.codes = [503, 503];
     const { seen } = listen(client);
     await waitFor(() => seen.length === 1, 'the feed never opened');
@@ -420,7 +432,7 @@ describe('client: retry of a feed beside what else opens it', () => {
     ]) {
       state.opens = [];
       state.codes = [503];
-      const client = await dial(t, url, { hooks, retry: { attempts: 3, ...FAST } });
+      const client = await dial(t, url, { hooks: defineHooks(hooks), retry: { attempts: 3, ...FAST } });
       const { ended } = listen(client);
       await waitFor(() => ended.length > 0, 'the feed never ended');
       await lull(20);
@@ -453,7 +465,11 @@ describe('client: retry of a feed behind a worker', () => {
   it('should bring back the feeds of a page whose worker lost its server', async (t) => {
     const first = await boot(t);
     const worker = workerOf(t, { url: first.url, reconnect: { minDelay: 20, maxDelay: 20, jitter: false } });
-    const page = await dial(t, 'ws://page.test', { worker, retry: { attempts: Infinity, minDelay: 10, maxDelay: 20 } });
+    const page = await dial(t, 'ws://page.test', {
+      transport: ClientEventTransport,
+      worker,
+      retry: { attempts: Infinity, minDelay: 10, maxDelay: 20 },
+    });
     page.on('error', () => {});
     const { handle, seen, ended } = listen(page);
     await waitFor(() => seen.length === 1, 'the feed never opened');
@@ -470,7 +486,7 @@ describe('client: retry of a feed behind a worker', () => {
   it('should tell a page without retry that its subscribe went nowhere', async (t) => {
     const { server, url } = await boot(t);
     const worker = workerOf(t, { url, reconnect: { minDelay: 1000, maxDelay: 1000, jitter: false } });
-    const page = await dial(t, 'ws://page.test', { worker });
+    const page = await dial(t, 'ws://page.test', { transport: ClientEventTransport, worker });
     await server.close();
     const { handle, ended } = listen(page);
     await waitFor(() => ended.length > 0, 'the page was told nothing');

@@ -9,12 +9,13 @@ const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure, RpcServer, WrpcClient, WrpcClientProxy } = require('../../index.js');
+const { defineRouter, procedure, RpcServer, WrpcClient } = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
-const { MemoryBroker, attachBrokerRpc, attachConsumers } = require('../../src/broker/index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { MemoryBroker, attachBrokerRpc, attachConsumers, ClientBrokerTransport } = require('../../src/broker/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 // Registers the client transport.
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { keepAlive } = require('../helpers/wait.js');
@@ -69,7 +70,9 @@ describe('per-call auth over the other carriers', () => {
     const { server, origin } = await bootServer(t, options());
     await signIn(server.rpc);
     const url = `${origin}${server.rpc.basePath}`;
-    await holds(server.rpc, (extra) => connectClient(t, url, { transport: 'sse', logger: false, ...extra }));
+    await holds(server.rpc, (extra) =>
+      connectClient(t, url, { transport: ClientSseTransport, logger: false, ...extra }),
+    );
   });
 
   it('should hold on a WebTransport session', async (t) => {
@@ -79,7 +82,7 @@ describe('per-call auth over the other carriers', () => {
     const acceptor = acceptSessions(server, world.sessions);
     t.after(() => acceptor.stop());
     const wt = { WebTransport: world.WebTransport };
-    await holds(server.rpc, (extra) => connectClient(t, url, { transport: 'wt', wt, ...extra }));
+    await holds(server.rpc, (extra) => connectClient(t, url, { transport: ClientWtTransport, wt, ...extra }));
   });
 
   it("should hold on a broker's RPC binding, which the server's auth reaches", async (t) => {
@@ -92,7 +95,7 @@ describe('per-call auth over the other carriers', () => {
     });
     await signIn(rpc);
     await holds(rpc, (extra) =>
-      connectClient(t, 'broker://p', { transport: 'broker', broker, mode: 'session', ...extra }),
+      connectClient(t, 'broker://p', { transport: ClientBrokerTransport, broker, mode: 'session', ...extra }),
     );
   });
 
@@ -118,6 +121,7 @@ describe('per-call auth over the other carriers', () => {
     };
     const page = async (token) => {
       const client = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
         worker,
         heartbeat: false,
         reconnect: false,

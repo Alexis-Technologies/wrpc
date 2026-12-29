@@ -1,7 +1,7 @@
 'use strict';
 
 // RpcServer.attach / attachChannel (@alexify/wrpc/webrtc) end to end: a WrpcClient over a raw
-// data channel (transport: 'webrtc', channel) against an ordinary
+// data channel (transport: ClientRtcTransport, channel) against an ordinary
 // RpcServer — the attachPort of WebRTC. Fake channels from
 // tests/webrtc/raw-channel.js, negotiated by hand the way an application on
 // this level does its own signaling; a factory-driven reconnect resumes a
@@ -129,7 +129,7 @@ const boot = async (t, { attach = {}, client: clientOptions = {}, logger = quiet
   const pair = await rawChannelPair(t);
   const attached = attachChannel(rpc, pair.b, attach);
   const client = await WrpcClient.connect('webrtc:server', {
-    transport: 'webrtc',
+    transport: ClientRtcTransport,
     channel: pair.a,
     heartbeat: false,
     reconnect: false,
@@ -232,7 +232,7 @@ describe('attachChannel', () => {
     const attached = [attachChannel(rpc, first.b, { peer: 'p' })];
     let calls = 0;
     const client = await WrpcClient.connect('webrtc:server', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       // The application's own recovery: every re-open negotiates a new pair
       // and attaches its far end — what a real one would do over its signaling.
       channel: async () => {
@@ -289,7 +289,7 @@ describe('attachChannel', () => {
     const attached = attachChannel(rpc, pair.b, { peer: 'dtls' });
     assert.strictEqual(rpc.getClient(attached.id), attached, 'vouched for by default: an RTCDataChannel is DTLS');
     const client = await WrpcClient.connect('webrtc:server', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       channel: pair.a,
       heartbeat: false,
       reconnect: false,
@@ -374,8 +374,7 @@ describe('attach', () => {
     assert.throws(() => rpc.attach(null), TypeError);
   });
 
-  it('should have the client pick the transport registered under the webrtc name', () => {
-    assert.strictEqual(WrpcClient.transport.webrtc, ClientRtcTransport);
+  it('should refuse a server that cannot attach a channel', () => {
     assert.throws(() => attachChannel({}, {}), /server with attach/);
   });
 });

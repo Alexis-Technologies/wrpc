@@ -1,14 +1,16 @@
 import type { Client, HostRequest, RpcServer, Server, ServerTransport } from '../../index.js';
 
+// The client transport: all of this subpath that a browser bundle gets.
+export * from '../client/webtransport.js';
+
 /**
- * `@alexify/wrpc/wt` — the server half of WebTransport (HTTP/3).
+ * `@alexify/wrpc/wt` — WebTransport (HTTP/3): the client transport and, in
+ * Node, the server half.
  *
  * @experimental The whole subpath may change in a minor (see
  * docs/reference/stability.md).
  *
- * The client transport is in the base entry: `connect(url, { transport:
- * ['wt', 'ws'], wt: { serverCertificateHashes } })` needs no import. What a
- * Node server needs is here — and Node has no WebTransport of its own, so
+ * What a Node server needs is here — and Node has no WebTransport of its own, so
  * the implementation is the application's to inject: the sessions a host
  * hands out (`@fails-components/webtransport`, `quico`, or anything with
  * the W3C session shape) are attached to an ordinary `Server`/`RpcServer`,

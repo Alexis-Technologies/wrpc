@@ -176,7 +176,7 @@ flowchart TB
   `{basePath}/events`, or frames arrive in clumps.
 - **WebTransport is UDP.** Its sessions reach the HTTP/3 host on a UDP port,
   not through the HTTP/1.1 proxy in front of the WebSocket: the load balancer
-  needs a UDP (QUIC) listener for it, or the client's `['wt', 'ws']` fallback
+  needs a UDP (QUIC) listener for it, or the client's `[ClientWtTransport, ClientWsTransport]` fallback
   quietly lands every page on the WebSocket. See [Hosting](./wt#hosting).
 - **Compression.** Nothing is compressed unless you turn it on, on any
   wire — a deliberate [performance choice](./performance#compression-is-off-by-default);

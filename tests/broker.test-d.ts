@@ -141,12 +141,16 @@ expectError(broker.attachConsumers(server, memory, {}, { auth: { authz: {} } }))
   const handle = await broker.attachBrokerRpc(server, memory, { service: 'billing', idleTimeout: 60_000 });
   expectType<string>(handle.address);
   expectType<number>(handle.sessions);
-  const client = await connect('broker://billing', { transport: 'broker', broker: memory, mode: 'session' });
+  const client = await connect('broker://billing', {
+    transport: broker.ClientBrokerTransport,
+    broker: memory,
+    mode: 'session',
+  });
   void client;
   const transport = new broker.ClientBrokerTransport('broker://billing');
   expectType<'stateless' | 'session'>(transport.mode);
 })();
-expectError(connect('broker://billing', { transport: 'broker', broker: memory, mode: 'duplex' }));
+expectError(connect('broker://billing', { transport: broker.ClientBrokerTransport, broker: memory, mode: 'duplex' }));
 
 // Per-message compression on the binding: the server option, the client's, and the getter
 expectAssignable<BrokerRpcOptions>({ service: 'x', compression: true, maxMessage: 1 << 20 });

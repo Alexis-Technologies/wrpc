@@ -6,7 +6,7 @@ const timers = require('node:timers/promises');
 
 const { RpcServer } = require('../../src/rpc/core.js');
 const { defineRouter, procedure, WrpcClient } = require('../../index.js');
-const { MemoryBroker, attachBrokerRpc } = require('../../src/broker/index.js');
+const { MemoryBroker, attachBrokerRpc, ClientBrokerTransport } = require('../../src/broker/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { generateKey } = require('../../src/encryption/index.js');
 const { createBrokerSealing, HEADER_SEALED } = require('../../src/broker/sealing.js');
@@ -96,7 +96,7 @@ const boot = async (t, { rpc = {}, attach = {}, broker = new MemoryBroker({ logg
   const token = server.sessions.create(undefined, { user: 'ada' }).token;
   const connect = async (options = {}) => {
     const client = await WrpcClient.connect('broker://calc', {
-      transport: 'broker',
+      transport: ClientBrokerTransport,
       broker,
       heartbeat: false,
       reconnect: false,
@@ -358,7 +358,13 @@ describe('broker encryption', () => {
       /attachBrokerRpc: options: encryption must be \{ keys/,
     );
     const connect = (encryption) =>
-      WrpcClient.connect('broker://calc', { transport: 'broker', broker, encryption, reconnect: false, logger: false });
+      WrpcClient.connect('broker://calc', {
+        transport: ClientBrokerTransport,
+        broker,
+        encryption,
+        reconnect: false,
+        logger: false,
+      });
     await assert.rejects(connect({ keys: 'short' }), /encryption\.keys must be 32 bytes/);
     await assert.rejects(connect({ secure() {}, param: 'wrpc_e' }), /'broker' cannot carry options\.encryption/);
     await timers.setTimeout(1);
@@ -590,7 +596,7 @@ describe('broker encryption', () => {
       });
     }
     const client = await WrpcClient.connect('broker://calc', {
-      transport: 'broker',
+      transport: ClientBrokerTransport,
       broker,
       mode: 'stateless',
       heartbeat: false,

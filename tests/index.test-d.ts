@@ -2,14 +2,14 @@ import { expectAssignable, expectError, expectType } from 'tsd';
 import { trace as otelTrace } from '@opentelemetry/api';
 import * as wrpc from '../index.js';
 import { ConfigError, ArgumentError } from '../index.js';
+import { defineHooks } from '../src/client/hooks.js';
 import type { ErrorCode } from '../index.js';
 
-// A type only: the wt transport is reached through WrpcClient.transport.wt.
+// The wt transport is its own subpath's (tests/wt.test-d.ts), never the main entry's.
 expectError(wrpc.ClientWtTransport);
 import type {
   Emitter,
   WrpcClient,
-  WrpcClientProxy,
   WrpcClientOptions,
   WrpcError,
   Server,
@@ -34,7 +34,8 @@ import type { Engine, EngineConnectionSource } from '../src/engine/index.js';
 
 expectType<typeof Emitter>(wrpc.Emitter);
 expectType<typeof WrpcClient>(wrpc.WrpcClient);
-expectType<typeof WrpcClientProxy>(wrpc.WrpcClientProxy);
+// The worker's half is its own subpath's (tests/worker.test-d.ts).
+expectError(wrpc.WrpcClientProxy);
 // The `event` transport's worker: a ServiceWorker, a SharedWorker (through
 // its port), a dedicated Worker or a raw MessagePort.
 expectAssignable<WrpcClientOptions>({ worker: {} as ServiceWorker });
@@ -50,7 +51,6 @@ expectAssignable<WrpcClientOptions>({ worker: () => undefined });
 expectAssignable<wrpc.WorkerSource>({} as SharedWorker);
 expectAssignable<wrpc.WorkerTarget>({} as Worker);
 expectError<WrpcClientOptions>({ worker: () => 'sw.js' });
-expectType<WrpcClientProxy>(new wrpc.WrpcClientProxy({ url: 'wss://api.example.com', callTimeout: 7000 }));
 expectType<typeof WrpcError>(wrpc.WrpcError);
 expectType<typeof Server>(wrpc.Server);
 expectType<typeof RpcServer>(wrpc.RpcServer);
@@ -415,7 +415,10 @@ expectAssignable<wrpc.Compressor>({
 });
 expectError<wrpc.Compressor>({ encode: (b: Uint8Array) => b, decode: (b: Uint8Array) => b });
 expectAssignable<wrpc.CompressionOptions>({ threshold: 2048 });
-expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: 'wt', compression: true });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
+  transport: wrpc.ClientWsTransport,
+  compression: true,
+});
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { compression: { threshold: 4096 } } });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ wt: { maxBackpressure: 0 } });
 // The marks the ws transport paces its writers by, on connect() and on the
@@ -434,7 +437,6 @@ expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: Infinity }
 expectError<wrpc.RpcServerOptions>({ router, maxOutboundStreams: '16' });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: 8 });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: true });
-expectAssignable<wrpc.WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: '1mb' } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ compression: 'zstd' });
 // A platform codec by name, or built with its own level — the name lives under `codec`
@@ -540,11 +542,12 @@ expectError(wrpc.ServerEventTransport);
 // ...but their types stay usable through the static registries
 declare const clientWs: ClientTransport;
 expectType<boolean>(clientWs.active);
-expectType<ClientTransport>(new wrpc.WrpcClient.transport.ws('ws://localhost'));
-// The worker transport is a constructor like the others (one per connect);
-// the deprecated class-level singleton is still typed.
-expectType<ClientTransport>(new wrpc.WrpcClient.transport.event('local:idb'));
-expectType<ClientTransport>(wrpc.WrpcClient.transport.event.getInstance('local:idb'));
+// The transports a url's scheme picks are the main entry's, as classes
+expectAssignable<ClientTransport>(new wrpc.ClientWsTransport('ws://localhost'));
+expectType<'ws'>(wrpc.ClientWsTransport.kind);
+expectType<string>(new wrpc.ClientWsTransport('ws://localhost').protocol);
+expectAssignable<ClientTransport>(new wrpc.ClientHttpTransport('http://localhost'));
+expectType<'http'>(wrpc.ClientHttpTransport.kind);
 declare const httpTransport: ServerHttpTransport;
 expectType<Record<string, string>>(httpTransport.getCookies());
 expectType<boolean>(httpTransport.responded);
@@ -968,7 +971,26 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
 });
 
 // Transport fallback list
-expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: ['ws', 'sse', 'http'] });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
+  transport: [wrpc.ClientWsTransport, wrpc.ClientHttpTransport],
+});
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: wrpc.ClientHttpTransport });
+// A name, which is what a transport was before 5.0
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: 'http' });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: ['ws', 'http'] });
+// An application's own: whatever has the four methods
+class OwnTransport {
+  static readonly kind = 'own';
+  async open(): Promise<void> {}
+  close(): void {}
+  write(data: string): boolean {
+    return data.length > 0;
+  }
+  on(): void {}
+}
+expectAssignable<wrpc.ClientTransportClass>(OwnTransport);
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: [OwnTransport, wrpc.ClientWsTransport] });
+expectError<wrpc.ClientTransportClass>(class {});
 
 // Wire codec
 expectAssignable<wrpc.WrpcCodec>({ encode: (packet) => JSON.stringify(packet), decode: (text) => JSON.parse(text) });
@@ -1132,7 +1154,7 @@ expectError(wrpc.readHandshake(upgradeRequest, { metaMaxBytes: '4096' }));
 
 // How a client transport carries `options.encryption`: the static the client
 // checks before anything opens, and the field a session transport sets.
-expectType<boolean | 'request' | 'keys' | undefined>(wrpc.WrpcClient.transport.wt.encrypts);
+expectType<boolean | 'request' | 'keys' | undefined>(wrpc.ClientWsTransport.encrypts);
 expectAssignable<object | null | undefined>(clientWs.encryption);
 
 // The protocol revision of a connection, on both ends and on the server.
@@ -1291,14 +1313,14 @@ hookedClient.addHook('onConnect', async (client, { reconnected }) => {
 expectError(hookedClient.addHook('onRequets', async () => {}));
 expectError(hookedClient.addHook('onSend', async () => 1));
 expectAssignable<WrpcClientOptions>({
-  hooks: {
+  hooks: defineHooks({
     onSend: [(_context, _head, payload) => (typeof payload === 'string' ? payload : undefined)],
     preParsing: async (_context, raw) => raw,
     onDisconnect: (_client, { reconnecting }) => reconnecting,
-  },
+  }),
   eventOrder: { in: 'event', out: (name) => (name === 'cursor/move' ? null : name), limit: 10, drop: 'old' },
 });
 expectError<WrpcClientOptions>({ eventOrder: { drop: 'newest' } });
 const bothEnds = async (context: { role: string; method: string | null }) => void [context.role, context.method];
-expectAssignable<WrpcClientOptions>({ hooks: { onRequest: bothEnds } });
+expectAssignable<WrpcClientOptions>({ hooks: defineHooks({ onRequest: bothEnds }) });
 expectAssignable<wrpc.RpcServerOptions>({ router, hooks: { onRequest: bothEnds } });

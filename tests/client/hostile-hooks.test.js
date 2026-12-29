@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const timers = require('node:timers/promises');
 
 const { WrpcClient, defineRouter, procedure, tracked } = require('../../index.js');
+const { defineHooks } = require('../../src/client/hooks.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
 
@@ -55,6 +56,7 @@ for (const [name, address] of [
       const served = router();
       const client = await connectClient(t, address(await bootServer(t, { router: served })), {
         callTimeout: 60,
+        hooks: defineHooks(),
         ...options,
       });
       // What load() would answer, which is a call of 60 ms as any other: a busy machine took longer.
@@ -117,7 +119,13 @@ describe('a feed behind a hook that never settles', () => {
   it('should end with a 408, on the connection after as well, and not go quiet', async (t) => {
     const { url, server } = await bootServer(t, { router: router() });
     const reconnect = { minDelay: 1, maxDelay: 2 };
-    const client = await WrpcClient.connect(url, { callTimeout: 150, heartbeat: false, logger: false, reconnect });
+    const client = await WrpcClient.connect(url, {
+      hooks: defineHooks(),
+      callTimeout: 150,
+      heartbeat: false,
+      logger: false,
+      reconnect,
+    });
     t.after(() => void client.close());
     await client.load('u');
     let stuck = true;
@@ -145,10 +153,13 @@ describe('a feed behind a hook that never settles', () => {
 describe('observerTimeout', () => {
   it('should be a number of milliseconds or Infinity, on either end', async (t) => {
     for (const observerTimeout of [-1, 1.5, '1000', null, NaN]) {
-      await assert.rejects(connectClient(t, 'ws://127.0.0.1:1', { observerTimeout, logger: false }), {
-        code: 'ALX_ERR_CONFIG',
-        message: /observerTimeout/,
-      });
+      await assert.rejects(
+        connectClient(t, 'ws://127.0.0.1:1', { hooks: defineHooks(), observerTimeout, logger: false }),
+        {
+          code: 'ALX_ERR_CONFIG',
+          message: /observerTimeout/,
+        },
+      );
       await assert.rejects(bootServer(t, { router: router(), observerTimeout }), {
         code: 'ALX_ERR_CONFIG',
         message: /observerTimeout/,
@@ -161,7 +172,7 @@ describe('observerTimeout', () => {
     const client = await connectClient(t, url, {
       callTimeout: 20,
       observerTimeout: 2 ** 31,
-      hooks: { onError: never },
+      hooks: defineHooks({ onError: never }),
     });
     assert.equal(await settledIn(client.call('u/hang', {}), 200), null);
   });

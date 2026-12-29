@@ -47,7 +47,7 @@
     let client;
     try {
       client = await wrpc.connect(`https://127.0.0.1:${h3Port}/api`, {
-        transport: 'wt',
+        transport: wrpc.ClientWtTransport,
         wt: { serverCertificateHashes: [{ algorithm: 'sha-256', value: hashBytes }] },
         connectTimeout: 4000,
         reconnect: { retries: 2 },

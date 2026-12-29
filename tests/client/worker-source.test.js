@@ -13,8 +13,8 @@ const assert = require('node:assert/strict');
 
 const { WrpcClient } = require('../../src/client.js');
 const { waitFor, keepAlive } = require('../helpers/wait.js');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 
-const EventTransport = WrpcClient.transport.event;
 const noop = () => {};
 
 // A worker's proxy as a page sees it, while it lives: the first pong of a
@@ -80,7 +80,7 @@ describe('the worker a page dials', () => {
       const workers = [fakeWorker('first'), fakeWorker('second')];
       closeAll(t, ...workers);
       let asked = 0;
-      const transport = new EventTransport('worker://source');
+      const transport = new ClientEventTransport('worker://source');
       const worker = () => workers[asked++];
       await transport.open({ worker });
       assert.deepStrictEqual([asked, transport.active, workers[0].control], [1, true, ['wrpc:connect']]);
@@ -95,14 +95,14 @@ describe('the worker a page dials', () => {
     it('should wait for an async function, and dial a worker handed over as it is without a turn of the loop', async (t) => {
       const [later, plain] = [fakeWorker('later'), fakeWorker('plain')];
       closeAll(t, later, plain);
-      const asynchronous = new EventTransport('worker://async');
+      const asynchronous = new ClientEventTransport('worker://async');
       const opening = asynchronous.open({ worker: async () => later });
       assert.strictEqual(later.control.length, 0);
       await opening;
       assert.deepStrictEqual(later.control, ['wrpc:connect']);
       asynchronous.close();
       // As it always did: the connect is posted before open() gives its promise back.
-      const direct = new EventTransport('worker://plain');
+      const direct = new ClientEventTransport('worker://plain');
       const done = direct.open({ worker: plain });
       assert.deepStrictEqual([plain.control, direct.active], [['wrpc:connect'], true]);
       await done;
@@ -115,7 +115,7 @@ describe('the worker a page dials', () => {
       const worker = fakeWorker('late');
       closeAll(t, worker);
       const answers = [null, undefined, worker];
-      const transport = new EventTransport('worker://nobody');
+      const transport = new ClientEventTransport('worker://nobody');
       const source = () => answers.shift();
       for (let i = 0; i < 2; i++) {
         await assert.rejects(transport.open({ worker: source }), {
@@ -129,7 +129,7 @@ describe('the worker a page dials', () => {
       assert.deepStrictEqual([transport.active, worker.control], [true, ['wrpc:connect']]);
       transport.close();
       // No worker at all stays what it was: a mistake where the client is made.
-      await assert.rejects(new EventTransport('worker://none').open({}), { name: 'ConfigError' });
+      await assert.rejects(new ClientEventTransport('worker://none').open({}), { name: 'ConfigError' });
     });
 
     // The connect deadline terminates the transport, which had nothing open
@@ -139,7 +139,7 @@ describe('the worker a page dials', () => {
       const worker = fakeWorker('late');
       closeAll(t, worker);
       let answer = null;
-      const transport = new EventTransport('worker://slow');
+      const transport = new ClientEventTransport('worker://slow');
       let opened = 0;
       transport.on('open', () => opened++);
       const opening = transport.open({ worker: () => new Promise((resolve) => void (answer = resolve)) });
@@ -154,6 +154,7 @@ describe('the worker a page dials', () => {
       closeAll(t, worker);
       let answer = null;
       const connecting = WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
         worker: () => new Promise((resolve) => void (answer = resolve)),
         connectTimeout: 30,
         reconnect: false,
@@ -170,6 +171,7 @@ describe('the worker a page dials', () => {
       closeAll(t, ...workers);
       let asked = 0;
       const client = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
         worker: () => workers[Math.min(asked++, 1)],
         heartbeat: { interval: 15, timeout: 30 },
         reconnect: { minDelay: 5, maxDelay: 5 },
@@ -195,7 +197,12 @@ describe('the worker a page dials', () => {
       const [old, next] = [fakeWorker('v1', 'activated'), fakeWorker('v2', 'activating')];
       closeAll(t, old, next);
       const container = controlledBy(t, old);
-      const client = await WrpcClient.connect('ws://page.test', { worker: old, ...quick, logger: false });
+      const client = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
+        worker: old,
+        ...quick,
+        logger: false,
+      });
       client.on('error', noop);
       t.after(() => client.close());
       let closes = 0;
@@ -221,7 +228,12 @@ describe('the worker a page dials', () => {
       const [old, next] = [fakeWorker('v1', 'activated'), fakeWorker('v2', 'activated')];
       closeAll(t, old, next);
       const container = controlledBy(t, old);
-      const client = await WrpcClient.connect('ws://page.test', { worker: old, ...quick, logger: false });
+      const client = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
+        worker: old,
+        ...quick,
+        logger: false,
+      });
       const failures = [];
       client.on('error', (error) => failures.push(error));
       t.after(() => client.close());
@@ -244,7 +256,7 @@ describe('the worker a page dials', () => {
       const [old, gone] = [fakeWorker('v1', 'redundant'), fakeWorker('v2', 'redundant')];
       closeAll(t, old, gone);
       controlledBy(t, gone);
-      await assert.rejects(new EventTransport('worker://gone').open({ worker: old }), {
+      await assert.rejects(new ClientEventTransport('worker://gone').open({ worker: old }), {
         message: 'Worker not available',
       });
       assert.deepStrictEqual([old.control, gone.control], [[], []]);
@@ -254,7 +266,7 @@ describe('the worker a page dials', () => {
       const [old, next] = [fakeWorker('v1', 'redundant'), fakeWorker('v2', 'activated')];
       closeAll(t, old, next);
       controlledBy(t, next);
-      const transport = new EventTransport('worker://stale');
+      const transport = new ClientEventTransport('worker://stale');
       await transport.open({ worker: () => old });
       assert.deepStrictEqual([old.control, next.control], [[], ['wrpc:connect']]);
       transport.close();
@@ -263,7 +275,7 @@ describe('the worker a page dials', () => {
     it('should take its listener off when it closes, and listen to one worker at a time', async (t) => {
       const worker = fakeWorker('v1', 'activated');
       closeAll(t, worker);
-      const transport = new EventTransport('worker://listener');
+      const transport = new ClientEventTransport('worker://listener');
       await transport.open({ worker });
       assert.strictEqual(worker.listeners.size, 1);
       transport.close();
@@ -289,7 +301,7 @@ describe('the worker a page dials', () => {
       closeAll(t, dedicated, port);
       controlledBy(t, fakeWorker('controller', 'activated'));
       for (const worker of [dedicated, shared]) {
-        const transport = new EventTransport('worker://plain');
+        const transport = new ClientEventTransport('worker://plain');
         await transport.open({ worker });
         assert.strictEqual(transport.active, true);
         transport.close();
@@ -305,6 +317,7 @@ describe('the worker a page dials', () => {
       closeAll(t, old, next);
       const container = controlledBy(t, old);
       const client = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
         worker: old,
         heartbeat: false,
         reconnect: { minDelay: 5, maxDelay: 5 },
@@ -335,8 +348,16 @@ describe('the worker a page dials', () => {
       const fine = fakeWorker('fine');
       closeAll(t, broken, fine);
       const options = { heartbeat: false, reconnect: false, logger: false };
-      const first = await WrpcClient.connect('ws://page.test', { worker: broken, ...options });
-      const second = await WrpcClient.connect('ws://page.test', { worker: fine, ...options });
+      const first = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
+        worker: broken,
+        ...options,
+      });
+      const second = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
+        worker: fine,
+        ...options,
+      });
       t.after(() => {
         first.close();
         second.close();
@@ -347,7 +368,7 @@ describe('the worker a page dials', () => {
     });
 
     it('should say nothing before a worker was dialled', () => {
-      const transport = new EventTransport('worker://unopened');
+      const transport = new ClientEventTransport('worker://unopened');
       transport.online();
       transport.offline();
       assert.strictEqual(transport.active, false);

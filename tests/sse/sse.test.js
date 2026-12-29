@@ -5,7 +5,7 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { Server, WrpcClient, defineRouter, procedure, createEventStream, tracked } = require('../../index.js');
-const { SseParser, CHANNEL_HEADER } = require('../../src/sse/index.js');
+const { SseParser, CHANNEL_HEADER, ClientSseTransport } = require('../../src/sse/index.js');
 const { waitFor } = require('../helpers/wait.js');
 const { splitChannelRef } = require('../../src/sse/constants.js');
 
@@ -270,7 +270,7 @@ describe('sse transport', () => {
       let port = 0;
       ({ server, port } = await createServer());
       client = await WrpcClient.connect(`http://127.0.0.1:${port}/api`, {
-        transport: 'sse',
+        transport: ClientSseTransport,
         heartbeat: false,
         headers: { 'X-App-Version': '7.7' },
       });

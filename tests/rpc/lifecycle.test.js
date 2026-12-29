@@ -10,12 +10,17 @@ const binary = require('@alexify/protoarray/binary');
 const { Schema } = require('@alexify/metaschema');
 
 const { defineRouter } = require('../../index.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { attachConsumers } = require('../../src/broker/index.js');
-const { createWorkers, serveWorker } = require('../../src/worker/index.js');
+const {
+  createWorkers,
+  serveWorker,
+  ClientWorkerTransport,
+  ClientEventTransport,
+} = require('../../src/worker/index.js');
 const { createAuthGate } = require('../../src/auth/gate.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
@@ -56,7 +61,7 @@ const overThreads = async (t, options, mode) => {
   const workers = createWorkers({ life: serveWorker({ rpc: server.rpc }) }, { logger: false });
   t.after(() => workers.close());
   await workers.start();
-  return connectClient(t, 'worker://life', { transport: 'worker', workers, mode });
+  return connectClient(t, 'worker://life', { transport: ClientWorkerTransport, workers, mode });
 };
 
 const carriers = {
@@ -122,7 +127,7 @@ const carriers = {
     bytes: false,
     async open(t, options) {
       const { origin } = await bootServer(t, options);
-      return overClient(await connectClient(t, `${origin}/api`, { transport: 'sse' }));
+      return overClient(await connectClient(t, `${origin}/api`, { transport: ClientSseTransport }));
     },
   },
   "a worker's port": {
@@ -133,7 +138,7 @@ const carriers = {
           if (message?.type === 'wrpc:connect') server.rpc.attachPort(transfer[0]);
         },
       };
-      return overClient(await connectClient(t, 'local:bridge', { transport: 'event', worker }));
+      return overClient(await connectClient(t, 'local:bridge', { transport: ClientEventTransport, worker }));
     },
   },
   'another thread, a session': {
@@ -170,7 +175,7 @@ const carriers = {
       const acceptor = acceptSessions(server, world.sessions);
       t.after(() => acceptor.stop());
       const wt = { WebTransport: world.WebTransport };
-      return overClient(await connectClient(t, url, { transport: 'wt', wt }));
+      return overClient(await connectClient(t, url, { transport: ClientWtTransport, wt }));
     },
   },
   'a WebRTC peer': {

@@ -88,14 +88,15 @@ about where a limit lies is very much wanted.
 
 | Version | Supported |
 | --- | --- |
-| `4.x` (the latest published minor) | ✔ security fixes |
-| `3.x` | ✖ not supported — upgrade to `4.x` ("Upgrading from 3.1" in the [CHANGELOG](./CHANGELOG.md) lists every breaking change; what 4.0 added to the wire is negotiated or opted into, so the ends upgrade in any order) |
-| `2.x` | ✖ not supported — upgrade to `4.x` ("Upgrading from 2.2" and "Upgrading from 3.1" in the [CHANGELOG](./CHANGELOG.md)) |
-| `1.x` | ✖ not supported — upgrade to `4.x` (the [migration notes](./CHANGELOG.md) list every breaking change) |
+| `5.x` (the latest published minor) | ✔ security fixes |
+| `4.x` | ✖ not supported — upgrade to `5.x` ("Upgrading from 4.2" in the [CHANGELOG](./CHANGELOG.md) lists every breaking change, all of them on the client; the wire has not changed, so the ends upgrade in any order) |
+| `3.x` | ✖ not supported — upgrade to `5.x` ("Upgrading from 3.1" and "Upgrading from 4.2" in the [CHANGELOG](./CHANGELOG.md); what 4.0 added to the wire is negotiated or opted into, so the ends upgrade in any order) |
+| `2.x` | ✖ not supported — upgrade to `5.x` ("Upgrading from 2.2", "Upgrading from 3.1" and "Upgrading from 4.2" in the [CHANGELOG](./CHANGELOG.md)) |
+| `1.x` | ✖ not supported — upgrade to `5.x` (the [migration notes](./CHANGELOG.md) list every breaking change) |
 | Older releases | ✖ upgrade to the latest |
 
-There is no maintenance branch for an older major: 3.0 and 4.0 changed the
-JavaScript API and kept every older peer on the wire, and the 4.x line is
+There is no maintenance branch for an older major: 3.0, 4.0 and 5.0 changed
+the JavaScript API and kept every older peer on the wire, and the 5.x line is
 where every fix lands.
 
 The wire protocol carries its own compatibility promise

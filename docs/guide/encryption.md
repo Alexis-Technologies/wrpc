@@ -147,7 +147,7 @@ A broker keeps what it carries. The same option, on every binding:
 const encryption = { keys: process.env.WRPC_BROKER_KEY };
 
 await attachBrokerRpc(server, broker, { service: 'billing', encryption });
-const client = await connect('broker://billing', { transport: 'broker', broker, encryption });
+const client = await connect('broker://billing', { transport: ClientBrokerTransport, broker, encryption });
 
 createPublisher(server, broker, table, { encryption });
 brokerFeed(broker, 'orders', { encryption });

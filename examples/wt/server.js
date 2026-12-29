@@ -2,7 +2,7 @@
 
 // A wrpc server on WebSocket AND WebTransport at once: the ordinary Server
 // on TCP (HTTP/1.1 for the page and the REST routes, WebSocket for the
-// fallback), an HTTP/3 host on UDP for `transport: 'wt'` — both attached to
+// fallback), an HTTP/3 host on UDP for `ClientWtTransport` — both attached to
 // ONE RpcServer, so a WebTransport tab and a WebSocket tab share the room.
 //
 //   node scripts/wt-cert.js certs      # once: a 13-day ECDSA certificate + its hash

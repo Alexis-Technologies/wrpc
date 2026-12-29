@@ -7,7 +7,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { RpcServer, WrpcClient, defineRouter, procedure } = require('../../index.js');
+const { RpcServer, WrpcClient, defineRouter, procedure, ClientHttpTransport } = require('../../index.js');
 const { isCodec } = require('../../src/utils.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { suiteScope } = require('../helpers/scope.js');
@@ -202,7 +202,7 @@ describe('codec', () => {
     });
 
     it('should be spoken end to end by the http client transport', async (t) => {
-      const client = await connectClient(t, base, { transport: 'http', codec: toyCodec() });
+      const client = await connectClient(t, base, { transport: ClientHttpTransport, codec: toyCodec() });
       await client.load('chat');
       assert.deepStrictEqual(await client.api.chat.send({ text: 'h' }), { echoed: 'h' });
     });
@@ -356,7 +356,7 @@ describe('codec.rest', () => {
 
     it('should round-trip a mapped call through the client codec', async (t) => {
       const clientCodec = toyRestCodec();
-      const client = await connectClient(t, base, { transport: 'http', codec: clientCodec });
+      const client = await connectClient(t, base, { transport: ClientHttpTransport, codec: clientCodec });
       await client.load('projects');
       const created = await client.api.projects.create({ params: { orgId: '7' }, body: { name: 'B' } });
       assert.deepStrictEqual(created, { orgId: '7', name: 'B' });
@@ -365,7 +365,7 @@ describe('codec.rest', () => {
     });
 
     it('should decode a wire error into WrpcError with code and details', async (t) => {
-      const client = await connectClient(t, base, { transport: 'http', codec: toyRestCodec() });
+      const client = await connectClient(t, base, { transport: ClientHttpTransport, codec: toyRestCodec() });
       await client.load('projects');
       await assert.rejects(client.api.projects.boom({ params: { id: '1' } }), (error) => {
         assert.strictEqual(error.code, 404);
@@ -384,8 +384,7 @@ describe('codec.rest', () => {
       return { status: 200, text: async () => 'null', arrayBuffer: async () => new ArrayBuffer(0) };
     };
     t.after(() => void (globalThis.fetch = realFetch));
-    const HttpTransport = WrpcClient.transport.http;
-    const transport = new HttpTransport('http://x/api');
+    const transport = new ClientHttpTransport('http://x/api');
     // The mirror of the server's mode-blind bug: a PACKET codec on the
     // transport must not stamp its contentType onto a JSON REST-leg body.
     transport.codec = toyCodec();

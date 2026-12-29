@@ -9,12 +9,11 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { WrpcClient } = require('../../src/client.js');
 const { waitFor } = require('../helpers/wait.js');
 const { KIB, MIB } = require('../helpers/streams.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 
-const EventTransport = WrpcClient.transport.event;
 const PACE_PING = { type: 'ping', pace: true };
 
 // A page's transport and the far end of its port, held by the test: what
@@ -26,7 +25,7 @@ const dial = async (t, options = {}) => {
       far = transfer[0];
     },
   };
-  const transport = new EventTransport('fake://worker');
+  const transport = new ClientEventTransport('fake://worker');
   if (options.codec) transport.codec = options.codec;
   if (options.negotiated) transport.negotiated = options.negotiated;
   const state = { transport, posted: [], drains: 0, messages: [] };

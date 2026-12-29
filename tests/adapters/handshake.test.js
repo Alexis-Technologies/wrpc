@@ -10,14 +10,15 @@ const http = require('node:http');
 const timers = require('node:timers/promises');
 
 const { defineRouter, procedure, WrpcClient, RpcServer } = require('../../index.js');
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { wrpcFastify } = require('../../src/adapters/fastify.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { browserBuild } = require('../interop/peers.js');
 const { optional, requireUws } = require('./boots.js');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 
 const uws = requireUws();
 const fastify = optional('fastify');
@@ -185,14 +186,21 @@ describe('context.request inside fastify', () => {
       const rest = await fetch(`${origin}/api/me`, { headers: { authorization: 'Bearer grace' } });
       assert.equal(await rest.json(), 'grace');
       assert.equal((await fetch(`${origin}/api/me`)).status, 401);
-      const stream = await connect(t, `${origin}/api`, { transport: 'sse', headers: { authorization: 'Bearer ada' } });
+      const stream = await connect(t, `${origin}/api`, {
+        transport: ClientSseTransport,
+        headers: { authorization: 'Bearer ada' },
+      });
       assert.equal(await stream.call('me/who'), 'ada');
 
       const world = createFakeWt();
       const acceptor = acceptSessions(app.wrpc, world.sessions);
       t.after(() => acceptor.stop());
       const wt = { WebTransport: world.WebTransport };
-      const session = await connect(t, url, { transport: 'wt', wt, headers: { authorization: 'Bearer ada' } });
+      const session = await connect(t, url, {
+        transport: ClientWtTransport,
+        wt,
+        headers: { authorization: 'Bearer ada' },
+      });
       assert.equal(await session.call('me/who'), 'ada');
     },
   );
@@ -438,7 +446,7 @@ describe('context.request inside fastify', () => {
         server.rpc.attachPort(transfer[0], { hostRequest: { user: 'signalled' } });
       },
     };
-    const page = await connectClient(t, 'local:bridge', { transport: 'event', worker });
+    const page = await connectClient(t, 'local:bridge', { transport: ClientEventTransport, worker });
     assert.equal(await page.call('u/run'), 'signalled');
   });
 });
@@ -478,7 +486,7 @@ describe('the route of a handshake', () => {
         const { app, url } = await boot(t, { router: whoami(), handshake, ...options });
         const acceptor = acceptSessions(app.wrpc, world.sessions);
         await connect(t, url);
-        const session = await connect(t, url, { transport: 'wt', wt });
+        const session = await connect(t, url, { transport: ClientWtTransport, wt });
         assert.deepEqual(seen, expected);
         await session.close();
         await acceptor.stop();
@@ -499,14 +507,18 @@ describe('the route of a handshake', () => {
     const acceptor = acceptSessions(app.wrpc, world.sessions, { logger: log.writer });
     t.after(() => acceptor.stop());
     const wt = { WebTransport: world.WebTransport };
-    const refused = await connect(t, url, { transport: 'wt', wt });
+    const refused = await connect(t, url, { transport: ClientWtTransport, wt });
     await waitFor(() => !refused.active, 'the session was not closed');
     assert.equal(app.wrpc.clients.size, 0);
     assert.deepEqual([log.find('wt.refused').status, log.find('wt.refused').reason], [401, 'host']);
     // Handshakes that run side by side are each their own request.
     const sessions = await Promise.all(
       Array.from({ length: 10 }, (_, i) =>
-        connect(t, url, { transport: 'wt', wt, headers: { authorization: i % 2 ? 'Bearer ada' : 'Bearer grace' } }),
+        connect(t, url, {
+          transport: ClientWtTransport,
+          wt,
+          headers: { authorization: i % 2 ? 'Bearer ada' : 'Bearer grace' },
+        }),
       ),
     );
     const names = await Promise.all(sessions.map((session) => session.call('me/who')));

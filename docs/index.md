@@ -26,7 +26,7 @@ features:
   # Row 1 — one router, every web transport
   - icon: ⚡
     title: WebTransport, with a fallback
-    details: HTTP/3 streams with no head-of-line blocking between them and unreliable datagrams for events that may drop — the same router and rooms as your WebSocket clients, and <code>transport&colon; ['wt', 'ws']</code> falls back where a browser has none. Experimental.
+    details: HTTP/3 streams with no head-of-line blocking between them and unreliable datagrams for events that may drop — the same router and rooms as your WebSocket clients, and <code>transport&colon; [ClientWtTransport, ClientWsTransport]</code> falls back where a browser has none. Experimental.
     link: /guide/wt
     linkText: Go HTTP/3
   - icon: 🤝
@@ -99,7 +99,7 @@ features:
     linkText: Type the client
   - icon: 🌍
     title: Node.js and the browser
-    details: One protocol implementation, under 50 KB min+gzip in a browser bundle with no Node builtins — a budget CI enforces — plus one socket for every tab through a Service Worker or a SharedWorker, and TanStack Query bindings at ~1 KB.
+    details: One protocol implementation, under 30 KB min+gzip in a browser bundle with no Node builtins — a budget CI enforces, and what a page does not import it does not download — plus one socket for every tab through a Service Worker or a SharedWorker, and TanStack Query bindings at ~1 KB.
     link: /guide/client
     linkText: Client guide
   - icon: 🔁

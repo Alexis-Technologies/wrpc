@@ -8,15 +8,16 @@ const assert = require('node:assert/strict');
 const timers = require('node:timers/promises');
 const { Readable } = require('node:stream');
 
-const { defineRouter, procedure, WrpcClient } = require('../../index.js');
+const { defineRouter, procedure, WrpcClient, ClientHttpTransport, ClientWsTransport } = require('../../index.js');
 const { wrpcFastify } = require('../../src/adapters/fastify.js');
 require('../../src/sse/client.js'); // registers the 'sse' transport
 const { bearerTransport } = require('../../src/auth/index.js');
-const { acceptSessions } = require('../../src/webtransport/index.js');
+const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
 const { buildBoots, optional } = require('./boots.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 
 const fastify = optional('fastify');
 const caseOptions = { skip: fastify ? false : 'fastify unavailable' };
@@ -464,7 +465,7 @@ describe('an incident, from its first minute to its last', () => {
     let token = 'one';
     let refreshed = 0;
     const client = await WrpcClient.connect(`ws://127.0.0.1:${app.server.address().port}/api`, {
-      transport: ['ws', 'http'],
+      transport: [ClientWsTransport, ClientHttpTransport],
       reconnect: { retries: 1, minDelay: 1, maxDelay: 2 },
       heartbeat: false,
       logger: false,
@@ -559,7 +560,7 @@ describe('RPC switched off', () => {
         calling.send({ type: 'call', id: '0', method: 'items/slow' });
         await waitFor(() => calling.answers.length === 1);
         // The uws engine alone cannot stream a response: no SSE there.
-        const options = { transport: 'sse', reconnect: false, heartbeat: false, logger: false };
+        const options = { transport: ClientSseTransport, reconnect: false, heartbeat: false, logger: false };
         const events = entry.name === 'Server + uws engine' ? null : await WrpcClient.connect(base, options);
         t.after(() => void events?.close());
         if (events !== null) assert.equal(await events.call('items/slow'), 'done');
@@ -614,7 +615,12 @@ describe('RPC switched off', () => {
     const log = recorder();
     const acceptor = acceptSessions(app.wrpc, world.sessions, { logger: log.writer });
     t.after(() => acceptor.stop());
-    const options = { transport: 'wt', wt: { WebTransport: world.WebTransport }, reconnect: false, heartbeat: false };
+    const options = {
+      transport: ClientWtTransport,
+      wt: { WebTransport: world.WebTransport },
+      reconnect: false,
+      heartbeat: false,
+    };
     const open = await WrpcClient.connect('https://127.0.0.1/api', options);
     assert.equal(await open.call('items/slow'), 'done');
     isOn = false;

@@ -19,7 +19,6 @@ const { attachConsumers } = require('./consumers.js');
 const { createPublisher } = require('./publisher.js');
 const { attachBrokerRpc } = require('./rpc/server.js');
 const { createBrokerSealing } = require('./sealing.js');
-// Registers WrpcClient.transport.broker as a side effect.
 const { ClientBrokerTransport } = require('./rpc/client.js');
 const { ArgumentError } = require('../errors.js');
 

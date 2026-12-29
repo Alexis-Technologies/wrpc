@@ -155,7 +155,7 @@ const HEAD_READS = {
   },
   'src/broker/redis/index.js': { 'const entry = buffered.shift();': 'a Deque' },
   'src/broker/tail.js': { 'const entry = reader.queue.shift();': 'a Deque' },
-  'src/client/payloads.js': {
+  'src/protoarray/client-payloads.js': {
     'const offer = this.#offers.shift();':
       'the typed-payload offers of ONE connection whose pong has not come: one per open and per load()',
   },
@@ -586,7 +586,7 @@ describe('the docs', () => {
     // token, its half is "browser" unless the row says "node".
     const shown = (text) => {
       const rows = new Map();
-      const line = /^\| (\S[^|]*?) \| [\d.]+ KB \| \*\*[\d.]+ KB\*\* \| ([\d.]+) KB \|$/gm;
+      const line = /^\| (\S[^|]*?) \| [\d.]+ KB \| \*\*[\d.]+ KB\*\* \| (?:—|\+[\d.]+ KB) \| ([\d.]+) KB \|$/gm;
       for (const match of text.matchAll(line)) {
         const token = match[1].match(/@alexify\/wrpc(\/[\w/]+)?/);
         if (!token) continue;

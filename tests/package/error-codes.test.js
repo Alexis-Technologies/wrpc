@@ -10,7 +10,8 @@ const { readFileSync, readdirSync } = require('node:fs');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { ConfigError, ArgumentError, WrpcError } = require('../../index.js');
+const { ConfigError, ArgumentError, WrpcError, ClientWsTransport } = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { FramingError, TransportError, ClosedError, ProtocolError } = require('../../src/errors.js');
 const { CliError } = require('../../src/cli/types.js');
 const { DeflateError } = require('../../src/deflate/index.js');
@@ -124,7 +125,7 @@ describe('error codes', () => {
   // These threw a bare Error: no code to branch on, and a name that said
   // nothing of what was wrong — the setup, or an argument.
   it('should throw ConfigError or ArgumentError, not a bare Error, for a bad setup or argument', async () => {
-    const { WrpcClient, WrpcClientProxy } = require('../../src/client.js');
+    const { WrpcClient } = require('../../src/client.js');
     const { Emitter } = require('../../src/utils.js');
     const { chunkEncode } = require('../../src/chunks.js');
     const browserChunks = require('../../src/chunks.browser.js');
@@ -134,10 +135,9 @@ describe('error codes', () => {
 
     const connecting = (transport) => async () => WrpcClient.connect('ws://127.0.0.1:1', { transport });
     await assert.rejects(connecting([]), config);
-    await assert.rejects(connecting(['ws', 'event']), config);
-    await assert.rejects(connecting(['ws', 'smoke']), config);
+    await assert.rejects(connecting([ClientWsTransport, ClientEventTransport]), config);
+    await assert.rejects(connecting([ClientWsTransport, 'smoke']), config);
     await assert.rejects(connecting('smoke'), config);
-    const { ws: ClientWsTransport, event: ClientEventTransport } = WrpcClient.transport;
     const client = new WrpcClient('ws://127.0.0.1:1', new ClientWsTransport('ws://127.0.0.1:1'), {
       reconnect: false,
       heartbeat: false,
@@ -164,9 +164,7 @@ describe('error codes', () => {
   // What is gone, what a peer broke and what a carrier gave up on threw a
   // bare Error each: the message was all a caller had to branch on.
   it('should code what is gone, what was ended on purpose, and what a carrier gave up on', async () => {
-    const { WrpcClient } = require('../../src/client.js');
     const { Semaphore } = require('../../src/utils.js');
-    const { ws: ClientWsTransport } = WrpcClient.transport;
     assert.throws(
       () => new ClientWsTransport('ws://127.0.0.1:1').write('{}'),
       (error) => error instanceof ClosedError && error.code === 'ALX_ERR_CLOSED',

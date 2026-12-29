@@ -1,8 +1,8 @@
 'use strict';
 
-// The Node barrel of @alexify/wrpc/wt: the server half of WebTransport.
-// The client transport (`transport: 'wt'`) lives in the base entry; what a
-// server needs is here — the session contract (port.js), the WrpcSocket shim
+// The Node barrel of @alexify/wrpc/wt: the client transport, which is all a
+// browser bundle gets of this subpath (src/client/webtransport.js), and the
+// server half of WebTransport — the session contract (port.js), the WrpcSocket shim
 // over a session (socket.js), attachSession/acceptSessions to hand sessions
 // to an RpcServer, and the adapters that read a host implementation's
 // CONNECT request (fromFails for @fails-components/webtransport, fromQuico
@@ -14,6 +14,7 @@ const { createLoggerWriter } = require('../logging.js');
 const { isWtSession, isWtStream, isWtDatagrams } = require('./port.js');
 const { normalizeCompression } = require('../compression/index.js');
 const { closeQuietly } = require('./channel.js');
+const { ClientWtTransport } = require('../client/webtransport.js');
 const { fromQuico } = require('./quico.js');
 // Requiring it registers ServerTransport.transport.wt — what attachSocket
 // picks for `kind: 'wt'`.
@@ -428,6 +429,7 @@ const failsRequestCallback = async (args) => {
 };
 
 module.exports = {
+  ClientWtTransport,
   attachSession,
   acceptSessions,
   fromFails,

@@ -68,12 +68,13 @@ const bootH3 = async () => {
 // WebSocket clients of the same process reach. Returns what a client needs
 // to dial it, and how to take it down.
 const bootWt = async (server) => {
-  const { acceptSessions } = require('../../src/webtransport/index.js');
-  const { h3, port, WebTransport, serverCertificateHashes } = await bootH3();
+  const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
+  const { h3, port, WebTransport, serverCertificateHashes, hash } = await bootH3();
   const acceptor = acceptSessions(server, h3.sessionStream('/api'));
   return {
     url: `https://127.0.0.1:${port}/api`,
-    options: { transport: 'wt', wt: { WebTransport, serverCertificateHashes } },
+    hash,
+    options: { transport: ClientWtTransport, wt: { WebTransport, serverCertificateHashes } },
     stop: async () => {
       await acceptor.stop();
       await h3.stopServer();
@@ -151,11 +152,11 @@ const connectOver = async (kind, server, { wt, port, ...options } = {}) => {
     return { client, close: () => client.close() };
   }
   if (kind === 'webrtc') {
-    const { attachChannel } = require('../../src/webrtc/index.js');
+    const { attachChannel, ClientRtcTransport } = require('../../src/webrtc/index.js');
     const pair = await rtcPair();
     attachChannel(server.rpc, pair.host);
     const client = await WrpcClient.connect('webrtc:server', {
-      transport: 'webrtc',
+      transport: ClientRtcTransport,
       channel: pair.client,
       reconnect: false,
       ...options,

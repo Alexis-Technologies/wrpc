@@ -364,12 +364,12 @@ On the client, `channel` takes the place of `link`:
 
 ```js
 import { connect } from '@alexify/wrpc';
-import '@alexify/wrpc/webrtc';                       // registers the transport
+import { ClientRtcTransport } from '@alexify/wrpc/webrtc';
 
 const pc = new RTCPeerConnection(config);
 const dc = pc.createDataChannel('wrpc', { negotiated: true, id: 0 });
 // ... your offer/answer exchange ...
-const client = await connect('webrtc:server', { transport: 'webrtc', channel: dc, reconnect: false });
+const client = await connect('webrtc:server', { transport: ClientRtcTransport, channel: dc, reconnect: false });
 ```
 
 The other end is whoever holds the pair of that channel. A Node process
@@ -398,7 +398,7 @@ transport.
 
 ```js
 const client = await connect('webrtc:server', {
-  transport: 'webrtc',
+  transport: ClientRtcTransport,
   channel: async () => {
     const pc = await renegotiate();                  // your signaling, again
     return pc.createDataChannel('wrpc', { negotiated: true, id: 0 });
@@ -531,7 +531,7 @@ new WrpcPeer({
   redial: { retries: 5, minDelay: 500, maxDelay: 10_000 },
   accept: async (from, room, { instance, claims }) => allowed(from),   // gates incoming links
   assertions: { issuer: 'signaling.example' },   // verify and present server-signed tokens; see identity and trust
-  telemetry: { api: otel },   // the peer's server half and its links; see below
+  telemetry: createTelemetry({ api: otel }),   // the peer's server half and its links; see below
 });
 ```
 
@@ -601,11 +601,14 @@ injected on both the client span parents the server span across the
 link — one trace end to end, exactly as between a client and a server.
 
 ```js
+import { createTelemetry } from '@alexify/wrpc/telemetry';
+
+const telemetry = createTelemetry({ api: otel });
 new WrpcPeer({
   router,
   signaler,
-  telemetry: { api: otel },            // the host half: spans, gauges, the rtc instruments
-  client: { telemetry: { api: otel } }, // each link's client half: CLIENT spans, reconnects
+  telemetry,             // the host half: spans, gauges, the rtc instruments
+  client: { telemetry }, // each link's client half: CLIENT spans, reconnects
 });
 ```
 

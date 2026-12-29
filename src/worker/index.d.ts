@@ -1,6 +1,10 @@
+// One connection for every tab: all of this subpath that a browser gets.
+export * from './browser.js';
+
 /**
- * `@alexify/wrpc/worker` — the threads of a server process, described in one
- * place and by name, over `node:worker_threads`. Node-only.
+ * `@alexify/wrpc/worker` in Node — the threads of a server process, described
+ * in one place and by name, over `node:worker_threads`, beside the two classes
+ * a browser gets of this subpath.
  *
  * @experimental The API may change in a minor release.
  */
@@ -24,6 +28,7 @@ import type {
   RpcServer,
   RpcServerOptions,
   WrpcLogger,
+  WrpcTelemetry,
   WrpcTelemetryOptions,
 } from '../../index.js';
 
@@ -212,7 +217,7 @@ export interface Workers extends Emitter, ProcedureWorkers {
 export interface WorkersOptions {
   logger?: WrpcLogger | boolean;
   /** Counts what the groups do (`wrpc.worker.*`); the servers of the threads have options of their own. */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
   /** Where the sessions of the threads' servers are kept; default the memory of the thread that creates the groups. */
   sessions?: SessionStore;
   /**
@@ -335,11 +340,13 @@ export declare class WorkerError extends Error {
 }
 
 /**
- * `WrpcClient.transport.worker`, registered by requiring this subpath: a
- * client of a server in another thread — `connect('worker://cpu', {
- * transport: 'worker', workers })`.
+ * A
+ * client of a server in another **thread** — `connect('worker://cpu', {
+ * transport: ClientWorkerTransport, workers })`. The transport of a page to
+ * the worker that holds its connection is {@link ClientEventTransport}.
  */
 export declare class ClientWorkerTransport extends ClientTransport {
+  static readonly kind: 'worker';
   readonly mode: 'session' | 'stateless';
   open(options?: {
     workers: Workers | RemoteWorkers | WorkerPoolLike;

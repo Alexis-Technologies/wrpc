@@ -1,6 +1,6 @@
 {
   "name": "@alexify/wrpc",
-  "version": "4.2.1",
+  "version": "5.0.0",
   "description": "wRPC (Web RPC): a fast, zero-dependency RPC protocol for Node.js and browsers - one router over WebSocket, HTTP, SSE, REST, WebTransport and WebRTC, plus message brokers - typed client, subscriptions, rooms, cluster, binary streams, compression and encryption",
   "type": "commonjs",
   "main": "index.js",
@@ -65,6 +65,12 @@
       ],
       "auth/gate": [
         "./src/auth/gate.d.ts"
+      ],
+      "hooks": [
+        "./src/client/hooks.d.ts"
+      ],
+      "telemetry": [
+        "./src/telemetry/client.d.ts"
       ],
       "deflate": [
         "./src/deflate/index.d.ts"
@@ -162,6 +168,14 @@
       "types": "./src/auth/gate.d.ts",
       "default": "./src/auth/gate.js"
     },
+    "./hooks": {
+      "types": "./src/client/hooks.d.ts",
+      "default": "./src/client/hooks.js"
+    },
+    "./telemetry": {
+      "types": "./src/telemetry/client.d.ts",
+      "default": "./src/telemetry/client.js"
+    },
     "./deflate": {
       "types": "./src/deflate/index.d.ts",
       "default": "./src/deflate/index.js"
@@ -183,6 +197,10 @@
       "default": "./src/webrtc/index.js"
     },
     "./wt": {
+      "browser": {
+        "types": "./src/client/webtransport.d.ts",
+        "default": "./src/client/webtransport.js"
+      },
       "types": "./src/webtransport/index.d.ts",
       "default": "./src/webtransport/index.js"
     },
@@ -191,6 +209,10 @@
       "default": "./src/protoarray/index.js"
     },
     "./worker": {
+      "browser": {
+        "types": "./src/worker/browser.d.ts",
+        "default": "./src/worker/browser.js"
+      },
       "types": "./src/worker/index.d.ts",
       "default": "./src/worker/index.js"
     },

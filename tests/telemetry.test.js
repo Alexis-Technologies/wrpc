@@ -13,7 +13,7 @@ const {
 } = require('@opentelemetry/sdk-metrics');
 const { AsyncLocalStorageContextManager } = require('@opentelemetry/context-async-hooks');
 
-const { createServerTelemetry, createClientTelemetry, SCOPE_NAME, TRACEPARENT } = require('../src/telemetry/index.js');
+const { createServerTelemetry, createTelemetry, SCOPE_NAME, TRACEPARENT } = require('../src/telemetry/index.js');
 
 // A real SDK, exporting into memory. Anything less would not prove that what
 // wrpc emits is actually a valid span or a valid metric.
@@ -599,7 +599,9 @@ describe('a live server emits spans and metrics for real traffic', () => {
   });
 });
 
-describe('createClientTelemetry', () => {
+describe('the writer of a client', () => {
+  const createClientTelemetry = (options) => createTelemetry(options).client();
+
   it('should be disabled by nothing, a non-object, an empty api or a throwing getter', () => {
     for (const value of [undefined, null, false, 'otel', 42, {}]) {
       assert.strictEqual(createClientTelemetry(value).enabled, false, String(value));

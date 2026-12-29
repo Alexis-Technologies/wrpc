@@ -9,7 +9,8 @@ const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure, WrpcClient, WrpcClientProxy } = require('../../index.js');
+const { defineRouter, procedure, WrpcClient } = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { MemoryBackplane } = require('../../src/scaling/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
@@ -408,6 +409,7 @@ describe('Context#join: the client', () => {
       },
     };
     const page = await WrpcClient.connect('ws://page.test', {
+      transport: ClientEventTransport,
       worker,
       credential: () => 't',
       heartbeat: false,

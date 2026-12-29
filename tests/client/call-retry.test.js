@@ -7,7 +7,7 @@ const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure } = require('../../index.js');
+const { defineRouter, procedure, ClientWsTransport, ClientHttpTransport } = require('../../index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 
 const PUBLIC = Object.freeze({ access: 'public' });
@@ -44,7 +44,7 @@ const boot = async (t) => {
   const { url, origin } = await bootServer(t, { router });
   const dial = async (transport, options = {}) => {
     const settings = { logger: false, retry: ENDLESS, transport, ...options };
-    const client = await connectClient(t, transport === 'ws' ? url : `${origin}/api`, settings);
+    const client = await connectClient(t, transport === ClientWsTransport ? url : `${origin}/api`, settings);
     client.use({ items: { push: { http: { method: 'POST', path: '/items' } } } });
     return client;
   };
@@ -59,9 +59,9 @@ const WAYS = {
 
 describe('client: a call with retry: false', () => {
   // Over http the last two go to the endpoint, a request of their own.
-  for (const transport of ['ws', 'http']) {
+  for (const transport of [ClientWsTransport, ClientHttpTransport]) {
     for (const way of Object.keys(WAYS)) {
-      it(`should hear of the refusal at once, by ${way} over ${transport}`, async (t) => {
+      it(`should hear of the refusal at once, by ${way} over ${transport.kind}`, async (t) => {
         const { state, dial } = await boot(t);
         const client = await dial(transport);
         const push = WAYS[way];
@@ -76,7 +76,7 @@ describe('client: a call with retry: false', () => {
       });
     }
 
-    it(`should still be asked again behind a refresh, over ${transport}`, async (t) => {
+    it(`should still be asked again behind a refresh, over ${transport.kind}`, async (t) => {
       const { state, dial } = await boot(t);
       let refreshes = 0;
       const client = await dial(transport, { refresh: async () => void refreshes++ });
@@ -92,7 +92,7 @@ describe('client: a call with retry: false', () => {
   it('should end with the run of the refresh that made it', async (t) => {
     const { state, dial } = await boot(t);
     const handler = (client) => client.call('auth/refresh', {}, { retry: false });
-    const client = await dial('ws', { refresh: { retry: false, cooldown: 0, handler } });
+    const client = await dial(ClientWsTransport, { refresh: { retry: false, cooldown: 0, handler } });
     const failed = [];
     client.on('refresh-failed', ({ error }) => void failed.push(error.code));
     state.codes = [401];

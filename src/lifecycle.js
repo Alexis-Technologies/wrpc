@@ -60,8 +60,10 @@ const toHookList = (value, phase, label, revocable) => {
 
 // Unknown phase names throw: a typo'd hook that silently never runs is an
 // authorization check that silently never runs.
-const normalizeHooks = (hooks, allowed, label, revocable = false) => {
-  if (hooks === undefined || hooks === null) hooks = {};
+// `given`: the phases themselves, or the value defineHooks made of them
+// (src/client/hooks.js) — no phase is called `phases`, nor `client`.
+const normalizeHooks = (given, allowed, label, revocable = false) => {
+  const hooks = (typeof given?.client === 'function' ? given.phases : given) ?? {};
   if (typeof hooks !== 'object') throw new ConfigError(`${label}: hooks must be an object of phase handlers`);
   const keys = Object.keys(hooks);
   for (let i = 0; i < keys.length; i++) {

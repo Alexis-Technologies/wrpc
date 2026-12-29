@@ -295,7 +295,10 @@ import { createDeflateCodec } from '@alexify/wrpc/deflate';
 // `dictionary`: the same bytes the server built — served by the app, or
 // built here from the same router by a browser peer.
 const codec = createDeflateCodec({ dictionary });
-const client = await connect(url, { transport: ['wt', 'ws'], compression: { codec } });
+const client = await connect(url, {
+  transport: [ClientWtTransport, ClientWsTransport],
+  compression: { codec },
+});
 new WrpcPeer({ router, signaler, compression: { codec: createDeflateCodec({ dictionary: buildDictionary(router) }) } });
 ```
 

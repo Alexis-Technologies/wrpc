@@ -3,8 +3,8 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure, WrpcClient } = require('../../index.js');
-require('../../src/sse/index.js');
+const { defineRouter, procedure, WrpcClient, ClientWsTransport } = require('../../index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { createEncryption, generateKey } = require('../../src/encryption/index.js');
 const {
   openSealedStream,
@@ -90,7 +90,7 @@ const secure = async (t, options = {}) => {
   const serverKey = await booted.server.rpc.encryptionKey();
   const connect = async (extra = {}) => {
     const client = await WrpcClient.connect(endpoint, {
-      transport: 'sse',
+      transport: ClientSseTransport,
       encryption: createEncryption({ serverKey }),
       logger: false,
       reconnect: false,
@@ -266,7 +266,7 @@ describe('sse encryption', () => {
     const late = (url, init) => new Promise((resolve) => setTimeout(() => resolve(fetch(url, init)), 5));
     await assert.rejects(
       WrpcClient.connect(`${booted.origin}${booted.server.rpc.basePath}`, {
-        transport: 'sse',
+        transport: ClientSseTransport,
         encryption: createEncryption({ serverKey }),
         reconnect: false,
         logger: false,
@@ -280,7 +280,7 @@ describe('sse encryption', () => {
     const { endpoint } = await secure(t);
     await assert.rejects(
       WrpcClient.connect(endpoint, {
-        transport: 'sse',
+        transport: ClientSseTransport,
         encryption: createEncryption({ pattern: 'NN' }),
         logger: false,
       }),
@@ -290,7 +290,7 @@ describe('sse encryption', () => {
     // on the day it is unreachable.
     await assert.rejects(
       WrpcClient.connect(endpoint, {
-        transport: ['ws', 'sse'],
+        transport: [ClientWsTransport, ClientSseTransport],
         encryption: createEncryption({ pattern: 'NN' }),
         logger: false,
       }),

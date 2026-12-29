@@ -188,14 +188,18 @@ async function usage() {
   await mesh.leave();
 
   // The transport can also be named on an ordinary connect, given a link.
-  const direct = await connect<Api>('webrtc:other', { transport: 'webrtc', link: link.link });
+  const direct = await connect<Api>('webrtc:other', { transport: webrtc.ClientRtcTransport, link: link.link });
   expectType<WrpcClient<Api>>(direct);
 
   // Or a raw data channel the application negotiated — static, or a factory
   // the reconnect cycle asks for the next one.
-  const raw = await connect<Api>('webrtc:server', { transport: 'webrtc', channel: dataChannel, maxMessageSize: 65536 });
+  const raw = await connect<Api>('webrtc:server', {
+    transport: webrtc.ClientRtcTransport,
+    channel: dataChannel,
+    maxMessageSize: 65536,
+  });
   expectType<WrpcClient<Api>>(raw);
-  await connect<Api>('webrtc:server', { transport: 'webrtc', channel: async () => dataChannel });
+  await connect<Api>('webrtc:server', { transport: webrtc.ClientRtcTransport, channel: async () => dataChannel });
   const clientHalf = new webrtc.ClientRtcTransport('webrtc:server', { channel: () => dataChannel });
   expectType<RtcDataChannelLike | null>(clientHalf.channel);
   expectType<RtcLink | null>(clientHalf.link);

@@ -408,9 +408,9 @@ replicated application bag; copy the two fields you care about, bounded and
 explicit:
 
 ```js
-hooks: {
+hooks: defineHooks({
   onConnect: (client) => {
     client.data.appVersion = client.meta.headers['x-app-version'] ?? null;
   },
-},
+}),
 ```

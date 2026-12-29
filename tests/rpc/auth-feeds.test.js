@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const { defineRouter, procedure, WrpcError } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 // Registers the client transport the resume below runs on.
-require('../../src/sse/index.js');
+const { ClientSseTransport } = require('../../src/sse/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
 const { RemoteStore } = require('../helpers/store.js');
@@ -527,7 +527,7 @@ describe('a feed resumed on an SSE channel', () => {
     });
     const { server, origin } = await bootServer(t, { router });
     const client = await connectClient(t, `${origin}${server.rpc.basePath}`, {
-      transport: 'sse',
+      transport: ClientSseTransport,
       logger: false,
       reconnect: { minDelay: 5, maxDelay: 10 },
     });

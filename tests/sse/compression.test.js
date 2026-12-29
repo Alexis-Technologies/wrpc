@@ -8,7 +8,7 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { WrpcClient, defineRouter, procedure, tracked } = require('../../index.js');
-const { SseParser, CHANNEL_HEADER } = require('../../src/sse/index.js');
+const { SseParser, CHANNEL_HEADER, ClientSseTransport } = require('../../src/sse/index.js');
 const { bootServer, waitFor } = require('../helpers/server.js');
 const { suiteScope } = require('../helpers/scope.js');
 
@@ -206,7 +206,11 @@ describe('sse compression', () => {
 
   it('should need no change in the wrpc client — fetch inflates for it', async (t) => {
     const { origin } = await bootServer(t, { router, sse: { compression: true } });
-    const client = await WrpcClient.connect(`${origin}/api`, { transport: 'sse', reconnect: false, heartbeat: false });
+    const client = await WrpcClient.connect(`${origin}/api`, {
+      transport: ClientSseTransport,
+      reconnect: false,
+      heartbeat: false,
+    });
     t.after(() => void client.close());
     await client.load('feed');
     const api = client.api.feed;

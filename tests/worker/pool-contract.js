@@ -13,7 +13,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { isWorkerPool } = require('../../src/worker/index.js');
+const { isWorkerPool, ClientWorkerTransport } = require('../../src/worker/index.js');
 const { connect, defineRouter, procedure, RpcServer } = require('../../index.js');
 const { router } = require('./fixtures/jobs.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
@@ -120,7 +120,12 @@ const runWorkerPoolContract = (title, harness) => {
       assert.strictEqual(error, null);
       assert.strictEqual(values.length, 40);
       for (const mode of ['session', 'stateless']) {
-        const client = await connect('worker://cpu', { transport: 'worker', workers, mode, reconnect: false });
+        const client = await connect('worker://cpu', {
+          transport: ClientWorkerTransport,
+          workers,
+          mode,
+          reconnect: false,
+        });
         assert.deepStrictEqual(await client.call('job/echo', { mode }), { mode });
         client.close();
       }

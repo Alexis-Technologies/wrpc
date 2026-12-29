@@ -8,8 +8,8 @@ const { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } = requi
 const { AsyncLocalStorageContextManager } = require('@opentelemetry/context-async-hooks');
 const { W3CTraceContextPropagator } = require('@opentelemetry/core');
 
-const { Server, WrpcClient, defineRouter, procedure } = require('../index.js');
-const { createServerTelemetry, TRACEPARENT } = require('../src/telemetry/index.js');
+const { Server, WrpcClient, defineRouter, procedure, ClientHttpTransport } = require('../index.js');
+const { createServerTelemetry, createTelemetry, TRACEPARENT } = require('../src/telemetry/index.js');
 
 // Client and server each get their own exporter, exactly as two processes
 // would: if the ids line up across them, propagation genuinely crossed the
@@ -77,7 +77,11 @@ describe('trace propagation', () => {
     });
     const client = await WrpcClient.connect(url, {
       reconnect: false,
-      telemetry: { tracer: clientSide.tracer, propagation: otelApi.propagation, context: otelApi.context },
+      telemetry: createTelemetry({
+        tracer: clientSide.tracer,
+        propagation: otelApi.propagation,
+        context: otelApi.context,
+      }),
     });
     await client.load('probe');
     await client.api.probe.echo({ ok: 1 });
@@ -254,7 +258,11 @@ describe('trace propagation', () => {
     const client = await WrpcClient.connect(url, {
       reconnect: false,
       batch: true,
-      telemetry: { tracer: clientSide.tracer, propagation: otelApi.propagation, context: otelApi.context },
+      telemetry: createTelemetry({
+        tracer: clientSide.tracer,
+        propagation: otelApi.propagation,
+        context: otelApi.context,
+      }),
     });
     await client.load('probe');
     // Issued in one tick, so they leave as ONE frame carrying two packets.
@@ -304,7 +312,11 @@ describe('trace propagation', () => {
     const url = `ws://127.0.0.1:${server.address().port}/api`;
     const client = await WrpcClient.connect(url, {
       reconnect: false,
-      telemetry: { tracer: clientSide.tracer, propagation: otelApi.propagation, context: otelApi.context },
+      telemetry: createTelemetry({
+        tracer: clientSide.tracer,
+        propagation: otelApi.propagation,
+        context: otelApi.context,
+      }),
     });
     t.after(() => void client.close());
     await client.load('feed');
@@ -357,10 +369,14 @@ describe('trace propagation', () => {
     await server.listen();
     t.after(() => server.close());
     const client = await WrpcClient.connect(`http://127.0.0.1:${server.address().port}/api`, {
-      transport: 'http',
+      transport: ClientHttpTransport,
       logger: false,
       reconnect: false,
-      telemetry: { tracer: clientSide.tracer, propagation: otelApi.propagation, context: otelApi.context },
+      telemetry: createTelemetry({
+        tracer: clientSide.tracer,
+        propagation: otelApi.propagation,
+        context: otelApi.context,
+      }),
     });
     t.after(() => void client.close());
     await client.load('things');

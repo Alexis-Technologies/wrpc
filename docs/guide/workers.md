@@ -5,6 +5,13 @@ A Node.js process runs JavaScript on one thread: a handler that computes for
 a server more threads — described in one place, a group by its name — and the
 protocol you already use between them.
 
+::: tip Looking for one connection shared by every tab?
+In a browser `@alexify/wrpc/worker` is something else: `WrpcClientProxy` for a
+SharedWorker or a Service Worker, and the transport of the pages behind it. See
+[Workers in a browser](./browser#workers-service-worker-and-sharedworker). This
+page is about the threads of a Node.js server.
+:::
+
 ```js
 // main.js
 const { createWorkers } = require('@alexify/wrpc/worker');
@@ -136,7 +143,10 @@ A thread with a router is a wRPC server like any other, and a client reaches
 it by the name of its group:
 
 ```js
-const images = await connect('worker://cpu', { transport: 'worker', workers: threads });
+const { connect } = require('@alexify/wrpc');
+const { ClientWorkerTransport } = require('@alexify/wrpc/worker');
+
+const images = await connect('worker://cpu', { transport: ClientWorkerTransport, workers: threads });
 await images.load('images');
 await images.api.images.resize({ id: 7, width: 320 });
 ```
@@ -152,7 +162,7 @@ procedure refuses a caller without one. A caller you trust is vouched for, in
 `'session'` mode, with the state its session is to have:
 
 ```js
-connect('worker://cpu', { transport: 'worker', workers: threads, session: { id: 'main' } });
+connect('worker://cpu', { transport: ClientWorkerTransport, workers: threads, session: { id: 'main' } });
 ```
 
 Such a session goes by its connection: `context.session.token` is the client's
@@ -179,7 +189,7 @@ not pass through a third.
 ```js
 module.exports = serveWorker((host) => ({
   router: routerWith({
-    connectToCpu: () => connect('worker://cpu', { transport: 'worker', workers: host.workers }),
+    connectToCpu: () => connect('worker://cpu', { transport: ClientWorkerTransport, workers: host.workers }),
   }),
 }));
 ```

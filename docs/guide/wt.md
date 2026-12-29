@@ -2,7 +2,7 @@
 
 WebTransport is the browser's API over HTTP/3 and QUIC: independent streams
 with no head-of-line blocking between them, unreliable datagrams, and a
-handshake with no TCP or TLS round trips to spare. `transport: 'wt'` runs
+handshake with no TCP or TLS round trips to spare. `ClientWtTransport` runs
 the ordinary wRPC client over it — the same packets, calls, events,
 subscriptions with resume, binary streams with backpressure, heartbeat and
 reconnect a WebSocket carries — with WebSocket as the fallback where
@@ -19,21 +19,24 @@ implementation — the reasons and the options are below.
 
 ## Using it
 
-On the client nothing has to be imported: the transport is in the base entry
-so that a fallback list needs no extra bytes.
+On the client the transport is a class to import and to put in front of the
+WebSocket's:
 
 ```js
-import { connect } from '@alexify/wrpc';
+import { connect, ClientWsTransport } from '@alexify/wrpc';
+import { ClientWtTransport } from '@alexify/wrpc/wt';
 
 const client = await connect('https://host:4433/api', {
-  transport: ['wt', 'ws'],
+  transport: [ClientWtTransport, ClientWsTransport],
   wt: { serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }] },
 });
 await client.load('chat');
 await client.api.chat.send({ text: 'hi' });
 ```
 
-`['wt', 'ws']` is an ordered fallback: a runtime without `WebTransport` (an
+In a browser the subpath is that class alone,
+[7.7 KB](./browser#what-a-page-adds) over the main entry. The list is an ordered
+fallback: a runtime without `WebTransport` (an
 older browser, Node without an injected implementation) moves on to the
 WebSocket at once, on the first connect, and a session that later exhausts
 its reconnect budget does the same — `'transport-fallback'` fires either
@@ -41,8 +44,9 @@ way, and the application code above does not change. One thing the list
 cannot do is change the host: it re-spells the *scheme* of the one URL per
 candidate, so when the HTTP/3 host listens on a different port or origin
 than the WebSocket (as in the repository's `examples/wt`), spell the
-fallback by hand — a `transport: 'wt'` connect in a `try`, the WebSocket
-connect in its `catch`. The `wt` options are
+fallback by hand — a `ClientWtTransport` connect in a `try`, the WebSocket
+connect in its `catch`. The `wt` options — refused where no transport of the
+list would read them — are
 the `WebTransportOptions` of the constructor, plus `WebTransport` itself for
 a runtime where the global one is not the implementation to use (a Node
 client over `@fails-components/webtransport`'s, the fake in tests).
@@ -319,7 +323,7 @@ acceptSessions(server, sessions, {
 });
 
 connect(url, {
-  transport: ['wt', 'ws'],
+  transport: [ClientWtTransport, ClientWsTransport],
   wt: {
     WebTransport, // the implementation; globalThis.WebTransport by default
     serverCertificateHashes,
@@ -354,7 +358,7 @@ other way round.
 acceptSessions(server, sessions, { compression: true });
 
 // Client: connect()'s own option, or the `wt` bag's; both ends must agree.
-connect(url, { transport: ['wt', 'ws'], compression: { threshold: 2048 } });
+connect(url, { transport: [ClientWtTransport, ClientWsTransport], compression: { threshold: 2048 } });
 ```
 
 A packet or a chunk at or over `threshold` bytes leaves as its compressed
@@ -417,7 +421,7 @@ the commands):
 - **Serve HTTP.** The WebSocket engine still serves the REST and packet
   routes over HTTP/1.1; the HTTP/3 host is the session's only job.
 - **Run without an implementation.** There is no default host in Node; a
-  `transport: 'wt'` client in Node needs an injected `WebTransport` too.
+  `ClientWtTransport` in Node needs an injected `WebTransport` too.
 - **Detect a vanished peer on its own.** A WebSocket engine pings; a
   WebTransport host is expected to end the session when QUIC's idle timeout
   fires. Where it does not, `idleTimeout` on the server side and the

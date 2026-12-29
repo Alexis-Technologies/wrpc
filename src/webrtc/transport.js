@@ -24,9 +24,9 @@
 // half's `channel` may be a factory — how such an application plugs its own
 // reconnect into the core's cycle: every re-open asks for the next channel.
 
-// The client CORE, not the client barrel: the barrel also registers the
-// ws/http/event transports and the Service Worker proxy, none of which a
-// peer needs — and every byte here lands in the webrtc browser bundle.
+// The client CORE, not the client barrel: the barrel brings the ws and http
+// transports, neither of which a peer needs — and every byte here lands in
+// the webrtc browser bundle.
 const { ClientTransport, WrpcClient } = require('../client/core.js');
 const { ServerTransport } = require('../rpc/server-transport.js');
 const { normalizeWaterMarks } = require('../utils.js');
@@ -422,6 +422,8 @@ class ChannelCodec {
 }
 
 class ClientRtcTransport extends ClientTransport {
+  static kind = 'webrtc';
+
   // A data channel can die silently exactly like a socket (ICE stalls, the
   // peer's tab is suspended): the client's app-level ping/pong is the
   // detector, and the core owns every timer of it.
@@ -866,9 +868,6 @@ class RtcPeerTransport extends ServerTransport {
   }
 }
 
-// Registered under the name connect() looks up: `transport: 'webrtc'`
-// with `link` in the options. The PeerLink constructs it directly.
-WrpcClient.transport.webrtc = ClientRtcTransport;
 // What the client barrel does once: online/offline listeners. Idempotent —
 // addEventListener ignores a duplicate of the same listener.
 WrpcClient.initialize();
