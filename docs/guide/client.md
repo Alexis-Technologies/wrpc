@@ -23,9 +23,10 @@ variable — call through `client.api` each time.
 ## Transports
 
 One router answers on every transport below — the same procedures, rooms and
-sessions, whichever one a client arrives on. An `http:`/`https:` URL means
-`http` and any other means `ws`; `options.transport` names any other
-transport, or an ordered fallback list.
+sessions, whichever one a client arrives on. Without `options.transport` the
+URL picks: `ws:` and `wss:` mean a WebSocket, `http:` and `https:` plain
+requests. Any other transport is a class you import and hand over, alone or in
+an ordered fallback list.
 
 <!-- The home page's "One router, every transport" table mirrors this one:
      tests/package/consistency.test.js keeps the shared columns equal. -->
@@ -34,14 +35,14 @@ transport, or an ordered fallback list.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `ws` | `ws:` / `wss:` URL | ✅ | ✅ | ✅ | ✅ | ✅ | Noise |
 | `http` | `http:` / `https:` URL | ✅ | ❌ (code 400) | ❌ | ✅ | ✅ | HPKE |
-| `sse` | `transport: 'sse'` | ✅ | ✅ | ❌ | ❌ | ✅ | HPKE |
-| `wt` | `transport: 'wt'` | ✅ | ✅ | ✅ | ✅ | ✅ | Noise |
-| `webrtc` | `transport: 'webrtc'` | ✅ | ✅ | ✅ | ✅ | ✅ | DTLS |
-| `event` | `worker` | ✅ | ✅ | ✅ | ✅ | — | — |
-| `broker`, stateless | `transport: 'broker'` | ✅ | ❌ (code 400) | ❌ | ❌ | ✅ | sealed |
-| `broker`, session | `transport: 'broker'`, `mode: 'session'` | ✅ | ✅ | ✅ | ✅ | ✅ | sealed |
-| `worker`, session | `transport: 'worker'` | ✅ | ✅ | ✅ | ✅ | — | — |
-| `worker`, stateless | `transport: 'worker'`, `mode: 'stateless'` | ✅ | ❌ (code 400) | ❌ | ✅ | — | — |
+| `sse` | `ClientSseTransport` of `/sse` | ✅ | ✅ | ❌ | ❌ | ✅ | HPKE |
+| `wt` | `ClientWtTransport` of `/wt` | ✅ | ✅ | ✅ | ✅ | ✅ | Noise |
+| `webrtc` | `ClientRtcTransport` of `/webrtc` | ✅ | ✅ | ✅ | ✅ | ✅ | DTLS |
+| `event` | `ClientEventTransport` of `/worker`, with `worker` | ✅ | ✅ | ✅ | ✅ | — | — |
+| `broker`, stateless | `ClientBrokerTransport` of `/broker` | ✅ | ❌ (code 400) | ❌ | ❌ | ✅ | sealed |
+| `broker`, session | the same, `mode: 'session'` | ✅ | ✅ | ✅ | ✅ | ✅ | sealed |
+| `worker`, session | `ClientWorkerTransport` of `/worker` | ✅ | ✅ | ✅ | ✅ | — | — |
+| `worker`, stateless | the same, `mode: 'stateless'` | ✅ | ❌ (code 400) | ❌ | ✅ | — | — |
 
 - **Bytes in a packet** are [binary attachments](./streams#attachments): a
   `Uint8Array` in arguments, a result or an event arrives as bytes. Where the
@@ -57,17 +58,35 @@ transport, or an ordered fallback list.
   data channel is already DTLS end to end; a worker port never leaves the
   process — give `encryption` to the `WrpcClientProxy` in the worker instead.
 
-`wt` is [WebTransport](./wt) (experimental), in the base entry so that
-`transport: ['wt', 'ws']` — WebTransport where the browser has it, a WebSocket
-otherwise — needs no import. `webrtc` is a [WebRTC](./webrtc) data channel to a
-peer, `broker` is [RPC over a message broker](./brokers/rpc) between services
-(experimental), `event` is a [worker](#workers). `sse` has to be registered
-before it can be named — see [Server-Sent Events](./sse):
+The two a URL picks, `ClientWsTransport` and `ClientHttpTransport`, are in the
+main entry. Every other class is its subpath's, so a page that does not use one
+does not download it:
 
 ```js
-require('@alexify/wrpc/sse');
-const client = await WrpcClient.connect('https://host/api', { transport: 'sse' });
+import { connect, ClientWsTransport } from '@alexify/wrpc';
+import { ClientWtTransport } from '@alexify/wrpc/wt';
+
+// WebTransport where the browser has it, a WebSocket otherwise
+const client = await connect('https://host/api', {
+  transport: [ClientWtTransport, ClientWsTransport],
+});
 ```
+
+`wt` is [WebTransport](./wt) (experimental), `sse` is [Server-Sent
+Events](./sse), `webrtc` is a [WebRTC](./webrtc) data channel to a peer,
+`broker` is [RPC over a message broker](./brokers/rpc) between services
+(experimental), `event` is a [worker](#workers) that holds the connection of
+every tab, `worker` a [thread](./workers#service) of a Node.js process.
+
+A transport nobody gave is refused, not guessed: a `broker://`, `worker://` or
+`webrtc:` URL without its class is a `ConfigError` that names the class and the
+import, and so are `wt` options without `ClientWtTransport`. Only an `https:`
+URL says nothing of SSE: without `ClientSseTransport` it means plain requests.
+
+A class of your own goes in the same place. It has `open()`, `close()`,
+`write()` and `on()`, and extending an exported class is the short way to them;
+`static kind` is what logs, `'transport-fallback'` and
+[hooks](./hooks#client-hooks) call it.
 
 Anything HTTP cannot carry is an **error**, not a silent no-op: asking for a
 subscription over HTTP is answered with code `400` rather than hanging.
@@ -96,7 +115,6 @@ const { Agent, fetch: undiciFetch } = require('undici');
 
 const agent = new Agent({ keepAliveTimeout: 10_000, connections: 128 });
 const client = await WrpcClient.connect('http://internal-service/api', {
-  transport: 'http',
   fetch: (url, init) => undiciFetch(url, { ...init, dispatcher: agent }),
 });
 ```
@@ -133,16 +151,16 @@ await WrpcClient.connect(url, {
 | `ws` | `{ highWaterMark: 1 MiB, lowWaterMark: 256 KiB, maxHighWaterMark: 16 MiB }` | The marks the `ws` transport [paces its writers](./streams#backpressure) by, in bytes the socket holds unsent: a stream's `write()` answers `false` above `highWaterMark`, and `'drain'` follows at `lowWaterMark`. `maxHighWaterMark` is how far the mark may grow in a tab whose timers are throttled — it comes back once they are not; equal to `highWaterMark`, it never grows. A value that is no positive integer, a low mark above the high one or a ceiling below it is a `ConfigError` from `connect()`. |
 | `batch` | off | `true` takes the defaults. |
 | `retry` | off | Opt-in retry of calls **and subscriptions**: `{ attempts: 2, on: [503], minDelay: 200, maxDelay: 2000, factor: 2, jitter: true }`, `true` for the defaults — see [Retrying](#retrying). |
-| `transport` | from the URL | `'ws'`, `'http'`, `'sse'`, `'wt'`, `'webrtc'`, `'broker'`, `'worker'` or anything registered — or an ordered fallback list such as `['wt', 'ws']`. See [Transports](#transports). |
-| `worker` | — | A worker to proxy through: a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
-| `workers` | — | With `transport: 'worker'`: the groups of threads the `worker://<group>` of the URL is one of — see [Worker threads](./workers#service). |
-| `session` | — | With `transport: 'worker'`: the session you vouch for — see [Worker threads](./workers#service). |
+| `transport` | from the URL | The class of a transport, or an ordered fallback list such as `[ClientWtTransport, ClientWsTransport]`. See [Transports](#transports). |
+| `worker` | — | With `ClientEventTransport`: the worker that holds the connection — a `ServiceWorker`, a `SharedWorker`, a dedicated `Worker` or a raw `MessagePort` — or a function that answers one, asked on every open. See [Workers](#workers). |
+| `workers` | — | With `ClientWorkerTransport`: the groups of threads the `worker://<group>` of the URL is one of — see [Worker threads](./workers#service). |
+| `session` | — | With `ClientWorkerTransport`: the session you vouch for — see [Worker threads](./workers#service). |
 | `authenticate` | — | Presents the connection's credential; awaited before the reconnect restore — see [Authenticating](#authenticating). |
 | `refresh` | — | Single-flight credential refresh with a one-shot retry — see [Refreshing a credential](#refreshing-a-credential). |
 | `credential` | — | A function whose answer rides every call, subscribe and event packet — and, on the REST leg, `Authorization: Bearer` — for a server that checks it per call — see [A credential on every packet](#per-packet-credential). |
 | `signOut` | `'anonymous'` | What a [sign-out](#signing-out) does to the connection: `'anonymous'` keeps it for public methods, `'close'` closes the client. |
 | `onSignOut` | — | Runs once per sign-out, before `'signed-out'`: where a token store is cleared — see [Signing out](#signing-out). |
-| `hooks` | — | The [lifecycle hooks](./hooks.md#client-hooks) of this client: what it calls, what it answers, `onConnect`/`onDisconnect`. `client.addHook(phase, fn)` adds one later. |
+| `hooks` | — | The [lifecycle hooks](./hooks.md#client-hooks) of this client: what it calls, what it answers, `onConnect`/`onDisconnect` — `defineHooks({ … })` of `@alexify/wrpc/hooks`. `client.addHook(phase, fn)` adds one later, to a client that has `hooks`. The five options below are read by them: without phases of your own, pass `defineHooks()`. |
 | `observerTimeout` | `1000` | Milliseconds the [observers of a failure](./hooks#observer-timeout) — `onTimeout` and `onError`, together — may keep the caller from hearing of it. `0` waits for none, `Infinity` for as long as they take. |
 | `eventOrder` | `'all'` | How events wait for the hooks of the ones before them, each way: `'all'`, `'event'`, `'none'`, a function, or `{ in, out, limit, bytes, drop }` — see [Event order](./hooks.md#event-order). |
 | `preAuthorize`, `authorize` | — | Refuse a call the introspected `authz` says the user may not make, before it is sent: the functions of a server's policy, at the same stages — see [Checking a right before calling](#checking-a-right-before-calling). |
@@ -158,7 +176,7 @@ await WrpcClient.connect(url, {
 | `serializerCompiler` | — | Writes an [ask's answer](./rooms#answers) by its `emits` entry's `schema.returns`, which introspection carries — fastify's `({ schema }) => serialize`, or fast-json-stringify behind `{ compile }`. |
 | `validation` | `{ input: true, output: false }` | Which checks the `validatorCompiler` runs: `input`, a call before it is sent; `output`, an ask's answer before it is — one that does not hold is answered `500`. |
 | `logger` | off | A Console or pino-shaped logger; observes errors in addition to the `'error'` event. |
-| `telemetry` | off | OTel tracer/meter/api — see [Telemetry](./telemetry). |
+| `telemetry` | off | `createTelemetry({ api })` of `@alexify/wrpc/telemetry` — see [Telemetry](./telemetry). |
 
 ## Calls
 
@@ -536,7 +554,10 @@ export const preAuthorize = (context, principal, authz, extra) => {
 };
 
 // the page
+import { defineHooks } from '@alexify/wrpc/hooks';
+
 const client = await connect(url, {
+  hooks: defineHooks(), // what asks them: a right without it is a ConfigError
   preAuthorize,
   // What only a page knows: the record it has loaded already.
   authorize: (context, principal, authz, args) => {
@@ -572,19 +593,20 @@ method without an `authz` are asked nothing.
 `transport` also accepts an **ordered list** of candidates:
 
 ```js
-require('@alexify/wrpc/sse');   // 'sse' must be registered to be named
-const client = await WrpcClient.connect('wss://host/api', {
-  transport: ['ws', 'sse', 'http'],
+import { connect, ClientWsTransport, ClientHttpTransport } from '@alexify/wrpc';
+import { ClientSseTransport } from '@alexify/wrpc/sse';
+
+const client = await connect('wss://host/api', {
+  transport: [ClientWsTransport, ClientSseTransport, ClientHttpTransport],
 });
 ```
 
-There is deliberately **no default order** — the list is yours. Every name
-is validated up front (a fallback that fails at fall-back time is a fallback
-nobody tested), and `'event'` cannot appear in one (it is selected through
-`worker`, not by URL). Neither can `'webrtc'` in practice: that transport,
-registered by [`@alexify/wrpc/webrtc`](./webrtc), speaks over a `link` (or a
-raw data `channel`) given in the options rather than to a URL, and `WrpcPeer`
-constructs it for you.
+There is deliberately **no default order** — the list is yours. Every class
+is checked up front (a fallback that fails at fall-back time is a fallback
+nobody tested), and `ClientEventTransport` cannot appear in one: behind a
+worker there is one way to go. Neither can `ClientRtcTransport` in practice: it
+speaks over a `link` (or a raw data `channel`) given in the options rather than
+to a URL, and [`WrpcPeer`](./webrtc) constructs it for you.
 
 The semantics:
 
@@ -597,7 +619,8 @@ The semantics:
   without a budget, because nothing was connected yet to recover. For the
   list to matter after that, give it a finite budget:
   `reconnect: { retries: 5 }`.
-- Each hand-over emits `'transport-fallback', { from, to }`; only the LAST
+- Each hand-over emits `'transport-fallback', { from, to }`, by name
+  (`'wt'`, `'ws'`); only the LAST
   candidate exhausting emits `'reconnect-failed'`. There is no wrap-around,
   and no automatic upgrade back — reconnect the client if you want `ws`
   again.
@@ -713,21 +736,28 @@ A worker can hold the connection while every page talks to the worker over a
 that survives a page reload. In the worker:
 
 ```js
-const { WrpcClientProxy } = require('@alexify/wrpc');
+import { WrpcClientProxy } from '@alexify/wrpc/worker';
 
 const proxy = new WrpcClientProxy({ callTimeout: 7000 });
 await proxy.open();
 ```
 
-…and in the page, hand `worker` whatever holds the proxy:
+…and in the page, hand `worker` whatever holds the proxy, with the transport
+that dials it:
 
 ```js
+import { connect } from '@alexify/wrpc';
+import { ClientEventTransport } from '@alexify/wrpc/worker';
+
 // a Service Worker
-const client = await WrpcClient.connect(url, { worker: navigator.serviceWorker.controller });
+const client = await connect(url, {
+  transport: ClientEventTransport,
+  worker: navigator.serviceWorker.controller,
+});
 
 // a SharedWorker — reached through its port
 const shared = new SharedWorker('/wrpc-worker.js', { name: 'wrpc' });
-const client = await WrpcClient.connect(url, { worker: shared });
+const client = await connect(url, { transport: ClientEventTransport, worker: shared });
 ```
 
 A dedicated `Worker` or a raw `MessagePort` work the same way. The proxy takes
@@ -758,7 +788,8 @@ worker, and its connection, until it unloads.
 is not the page's controller, or one you want to choose yourself:
 
 ```js
-const client = await WrpcClient.connect(url, {
+const client = await connect(url, {
+  transport: ClientEventTransport,
   // the registration's active worker, whichever version that is by now
   worker: async () => (await navigator.serviceWorker.ready).active,
 });
@@ -808,9 +839,7 @@ a word, so update the page and the worker together.
 This is also how a purely local backend — one fronting `IndexedDB`, say —
 joins a client that otherwise talks to remote services over `ws`/`http`/`wt`;
 see [Multiple backends](./multiple-backends#a-local-backend-behind-a-worker)
-for the combined picture, including a sharp edge in `getInstance`'s
-per-page singleton worth knowing about before you reach for two worker
-targets from one page.
+for the combined picture.
 
 ## In a browser bundle
 
@@ -820,6 +849,8 @@ Vite, esbuild with `platform: 'browser'`, Rollup (with
 `@rollup/plugin-node-resolve` and `browser: true`), Parcel, Bun. It contains the client, the streams and the
 chunk helpers, and **no Node builtins** — the server half is not in it.
 
-The main entry is ~50 KB min+gzip in that build; `scripts/size.js` enforces a
-budget on it in CI. See [Browser & bundling](./browser) for the full table, the
+The main entry is ~29 KB min+gzip in that build; `scripts/size.js` enforces a
+budget on it in CI. What a page may not need is a subpath of its own:
+[hooks](./hooks#client-hooks), [telemetry](./telemetry), every transport but
+`ws` and `http`, a worker's proxy. See [Browser & bundling](./browser) for the full table, the
 `browser` field map, and what is deliberately missing from that entry.

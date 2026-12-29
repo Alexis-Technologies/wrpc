@@ -129,11 +129,11 @@ hook learns what the client was in:
 
 ```js
 defineRouter(units, {
-  hooks: {
+  hooks: defineHooks({
     onDisconnect: (client, { rooms }) => {
       for (const room of rooms) server.to(room).emit('presence/left', { id: client.id });
     },
-  },
+  }),
 });
 ```
 
@@ -364,14 +364,14 @@ const router = defineRouter(
     },
   },
   {
-    hooks: {
+    hooks: defineHooks({
       onConnect: async (client) => {
         await client.sessionReady;
         // A context of its own: the rooms end with the session, as the call's would.
         const context = client.createContext();
         for (const room of client.session?.state.rooms ?? []) context.join(room);
       },
-    },
+    }),
   },
 );
 ```

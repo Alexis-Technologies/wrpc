@@ -169,11 +169,11 @@ fastify.decorate('authenticate', async (request) => {
 });
 
 const router = defineRouter(units, {
-  hooks: {
+  hooks: defineHooks({
     preValidation: async (context) => {
       if (context.request) await fastify.authenticate(context.request);
     },
-  },
+  }),
 });
 
 // later, in a handler:
@@ -279,7 +279,7 @@ ws: { verifyClient: ({ req }) => socketAuthenticate(req) },      // sockets, onc
 
 // after: the handshake is a request, and so is what a call shows
 handshake: { preValidation: fastify.authenticate },              // who may connect
-hooks: { preValidation: (context) => fastify.authenticate(context.request) }, // who is calling
+hooks: defineHooks({ preValidation: (context) => fastify.authenticate(context.request) }), // who is calling
 ```
 
 ## Declarative REST routes {#declarative-rest-routes}
@@ -413,7 +413,7 @@ was built for it:
 
 ```js
 const client = await connect(url, {
-  transport: ['ws', 'http'],
+  transport: [ClientWsTransport, ClientHttpTransport],
   reconnect: { retries: 3 }, // endless by default — and then it never moves on
 });
 client.use(introspection);   // or load(), once, while RPC was up

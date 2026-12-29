@@ -10,7 +10,7 @@ This file holds what is true of the whole repository, each folder's `CLAUDE.md` 
 | ------ | --------------------- |
 | `src/` | the layers, the byte budgets, the platform pairs, and the files of `src/` itself (`streams.js`, `transport.js`, `wire.js`, `attachments.js`, `server.js`, …) |
 | `src/rpc/` | the server core: router, dispatcher, sessions, rooms, cluster, subscriptions, the dictionary |
-| `src/client/` | `WrpcClient`, `WrpcClientProxy`, the transports of the base entry, the handshake carriers |
+| `src/client/` | `WrpcClient`, its transports and hooks, `WrpcClientProxy`, the handshake carriers |
 | `src/websocket/` | the built-in WebSocket engine (`./ws`) |
 | `src/webrtc/` | peers, links, the mesh, signaling, trust assertions (`./webrtc`) |
 | `src/webtransport/` | the channel both ends run on, the stream mux, the server half (`./wt`) |
@@ -71,9 +71,10 @@ The layout of the sibling `mailer`: the root holds the main entry only (`index.j
 
 - `.` — `index.js` → `src/index.js` (the full barrel); the `browser` condition and the `package.json#browser` map point at `src/index.browser.js` (the browser-safe subset). Do not deduplicate the two even once they look similar: the browser entry intentionally excludes server-only modules. Types: `index.d.ts` (the full surface), `src/client.d.ts`, `src/index.browser.d.ts`.
 - `src/rpc.d.ts` — the node-free server-core types (routers, subscriptions, sessions, rooms, `Client`, `Context`, `ClientHost`), re-exported by `index.d.ts` and imported by `src/webrtc/browser.d.ts`. It has no runtime file of its own; `src/client.d.ts` types the `src/client.js` barrel. `Context.server`/`Client.server` are typed as `ClientHost` (what an `RpcServer` and a `PeerHost` both satisfy), never `RpcServer`.
-- `./ws` → `src/websocket/ws.js`; `./engine` → `src/engine/index.js`; `./uws`, `./fastify`, `./express` → `src/adapters/<name>.js`; `./scaling` → `src/scaling/index.js`; `./wt` → `src/webtransport/index.js` (the SERVER half only, Node-only, no `browser` condition: the client transport ships in the base entry); `./worker` → `src/worker/index.js`; `./broker` → `src/broker/index.js`, `./broker/<name>` → `src/broker/<name>/index.js`.
-- Three subpaths have a `browser` condition: `./sse` (→ `src/sse/client.js` — a browser needs the client transport, never the channel registry), `./webrtc` (→ `src/webrtc/browser.js` — no signaling unit; it re-exports `defineRouter`/`procedure`/`tracked`/`createEventLog`, which the main browser entry cannot afford) and `./encryption` (→ `src/encryption/browser.js`).
-- `./query`, `./auth`, `./auth/gate`, `./deflate` are browser-reachable with NO `browser` condition: one file serves both platforms, and `scripts/size.js` bundles each with `platform: 'browser'` under its own budget to keep that true. `./deflate` and `./encryption` are deliberately outside every other entry — only a page that injects them pays for them.
+- `./ws` → `src/websocket/ws.js`; `./engine` → `src/engine/index.js`; `./uws`, `./fastify`, `./express` → `src/adapters/<name>.js`; `./scaling` → `src/scaling/index.js`; `./wt` → `src/webtransport/index.js`; `./worker` → `src/worker/index.js`; `./broker` → `src/broker/index.js`, `./broker/<name>` → `src/broker/<name>/index.js`.
+- **The main browser entry is a client over ws and http** (since 5.0). The rest is a subpath's, handed to `connect()` as a VALUE: `src/client/CLAUDE.md`.
+- Five subpaths have a `browser` condition: `./sse` (→ `src/sse/client.js`, without the channel registry), `./wt` (→ `src/client/webtransport.js`), `./worker` (→ `src/worker/browser.js`), `./webrtc` (→ `src/webrtc/browser.js`) and `./encryption` (→ `src/encryption/browser.js`).
+- `./hooks`, `./telemetry`, `./query`, `./auth`, `./auth/gate`, `./deflate`, `./protoarray` are browser-reachable with NO `browser` condition: one file serves both platforms, and `scripts/size.js` bundles each with `platform: 'browser'` under its own budget to keep that true. `./deflate` and `./encryption` are deliberately outside every other entry — only a page that injects them pays for them.
 - `bin/wrpc.js` → `src/cli/types.js` — the `wrpc` command (`package.json#bin`). A shim on purpose: the logic lives under `src/` so the c8 thresholds cover it. Needs the shebang, the executable bit, and `bin/` in both `files` and the lint/format targets.
 - Platform-specific code lives in matched pairs swapped via `package.json#browser`; the list is in `src/CLAUDE.md`.
 

@@ -65,14 +65,16 @@ so that two accounts never share one:
 
 ```js
 // the page
+import { ClientEventTransport } from '@alexify/wrpc/worker';
+
 const worker = new SharedWorker('/wrpc-worker.js', { name: `wrpc:${userId}` });
 const auth = bearerAuth({ store: webStorage(localStorage), key: `tokens:${userId}`, signIn, refresh, perCall: true });
-const client = await connect(apiUrl, { worker, ...auth });
+const client = await connect(apiUrl, { transport: ClientEventTransport, worker, ...auth });
 ```
 
 ```js
 // /wrpc-worker.js — the same file for every account; the name keeps them apart
-const { WrpcClientProxy } = require('@alexify/wrpc');
+import { WrpcClientProxy } from '@alexify/wrpc/worker';
 
 new WrpcClientProxy({ url: 'wss://api.example.com/api' }).open();
 ```

@@ -11,7 +11,91 @@ narrower promise — see
 
 ## [Unreleased]
 
+The main browser entry is **29 KB** min+gzip where it was 50. What a page may never
+use — WebTransport, the hooks of a client, its OpenTelemetry writer, the proxy of a
+worker — is a subpath of its own now, handed to `connect()` as a value, and a page
+pays for what it imports. The wire has not changed: a 5.0 client or server speaks to
+every 1.x, 2.x, 3.x and 4.x one as 4.2 did, so the ends upgrade in any order. A server
+needs no change at all.
+
+### Added
+
+- **`defineHooks()` of `@alexify/wrpc/hooks` and `createTelemetry()` of
+  `@alexify/wrpc/telemetry`** make the value of the `hooks` and of the `telemetry`
+  option for either end: one may be given to a server, its clients and — telemetry —
+  its worker threads. A server, a `PeerHost`, `defineRouter()` and `createWorkers()`
+  take the bare objects as well, as they always have. `defineHooks()` checks its
+  phases where it is called.
+- **`ClientWsTransport` and `ClientHttpTransport`** are exported from the main entry,
+  and a transport of your own is a class in `transport`: nothing to register.
+  `static kind` is what logs, `'transport-fallback'` and hooks call it.
+- [What a page adds](./docs/guide/browser.md#what-a-page-adds): each of the subpaths
+  with what it costs over the main entry, which `pnpm size` measures now.
+
 ### Changed (breaking)
+
+- **Breaking: `transport` takes classes, not names.** `'ws'`, `'http'`, `'sse'`,
+  `'wt'`, `'webrtc'`, `'broker'` and `'worker'` are refused with a `ConfigError` that
+  names the class and its import, and by the types. Without `transport` the URL picks
+  `ws` or `http` as before. The registry `WrpcClient.transport` is gone, and requiring
+  a subpath registers nothing.
+- **Breaking: the WebTransport client is `ClientWtTransport` of `@alexify/wrpc/wt`**,
+  not a part of the main entry. In a browser the subpath is that class alone.
+- **Breaking: `WrpcClientProxy` is exported from `@alexify/wrpc/worker`**, and a page
+  behind a worker says how it dials it: `transport: ClientEventTransport` next to
+  `worker`. `getInstance()` of that transport, deprecated since 2.0, is gone.
+- **Breaking: a client's `hooks` is what `defineHooks()` answers.** The bare object is
+  refused, and so is what only hooks read — `preAuthorize`, `authorize`, `principal`,
+  `eventOrder`, `observerTimeout`, and `client.addHook()` — on a client without
+  `hooks`: a right nobody asks is a check an application believes it has. Where there
+  are no phases to give, `hooks: defineHooks()` is enough.
+- **Breaking: a client's `telemetry` is what `createTelemetry()` answers**; the bare
+  `{ api }` is refused. The same holds for `client.hooks` and `client.telemetry` of a
+  `WrpcPeer`, at construction.
+- **Breaking: a transport that was forgotten is an error.** A `broker://`, `worker://`
+  or `webrtc:` URL without its class is a `ConfigError` that names it, where the socket
+  said `expected a ws: or wss: url`; and `wt` options no transport of the list reads
+  are one too, where the client connected over plain requests without a word.
+- **Breaking: a negotiated packet codec of your own types a client's payloads only
+  through `clientPayloads(host)`**, which `protoarrayCodec()` brings. `compile()` and
+  `contract()` alone no longer do on a client. With `protoarrayCodec()` nothing changes.
+
+### Upgrading from 4.2
+
+Every one of these throws a `ConfigError` with the import to add, in Node.js as in a
+browser, so a test run finds them all; TypeScript finds them before that.
+
+| 4.2 | 5.0 |
+| --- | --- |
+| `transport: 'http'` | nothing for an `http(s):` URL, else `transport: ClientHttpTransport` (`@alexify/wrpc`) |
+| `transport: ['ws', 'http']` | `[ClientWsTransport, ClientHttpTransport]` (`@alexify/wrpc`) |
+| `require('@alexify/wrpc/sse')`, `transport: 'sse'` | `transport: ClientSseTransport` (`@alexify/wrpc/sse`) |
+| `transport: ['wt', 'ws']` | `[ClientWtTransport, ClientWsTransport]` (`@alexify/wrpc/wt`, `@alexify/wrpc`) |
+| `transport: 'webrtc'` | `ClientRtcTransport` (`@alexify/wrpc/webrtc`) |
+| `transport: 'broker'` | `ClientBrokerTransport` (`@alexify/wrpc/broker`) |
+| `transport: 'worker'` | `ClientWorkerTransport` (`@alexify/wrpc/worker`) |
+| `connect(url, { worker })` | `connect(url, { transport: ClientEventTransport, worker })` (`@alexify/wrpc/worker`) |
+| `import { WrpcClientProxy } from '@alexify/wrpc'` | `from '@alexify/wrpc/worker'` |
+| `connect(url, { hooks: { … } })` | `hooks: defineHooks({ … })` (`@alexify/wrpc/hooks`) |
+| `connect(url, { authorize, principal })` | the same, and `hooks: defineHooks()` |
+| `connect(url, { telemetry: { api } })` | `telemetry: createTelemetry({ api })` (`@alexify/wrpc/telemetry`) |
+| `WrpcClient.transport.mine = Mine`, `transport: 'mine'` | `transport: Mine` |
+
+- **An object of options shared by a server and a client**: a bare `hooks` or
+  `telemetry` in it goes on working at the server and is refused at the client. Make
+  it with `defineHooks()` and `createTelemetry()`, and both take it.
+- **A transport named by a configuration or an environment variable** needs a table of
+  your own, which is also the list of what your bundle carries:
+
+  ```js
+  const TRANSPORTS = { ws: ClientWsTransport, http: ClientHttpTransport, sse: ClientSseTransport };
+
+  const client = await connect(url, { transport: TRANSPORTS[process.env.WRPC_TRANSPORT ?? 'ws'] });
+  ```
+- **A page and its worker** are upgraded in any order: what goes over the port has not
+  changed.
+- **Names stay names where they are read**: `{ from, to }` of `'transport-fallback'`,
+  `extra.transport` of a hook and the lines of a log say `'wt'` and `'ws'` as before.
 
 ## [4.2.1] - 2026-12-28
 

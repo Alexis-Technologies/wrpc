@@ -700,10 +700,11 @@ it is a ratchet, and it runs in CI's lint job. See
 [Browser & bundling](./browser#bundle-size) for the table and what is in each
 entry.
 
-The main entry's budget is 50 KB min+gzip ([the measured table](./browser#bundle-size)), and that is the *whole* client —
-calls, subscriptions, streams, reconnection with backoff, auth hooks — not
-a core that then needs a realtime add-on and a query-binding add-on layered
-on top of it. It is small enough to arrive in the same round trip as your
+The main entry's budget is 30 KB min+gzip ([the measured table](./browser#bundle-size)), and that is a *whole* client —
+calls, subscriptions, streams, reconnection with backoff, authentication and refresh — not
+a core that then needs a realtime add-on layered
+on top of it. What many pages never use — WebTransport, lifecycle hooks, telemetry, a worker's
+proxy — is [a subpath of its own](./browser#what-a-page-adds). It is small enough to arrive in the same round trip as your
 app shell, which is the actual reason the budget is a hard CI failure
 rather than a suggestion: a slow leak of a few hundred bytes per feature is
 invisible in any one PR and very visible three years later.

@@ -31,7 +31,7 @@ flowchart LR
 | Layer | Owns | Swapped by | Details |
 | --- | --- | --- | --- |
 | `WrpcClient` | call ids and the pending map, units scaffolded from introspection, subscriptions and their `lastEventId`, streams, reconnect, heartbeat | — | [Client](./client) |
-| Client transport | one wire: opening it, writing to it, reporting `open`, `close` and `message` | a registered transport, `WrpcClient.transport[name]` | [Client › Transports](./client#transports) |
+| Client transport | one wire: opening it, writing to it, reporting `open`, `close` and `message` | the `transport` option: a class, wRPC's or yours | [Client › Transports](./client#transports) |
 | Encoding | JSON or an injected packet codec; bytes as attachments frames under revision 2; optional compression and encryption | the `codec`, `compression` and `encryption` options | [Wire codec](./codec), [Compression](./compression), [Encryption](./encryption) |
 | Host | the network: listening, parsing HTTP, the WebSocket handshake and frames | an engine, a framework adapter, an injected HTTP/3 or WebRTC stack, a broker | [Server](./server), [Engine port](../reference/engine) |
 | `RpcServer` | the four entry points, a `Client` per connection, sessions, rooms, the cluster, SSE channels | — (it is the core) | [Server › Using the core directly](./server#using-the-core-directly) |
@@ -332,8 +332,9 @@ attempt) is a state machine on [Client › Reconnecting](./client#reconnecting).
 
 ## Plugging in {#extension-points}
 
-Each subpath plugs into one of a few seams. There are two registries that a
-subpath fills in when it is required, the four entry points above, and a few
+Each subpath plugs into one of a few seams. There are the options of a client,
+which take what a subpath exports as a value, a registry of server transports that
+a subpath fills in when it is required, the four entry points above, and a few
 options that take a structural contract.
 
 ```mermaid
@@ -344,17 +345,21 @@ flowchart LR
   wt["@alexify/wrpc/wt"]
   eng["/engine · /ws · /uws"]
   fw["/fastify · /express"]
+  wrk["@alexify/wrpc/worker"]
   opt["/scaling · /auth<br>/encryption · /deflate"]
-  ctt["client registry<br>WrpcClient.transport<br>ws · http · event · wt built in"]
-  copt["client options<br>headers · authenticate · refresh<br>encryption · compression"]
+  both["/hooks · /telemetry"]
+  ctt["client option<br>transport: a class, or a list<br>ws · http by the URL"]
+  copt["client options<br>hooks · telemetry · authenticate<br>encryption · compression"]
   stt["server registry<br>ServerTransport.transport<br>http · ws · event built in"]
   ent["RpcServer<br>entry points"]
   sopt["RpcServer options<br>backplane · sessions<br>encryption · compression"]
   shell["Server<br>engine option"]
-  sse -- "sse" --> ctt
-  rtc -- "webrtc" --> ctt
-  brk -- "broker" --> ctt
-  wt -- "wt" --> stt
+  sse -- "ClientSseTransport" --> ctt
+  rtc -- "ClientRtcTransport" --> ctt
+  brk -- "ClientBrokerTransport" --> ctt
+  wt -- "ClientWtTransport" --> ctt
+  wrk -- "ClientEventTransport<br>ClientWorkerTransport" --> ctt
+  wt -- "ServerWtTransport" --> stt
   wt -- "attachSession" --> ent
   rtc -- "attachChannel" --> ent
   brk -- "attachBrokerRpc<br>attachConsumers" --> ent
@@ -362,14 +367,16 @@ flowchart LR
   fw -- "an RpcServer + an engine" --> ent
   opt --> sopt
   opt --> copt
+  both --> sopt
+  both --> copt
 ```
 
 Every contract is checked by shape (`isEngine`, `isBackplane`,
 `isCompressor`, `isWtSession`, …), never by `instanceof`. That is why no
 framework, broker client or WebRTC stack is a dependency of the package. Each
-one is injected. Requiring a subpath is enough to
-register its transport. The registries are plain objects on purpose, so a
-transport of your own registers the same way.
+one is injected. A client transport of your own is a class handed over like
+wRPC's; the registry of server transports is a plain object on purpose, so yours
+goes in the same way.
 
 ## Across instances {#instances}
 

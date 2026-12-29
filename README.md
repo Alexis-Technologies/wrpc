@@ -17,7 +17,7 @@ WebSocket, HTTP and REST, Server-Sent Events, WebTransport and WebRTC — and
 between services over Redis, NATS, RabbitMQ or Kafka. Subscriptions that
 resume, rooms that scale across processes, binary streams with backpressure
 that reaches all the way into TCP, compression and encryption where you want
-them — [under 50 KB min+gzip](#bundle-size) in a browser bundle, a budget CI
+them — [under 30 KB min+gzip](#bundle-size) in a browser bundle, a budget CI
 enforces, and nothing at all in your lockfile.
 
 ```javascript
@@ -171,6 +171,10 @@ because they bundle it. Only the browser-reachable entries carry a **budget**,
 and exceeding one **fails CI**: it is a ratchet against accidental bloat, raised
 deliberately in the same change that earns the bytes.
 
+**Over main** is what a page that has the main entry pays for the entry beside it:
+an entry that stands on the client core repeats it in its own number, and a page's
+bundle holds one copy.
+
 Injected packages (uWebSockets.js, ioredis, fastify, express,
 `@tanstack/query-core`) are never bundled — you install what you use.
 
@@ -183,9 +187,24 @@ and the `browser` condition in `exports` — webpack 5, Vite, esbuild
 [`@rollup/plugin-node-resolve`](https://github.com/rollup/plugins/tree/master/packages/node-resolve)
 with `browser: true`.
 
-It contains `WrpcClient`/`WrpcClientProxy`, the stream and chunk helpers, and
-**zero Node builtins** — the server half is not in it. The two platform-specific
-pairs (`chunks`, `runtime`) are swapped automatically, and `scripts/size.js`
+It contains the client over a WebSocket and plain requests, the stream and chunk
+helpers, and **zero Node builtins** — the server half is not in it. What a page
+may never use is a subpath of its own, handed to `connect()` as a value:
+
+```js
+import { connect, ClientWsTransport } from '@alexify/wrpc';
+import { ClientWtTransport } from '@alexify/wrpc/wt';
+import { defineHooks } from '@alexify/wrpc/hooks';
+import { createTelemetry } from '@alexify/wrpc/telemetry';
+
+const client = await connect('https://api.example.com/api', {
+  transport: [ClientWtTransport, ClientWsTransport],
+  hooks: defineHooks({ onError: report }),
+  telemetry: createTelemetry({ api }),
+});
+```
+
+The two platform-specific pairs (`chunks`, `runtime`) are swapped automatically, and `scripts/size.js`
 fails the build if any browser entry ever resolves a `node:` import or a
 package.
 
@@ -276,8 +295,9 @@ dependencies. Your logger and your OpenTelemetry SDK are duck-typed.
 ```js
 const pino = require('pino');
 const api = require('@opentelemetry/api');
+const { createTelemetry } = require('@alexify/wrpc/telemetry');
 
-const server = new Server({ router, logger: pino(), telemetry: { api } });
+const server = new Server({ router, logger: pino(), telemetry: createTelemetry({ api }) });
 ```
 
 `logger` takes a structured logger (pino, bunyan, winston), a `Console`, or
@@ -285,8 +305,8 @@ const server = new Server({ router, logger: pino(), telemetry: { api } });
 per-call `callId` — and `context.log` inside a handler is already scoped to
 that call.
 
-`telemetry` takes the `@opentelemetry/api` module or your own
-`{ tracer, meter }`. Spans follow the OTel `rpc.*` convention, fourteen metrics
+`createTelemetry` takes the `@opentelemetry/api` module or your own
+`{ tracer, meter }`, and what it answers goes to a server and a client alike. Spans follow the OTel `rpc.*` convention, fourteen metrics
 cover calls, connections, subscriptions, broadcasts and streams, and `call`
 packets carry W3C trace context so a client span parents the server's across
 the network hop.
@@ -301,14 +321,17 @@ See [Logging](https://wrpc.vercel.app/guide/logging) and
 
 | Subpath | Exports | Docs |
 | --- | --- | --- |
-| `@alexify/wrpc` | `Server`, `RpcServer`, `WrpcClient`, `connect`, `defineRouter`, `procedure`, `tracked`, `createEventLog`, `createEventStream`, `MemorySessionStore`, `WrpcReadable`, `WrpcWritable`, `WrpcError`, `chunkEncode`/`chunkDecode`, `buildDictionary`, `dictionaryCompressor`, `deflateCompressor`, `brotliCompressor`, `zstdCompressor`, `isCompressor` | [Server](https://wrpc.vercel.app/guide/server) · [Client](https://wrpc.vercel.app/guide/client) · [Compression](https://wrpc.vercel.app/guide/compression) |
+| `@alexify/wrpc` | `Server`, `RpcServer`, `WrpcClient`, `connect`, `ClientWsTransport`, `ClientHttpTransport`, `defineRouter`, `procedure`, `tracked`, `createEventLog`, `createEventStream`, `MemorySessionStore`, `WrpcReadable`, `WrpcWritable`, `WrpcError`, `chunkEncode`/`chunkDecode`, `buildDictionary`, `dictionaryCompressor`, `deflateCompressor`, `brotliCompressor`, `zstdCompressor`, `isCompressor` | [Server](https://wrpc.vercel.app/guide/server) · [Client](https://wrpc.vercel.app/guide/client) · [Compression](https://wrpc.vercel.app/guide/compression) |
 | `@alexify/wrpc/ws` | `WebsocketServer`, `Connection`, `Frame`, `FrameParser`, `OPCODES`, `CLOSE_CODES` | [Wire format](https://wrpc.vercel.app/reference/wire-format) |
 | `@alexify/wrpc/engine` | `createNodeEngine`, `isEngine`, the `Engine`/`WrpcSocket` contracts | [Engine port](https://wrpc.vercel.app/reference/engine) |
 | `@alexify/wrpc/uws` | `createUwsEngine`, `UwsSocket` | [uWebSockets.js](https://wrpc.vercel.app/guide/adapters/uws) |
 | `@alexify/wrpc/fastify` | `wrpcFastify`, `findUwsApp` | [Fastify](https://wrpc.vercel.app/guide/adapters/fastify) |
 | `@alexify/wrpc/express` | `createWrpc` | [Express](https://wrpc.vercel.app/guide/adapters/express) |
 | `@alexify/wrpc/scaling` | `MemoryBackplane`, `createRedisAdapter`, `isBackplane` | [Scaling](https://wrpc.vercel.app/guide/scaling) |
-| `@alexify/wrpc/broker` | `MemoryBroker`, `brokerFeed`, `attachConsumers`, `createPublisher`, `attachBrokerRpc`, `isBroker`, `TopicTails`, `encodeToken` (experimental) | [Message brokers](https://wrpc.vercel.app/guide/brokers) |
+| `@alexify/wrpc/hooks` | `defineHooks` — for a server, a router and a client | [Hooks](https://wrpc.vercel.app/guide/hooks) |
+| `@alexify/wrpc/telemetry` | `createTelemetry` — for a server and a client | [OpenTelemetry](https://wrpc.vercel.app/guide/telemetry) |
+| `@alexify/wrpc/worker` | `WrpcClientProxy`, `ClientEventTransport` — [one connection for every tab](https://wrpc.vercel.app/guide/browser#workers-service-worker-and-sharedworker), all a browser gets; in Node also `createWorkers`, `serveWorker`, `ClientWorkerTransport`, `transfer` (experimental) | [Worker threads](https://wrpc.vercel.app/guide/workers) |
+| `@alexify/wrpc/broker` | `MemoryBroker`, `brokerFeed`, `attachConsumers`, `createPublisher`, `attachBrokerRpc`, `ClientBrokerTransport`, `isBroker`, `TopicTails`, `encodeToken` (experimental) | [Message brokers](https://wrpc.vercel.app/guide/brokers) |
 | `@alexify/wrpc/broker/{redis,nats,amqp,kafka}` | `createRedisBroker`, `createNatsBroker`, `createAmqpBroker`, `createKafkaBroker` — every client injected (experimental) | [Redis](https://wrpc.vercel.app/guide/brokers/redis) · [NATS](https://wrpc.vercel.app/guide/brokers/nats) · [RabbitMQ](https://wrpc.vercel.app/guide/brokers/amqp) · [Kafka](https://wrpc.vercel.app/guide/brokers/kafka) |
 | `@alexify/wrpc/sse` | `SseChannels`, `ServerSseTransport`, `ClientSseTransport`, `SseParser` | [Server-Sent Events](https://wrpc.vercel.app/guide/sse) |
 | `@alexify/wrpc/query` | `createQueryUtils` | [TanStack Query](https://wrpc.vercel.app/guide/query) |
@@ -317,8 +340,8 @@ See [Logging](https://wrpc.vercel.app/guide/logging) and
 | `@alexify/wrpc/deflate` | `createDeflateCodec`, `inflateRaw`, `deflateRaw`, `DeflateError` — a pure-JS DEFLATE codec with a preset dictionary, for browsers and anywhere a synchronous codec is wanted | [Compression](https://wrpc.vercel.app/guide/compression#deflate) |
 | `@alexify/wrpc/protoarray` | `protoarrayCodec` — the official protoarray packet codec, negotiated per connection, in a text and a binary form | [Packet codecs](https://wrpc.vercel.app/guide/protoarray) |
 | `@alexify/wrpc/encryption` | `createEncryption`, `fetchServerKey`, `sealedStore`, `createIdentity`, `createSealer`, `createOpener`, `generateKey`, `normalizeKeys`, `aead`, `x25519`, `createKdf`, `createNoise`, `createHpke`, `dhKem`, `isCipher`/`isDh`/`isKem`/`isKeyProvider` (experimental) | [Encryption](https://wrpc.vercel.app/guide/encryption) |
-| `@alexify/wrpc/webrtc` | `WrpcPeer`, `PeerLink`, `Mesh`, `PeerHost`, `RtcLink`, `wrpcSignaler`, `createSignalingUnit`, `createSignalingHooks`, `createAssertionIssuer`, `createAssertionVerifier`, `createW3cAdapter` | [WebRTC](https://wrpc.vercel.app/guide/webrtc), [identity and trust](https://wrpc.vercel.app/guide/webrtc-trust) |
-| `@alexify/wrpc/wt` | `attachSession`, `acceptSessions`, `fromFails`, `failsRequestCallback`, `fromQuico`, `WtSocket`, `isWtSession` (experimental; the `wt` client transport is in the main entry) | [WebTransport](https://wrpc.vercel.app/guide/wt) |
+| `@alexify/wrpc/webrtc` | `WrpcPeer`, `ClientRtcTransport`, `PeerLink`, `Mesh`, `PeerHost`, `RtcLink`, `wrpcSignaler`, `createSignalingUnit`, `createSignalingHooks`, `createAssertionIssuer`, `createAssertionVerifier`, `createW3cAdapter` | [WebRTC](https://wrpc.vercel.app/guide/webrtc), [identity and trust](https://wrpc.vercel.app/guide/webrtc-trust) |
+| `@alexify/wrpc/wt` | `ClientWtTransport`, which is all a browser gets, and in Node `attachSession`, `acceptSessions`, `fromFails`, `failsRequestCallback`, `fromQuico`, `WtSocket`, `isWtSession` (experimental) | [WebTransport](https://wrpc.vercel.app/guide/wt) |
 | `wrpc` (bin) | `wrpc types <url> --out api.d.ts` | [Codegen CLI](https://wrpc.vercel.app/guide/cli) |
 
 Every subpath ships hand-maintained TypeScript declarations — no generation, no

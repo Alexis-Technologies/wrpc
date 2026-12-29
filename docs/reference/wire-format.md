@@ -89,7 +89,7 @@ the next fragment — hand it to `send()`, which copies, and never keep it.
 
 ## WebTransport stream frames
 
-On a WebTransport session (`transport: 'wt'`, `@alexify/wrpc/wt`) every packet
+On a WebTransport session (`ClientWtTransport`, `@alexify/wrpc/wt`) every packet
 and chunk travels on one bidirectional stream, the control stream. A QUIC
 stream carries bytes with no message boundary, so each message is
 length-prefixed:

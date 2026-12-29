@@ -4,12 +4,20 @@ Spans and metrics, from an OpenTelemetry SDK you own:
 
 ```js
 const api = require('@opentelemetry/api');
-const { Server } = require('@alexify/wrpc');
+const { Server, connect } = require('@alexify/wrpc');
+const { createTelemetry } = require('@alexify/wrpc/telemetry');
 
-const server = new Server({ router, telemetry: { api }, port: 8000, protocol: 'http' });
+const telemetry = createTelemetry({ api });
+const server = new Server({ router, telemetry, port: 8000, protocol: 'http' });
+const client = await connect(url, { telemetry });
 ```
 
-Pass the same option to a client and one trace covers both sides of the wire
+One value serves a server, its clients and its [worker threads](./workers). A
+client takes nothing else — its writer comes with the import, so a page that
+measures nothing does not carry it. A server has a writer of its own, and takes
+the bare `{ api }` too.
+
+With it on both ends one trace covers both sides of the wire
 — the packet transports (WebSocket, HTTP, SSE, a worker port, WebTransport, a
 [WebRTC link](./webrtc#telemetry)), the mapped **REST leg** (context rides real
 `traceparent`/`tracestate` headers there), the fastify adapter's declared
@@ -27,8 +35,8 @@ otherwise need `@opentelemetry/api` for — `SpanStatusCode.ERROR` and the
 ## Two injection modes
 
 ```js
-telemetry: { api }                  // the @opentelemetry/api module
-telemetry: { tracer, meter }        // instances you built
+createTelemetry({ api })                  // the @opentelemetry/api module
+createTelemetry({ tracer, meter })        // instances you built
 ```
 
 With `{ api }`, wRPC derives its own tracer and meter so everything it emits
@@ -86,7 +94,7 @@ span and a duration sample exactly as a slow handler does.
 `network.peer.address` — a remote IP — off every span:
 
 ```js
-telemetry: { api, includeIdentity: false }
+createTelemetry({ api, includeIdentity: false })
 ```
 
 **A session token is never recorded, at any setting.** A token is a
@@ -403,14 +411,15 @@ trace graph. The usual mitigation is at ingress, but a server facing untrusted
 clients can refuse them outright:
 
 ```js
-telemetry: { api, trustRemoteContext: false }
+createTelemetry({ api, trustRemoteContext: false })
 ```
 
 Every trace then starts on your side.
 
 ### In a browser
 
-The client injects trace context the same way. Without a
+`createTelemetry` is the same import in a page, [2 KB](./browser#what-a-page-adds)
+of it, and the client injects trace context the same way. Without a
 `ZoneContextManager` or `StackContextManager` from the OpenTelemetry web SDK,
 `context.active()` returns the root — so the injected traceparent names the
 span wRPC just created. Still correct, just not linked to the surrounding page

@@ -78,7 +78,7 @@ const router = defineRouter(
       query: procedure({ meta: { rateLimit: { limit: 20, windowMs: 1000 } }, handler: search }),
     },
   },
-  { hooks: { onRequest: rateLimit } },
+  { hooks: defineHooks({ onRequest: rateLimit }) },
 );
 ```
 
@@ -239,7 +239,7 @@ uniformly regardless of which transport the client is actually using:
 ```js
 await fastify.register(require('@fastify/rate-limit'), { max: 300, timeWindow: '1 minute' });
 await fastify.register(wrpcFastify, {
-  router: defineRouter(units, { hooks: { onRequest: rateLimit } }),
+  router: defineRouter(units, { hooks: defineHooks({ onRequest: rateLimit }) }),
 });
 ```
 

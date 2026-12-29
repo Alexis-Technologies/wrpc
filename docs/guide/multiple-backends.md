@@ -8,10 +8,10 @@ each. It needs one `WrpcClient` **instance per backend**.
 ```mermaid
 flowchart LR
   App["Your app"]
-  App -->|"connect(url, { transport: 'http' })"| A["WrpcClient A"]
-  App -->|"connect(url)"| B["WrpcClient B"]
-  App -->|"connect(url, { transport: ['wt','ws'] })"| C["WrpcClient C"]
-  App -->|"connect(url, { worker })"| D["WrpcClient D"]
+  App -->|"connect('https://…')"| A["WrpcClient A"]
+  App -->|"connect('wss://…')"| B["WrpcClient B"]
+  App -->|"transport: [ClientWtTransport, ClientWsTransport]"| C["WrpcClient C"]
+  App -->|"transport: ClientEventTransport, worker"| D["WrpcClient D"]
   A -->|http| SvcA["Service A"]
   B -->|ws| SvcB["Service B"]
   C -->|wt / ws fallback| SvcC["Service C"]
@@ -42,12 +42,13 @@ needs a bearer token and one that doesn't never have to share a code path,
 and a slow reconnect on one backend never blocks calls to another.
 
 ```js
-const { connect } = require('@alexify/wrpc');
+import { connect, ClientWsTransport } from '@alexify/wrpc';
+import { ClientWtTransport } from '@alexify/wrpc/wt';
 
-const svcA = await connect('https://svc-a.example.com/api', { transport: 'http' });
-const svcB = await connect('wss://svc-b.example.com/api');                 // ws: the wss: default
+const svcA = await connect('https://svc-a.example.com/api');               // plain requests: the https: default
+const svcB = await connect('wss://svc-b.example.com/api');                 // a WebSocket: the wss: default
 const svcC = await connect('https://svc-c.example.com:4433/api', {
-  transport: ['wt', 'ws'],                                                 // WebTransport, falling back to ws
+  transport: [ClientWtTransport, ClientWsTransport],                       // WebTransport, falling back to ws
   wt: { serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }] },
 });
 
@@ -55,7 +56,7 @@ await Promise.all([svcA.load('orders'), svcB.load('chat'), svcC.load('feed')]);
 ```
 
 ::: tip Not the same thing as transport fallback
-`transport: ['wt', 'ws']` on `svcC` is [transport
+`transport: [ClientWtTransport, ClientWsTransport]` on `svcC` is [transport
 fallback](./client#transport-fallback) — several ways to reach **one**
 backend, tried in order. It is unrelated to running `svcA`/`svcB`/`svcC` side
 by side, which is just three separate `connect()` calls. Don't reach for a
@@ -68,14 +69,17 @@ Each `connect<Api>()` call takes its own type argument, so three backends
 with three unrelated [contracts](./typed-client) coexist without conflict:
 
 ```ts
-import { connect } from '@alexify/wrpc';
+import { connect, ClientWsTransport } from '@alexify/wrpc';
+import { ClientWtTransport } from '@alexify/wrpc/wt';
 import type { ServiceAApi } from './contracts/service-a';
 import type { ServiceBApi } from './contracts/service-b';
 import type { ServiceCApi } from './contracts/service-c';
 
-export const svcA = connect<ServiceAApi>('https://svc-a.example.com/api', { transport: 'http' });
+export const svcA = connect<ServiceAApi>('https://svc-a.example.com/api');
 export const svcB = connect<ServiceBApi>('wss://svc-b.example.com/api');
-export const svcC = connect<ServiceCApi>('https://svc-c.example.com:4433/api', { transport: ['wt', 'ws'] });
+export const svcC = connect<ServiceCApi>('https://svc-c.example.com:4433/api', {
+  transport: [ClientWtTransport, ClientWsTransport],
+});
 ```
 
 A module per backend, exporting the pending client, is enough structure:
@@ -104,7 +108,7 @@ writer, not one per tab.
 
 ```js
 // idb-worker.js — runs inside the SharedWorker
-const { WrpcClientProxy } = require('@alexify/wrpc');
+import { WrpcClientProxy } from '@alexify/wrpc/worker';
 
 const proxy = new WrpcClientProxy({ url: 'ws://localhost:4000/api', callTimeout: 7000 });
 await proxy.open();
@@ -114,8 +118,10 @@ await proxy.open();
 // the page — one more client, alongside svcA/svcB/svcC. The URL is not used
 // to open anything here (the worker already knows where to connect) — it
 // only labels the client, so any string that names the backend will do.
+import { ClientEventTransport } from '@alexify/wrpc/worker';
+
 const shared = new SharedWorker('/idb-worker.js', { name: 'wrpc-idb' });
-const svcD = await connect('local:idb', { worker: shared });
+const svcD = await connect('local:idb', { transport: ClientEventTransport, worker: shared });
 ```
 
 ::: warning `WrpcClientProxy` relays; it does not host your router
@@ -132,15 +138,15 @@ typically `localhost` in a desktop shell (Electron, Tauri) or during
 development.
 :::
 
-Each `connect({ worker })` opens its **own** `MessageChannel`, so one page
+Each `connect()` with a `worker` opens its **own** `MessageChannel`, so one page
 can reach several worker-backed backends at once — each client has its own
 port and its own lifecycle, and closing one leaves the others connected:
 
 ```js
 const idb = new SharedWorker('/idb-worker.js', { name: 'wrpc-idb' });
 const files = new SharedWorker('/files-worker.js', { name: 'wrpc-files' });
-const svcD = await connect('local:idb', { worker: idb });
-const svcE = await connect('local:files', { worker: files });
+const svcD = await connect('local:idb', { transport: ClientEventTransport, worker: idb });
+const svcE = await connect('local:files', { transport: ClientEventTransport, worker: files });
 ```
 
 ## Independent lifecycles, one exception

@@ -58,7 +58,7 @@ with every adapter; the network half belongs to the shell.
 | `observerTimeout` | `1000` | Milliseconds the [observers of a failure](./hooks.md#observer-timeout) — its `onTimeout` and `onError` hooks, together — may hold its answer up; the answer leaves then, and the hook works on. `0` waits for none, `Infinity` for as long as they take. |
 | `maxHeldArgs` | 1 MiB | Bytes of the args of calls that are over which the watches and rooms they left may keep, per connection: under a policy that [asks a right](./auth#what-lasts) it is asked again with them. Past it the next `context.watch()` or `context.join()` is a `429`; `Infinity` counts nothing. |
 | `eventOrder` | `'all'` | How the inbound events of one connection wait for the [hooks](./hooks.md) of the ones before them: `'all'` one queue, `'event'` one per event name, `'none'` nobody waits, a function `(name) => key` (`null`: no queue) — or `{ in, limit, bytes, drop }`, where `limit` (`1024` events) and `bytes` (`16777216`) bound what waits on a connection and `drop` (`'new'`, `'old'`) says which event goes past them. See [Event order](./hooks.md#event-order) |
-| `acceptRpc` | `true` | Whether RPC is on; a function is asked per message and per request. Off: packets, `/unit/method` calls and new connections are answered `503`, a live connection is answered once more and closed (`1013`), and the [declared REST routes](./rest.md) answer as before — the way to move clients with `transport: ['ws', 'http']` to them |
+| `acceptRpc` | `true` | Whether RPC is on; a function is asked per message and per request. Off: packets, `/unit/method` calls and new connections are answered `503`, a live connection is answered once more and closed (`1013`), and the [declared REST routes](./rest.md) answer as before — the way to move clients with `transport: [ClientWsTransport, ClientHttpTransport]` to them |
 | `workers` | — | The [groups of threads](./workers#handlers) that run the procedures with `worker`: `createWorkers()`, or `host.workers` in a thread. |
 | `queueBefore` | `'preHandler'` | Where the [queue](./router.md#timeouts-and-queues) of every procedure that does not say (`queue.before`) stands: before `'preValidation'`, `'authorize'`, `'preHandler'` or `'handler'` |
 | `sse` | `{}` | [SSE](./sse) channel options, or `false` to remove the endpoint. |
@@ -379,6 +379,6 @@ client, whether this package knows the wire or not. The one it ships on top
 of it is `attachChannel(rpc, dc, options)` from
 [`@alexify/wrpc/webrtc`](./webrtc#your-own-connection) — a WebRTC data
 channel the application negotiated itself, a browser reaching this server
-peer to peer with `connect(url, { transport: 'webrtc', channel })`. Like a
+peer to peer with `connect(url, { transport: ClientRtcTransport, channel })`. Like a
 port, a channel carries no request: the client starts with no session, and
 what the application observed about the peer goes in `headers` / `data`.
