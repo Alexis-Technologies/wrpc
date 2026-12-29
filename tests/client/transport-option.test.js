@@ -122,6 +122,27 @@ describe('the transport option', () => {
     client.close();
   });
 
+  // The url is a label there: its scheme used to pick the advice, and for a
+  // `worker:` one that was the transport to a thread, which a page has not got.
+  it('should name the transport of a worker whatever the url says', async () => {
+    const worker = { postMessage() {} };
+    const urls = ['worker://shared', 'local:idb', 'broker://billing', 'webrtc:peer-1', 'ftp://host', '/api'];
+    for (const url of urls) {
+      for (const transport of [undefined, null]) await refused(url, { worker, transport }, NAMES.event);
+    }
+    const client = await connect('worker://shared', { worker, transport: ClientEventTransport, heartbeat: false });
+    assert.strictEqual(client.active, true, 'the advice, taken');
+    client.close();
+  });
+
+  it('should name it for every name of before 5.0 as well', async () => {
+    const worker = { postMessage() {} };
+    for (const transport of [...Object.keys(NAMES), 'nope']) {
+      await refused('worker://shared', { worker, transport }, NAMES.event);
+      await refused('ws://page.test', { worker, transport }, NAMES.event);
+    }
+  });
+
   it('should take the class of an application, with a name of its own or without', async (t) => {
     const { url } = await bootServer(t, { router: router() });
     class Metered extends ClientWsTransport {

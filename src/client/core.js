@@ -495,6 +495,10 @@ const TRANSPORTS = {
   worker: "ClientWorkerTransport ('@alexify/wrpc/worker')",
 };
 
+// Said wherever `worker` comes without its transport, whatever the url: it is
+// a label there, and its scheme — `worker:` too, a thread's — picks nothing.
+const WORKER_PAIR = `options.worker and transport: ${TRANSPORTS.event} go together, never in a list`;
+
 // What a transport is called where one is named — a log line, a fallback's
 // `from` and `to`, `extra.transport` of a hook: its class says so.
 const kindOf = (Transport) => Transport.kind ?? 'custom';
@@ -1051,6 +1055,7 @@ class WrpcClient extends Emitter {
   // fallback nobody tested.
   static #candidates(url, { transport, worker, wt }) {
     if (transport === undefined || transport === null) {
+      if (worker) throw new ConfigError(WORKER_PAIR);
       const scheme = schemeOf(url);
       transport = SCHEMES[scheme];
       if (transport === undefined) {
@@ -1064,14 +1069,14 @@ class WrpcClient extends Emitter {
     let hasWt = false;
     for (const Transport of candidates) {
       if (typeof Transport === 'string') {
-        const instead = TRANSPORTS[Transport] ?? 'see @alexify/wrpc and its subpaths';
+        const instead = TRANSPORTS[worker ? 'event' : Transport] ?? 'see @alexify/wrpc and its subpaths';
         throw new ConfigError(`options.transport is a class since 5.0, not '${Transport}': ${instead}`);
       }
       if (!isClientTransport(Transport)) {
         throw new ConfigError('options.transport does not satisfy the ClientTransport contract');
       }
       if (isPort !== Boolean(worker) || (Transport.kind === 'event') !== isPort) {
-        throw new ConfigError(`options.worker and transport: ${TRANSPORTS.event} go together, never in a list`);
+        throw new ConfigError(WORKER_PAIR);
       }
       if (Transport.kind === 'wt') hasWt = true;
     }
