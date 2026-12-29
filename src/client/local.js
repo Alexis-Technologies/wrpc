@@ -63,12 +63,13 @@ class Local {
   // `host`: `relay(data, packet, page)`, `upload(data, page)`, `limit(packet,
   // page)` and `send(data, packet, page)` for what is the server's;
   // `reads(id)` and `sends(id, page)` for whose a stream is; `checkId`,
-  // `upstream`, `deny`, `refuse`, `whole`, and `log`.
+  // `upstream`, `deny`, `refuse`, `whole`; `log`, and `line` for what is
+  // said once and then quietly.
   constructor(face, host) {
     this.#face = face;
     this.#host = host;
     this.#uploading = new Holds((id, { message, code, isTold, owner }) => {
-      host.log.debug({ event: 'proxy.stream.unclaimed', id: shown(id), code });
+      host.line('proxy.stream.unclaimed', { id: shown(id), code });
       if (isTold) owner.post(JSON.stringify({ type: 'callback', id, error: { message, code } }));
     });
     // An upload that waits is held within what the router's host lets a
@@ -169,6 +170,11 @@ class Local {
   // The end of the uploads that wait, told to whoever still writes one.
   close() {
     this.#uploading.close();
+  }
+
+  // The uploads that wait to be named.
+  get uploading() {
+    return this.#uploading;
   }
 
   // An upload waits until a packet names it; what a page says of a stream

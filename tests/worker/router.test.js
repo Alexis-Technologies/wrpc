@@ -583,6 +583,27 @@ describe('a router beside a worker’s proxy', () => {
     assert.strictEqual(host.clients.size, 0, 'a closed proxy took the page back');
   });
 
+  it('should say what a handler threw in the worker, unless it is told not to', async (t) => {
+    const boom = { boom: procedure({ access: 'public', handler: async () => void null.put }) };
+    const said = t.mock.method(console, 'error', () => {});
+    for (const [options, lines] of [
+      [{}, 1],
+      [{ logger: false }, 0],
+    ]) {
+      const worker = workerScope(t);
+      const proxy = new WrpcClientProxy({
+        url: 'ws://127.0.0.1:1',
+        router: createRouterHost(defineRouter({ db: boom }), options),
+      });
+      const { client: page } = await openPage(t, worker);
+      // A page is told nothing of it, as by a server: the line is all there is.
+      await assert.rejects(page.call('db/boom'), { code: 500, message: 'Internal Server Error' });
+      assert.strictEqual(said.mock.callCount(), lines, JSON.stringify(options));
+      said.mock.resetCalls();
+      proxy.close();
+    }
+  });
+
   it('should refuse a router that is no host, and options nobody reads', async (t) => {
     workerScope(t);
     const router = defineRouter({ db: define('worker', []) });

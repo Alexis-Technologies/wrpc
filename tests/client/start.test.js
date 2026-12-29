@@ -124,6 +124,29 @@ describe('WrpcClient.start', () => {
     await waitFor(() => ended === 1, 'it never said so');
   });
 
+  it('should say an attempt that failed once', async (t) => {
+    const port = await freePort(t);
+    const lines = [];
+    const level = (name) => (entry) => lines.push(`${name}:${entry.event}`);
+    const logger = { debug: () => {}, info: () => {}, warn: level('warn'), error: level('error'), child: () => logger };
+    const { client, errors } = start(t, `ws://127.0.0.1:${port}/api`, {
+      reconnect: { ...RECONNECT, retries: 2 },
+      logger,
+    });
+    let failed = 0;
+    client.on('reconnect-failed', () => failed++);
+    await waitFor(() => failed === 1, 'it never gave up');
+    // Three attempts: each was two lines and two 'error' events, the
+    // transport's and the reconnect cycle's of the same failure.
+    assert.strictEqual(errors.length, 3);
+    assert.deepStrictEqual(lines, [
+      'error:transport.error',
+      'error:transport.error',
+      'error:transport.error',
+      'warn:reconnect.failed',
+    ]);
+  });
+
   it('should try a hook that failed again, and sign out where the credential was refused for good', async (t) => {
     const { url } = await bootServer(t, { router });
     let runs = 0;

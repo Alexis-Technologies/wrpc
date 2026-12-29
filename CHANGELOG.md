@@ -36,6 +36,11 @@ pages, workers and servers of an older release go on as they are.
   one answer, and errors, checks, timeouts, hooks and the per-call `auth` gate are the
   server's own. A page is nobody until the host says otherwise (`trust: 'port'`). The
   router is 47 KB min+gzip in the worker that has one, and nothing in any other.
+- **`proxy.pages` and `proxy.held`** of a `WrpcClientProxy`: how many pages are connected,
+  and the streams and bytes that wait in the worker until a packet says whose they are —
+  [two readings for a gauge](./docs/guide/telemetry.md#proxy). What a proxy gives up or
+  refuses is a line now, a warning the first time and debug for ten seconds after it:
+  `proxy.stream.unclaimed`, `proxy.stream.capacity`, `proxy.refused`.
 - **[`WrpcClient.start(url, options)`](./docs/guide/client.md#start)** answers a client at
   once and makes its first connection behind it, by the reconnect cycle: for a worker or
   a page that has to start without a server, where `connect()` rejects.
@@ -54,6 +59,10 @@ pages, workers and servers of an older release go on as they are.
   `'error'`.
 - **A call sent to a worker by a tab that closed before the worker had connected** went to
   the server all the same, where nothing could stop it.
+- **An attempt to connect that failed was said twice**: the transport's `'error'` and the
+  reconnect cycle's of the same failure, two lines and two `'error'` events for each
+  attempt. It is one, the transport's; `reconnect.open` is said, at `warn`, only for an
+  attempt whose transport announced nothing.
 - **A `WrpcClientProxy` that was closed went on listening to its worker.** A proxy made
   after it shared every page with it: a call was refused with the closed one's `503` in
   front of its answer, and under a SharedWorker the new proxy never heard of the pages that

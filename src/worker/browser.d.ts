@@ -66,6 +66,14 @@ export declare class WrpcClientProxy extends Emitter {
    * `ConfigError`.
    */
   constructor(options?: WrpcClientProxyOptions);
+  /** How many pages are connected. */
+  readonly pages: number;
+  /**
+   * What waits in the worker until a packet says whose it is: the streams of
+   * the server's on a connection that is shared (`client`), the uploads of the
+   * pages beside a `router` — how many, and the bytes they hold.
+   */
+  readonly held: { streams: number; bytes: number };
   /**
    * Connects, where the connection is the proxy's own — a page's first packet
    * does the same. Also brings back a proxy that was closed.

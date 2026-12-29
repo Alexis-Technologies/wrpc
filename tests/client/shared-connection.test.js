@@ -139,6 +139,66 @@ describe('a proxy on a client it was handed', () => {
     assert.deepStrictEqual(heard.sort(), ['a:hi', 'b:hi', 'worker:hi']);
   });
 
+  it('should not call unhandled what a page heard, and leave the worker what it listens for', async (t) => {
+    const { server, client, page } = await boot(t);
+    const a = await page();
+    const unhandled = [];
+    client.on('unhandled-event', ({ name }) => unhandled.push(name));
+    let heard = 0;
+    a.client.api.chat.on('said', () => heard++);
+    await a.client.api.chat.say({ text: 'for the page' });
+    await waitFor(() => heard === 1, 'the page never heard it');
+    await sleep(20);
+    assert.deepStrictEqual(unhandled, [], 'the worker called it unhandled');
+    // What the client's own code listens for is no unit's event.
+    const left = [];
+    client.on('rooms-left', (rooms) => left.push(rooms));
+    for (const each of server.rpc.clients) each.sendEvent('system/rooms-left', { rooms: ['r'] });
+    await waitFor(() => left.length === 1, 'the worker was not told of the rooms it left');
+    // With no page there is nobody else to hear it.
+    a.client.close();
+    await waitFor(() => server.rpc.clients.size === 1 && unhandled.length === 0, 'never settled');
+    await sleep(20);
+    await client.api.chat.say({ text: 'for nobody' });
+    await waitFor(() => unhandled.length === 1, 'an event nobody heard was not said to be unhandled');
+  });
+
+  it('should count its pages and what it holds, and say once what it gave up', async (t) => {
+    const log = recorder();
+    const { server, client, proxy, page } = await boot(t, {
+      client: { maxStreams: 2 },
+      proxy: { logger: log.writer },
+    });
+    assert.deepStrictEqual([proxy.pages, proxy.held], [0, { streams: 0, bytes: 0 }]);
+    const a = await page();
+    const b = await page();
+    assert.strictEqual(proxy.pages, 2);
+    a.client.close();
+    await waitFor(() => proxy.pages === 1, 'a page that left is still counted');
+    // Two streams nobody is told of are held; the third is one too many.
+    for (let i = 0; i < 3; i++) await client.call('files/orphan');
+    await waitFor(() => log.all('proxy.stream.capacity').length === 1, 'the third was held as well');
+    assert.strictEqual(proxy.held.streams, 2);
+    assert.strictEqual(log.find('proxy.stream.capacity').level, 'warn');
+    assert.deepStrictEqual([log.find('proxy.stream.capacity').code, log.find('proxy.stream.capacity').max], [429, 2]);
+    // The first of a kind is a warning, the rest of ten seconds a debug line.
+    await client.call('files/orphan');
+    await waitFor(() => log.all('proxy.stream.capacity').length === 2, 'the fourth was held as well');
+    assert.strictEqual(log.all('proxy.stream.capacity')[1].level, 'debug');
+    // A page's call that cannot be sent on is a line of the worker's too.
+    await server.close();
+    await waitFor(() => !client.active, 'the client never noticed');
+    await assert.rejects(b.client.call('chat/echo', 1), { code: 503 });
+    await assert.rejects(b.client.call('chat/echo', 2), { code: 503 });
+    assert.deepStrictEqual(
+      log.all('proxy.refused').map(({ level, code }) => [level, code]),
+      [
+        ['warn', 503],
+        ['debug', 503],
+      ],
+    );
+  });
+
   it('should ask the worker before its pages, and the pages where it has no answer', async (t) => {
     const { client, page } = await boot(t);
     const a = await page();

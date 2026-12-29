@@ -51,6 +51,11 @@ export interface RouterHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLe
   introspection?: boolean | 'session' | { access?: boolean | 'session'; schemas?: boolean; snapshots?: boolean };
   /** Binary attachments in packets (default true). */
   attachments?: boolean;
+  /**
+   * Where the host's lines go — a handler that threw, a peer that broke the
+   * protocol. The console unless told otherwise, as a server's; `false` for
+   * none.
+   */
   logger?: WrpcLogger | boolean;
   telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
   /** The ids this host makes: its clients', their contexts' and streams'. uuid v4 by default. */

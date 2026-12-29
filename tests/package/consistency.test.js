@@ -994,6 +994,7 @@ describe('the docs', () => {
       /\bescalate\(\s*\w+,\s*'([^'\n]+)'/g, // the client's #escalate(error, event)
       /\bevent = '([^'\n]+)'/g, // …and its default
       /#say\(\s*'[^'\n]+',\s*'([^'\n]+)'/g, // the renewal's #say(name, event, payload)
+      /\bline\(\s*'([^'\n]+)'/g, // a worker proxy's #line(event, fields), and its host's
       /\brunDelivery\([^)]*?'([^'\n]+)'/g, // the adapters' handler-crash tail
       /\brefuseCall\([^)\n]*?'([^'\n]+)'\)/g, // the dispatcher's refusals
       /\bevent: [^,'\n]+ \? '([^'\n]+)' : '[^'\n]+'/g, // a name chosen by a condition…

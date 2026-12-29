@@ -54,6 +54,11 @@ class Holds {
     return this.#entries.size;
   }
 
+  // What they hold together, each chunk with what it costs to keep.
+  get bytes() {
+    return this.#bytes;
+  }
+
   has(id) {
     return this.#entries.has(id);
   }

@@ -28,6 +28,7 @@ const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = r
 const { chunkDecode } = require('../chunks.js');
 const { MAX_STREAMS, isLimit, shown } = require('../streams.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
+const { lineLevels } = require('../line-levels.js');
 const { ConfigError, WrpcError, ClosedError, ProtocolError, statusIn } = require('../errors.js');
 
 // How many of the server's asks a worker remembers the pages of (#asks): one
@@ -202,9 +203,12 @@ class WrpcClientProxy extends Emitter {
   // The streams of the server's nobody was told of yet, on a connection the
   // worker's own code reads streams of too.
   #holds = new Holds((id, { message, code, isTold }) => {
-    this.#log.debug({ event: 'proxy.stream.unclaimed', id: shown(id), code });
+    this.#line('proxy.stream.unclaimed', { id: shown(id), code });
     if (isTold) this.#answer(id, message, code);
   });
+  // The level of a line about what a page or the server made this worker do
+  // (#line).
+  #levels = lineLevels();
   // The router that runs beside this proxy (`router`), or null: what of a
   // page's packets is its own never waits for a server (Local in ./local.js).
   // Each page has a half of it, made with its first message, over what the
@@ -265,6 +269,33 @@ class WrpcClientProxy extends Emitter {
     this.#claim();
   }
 
+  /** How many pages are connected. */
+  get pages() {
+    return this.#pages.size;
+  }
+
+  /**
+   * What waits here until a packet says whose it is: the streams of the
+   * server's on a connection that is shared, the uploads of the pages beside a
+   * router — how many, and the bytes they hold.
+   */
+  get held() {
+    const uploading = this.#local?.uploading;
+    return {
+      streams: this.#holds.size + (uploading?.size ?? 0),
+      bytes: this.#holds.bytes + (uploading?.bytes ?? 0),
+    };
+  }
+
+  // A line about what a page — or the server — made this worker do, and can
+  // make it do in a loop: a warning the first time, debug for ten seconds
+  // after it. A stream that was lost, a packet that was refused: each was a
+  // debug line, or none, and a console showed nothing of a worker that
+  // dropped what its pages asked for.
+  #line(event, fields) {
+    this.#log[this.#levels(event)]({ event, ...fields });
+  }
+
   // Two proxies in one worker would each take every page: a call ran twice.
   #checkScope() {
     const { owner } = this.#scope;
@@ -289,6 +320,7 @@ class WrpcClientProxy extends Emitter {
     }
     return new Local(face, {
       log: this.#log,
+      line: (event, fields) => this.#line(event, fields),
       relay: (data, packet, page) => this.#relay(data, packet, page),
       upload: (data, page) => this.#upload(data, page),
       limit: (packet, page) => this.#limit(packet, page),
@@ -608,7 +640,7 @@ class WrpcClientProxy extends Emitter {
     if (type === 'wrpc:online') return void WrpcClient.online();
     if (type === 'wrpc:offline') return void WrpcClient.offline();
     const port = type === 'wrpc:connect' ? event.ports?.[0] : undefined;
-    if (!port) return void this.#log.debug({ event: 'proxy.control', type: shown(type) });
+    if (!port) return void this.#line('proxy.control', { type: shown(type) });
     const page = new Page(port);
     if (this.#local !== null) page.about = event.data;
     this.#pages.set(port, page);
@@ -745,6 +777,7 @@ class WrpcClientProxy extends Emitter {
 
   // An upload is refused where its writer listens for it.
   #deny({ id, cancel }, page, message, code) {
+    this.#line(code === 429 ? 'proxy.stream.capacity' : 'proxy.refused', { id: shown(id), code });
     if (cancel === true) page.post(JSON.stringify({ type: 'callback', id, error: { message, code } }));
   }
 
@@ -894,7 +927,8 @@ class WrpcClientProxy extends Emitter {
     // and its text stays in the worker's log, as a server keeps a 500's.
     const isOwn = status !== undefined || (typeof error?.code === 'string' && error.code.startsWith('ALX_ERR_'));
     const message = isOwn && typeof error.message === 'string' ? error.message : UNSENT;
-    if (!isOwn) this.#log.error({ event: 'proxy.refused', err: error });
+    if (isOwn) this.#line('proxy.refused', { code });
+    else this.#log.error({ event: 'proxy.refused', code, err: error });
     // Every call of a batch is a call that could not be forwarded.
     for (const packet of Array.isArray(parsed) ? parsed : [parsed]) {
       if (!packet || typeof packet.id !== 'string') continue;
@@ -962,7 +996,9 @@ class WrpcClientProxy extends Emitter {
     if (this.#holds.size > 0) this.#name(data, packet, isOwn ? null : Array.from(this.#pages.values()));
     if (isAsk && isOwn) return false;
     this.#proxyPacket(data, packet);
-    return isAsk;
+    // An event nobody listens to here is the pages' alone: handed to the
+    // client as well, it was its 'unhandled-event' for what a page had heard.
+    return isAsk || !isOwn;
   }
 
   // Hands the held streams that a packet names to `pages`, or to the client
@@ -1034,7 +1070,10 @@ class WrpcClientProxy extends Emitter {
     const { type, id } = parsed;
     if (type === 'event') {
       if (typeof id === 'string' && id !== '' && this.#pages.size > 1) {
-        if (this.#asks.size >= MAX_ASKS) this.#asks.delete(this.#asks.keys().next().value);
+        if (this.#asks.size >= MAX_ASKS) {
+          this.#asks.delete(this.#asks.keys().next().value);
+          this.#line('proxy.ask.evicted', { max: MAX_ASKS });
+        }
         this.#asks.set(id, { name: parsed.name, waiting: new Set(this.#pages.values()), isAnswered: false });
       }
       return void this.#broadcast(data, parsed);
@@ -1091,6 +1130,7 @@ class WrpcClientProxy extends Emitter {
   // page would answer it.
   #isFull({ id, cancel }) {
     if (this.#downloads.size + this.#holds.size < this.#maxStreams) return false;
+    this.#line('proxy.stream.capacity', { id: shown(id), code: 429, max: this.#maxStreams });
     if (cancel === true) this.#answer(id, 'Too many open streams', 429);
     return true;
   }

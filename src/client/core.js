@@ -757,6 +757,8 @@ class WrpcClient extends Emitter {
   // Made by start(): nobody waits for its first connection, which fails as
   // a reconnect does.
   #isStarted = false;
+  // The transport said why the attempt under way failed (#dial).
+  #isSaid = false;
   // Closed by its owner since the last open(): an attempt that was under way
   // is over, whatever it comes to. Not the same as being out of
   // `connections`, where a transport that broke its word is as well
@@ -1101,7 +1103,8 @@ class WrpcClient extends Emitter {
       holds: (id) =>
         this.#calls.has(id) || this.#subscriptions.has(id) || this.#streams.has(id) || this.#writables.has(id),
       responds: (name) => this.#responders.has(name),
-      hears: (name) => this.#hearerOf(name) !== null,
+      // Whether an event is somebody's here, and no 'unhandled-event'.
+      hears: (name) => this.#hearerOf(name) !== null || (name === ROOMS_LEFT && this.listenerCount('rooms-left') > 0),
     };
   }
 
@@ -1207,12 +1210,16 @@ class WrpcClient extends Emitter {
   // An attempt nobody waits for: what fails is said, and tried again. Until
   // the first one that opened, each is a round of all the candidates.
   #dial() {
+    this.#isSaid = false;
     const opening = this.#connected ? this.open() : this.#openAny();
     opening.catch((error) => {
       if (this.#isClosed) return;
+      // Said once: a transport that announced why it failed has said it, and
+      // an attempt was two lines and two 'error' events — for a client that
+      // starts without a server, the ordinary state.
+      if (!this.#isSaid) this.#escalate(error, 'reconnect.open', 'warn');
       // A rejected open never emitted 'close', so nothing else would
       // schedule the next attempt — the loop has to continue here.
-      this.#escalate(error, 'reconnect.open');
       if (!this.#connected && this.#transportIndex > 0) this.#switchTransport(0);
       this.#scheduleReconnect();
     });
@@ -1309,10 +1316,10 @@ class WrpcClient extends Emitter {
   // right for a synchronous mistake and wrong for a background failure: a
   // throw out of a timer or a promise chain would take the process down for
   // a reconnect that is about to be retried anyway.
-  #escalate(error, event = 'client.error') {
+  #escalate(error, event = 'client.error', level = 'error') {
     // A logger observes; a listener handles. Both run — the log line is not
     // a fallback for a missing listener.
-    this.#log.error({ err: error, event });
+    this.#log[level]({ err: error, event });
     if (this.listenerCount('error') > 0) {
       // The application's listener is an observer too: one that throws or
       // rejects is a line, not an unhandled rejection of the client's.
@@ -1484,7 +1491,9 @@ class WrpcClient extends Emitter {
 
     bind('error', (error) => {
       // What an attempt fails with that close() gave up is nobody's.
-      if (!this.#isClosed) this.#escalate(error, 'transport.error');
+      if (this.#isClosed) return;
+      this.#isSaid = true;
+      this.#escalate(error, 'transport.error');
     });
 
     // The client IS the transport a WrpcWritable holds (createStream), so

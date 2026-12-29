@@ -114,8 +114,11 @@ class WorkerRouterHost extends RouterHost {
     const { trust = 'none', introspection = true, codec, instanceId, ...rest } = options;
     checkKeys({ codec, instanceId, router: rest.router }, NO_KEYS, 'createRouterHost: options');
     // The proxy answers `system/introspect` for this router and the server's
-    // in one, so no unit of that name is merged in here.
-    super('createRouterHost', { ...rest, router, introspection: false });
+    // in one, so no unit of that name is merged in here. And a console unless
+    // told otherwise, as a server has: a handler that threw was a 500 to the
+    // page and not a line in the worker.
+    const logger = rest.logger === undefined ? globalThis.console : rest.logger;
+    super('createRouterHost', { ...rest, logger, router, introspection: false });
     if (!TRUST.includes(trust)) {
       throw new ConfigError(`createRouterHost: options.trust must be one of ${TRUST.join(', ')}`);
     }
