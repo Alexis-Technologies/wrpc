@@ -206,16 +206,16 @@ const CALL_SPREADS = {
     'return this.#target().to(...rooms);': 'its own rest parameter',
     'return this.#target().except(...clients);': 'its own rest parameter',
   },
+  'src/rpc/host.js': {
+    'return this.#target().to(...rooms);': 'its own rest parameter',
+    'return this.#target().except(...clients);': 'its own rest parameter',
+  },
   'src/scaling/sessions.js': {
     'const result = await client.set(key(token), value, ...args);': 'three options at most, built two lines above',
   },
   'src/server.js': {
     'return this.rpc.to(...rooms);': 'its own rest parameter',
     'return this.rpc.except(...clients);': 'its own rest parameter',
-  },
-  'src/webrtc/host.js': {
-    'return this.#target().to(...rooms);': 'its own rest parameter',
-    'return this.#target().except(...clients);': 'its own rest parameter',
   },
   'src/webrtc/peer-link.js': { 'return this.#remote.load(...units);': 'its own rest parameter' },
   'src/worker/context.js': {
