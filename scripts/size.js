@@ -236,7 +236,12 @@ const ENTRIES = [
   // The procedures a worker runs beside its proxy: the router, the dispatcher
   // and the server's Client — RouterHost, what a WebRTC peer is without its
   // peers. For a worker that has some.
-  { label: 'worker router (@alexify/wrpc/worker/router)', entry: 'src/worker/router.js', platform: 'browser', budget: 57 },
+  {
+    label: 'worker router (@alexify/wrpc/worker/router)',
+    entry: 'src/worker/router.js',
+    platform: 'browser',
+    budget: 57,
+  },
   { label: 'worker threads — node (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
   {
     label: 'worker threads over Piscina (@alexify/wrpc/worker/piscina)',
