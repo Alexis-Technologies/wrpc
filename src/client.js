@@ -4,9 +4,15 @@
 // core and the transports a url's scheme picks, ws and http. Every other
 // transport is a subpath's own: a page pays for it only where it imports it.
 
-const { WrpcClient, WrpcError, ClientTransport, isClientTransport, metaHeaders } = require('./client/core.js');
+const { WrpcClient, WrpcError, SCHEMES, ClientTransport, isClientTransport, metaHeaders } = require('./client/core.js');
 const { ClientWsTransport, ClientHttpTransport } = require('./client/transports.js');
 
+Object.assign(SCHEMES, {
+  ws: ClientWsTransport,
+  wss: ClientWsTransport,
+  http: ClientHttpTransport,
+  https: ClientHttpTransport,
+});
 WrpcClient.initialize();
 
 // The contract-first entry point. `connect<Api>(url)` is the same call as

@@ -1,11 +1,10 @@
 'use strict';
 
 // The client core: the ClientTransport base and WrpcClient itself
-// (WrpcError, re-exported here, is src/errors.js's). The three built-in
-// transports live in ./transports.js (registered the same way
-// src/sse/client.js registers the SSE one) and the Service Worker proxy in
-// ./proxy.js; ../client.js is the barrel that assembles them, so require
-// paths and the browser field are unchanged.
+// (WrpcError, re-exported here, is src/errors.js's). It knows no transport
+// of its own: the two a url's scheme picks are in ./transports.js and are
+// handed to it by ../client.js (SCHEMES), every other one is a class an
+// application imports from its subpath and hands to connect().
 
 const {
   Emitter,
@@ -445,6 +444,30 @@ const connectUrl = (url, headers, meta, log) => {
   return params.length > 0 ? `${url}${at < 0 ? '?' : '&'}${params.join('&')}` : url;
 };
 
+// The transports a url's scheme picks where connect() is given none: filled
+// by ../client.js. Not required here — they extend this module's
+// ClientTransport, and an entry that dials neither (./webrtc) would carry both.
+const SCHEMES = { __proto__: null };
+
+// The scheme of a url; a relative one has none, and is a WebSocket's, which
+// resolves it against the page.
+const schemeOf = (url) => /^([a-z][a-z\d+.-]*):/i.exec(url)?.[1].toLowerCase() ?? 'ws';
+
+// The class behind each name a transport went by before 5.0, and behind the
+// schemes no built-in transport reads: a name and a transport nobody gave are
+// refused with the import that mends it.
+const TRANSPORTS = {
+  __proto__: null,
+  ws: "ClientWsTransport ('@alexify/wrpc')",
+  http: "ClientHttpTransport ('@alexify/wrpc')",
+  sse: "ClientSseTransport ('@alexify/wrpc/sse')",
+  wt: "ClientWtTransport ('@alexify/wrpc/wt')",
+  event: "ClientEventTransport ('@alexify/wrpc/worker')",
+  webrtc: "ClientRtcTransport ('@alexify/wrpc/webrtc')",
+  broker: "ClientBrokerTransport ('@alexify/wrpc/broker')",
+  worker: "ClientWorkerTransport ('@alexify/wrpc/worker')",
+};
+
 // What a transport is called where one is named — a log line, a fallback's
 // `from` and `to`, `extra.transport` of a hook: its class says so.
 const kindOf = (Transport) => Transport.kind ?? 'custom';
@@ -580,12 +603,6 @@ class ClientTransport extends Emitter {
 }
 
 class WrpcClient extends Emitter {
-  // The registry (CLAUDE.md's late-registration idiom): ./transports.js and
-  // the sse subpath ASSIGN INTO it — never replace it — so require order
-  // stops mattering; null-prototyped, so a name like 'toString' can never
-  // answer with Object.prototype's function and slip past the shape check.
-  static transport = { __proto__: null };
-
   static connections = new Set();
   static isOnline = true;
 
@@ -909,7 +926,7 @@ class WrpcClient extends Emitter {
     this.#checks = checksOf(validation);
     this.#validation = compilerOf(validatorCompiler, 'validatorCompiler');
     this.#serializer = compilerOf(options.serializerCompiler, 'serializerCompiler');
-    if (Array.isArray(options.transport)) this.#transports = WrpcClient.#candidates(options.transport);
+    if (Array.isArray(options.transport)) this.#transports = options.transport.slice();
     // The wire codec — the client half of the server's `codec` option. The
     // packet half must produce single-line text (SSE frames by line); the
     // optional `rest` section frames REST-leg bodies and may be binary.
@@ -982,17 +999,37 @@ class WrpcClient extends Emitter {
     return kindOf(this.#transport.constructor);
   }
 
-  // The transports a client was handed, in their order.
-  static #candidates(list) {
-    const candidates = [];
-    for (const candidate of list) {
-      const Transport = typeof candidate === 'string' ? WrpcClient.transport[candidate] : candidate;
-      if (Transport === undefined) throw new ConfigError(`Unknown transport '${candidate}'`);
+  // The transports connect() is to try, in their order: what it was given —
+  // a class, or a list of them — or the one its url's scheme picks. All of
+  // them are checked UP FRONT: a fallback that fails at fall-back time is a
+  // fallback nobody tested.
+  static #candidates(url, { transport, worker, wt }) {
+    if (transport === undefined || transport === null) {
+      const scheme = schemeOf(url);
+      transport = SCHEMES[scheme];
+      if (transport === undefined) {
+        throw new ConfigError(`A ${scheme}: url needs options.transport: ${TRANSPORTS[scheme] ?? 'a transport class'}`);
+      }
+    }
+    const candidates = Array.isArray(transport) ? transport.slice() : [transport];
+    if (candidates.length === 0) throw new ConfigError('transport list must not be empty');
+    // Behind a worker there is one way, its port, and nothing to fall back to.
+    const isPort = candidates.length === 1 && candidates[0]?.kind === 'event';
+    let hasWt = false;
+    for (const Transport of candidates) {
+      if (typeof Transport === 'string') {
+        const instead = TRANSPORTS[Transport] ?? 'see @alexify/wrpc and its subpaths';
+        throw new ConfigError(`options.transport is a class since 5.0, not '${Transport}': ${instead}`);
+      }
       if (!isClientTransport(Transport)) {
         throw new ConfigError('options.transport does not satisfy the ClientTransport contract');
       }
-      candidates.push(Transport);
+      if (isPort !== Boolean(worker) || (Transport.kind === 'event') !== isPort) {
+        throw new ConfigError(`options.worker and transport: ${TRANSPORTS.event} go together, never in a list`);
+      }
+      if (Transport.kind === 'wt') hasWt = true;
     }
+    if (wt && !hasWt) throw new ConfigError(`options.wt needs transport: ${TRANSPORTS.wt}`);
     return candidates;
   }
 
@@ -1088,24 +1125,11 @@ class WrpcClient extends Emitter {
     if (options.worker && options.encryption) {
       throw new ConfigError('options.encryption belongs to the WrpcClientProxy in the worker, not to its page');
     }
-    // The scheme picks the transport unless one is given. A list is an
-    // ordered fallback: candidates are tried in the given order, each with
-    // its own reconnect budget — there is deliberately no default order, the
-    // application gives its own. All of them are checked UP FRONT: a fallback
-    // that fails at fall-back time is a fallback nobody tested.
-    const transport = options.transport ?? (url.startsWith('http') ? 'http' : 'ws');
-    const candidates = WrpcClient.#candidates(Array.isArray(transport) ? transport : [transport]);
-    if (candidates.length === 0) throw new ConfigError('transport list must not be empty');
-    // Behind a worker there is one way, its port, and nothing to fall back to.
-    const isPort = candidates.length === 1 && candidates[0].kind === 'event';
-    for (const Transport of candidates) {
-      if (isPort !== Boolean(options.worker) || (Transport.kind === 'event') !== isPort) {
-        throw new ConfigError(
-          "options.worker and transport: ClientEventTransport ('@alexify/wrpc/worker') go together, never in a list",
-        );
-      }
-      WrpcClient.#checkEncryption(options, Transport);
-    }
+    // A list is an ordered fallback: candidates are tried in the given order,
+    // each with its own reconnect budget — there is deliberately no default
+    // order, the application gives its own.
+    const candidates = WrpcClient.#candidates(url, options);
+    for (const Transport of candidates) WrpcClient.#checkEncryption(options, Transport);
     const Transport = candidates[0];
     const client = new WrpcClient(url, new Transport(mapScheme(url, Transport)), options);
     return WrpcClient.#openOrClose(client);
@@ -3581,6 +3605,7 @@ module.exports = {
   toByteView,
   metaHeaders,
   connectUrl,
+  SCHEMES,
   isClientTransport,
   refusedStatus,
   ClientTransport,

@@ -3,16 +3,7 @@
 // The two client transports a url's scheme picks: a WebSocket and plain
 // requests. Every other one is a subpath's own.
 
-const {
-  WrpcClient,
-  ClientTransport,
-  WRPC_V1,
-  WRPC_V2,
-  META_MAX,
-  metaHeaders,
-  refusedStatus,
-  viewOf,
-} = require('./core.js');
+const { ClientTransport, WRPC_V1, WRPC_V2, META_MAX, metaHeaders, refusedStatus, viewOf } = require('./core.js');
 const { CODEC_PROTOCOL, CODEC_TOKEN, CODEC_HEADER, CODEC_TYPE } = require('../wire.js');
 const { jsonParse, positiveInteger, normalizeWaterMarks, codecOfType } = require('../utils.js');
 const { decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
@@ -740,12 +731,5 @@ class ClientHttpTransport extends ClientTransport {
     send();
   }
 }
-
-// Assigned INTO the class's null-proto registry, never replacing it: the
-// sse subpath registers the same way, and require order stops mattering.
-Object.assign(WrpcClient.transport, {
-  ws: ClientWsTransport,
-  http: ClientHttpTransport,
-});
 
 module.exports = { decodeQuietly, ClientWsTransport, ClientHttpTransport };

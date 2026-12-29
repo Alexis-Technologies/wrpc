@@ -21,7 +21,7 @@
 // exists open() throws, and connect() moves on to the next candidate of a
 // fallback list at once — that is the whole reason the list exists.
 
-const { WrpcClient, ClientTransport, connectUrl } = require('./core.js');
+const { ClientTransport, connectUrl } = require('./core.js');
 const { normalizeCompression } = require('../compression/index.js');
 const { WtChannel, closeQuietly, normalizeBackpressure } = require('../webtransport/channel.js');
 const { ConfigError, ClosedError } = require('../errors.js');
@@ -342,7 +342,5 @@ class ClientWtTransport extends ClientTransport {
     void this.emit('error', error).catch(() => {});
   }
 }
-
-WrpcClient.transport.wt = ClientWtTransport;
 
 module.exports = { ClientWtTransport };

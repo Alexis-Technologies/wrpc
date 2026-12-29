@@ -110,9 +110,14 @@ if (isWorkerPool(value)) expectType<WorkerPoolLike>(value);
 expectAssignable<Error>(new WorkerError('x', { cause: new Error('y') }));
 expectType<'ALX_ERR_WORKER_START'>(new WorkerError('x').code);
 
-void connect('worker://cpu', { transport: 'worker', workers: threads, mode: 'stateless', requestTimeout: 100 });
+void connect('worker://cpu', {
+  transport: ClientWorkerTransport,
+  workers: threads,
+  mode: 'stateless',
+  requestTimeout: 100,
+});
 serveWorker((host) => {
-  void connect('worker://cpu', { transport: 'worker', workers: host.workers, session: { id: 'web' } });
+  void connect('worker://cpu', { transport: ClientWorkerTransport, workers: host.workers, session: { id: 'web' } });
   expectType<RemoteWorkerPool>(host.workers.pool('cpu'));
   return { router };
 });

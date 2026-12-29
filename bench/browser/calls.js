@@ -58,7 +58,12 @@ const measure = async (name, fn, opsPerIteration) => {
 };
 
 globalThis.wrpcBench = async () => {
-  const client = await wrpc.connect('event://bench', { transport: 'event', worker: fakeWorker, heartbeat: false });
+  const client = await wrpc.connect('event://bench', {
+    // A name in a tree from before 5.0 (WRPC_ROOT).
+    transport: wrpc.ClientEventTransport ?? 'event',
+    worker: fakeWorker,
+    heartbeat: false,
+  });
   client.use({ bench: { echo: { access: 'public' } } });
   const echo = client.api.bench.echo;
   const payload = { name: 'Ada' };

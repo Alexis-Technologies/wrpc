@@ -1,10 +1,9 @@
 'use strict';
 
-// RPC over a broker, client side: `WrpcClient.transport.broker`, registered
-// when @alexify/wrpc/broker is required (the sse/webrtc idiom).
+// RPC over a broker, client side.
 //
 //   const client = await connect('broker://billing', {
-//     transport: 'broker',
+//     transport: ClientBrokerTransport,
 //     broker,                  // a broker with the `direct` capability
 //     mode: 'session',         // or 'stateless' (the default)
 //   });
@@ -16,7 +15,7 @@
 // the session inside the server's idle window, and a frame-sequence gap or
 // a `bye` is a lost connection the ordinary reconnect cycle recovers from.
 
-const { WrpcClient, ClientTransport } = require('../../client/core.js');
+const { ClientTransport } = require('../../client/core.js');
 const { generateUUID } = require('../../runtime/node.js');
 const { capabilityOf } = require('../port.js');
 const { toBytes } = require('../ids.js');
@@ -371,8 +370,5 @@ class ClientBrokerTransport extends ClientTransport {
     this.emit('close');
   }
 }
-
-// Assigned INTO the registry, never replacing it (see src/client/core.js).
-WrpcClient.transport.broker = ClientBrokerTransport;
 
 module.exports = { ClientBrokerTransport };

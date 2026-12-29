@@ -12,7 +12,14 @@ const protoarray = require('@alexify/protoarray');
 const binary = require('@alexify/protoarray/binary');
 const { Schema } = require('@alexify/metaschema');
 
-const { WrpcClient, defineRouter, procedure, tracked, ClientHttpTransport } = require('../../index.js');
+const {
+  WrpcClient,
+  defineRouter,
+  procedure,
+  tracked,
+  ClientHttpTransport,
+  ClientWsTransport,
+} = require('../../index.js');
 const { ClientSseTransport } = require('../../src/sse/index.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
@@ -88,7 +95,7 @@ const itemsRouter = (schemas = {}) =>
 const overServer = (options, serverOptions = {}) => ({
   async open(t, hooks) {
     const { url, origin } = await bootServer(t, { router: itemsRouter(), ...serverOptions });
-    const address = ['http', 'sse'].includes(options.transport) ? `${origin}/api` : url;
+    const address = [ClientHttpTransport, ClientSseTransport].includes(options.transport) ? `${origin}/api` : url;
     return connectClient(t, address, { ...options, hooks, logger: false });
   },
 });
@@ -498,7 +505,7 @@ describe('the attempts of a call', () => {
     });
 
   it('should each be a lifecycle of its own, for a retry and after a refresh, on packets and on an endpoint', async (t) => {
-    for (const transport of ['ws', 'http']) {
+    for (const transport of [ClientWsTransport, ClientHttpTransport]) {
       const attempts = [];
       const contexts = new Set();
       const hooks = {
@@ -512,7 +519,7 @@ describe('the attempts of a call', () => {
       const { url, origin } = await bootServer(t, { router: flaky([503, 401]) });
       const refresh = async () => {};
       const options = { retry: { attempts: 2, ...FAST }, refresh, hooks, transport };
-      const client = await connectClient(t, transport === 'ws' ? url : `${origin}/api`, options);
+      const client = await connectClient(t, transport === ClientWsTransport ? url : `${origin}/api`, options);
       client.use({ items: { get: { http: { method: 'GET', path: '/items' } } } });
       assert.equal(await client.api.items.get(), 'done');
       await timers.setTimeout(5);

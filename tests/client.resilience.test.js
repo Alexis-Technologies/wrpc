@@ -810,7 +810,7 @@ describe('fallback', () => {
     await assert.rejects(WrpcClient.connect('ws://x/api', { transport: [] }), /must not be empty/);
     await assert.rejects(
       WrpcClient.connect('ws://x/api', { transport: [ClientWsTransport, 'nope'] }),
-      /Unknown transport 'nope'/,
+      /is a class since 5\.0, not 'nope'/,
     );
     await assert.rejects(
       WrpcClient.connect('ws://x/api', { transport: [ClientWsTransport, ClientEventTransport] }),

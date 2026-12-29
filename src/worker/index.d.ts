@@ -345,6 +345,7 @@ export declare class WorkerError extends Error {
  * the worker that holds its connection is {@link ClientEventTransport}.
  */
 export declare class ClientWorkerTransport extends ClientTransport {
+  static readonly kind: 'worker';
   readonly mode: 'session' | 'stateless';
   open(options?: {
     workers: Workers | RemoteWorkers | WorkerPoolLike;

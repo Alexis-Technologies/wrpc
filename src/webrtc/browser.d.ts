@@ -326,8 +326,8 @@ export type ChannelSource = RtcDataChannelLike | (() => RtcDataChannelLike | Pro
 
 /**
  * The client half over a link's clientChannel — or over a raw data channel
- * — registered as `WrpcClient.transport.webrtc`: `connect('webrtc:<peer>',
- * { transport: 'webrtc', link })` or `{ transport: 'webrtc', channel }`.
+ * — `connect('webrtc:<peer>', { transport: ClientRtcTransport, link })`, or
+ * `channel` in place of `link`.
  * Over a link, close() ends the LINK (goodbye, no redial) and terminate()
  * is local — the client's reconnect cycle re-opens on the link once it is
  * connected again. Over a raw channel both close the channel; a factory
@@ -335,6 +335,7 @@ export type ChannelSource = RtcDataChannelLike | (() => RtcDataChannelLike | Pro
  * once closed.
  */
 export declare class ClientRtcTransport extends ClientTransport {
+  static readonly kind: 'webrtc';
   /** The codecs in effect — null until the two lists share one. */
   readonly compression: import('../client.js').NegotiatedCompression | null;
   constructor(url: string, options?: RtcTransportOptions & { link?: RtcLink | null; channel?: ChannelSource | null });

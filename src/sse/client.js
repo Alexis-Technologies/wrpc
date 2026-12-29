@@ -1,7 +1,6 @@
 'use strict';
 
-const { WrpcClient, ClientTransport, metaHeaders } = require('../client.js');
-const { refusedStatus } = require('../client/core.js');
+const { ClientTransport, metaHeaders, refusedStatus } = require('../client/core.js');
 const { CHANNEL_HEADER } = require('./constants.js');
 const { CODEC_PARAM, CODEC_TYPE } = require('../wire.js');
 const { ConfigError, TransportError, ClosedError, WrpcError } = require('../errors.js');
@@ -11,8 +10,8 @@ const { ConfigError, TransportError, ClosedError, WrpcError } = require('../erro
 // which cannot set headers, cannot be aborted cleanly, and reconnects on its
 // own schedule instead of the client's.
 //
-//   require('@alexify/wrpc/sse');                       // registers it
-//   await WrpcClient.connect(url, { transport: 'sse' });
+//   const { ClientSseTransport } = require('@alexify/wrpc/sse');
+//   await connect(url, { transport: ClientSseTransport });
 //
 // Calls go out as POSTs; every answer comes back down the one event stream.
 //
@@ -392,7 +391,5 @@ class ClientSseTransport extends ClientTransport {
     return true;
   }
 }
-
-WrpcClient.transport.sse = ClientSseTransport;
 
 module.exports = { CHANNEL_HEADER, SseParser, ClientSseTransport };

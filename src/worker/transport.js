@@ -1,11 +1,10 @@
 'use strict';
 
-// A client of an RpcServer that lives in another thread, both halves:
-// `WrpcClient.transport.worker`, registered when @alexify/wrpc/worker is
-// required (the sse/webrtc/broker idiom), and what answers it there.
+// A client of an RpcServer that lives in another thread, both halves: its
+// transport, and what answers it there.
 //
 //   const client = await connect('worker://cpu', {
-//     transport: 'worker',
+//     transport: ClientWorkerTransport,
 //     workers,                 // createWorkers(), or `host.workers` in a thread
 //     mode: 'stateless',       // or 'session' (the default)
 //   });
@@ -19,7 +18,7 @@
 // from `headers`, as from any client's, unless the caller vouches for one
 // with `session`.
 
-const { WrpcClient, ClientTransport } = require('../client/core.js');
+const { ClientTransport } = require('../client/core.js');
 const { ServerTransport } = require('../rpc/server-transport.js');
 const { ConfigError, ClosedError, statusIn } = require('../errors.js');
 const { isWorkerPool, hasFunctions } = require('./port.js');
@@ -257,8 +256,5 @@ const serveRequest = ({ rpc }, _link, channel, { headers, codec, body }) => {
     },
   });
 };
-
-// Assigned INTO the registry, never replacing it (see src/client/core.js).
-WrpcClient.transport.worker = ClientWorkerTransport;
 
 module.exports = { ClientWorkerTransport, serveSession, serveRequest };

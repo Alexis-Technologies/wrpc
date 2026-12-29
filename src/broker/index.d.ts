@@ -540,7 +540,7 @@ export interface BrokerRpcHandle {
  * Serves wrpc over a broker's `direct` capability: stateless requests
  * (answered like packet-mode HTTP by any instance) and full-protocol
  * sessions (one instance each). Clients connect with
- * `connect('broker://<service>', { transport: 'broker', broker, mode })`.
+ * `connect('broker://<service>', { transport: ClientBrokerTransport, broker, mode })`.
  */
 export declare function attachBrokerRpc(
   server: Server | RpcServer,
@@ -548,8 +548,9 @@ export declare function attachBrokerRpc(
   options: BrokerRpcOptions,
 ): Promise<BrokerRpcHandle>;
 
-/** The client transport registered as `WrpcClient.transport.broker`. */
+/** The client's transport over a broker's `direct` capability: what connect() takes as `transport` for a `broker://` url. */
 export declare class ClientBrokerTransport {
+  static readonly kind: 'broker';
   constructor(url: string);
   readonly url: string;
   active: boolean;

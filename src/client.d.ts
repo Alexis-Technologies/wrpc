@@ -672,9 +672,22 @@ declare class ClientTransport extends Emitter {
 }
 export type { ClientTransport };
 
-/** A transport as connect() takes it: the class, which connect() constructs. */
+/**
+ * A transport as connect() takes it: the class, which connect() constructs.
+ * wrpc's own and an application's alike — what it has to have is checked
+ * structurally, and extending one of the exported classes is the short way
+ * to all of it.
+ */
 export interface ClientTransportClass {
-  new (url: string, options?: any): ClientTransport;
+  new (
+    url: string,
+    options?: any,
+  ): {
+    open(options?: any): Promise<void>;
+    close(): void;
+    write(data: any, ...rest: Array<any>): unknown;
+    on(eventName: any, listener: (...args: Array<any>) => void): unknown;
+  };
   readonly kind?: string;
   /** @experimental See `ClientTransport.encrypts`. */
   readonly encrypts?: boolean | 'request' | 'keys';
@@ -790,14 +803,6 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    * with a type argument.
    */
   static connect<Api = UntypedApi>(url: string, options?: WrpcClientOptions): Promise<WrpcClient<Api>>;
-  static transport: {
-    ws: new (url: string) => ClientTransport;
-    http: new (url: string) => ClientTransport;
-    /** Registered by `@alexify/wrpc/webrtc`; `connect('webrtc:<peer>', { transport: 'webrtc', link })`. */
-    webrtc?: new (url: string, options?: object) => ClientTransport;
-    /** Late registration — how the sse subpath (and tests) add transports. */
-    [name: string]: unknown;
-  };
 
   url: string;
   /**
@@ -1579,16 +1584,19 @@ export interface WrpcClientOptions {
   /** Opt-in retry policy of calls and subscriptions; `true` takes the defaults. */
   retry?: RetryOptions | boolean;
   /**
-   * Which registered transport to use. Defaults to the URL scheme; 'sse'
-   * exists once '@alexify/wrpc/sse' has been required.
-   */
-  /**
-   * A single registered transport name, or an ORDERED fallback list: each
+   * The transport, as its class, or an ORDERED fallback list of them: each
    * candidate gets its own reconnect budget; when one exhausts, the next
    * takes over ('transport-fallback' fires) and only the last exhausting
    * emits 'reconnect-failed'. No default order — the list is yours.
+   *
+   * Without it the url's scheme picks: {@link ClientWsTransport} for `ws:`
+   * and `wss:`, {@link ClientHttpTransport} for `http:` and `https:`. Every
+   * other one is a subpath's own: `ClientSseTransport`
+   * (`@alexify/wrpc/sse`), `ClientWtTransport` (`/wt`),
+   * `ClientEventTransport` and `ClientWorkerTransport` (`/worker`),
+   * `ClientRtcTransport` (`/webrtc`), `ClientBrokerTransport` (`/broker`).
    */
-  transport?: string | ClientTransportClass | Array<string | ClientTransportClass>;
+  transport?: ClientTransportClass | Array<ClientTransportClass>;
   reconnect?: ReconnectOptions | false;
   /**
    * Presents this connection's credential. Awaited inside `open()` on the
@@ -1833,7 +1841,7 @@ export interface WrpcClientOptions {
   reconnectTimeout?: number;
   heartbeat?: HeartbeatOptions | false;
   /**
-   * Selects the `event` transport: the connection lives in the worker, the
+   * With `ClientEventTransport` (`@alexify/wrpc/worker`): the connection lives in the worker, the
    * page talks to it over a private `MessagePort`. A `ServiceWorker`
    * (`navigator.serviceWorker.controller`), a `SharedWorker` (reached
    * through its `port`), a dedicated `Worker`, or a raw `MessagePort` — the
@@ -1853,7 +1861,7 @@ export interface WrpcClientOptions {
    * over — once the page has one.
    */
   worker?: WorkerSource;
-  /** The RtcLink a `transport: 'webrtc'` client speaks over (`@alexify/wrpc/webrtc`). */
+  /** The RtcLink a `ClientRtcTransport` speaks over (`@alexify/wrpc/webrtc`). */
   link?: import('./webrtc/browser.js').RtcLink;
   /**
    * Instead of a link: a data channel the application negotiated itself,
@@ -1911,27 +1919,27 @@ export interface WrpcClientOptions {
    */
   workers?: { pool(name: string): object } | object;
   /**
-   * With `transport: 'worker'` and `mode: 'session'`: who this client is to
+   * With `ClientWorkerTransport` and `mode: 'session'`: who this client is to
    * the thread, vouched for by the caller — the state of its session.
    */
   session?: Record<string, unknown>;
   /**
-   * With `transport: 'broker'` or `'worker'`: request/response or a
+   * With `ClientBrokerTransport` or `ClientWorkerTransport`: request/response or a
    * full-protocol session. A broker's default is `'stateless'`, a thread's
    * `'session'`.
    */
   mode?: 'stateless' | 'session';
-  /** With `transport: 'broker'`: the service address; default `wrpc.<host of broker://host>`. */
+  /** With `ClientBrokerTransport`: the service address; default `wrpc.<host of broker://host>`. */
   address?: string;
   /**
-   * With `transport: 'broker'`: how long the broker may hold a request nobody
-   * took (ms). With `transport: 'worker'` and `mode: 'stateless'`: how long
+   * With `ClientBrokerTransport`: how long the broker may hold a request nobody
+   * took (ms). With `ClientWorkerTransport` and `mode: 'stateless'`: how long
    * one request may take; default 30 000.
    */
   requestTimeout?: number;
   /**
-   * @experimental With `transport: 'broker'`: the largest inflated frame
-   * accepted (default 16 MiB). With `transport: 'sse'`: the characters one
+   * @experimental With `ClientBrokerTransport`: the largest inflated frame
+   * accepted (default 16 MiB). With `ClientSseTransport`: the characters one
    * event of the stream may hold while it is put together (default 16 MiB)
    * — past it the stream is an error and the connection reconnects.
    */

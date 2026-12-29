@@ -23,6 +23,7 @@ const {
   createPublisher,
   brokerFeed,
   attachBrokerRpc,
+  ClientBrokerTransport,
 } = require('../src/broker/index.js');
 const { WrpcClient } = require('../src/client.js');
 const { bench } = require('./support/harness.js');
@@ -130,7 +131,7 @@ const run = async () => {
     });
     const handle = await attachBrokerRpc(server, memory, { service: 'calc', logger: quiet, compression });
     const client = await WrpcClient.connect('broker://calc', {
-      transport: 'broker',
+      transport: ClientBrokerTransport,
       broker: memory,
       mode: 'session',
       compression,

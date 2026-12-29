@@ -198,11 +198,11 @@ const ENTRIES = [
   // 49 -> 50 for hooks that never settle: `observerTimeout`, and the hooks
   // of an answer and of a feed's values held to the time of a call —
   // 50,198 B against 50,176.
-  // 50 -> 39 (5.0), the ratchet turned the other way. What a page may never
+  // 50 -> 40 (5.0), the ratchet turned the other way. What a page may never
   // use is a subpath's own, and only a page that imports it pays for it: the
   // WebTransport client with the per-message compression it brought (wt), the
   // worker's proxy and the transport to it (worker).
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 39 },
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 40 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -314,8 +314,9 @@ const ENTRIES = [
   // main entry's — 42,020 B against 41,984. 42 -> 51: the client's hooks,
   // as the main entry's — 50,990 B. 51 -> 52: the client's `authorize` and
   // its `principal`, over by 41 (the main entry stands at 49.5 KB of 50).
-  // 52 -> 41 (5.0) with the main entry's 50 -> 39.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 41 },
+  // 52 -> 37 (5.0): with the main entry's, and without the ws and http
+  // transports it used to bundle for the registry they were in.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 37 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -578,7 +579,9 @@ const ENTRIES = [
   // client's own two — 96,276 B, over by 20.
   // 95 -> 96: a slot of a queue with one owner, the args a room keeps counted
   // (`maxHeldArgs`), and an option nobody reads refused — 97,678 B against 97,280.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 96 },
+  // 96 -> 97 (5.0): a transport's name, and one nobody gave, refused by the
+  // client core with the class and the import that mend it — 98,357 B.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 97 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The client transport, in the main entry until 5.0: the client core and
   // the framing, the stream mux and the per-message compression over it.

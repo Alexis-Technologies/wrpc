@@ -168,8 +168,8 @@ export interface AttachingServer {
 /**
  * The attachPort of WebRTC: a raw data channel the application negotiated
  * itself, attached to an ordinary RpcServer — sessions, rooms, cluster and
- * all — reachable from a browser with `connect(url, { transport: 'webrtc',
- * channel })`. Builds the host half of the transport over the channel and
+ * all — reachable from a browser with `connect(url, { transport:
+ * ClientRtcTransport, channel })`. Builds the host half of the transport over the channel and
  * hands it to `server.attach`. No session at attach (a channel carries no
  * request); no ICE restart or redial (the peer connection is the
  * application's).

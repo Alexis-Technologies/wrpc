@@ -7,7 +7,7 @@
 //
 // Browser-budgeted.
 
-const { WrpcClient, ClientTransport } = require('./core.js');
+const { ClientTransport } = require('./core.js');
 const { decodeQuietly } = require('./transports.js');
 const { jsonParse, WRITE_HIGH_WATER_MARK } = require('../utils.js');
 const { ConfigError, ClosedError } = require('../errors.js');
@@ -279,7 +279,5 @@ class ClientEventTransport extends ClientTransport {
     return false;
   }
 }
-
-WrpcClient.transport.event = ClientEventTransport;
 
 module.exports = { ClientEventTransport };

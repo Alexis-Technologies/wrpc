@@ -2,7 +2,6 @@
 
 // The browser barrel of @alexify/wrpc/webrtc: everything a page needs to be
 // a peer. The Node barrel (index.js) adds the server-side signaling unit.
-// Requiring transport.js registers `WrpcClient.transport.webrtc`.
 
 const { isRtcAdapter, isRtcPeerConnection, isRtcDataChannel, createW3cAdapter } = require('./port.js');
 const framing = require('./framing.js');

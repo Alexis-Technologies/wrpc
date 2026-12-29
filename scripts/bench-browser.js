@@ -33,11 +33,14 @@ const HERE = path.resolve(__dirname, '..');
 const ROOT = process.env.WRPC_ROOT ? path.resolve(process.env.WRPC_ROOT) : HERE;
 const SUITE = process.argv[2] ?? 'calls';
 
-const bundle = async (stdin) => {
+// The main entry and the subpaths a suite dials through, as one global: one
+// bundle, so they share the client core. WRPC_ROOT may be a tree from before
+// 5.0, whose main entry had what is a subpath's own now.
+const bundle = async (subpaths) => {
+  const files = ['src/index.browser.js', ...subpaths].filter((file) => fs.existsSync(path.join(ROOT, file)));
+  const spread = files.map((file) => `...require('./${file}')`);
   const result = await esbuild.build({
-    ...(stdin
-      ? { stdin: { contents: stdin, resolveDir: ROOT, sourcefile: 'bench-entry.js' } }
-      : { entryPoints: [path.join(ROOT, 'src', 'index.browser.js')] }),
+    stdin: { contents: `module.exports = { ${spread.join(', ')} };`, resolveDir: ROOT, sourcefile: 'bench-entry.js' },
     bundle: true,
     platform: 'browser',
     conditions: ['browser'],
@@ -57,7 +60,10 @@ const forwardErrors = (tab) =>
   });
 
 const calls = async () => {
-  const [library, page] = [await bundle(), fs.readFileSync(path.join(HERE, 'bench', 'browser', 'calls.js'), 'utf8')];
+  const [library, page] = [
+    await bundle(['src/worker/browser.js']),
+    fs.readFileSync(path.join(HERE, 'bench', 'browser', 'calls.js'), 'utf8'),
+  ];
   const browser = await launch();
   try {
     const tab = await browser.newPage();
@@ -81,11 +87,7 @@ const transports = async () => {
   const { createWrpcServer } = require('../bench/support/wrpc-echo.js');
   const { api } = require('../bench/support/transport-api.js');
   const real = require('../bench/support/real-stacks.js');
-  // One bundle, so the WebRTC barrel registers its transport into the same
-  // WrpcClient the page connects with.
-  const library = await bundle(
-    "module.exports = { ...require('./src/index.browser.js'), webrtc: require('./src/webrtc/browser.js') };",
-  );
+  const library = await bundle(['src/client/webtransport.js', 'src/webrtc/browser.js']);
   const page = fs.readFileSync(path.join(HERE, 'bench', 'browser', 'transports.js'), 'utf8');
 
   const { server, port } = await createWrpcServer(api);

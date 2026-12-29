@@ -868,9 +868,6 @@ class RtcPeerTransport extends ServerTransport {
   }
 }
 
-// Registered under the name connect() looks up: `transport: 'webrtc'`
-// with `link` in the options. The PeerLink constructs it directly.
-WrpcClient.transport.webrtc = ClientRtcTransport;
 // What the client barrel does once: online/offline listeners. Idempotent —
 // addEventListener ignores a duplicate of the same listener.
 WrpcClient.initialize();

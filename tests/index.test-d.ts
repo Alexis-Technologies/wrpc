@@ -970,7 +970,26 @@ expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
 });
 
 // Transport fallback list
-expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: ['ws', 'sse', 'http'] });
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({
+  transport: [wrpc.ClientWsTransport, wrpc.ClientHttpTransport],
+});
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: wrpc.ClientHttpTransport });
+// A name, which is what a transport was before 5.0
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: 'http' });
+expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: ['ws', 'http'] });
+// An application's own: whatever has the four methods
+class OwnTransport {
+  static readonly kind = 'own';
+  async open(): Promise<void> {}
+  close(): void {}
+  write(data: string): boolean {
+    return data.length > 0;
+  }
+  on(): void {}
+}
+expectAssignable<wrpc.ClientTransportClass>(OwnTransport);
+expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ transport: [OwnTransport, wrpc.ClientWsTransport] });
+expectError<wrpc.ClientTransportClass>(class {});
 
 // Wire codec
 expectAssignable<wrpc.WrpcCodec>({ encode: (packet) => JSON.stringify(packet), decode: (text) => JSON.parse(text) });
