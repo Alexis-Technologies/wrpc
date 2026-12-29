@@ -586,7 +586,7 @@ describe('the docs', () => {
     // token, its half is "browser" unless the row says "node".
     const shown = (text) => {
       const rows = new Map();
-      const line = /^\| (\S[^|]*?) \| [\d.]+ KB \| \*\*[\d.]+ KB\*\* \| ([\d.]+) KB \|$/gm;
+      const line = /^\| (\S[^|]*?) \| [\d.]+ KB \| \*\*[\d.]+ KB\*\* \| (?:—|\+[\d.]+ KB) \| ([\d.]+) KB \|$/gm;
       for (const match of text.matchAll(line)) {
         const token = match[1].match(/@alexify\/wrpc(\/[\w/]+)?/);
         if (!token) continue;
