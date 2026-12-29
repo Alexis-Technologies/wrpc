@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { WrpcClient, defineRouter, procedure, ClientHttpTransport, ClientWsTransport } = require('../../index.js');
 const { bearerAuth, bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { defineHooks } = require('../../src/client/hooks.js');
 
 const PUBLIC = Object.freeze({ access: 'public' });
 const FAST = Object.freeze({ minDelay: 1, maxDelay: 2, retries: 1, stableAfter: 10 });
@@ -183,12 +184,12 @@ describe('the deadline of a call to an endpoint', () => {
     for (const phase of ['onRequest', 'preHandler', 'onTimeout', 'onError', 'onResponse', 'onRequestAbort']) {
       hooks[phase] = async () => void phases.push(phase);
     }
-    const { items } = await open(t, { callTimeout: 40, hooks });
+    const { items } = await open(t, { callTimeout: 40, hooks: defineHooks(hooks) });
     await assert.rejects(items.hang(), { code: 408 });
     assert.deepEqual(phases, ['onRequest', 'preHandler', 'onTimeout', 'onError', 'onResponse']);
     phases.length = 0;
     hooks.onRequest = () => new Promise((resolve) => setTimeout(resolve, 80));
-    const slow = await open(t, { callTimeout: 40, hooks });
+    const slow = await open(t, { callTimeout: 40, hooks: defineHooks(hooks) });
     await assert.rejects(slow.items.get(), { code: 408 });
     await new Promise((resolve) => setTimeout(resolve, 60));
     assert.deepEqual(phases, ['onTimeout', 'onError', 'onResponse'], 'nothing goes on behind the hook');

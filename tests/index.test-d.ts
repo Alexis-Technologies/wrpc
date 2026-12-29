@@ -2,6 +2,7 @@ import { expectAssignable, expectError, expectType } from 'tsd';
 import { trace as otelTrace } from '@opentelemetry/api';
 import * as wrpc from '../index.js';
 import { ConfigError, ArgumentError } from '../index.js';
+import { defineHooks } from '../src/client/hooks.js';
 import type { ErrorCode } from '../index.js';
 
 // The wt transport is its own subpath's (tests/wt.test-d.ts), never the main entry's.
@@ -1312,14 +1313,14 @@ hookedClient.addHook('onConnect', async (client, { reconnected }) => {
 expectError(hookedClient.addHook('onRequets', async () => {}));
 expectError(hookedClient.addHook('onSend', async () => 1));
 expectAssignable<WrpcClientOptions>({
-  hooks: {
+  hooks: defineHooks({
     onSend: [(_context, _head, payload) => (typeof payload === 'string' ? payload : undefined)],
     preParsing: async (_context, raw) => raw,
     onDisconnect: (_client, { reconnecting }) => reconnecting,
-  },
+  }),
   eventOrder: { in: 'event', out: (name) => (name === 'cursor/move' ? null : name), limit: 10, drop: 'old' },
 });
 expectError<WrpcClientOptions>({ eventOrder: { drop: 'newest' } });
 const bothEnds = async (context: { role: string; method: string | null }) => void [context.role, context.method];
-expectAssignable<WrpcClientOptions>({ hooks: { onRequest: bothEnds } });
+expectAssignable<WrpcClientOptions>({ hooks: defineHooks({ onRequest: bothEnds }) });
 expectAssignable<wrpc.RpcServerOptions>({ router, hooks: { onRequest: bothEnds } });

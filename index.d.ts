@@ -35,6 +35,7 @@ import {
   WrpcLogWriter,
   WrpcTelemetry,
   WrpcTelemetryOptions,
+  DefinedHooks,
   WrpcCodec,
   WrpcNegotiatedCodec,
   WrpcConnectionCodec,
@@ -472,9 +473,10 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLev
   router: Router;
   /**
    * The host's hooks: in front of every router's, unit's and procedure's,
-   * the system router's (`system/introspect`) included.
+   * the system router's (`system/introspect`) included. The phases, or
+   * `defineHooks()` of them (`@alexify/wrpc/hooks`), which a client takes too.
    */
-  hooks?: RouterHooks;
+  hooks?: RouterHooks | DefinedHooks<RouterHooks>;
   sessions?: SessionsOptions;
   cors?: CorsOptions | null;
   /** Default '/api'; '' serves from the root. */

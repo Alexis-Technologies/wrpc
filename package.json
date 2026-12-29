@@ -66,6 +66,9 @@
       "auth/gate": [
         "./src/auth/gate.d.ts"
       ],
+      "hooks": [
+        "./src/client/hooks.d.ts"
+      ],
       "telemetry": [
         "./src/telemetry/client.d.ts"
       ],
@@ -164,6 +167,10 @@
     "./auth/gate": {
       "types": "./src/auth/gate.d.ts",
       "default": "./src/auth/gate.js"
+    },
+    "./hooks": {
+      "types": "./src/client/hooks.d.ts",
+      "default": "./src/client/hooks.js"
     },
     "./telemetry": {
       "types": "./src/telemetry/client.d.ts",

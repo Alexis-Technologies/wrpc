@@ -1501,13 +1501,30 @@ export interface ClientHooks extends ClientInvocationHooks {
   onDisconnect?: ClientDisconnectHook | Array<ClientDisconnectHook>;
 }
 
+/**
+ * What `defineHooks()` of `@alexify/wrpc/hooks` makes of the phases it is
+ * given: the `hooks` option of a client — of any number of them — and of a
+ * server just as well.
+ */
+export interface DefinedHooks<Phases extends object = ClientHooks> {
+  readonly phases: Readonly<Phases>;
+  /** The hooks of one client: what `connect()` asks for. */
+  client(options: object, host: object): object;
+}
+
 export interface WrpcClientOptions {
   /**
-   * Lifecycle hooks: the phases a server's invocations have, for what this
-   * client calls and what it answers. An error one of them throws fails the
-   * call it was run for, and is neither retried nor refreshed for.
+   * Lifecycle hooks, `defineHooks({ … })` of `@alexify/wrpc/hooks`: the
+   * phases a server's invocations have, for what this client calls and what
+   * it answers. An error one of them throws fails the call it was run for,
+   * and is neither retried nor refreshed for.
+   *
+   * `preAuthorize`, `authorize`, `principal`, `eventOrder` and
+   * `observerTimeout` are read by them: without phases of its own a client
+   * that has one of these takes `hooks: defineHooks()`, and so does one that
+   * calls `addHook()`.
    */
-  hooks?: ClientHooks;
+  hooks?: DefinedHooks<ClientHooks>;
   /**
    * How events wait for the hooks of the ones before them, where there are
    * hooks: `'all'` (default) one queue a direction, `'event'` one per event

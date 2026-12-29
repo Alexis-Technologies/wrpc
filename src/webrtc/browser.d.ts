@@ -5,6 +5,7 @@
 // router and Client types come from src/rpc.d.ts, the client's from src/client.d.ts.
 import {
   ClientTransport,
+  DefinedHooks,
   Emitter,
   WrpcClient,
   WrpcClientOptions,
@@ -378,7 +379,7 @@ export declare class RtcPeerTransport extends Emitter {
 export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLevel {
   router: Router;
   /** The host's hooks: in front of every router's, unit's and procedure's. */
-  hooks?: RouterHooks;
+  hooks?: RouterHooks | DefinedHooks<RouterHooks>;
   codec?: WrpcCodec | WrpcNegotiatedCodec | null;
   /** Binary attachments in packets (see RpcServerOptions.attachments). Default true; off under a codec. */
   attachments?: boolean;

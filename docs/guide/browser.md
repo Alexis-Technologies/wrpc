@@ -78,19 +78,20 @@ the run — it is a ratchet, and it runs in CI's lint job.
 
 | Entry | min | min+gzip | budget |
 | --- | ---: | ---: | ---: |
-| `@alexify/wrpc` — browser | 105.8 KB | **36.5 KB** | 40.0 KB |
-| `@alexify/wrpc/sse` — browser | 99.3 KB | **34.4 KB** | 37.0 KB |
+| `@alexify/wrpc` — browser | 84.1 KB | **29.0 KB** | 40.0 KB |
+| `@alexify/wrpc/sse` — browser | 77.5 KB | **26.8 KB** | 37.0 KB |
 | `@alexify/wrpc/query` | 3.8 KB | **1.4 KB** | 2.0 KB |
 | `@alexify/wrpc/auth` | 6.2 KB | **2.7 KB** | 3.0 KB |
+| `@alexify/wrpc/hooks` | 96.5 KB | **33.5 KB** | 35.0 KB |
 | `@alexify/wrpc/telemetry` | 5.0 KB | **2.0 KB** | 3.0 KB |
 | `@alexify/wrpc/auth/gate` | 23.6 KB | **8.5 KB** | 9.0 KB |
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 88.6 KB | **22.1 KB** | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 116.0 KB | **39.6 KB** | 43.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 282.6 KB | **94.4 KB** | 97.0 KB |
-| `@alexify/wrpc/wt` — browser | 118.5 KB | **40.8 KB** | 44.0 KB |
-| `@alexify/wrpc` — node | 442.2 KB | 151.8 KB | — |
+| `@alexify/wrpc/worker` — browser | 94.2 KB | **32.1 KB** | 43.0 KB |
+| `@alexify/wrpc/webrtc` — browser | 271.7 KB | **90.7 KB** | 97.0 KB |
+| `@alexify/wrpc/wt` — browser | 96.8 KB | **33.3 KB** | 44.0 KB |
+| `@alexify/wrpc` — node | 431.3 KB | 147.9 KB | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping
 cost; they are measured so a regression is *visible*, not gated.

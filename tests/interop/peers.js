@@ -231,7 +231,11 @@ const browserBuild = () => {
   bundled ??= (async () => {
     const esbuild = require('esbuild');
     const result = await esbuild.build({
-      entryPoints: [path.join(__dirname, '..', '..', 'src', 'index.browser.js')],
+      // The main entry and the hooks a page of its own hands to connect().
+      stdin: {
+        contents: "module.exports = { ...require('./index.browser.js'), ...require('./client/hooks.js') };",
+        resolveDir: path.join(__dirname, '..', '..', 'src'),
+      },
       bundle: true,
       platform: 'browser',
       format: 'cjs',

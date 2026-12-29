@@ -16,6 +16,7 @@ import {
   WrpcCodec,
   WrpcConnectionCodec,
   StreamLedger,
+  DefinedHooks,
 } from './client.js';
 
 // ---------------------------------------------------------------------------
@@ -940,7 +941,8 @@ export interface RouterOptions extends SettingsLevel, QueueLevel {
    * the server that binds the router refuses one no level can compile.
    */
   strict?: boolean;
-  hooks?: RouterHooks;
+  /** The phases, or `defineHooks()` of them (`@alexify/wrpc/hooks`). */
+  hooks?: RouterHooks | DefinedHooks<RouterHooks>;
   rest?: RestOptions;
   auth?: RouterAuth | boolean;
 }
@@ -948,7 +950,7 @@ export interface RouterOptions extends SettingsLevel, QueueLevel {
 /** What a host hands bindHost(): its level of the settings, and its hooks. */
 export interface HostLevel {
   settings?: SettingsLevel & QueueLevel;
-  hooks?: RouterHooks | null;
+  hooks?: RouterHooks | DefinedHooks<RouterHooks> | null;
 }
 
 /**

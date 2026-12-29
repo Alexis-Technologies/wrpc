@@ -11,6 +11,7 @@ const assert = require('node:assert/strict');
 
 const { defineRouter, procedure, ClientWsTransport, ClientHttpTransport } = require('../../index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
+const { defineHooks } = require('../../src/client/hooks.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { RemoteStore } = require('../helpers/store.js');
 
@@ -57,7 +58,12 @@ const boot = async (t, { auth = {}, client: options = {}, transport = {} } = {})
   const sessions = { store, transport: bearerTransport() };
   const booted = await bootServer(t, { router, sessions, auth, introspection: { authz: true } });
   const url = transport.transport === ClientHttpTransport ? `${booted.origin}/api` : booted.url;
-  const client = await connectClient(t, url, { ...bearer, ...transport, ...options });
+  const client = await connectClient(t, url, {
+    ...bearer,
+    ...transport,
+    ...options,
+    hooks: defineHooks(options.hooks),
+  });
   await client.load('orgs', 'plain');
   heard.length = 0;
   return { ...booted, client, heard };
