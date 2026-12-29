@@ -9,7 +9,6 @@ expectError(wrpc.ClientWtTransport);
 import type {
   Emitter,
   WrpcClient,
-  WrpcClientProxy,
   WrpcClientOptions,
   WrpcError,
   Server,
@@ -34,7 +33,8 @@ import type { Engine, EngineConnectionSource } from '../src/engine/index.js';
 
 expectType<typeof Emitter>(wrpc.Emitter);
 expectType<typeof WrpcClient>(wrpc.WrpcClient);
-expectType<typeof WrpcClientProxy>(wrpc.WrpcClientProxy);
+// The worker's half is its own subpath's (tests/worker.test-d.ts).
+expectError(wrpc.WrpcClientProxy);
 // The `event` transport's worker: a ServiceWorker, a SharedWorker (through
 // its port), a dedicated Worker or a raw MessagePort.
 expectAssignable<WrpcClientOptions>({ worker: {} as ServiceWorker });
@@ -50,7 +50,6 @@ expectAssignable<WrpcClientOptions>({ worker: () => undefined });
 expectAssignable<wrpc.WorkerSource>({} as SharedWorker);
 expectAssignable<wrpc.WorkerTarget>({} as Worker);
 expectError<WrpcClientOptions>({ worker: () => 'sw.js' });
-expectType<WrpcClientProxy>(new wrpc.WrpcClientProxy({ url: 'wss://api.example.com', callTimeout: 7000 }));
 expectType<typeof WrpcError>(wrpc.WrpcError);
 expectType<typeof Server>(wrpc.Server);
 expectType<typeof RpcServer>(wrpc.RpcServer);
@@ -437,7 +436,6 @@ expectAssignable<wrpc.RpcServerOptions>({ router, maxOutboundStreams: Infinity }
 expectError<wrpc.RpcServerOptions>({ router, maxOutboundStreams: '16' });
 expectAssignable<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: 8 });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ maxOutboundStreams: true });
-expectAssignable<wrpc.WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ ws: { highWaterMark: '1mb' } });
 expectError<Parameters<typeof wrpc.WrpcClient.connect>[1]>({ compression: 'zstd' });
 // A platform codec by name, or built with its own level — the name lives under `codec`
@@ -543,11 +541,12 @@ expectError(wrpc.ServerEventTransport);
 // ...but their types stay usable through the static registries
 declare const clientWs: ClientTransport;
 expectType<boolean>(clientWs.active);
-expectType<ClientTransport>(new wrpc.WrpcClient.transport.ws('ws://localhost'));
-// The worker transport is a constructor like the others (one per connect);
-// the deprecated class-level singleton is still typed.
-expectType<ClientTransport>(new wrpc.WrpcClient.transport.event('local:idb'));
-expectType<ClientTransport>(wrpc.WrpcClient.transport.event.getInstance('local:idb'));
+// The transports a url's scheme picks are the main entry's, as classes
+expectAssignable<ClientTransport>(new wrpc.ClientWsTransport('ws://localhost'));
+expectType<'ws'>(wrpc.ClientWsTransport.kind);
+expectType<string>(new wrpc.ClientWsTransport('ws://localhost').protocol);
+expectAssignable<ClientTransport>(new wrpc.ClientHttpTransport('http://localhost'));
+expectType<'http'>(wrpc.ClientHttpTransport.kind);
 declare const httpTransport: ServerHttpTransport;
 expectType<Record<string, string>>(httpTransport.getCookies());
 expectType<boolean>(httpTransport.responded);

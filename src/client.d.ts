@@ -793,15 +793,6 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
   static transport: {
     ws: new (url: string) => ClientTransport;
     http: new (url: string) => ClientTransport;
-    /** The worker transport; `connect(url, { worker })` builds one per client. */
-    event: (new (url: string) => ClientTransport) & {
-      /**
-       * @deprecated A class-level singleton that `connect()` no longer uses —
-       * each `connect({ worker })` builds its own transport, so the one
-       * returned here belongs to no client. Use `new WrpcClient.transport.event(url)`.
-       */
-      getInstance(url: string): ClientTransport;
-    };
     /** Registered by `@alexify/wrpc/webrtc`; `connect('webrtc:<peer>', { transport: 'webrtc', link })`. */
     webrtc?: new (url: string, options?: object) => ClientTransport;
     /** Late registration — how the sse subpath (and tests) add transports. */
@@ -1979,21 +1970,6 @@ export interface WrpcClientOptions {
    */
   protocols?: Array<string>;
   proxy?: (data: string, packet: object | null) => void;
-}
-
-export interface WrpcClientProxyOptions extends WrpcClientOptions {
-  /**
-   * The server the worker connects to. Defaults to `self.location`'s origin
-   * with the matching `ws:`/`wss:` scheme — right for a Service Worker on
-   * the site it serves; a SharedWorker proxying to another origin names it.
-   */
-  url?: string;
-}
-
-export class WrpcClientProxy extends Emitter {
-  constructor(options?: WrpcClientProxyOptions);
-  open(): Promise<void>;
-  close(): void;
 }
 
 /**

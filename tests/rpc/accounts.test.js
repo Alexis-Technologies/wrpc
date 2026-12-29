@@ -7,7 +7,8 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure, WrpcClient, WrpcClientProxy } = require('../../index.js');
+const { defineRouter, procedure, WrpcClient } = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { bootServer, waitFor } = require('../helpers/server.js');
 const { RemoteStore } = require('../helpers/store.js');
@@ -38,6 +39,7 @@ const workerOf = (t, url) => {
 // A page of one account: its credential in every packet, as behind a worker.
 const pageOf = async (t, url, token) => {
   const page = await WrpcClient.connect('ws://page.test', {
+    transport: ClientEventTransport,
     worker: workerOf(t, url),
     credential: () => token,
     heartbeat: false,

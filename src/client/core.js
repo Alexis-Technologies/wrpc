@@ -1083,19 +1083,10 @@ class WrpcClient extends Emitter {
   }
 
   static async connect(url, options = {}) {
-    if (options.worker) {
-      // The port to a worker is in-process; the hop that leaves the machine
-      // is the one WrpcClientProxy opens, and that is where the option goes.
-      if (options.encryption) {
-        throw new ConfigError('options.encryption belongs to the WrpcClientProxy in the worker, not to its page');
-      }
-      // One transport per client, never the class-level getInstance(): a
-      // shared one made a second connect() to ANOTHER worker reuse the first
-      // MessageChannel, and one client's close() close the other's port.
-      const EventTransport = WrpcClient.transport.event;
-      const transport = new EventTransport(url);
-      const client = new WrpcClient(url, transport, options);
-      return WrpcClient.#openOrClose(client);
+    // The port to a worker is in-process; the hop that leaves the machine
+    // is the one WrpcClientProxy opens, and that is where the option goes.
+    if (options.worker && options.encryption) {
+      throw new ConfigError('options.encryption belongs to the WrpcClientProxy in the worker, not to its page');
     }
     // The scheme picks the transport unless one is given. A list is an
     // ordered fallback: candidates are tried in the given order, each with
@@ -1105,9 +1096,13 @@ class WrpcClient extends Emitter {
     const transport = options.transport ?? (url.startsWith('http') ? 'http' : 'ws');
     const candidates = WrpcClient.#candidates(Array.isArray(transport) ? transport : [transport]);
     if (candidates.length === 0) throw new ConfigError('transport list must not be empty');
+    // Behind a worker there is one way, its port, and nothing to fall back to.
+    const isPort = candidates.length === 1 && candidates[0].kind === 'event';
     for (const Transport of candidates) {
-      if (Transport.kind === 'event') {
-        throw new ConfigError("transport list cannot contain 'event' — pass options.worker");
+      if (isPort !== Boolean(options.worker) || (Transport.kind === 'event') !== isPort) {
+        throw new ConfigError(
+          "options.worker and transport: ClientEventTransport ('@alexify/wrpc/worker') go together, never in a list",
+        );
       }
       WrpcClient.#checkEncryption(options, Transport);
     }

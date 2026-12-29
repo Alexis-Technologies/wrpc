@@ -195,6 +195,10 @@
       "default": "./src/protoarray/index.js"
     },
     "./worker": {
+      "browser": {
+        "types": "./src/worker/browser.d.ts",
+        "default": "./src/worker/browser.js"
+      },
       "types": "./src/worker/index.d.ts",
       "default": "./src/worker/index.js"
     },

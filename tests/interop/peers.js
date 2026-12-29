@@ -18,8 +18,11 @@
 const path = require('node:path');
 const vm = require('node:vm');
 
-const next = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { ClientSseTransport } = require('../../src/sse/index.js');
+
+// This tree, with what every release before 5.0 had in its main entry.
+const next = { ...require('../../index.js'), WrpcClientProxy };
 
 const optional = (name) => {
   try {
@@ -52,7 +55,7 @@ if (!last && process.env.WRPC_INTEGRATION_STRICT) {
   );
 }
 
-const TRANSPORTS = { sse: ClientSseTransport };
+const TRANSPORTS = { sse: ClientSseTransport, event: ClientEventTransport };
 
 // The downloads a connection opened and has not written yet (`hold`).
 const held = new WeakMap();
@@ -187,6 +190,8 @@ const connect = async (t, lib, url, { transport, ...options } = {}) => {
   // connect): without this an earlier test's closed client still hears a
   // later one's answers, and says so on the console.
   if (options.worker && lib === legacy) lib.WrpcClient.transport.event.instance = null;
+  // Before 5.0 a worker was enough to say which transport it is dialled by.
+  if (options.worker && lib === next) transport = 'event';
   if (transport !== undefined) options.transport = transportsOf(lib, transport);
   const client = await lib.WrpcClient.connect(url, { heartbeat: false, reconnect: false, ...options });
   t.after(() => void client.close());

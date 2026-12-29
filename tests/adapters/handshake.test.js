@@ -18,6 +18,7 @@ const { recorder } = require('../helpers/recorder.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { browserBuild } = require('../interop/peers.js');
 const { optional, requireUws } = require('./boots.js');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 
 const uws = requireUws();
 const fastify = optional('fastify');
@@ -445,7 +446,7 @@ describe('context.request inside fastify', () => {
         server.rpc.attachPort(transfer[0], { hostRequest: { user: 'signalled' } });
       },
     };
-    const page = await connectClient(t, 'local:bridge', { transport: 'event', worker });
+    const page = await connectClient(t, 'local:bridge', { transport: ClientEventTransport, worker });
     assert.equal(await page.call('u/run'), 'signalled');
   });
 });

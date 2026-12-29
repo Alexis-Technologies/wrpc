@@ -15,7 +15,12 @@ const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
 const { WrpcPeer } = require('../../src/webrtc/index.js');
 const { attachConsumers } = require('../../src/broker/index.js');
-const { createWorkers, serveWorker, ClientWorkerTransport } = require('../../src/worker/index.js');
+const {
+  createWorkers,
+  serveWorker,
+  ClientWorkerTransport,
+  ClientEventTransport,
+} = require('../../src/worker/index.js');
 const { createAuthGate } = require('../../src/auth/gate.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
@@ -133,7 +138,7 @@ const carriers = {
           if (message?.type === 'wrpc:connect') server.rpc.attachPort(transfer[0]);
         },
       };
-      return overClient(await connectClient(t, 'local:bridge', { transport: 'event', worker }));
+      return overClient(await connectClient(t, 'local:bridge', { transport: ClientEventTransport, worker }));
     },
   },
   'another thread, a session': {

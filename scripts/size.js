@@ -198,10 +198,11 @@ const ENTRIES = [
   // 49 -> 50 for hooks that never settle: `observerTimeout`, and the hooks
   // of an answer and of a feed's values held to the time of a call —
   // 50,198 B against 50,176.
-  // 50 -> 43 (5.0), the ratchet turned the other way: the WebTransport client
-  // and the per-message compression it brought are the wt subpath's, which a
-  // page that dials no WebTransport does not import.
-  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 43 },
+  // 50 -> 39 (5.0), the ratchet turned the other way. What a page may never
+  // use is a subpath's own, and only a page that imports it pays for it: the
+  // WebTransport client with the per-message compression it brought (wt), the
+  // worker's proxy and the transport to it (worker).
+  { label: 'main entry — browser (@alexify/wrpc)', entry: 'src/index.browser.js', platform: 'browser', budget: 39 },
   { label: 'main entry — node (@alexify/wrpc)', entry: 'index.js', platform: 'node' },
   { label: 'websocket engine (@alexify/wrpc/ws)', entry: 'src/websocket/ws.js', platform: 'node' },
   { label: 'engine port (@alexify/wrpc/engine)', entry: 'src/engine/index.js', platform: 'node' },
@@ -216,7 +217,10 @@ const ENTRIES = [
   { label: 'nats broker (@alexify/wrpc/broker/nats)', entry: 'src/broker/nats/index.js', platform: 'node' },
   { label: 'amqp broker (@alexify/wrpc/broker/amqp)', entry: 'src/broker/amqp/index.js', platform: 'node' },
   { label: 'kafka broker (@alexify/wrpc/broker/kafka)', entry: 'src/broker/kafka/index.js', platform: 'node' },
-  { label: 'worker threads (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
+  // One connection for every tab: the proxy a worker runs and the transport of
+  // its pages, in the main entry until 5.0, over the client core.
+  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 43 },
+  { label: 'worker threads — node (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
   {
     label: 'worker threads over Piscina (@alexify/wrpc/worker/piscina)',
     entry: 'src/worker/piscina/index.js',
@@ -310,8 +314,8 @@ const ENTRIES = [
   // main entry's — 42,020 B against 41,984. 42 -> 51: the client's hooks,
   // as the main entry's — 50,990 B. 51 -> 52: the client's `authorize` and
   // its `principal`, over by 41 (the main entry stands at 49.5 KB of 50).
-  // 52 -> 44 (5.0) with the main entry's 50 -> 43.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 44 },
+  // 52 -> 41 (5.0) with the main entry's 50 -> 39.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 41 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and

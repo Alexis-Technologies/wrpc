@@ -19,7 +19,6 @@ describe('browser barrel', () => {
       'ProtocolError',
       'TransportError',
       'WrpcClient',
-      'WrpcClientProxy',
       'WrpcError',
       'WrpcReadable',
       'WrpcWritable',
@@ -36,7 +35,6 @@ describe('browser barrel', () => {
     assert.strictEqual(typeof wrpcBrowser.EventStream, 'function');
     assert.strictEqual(typeof wrpcBrowser.createEventStream, 'function');
     assert.strictEqual(typeof wrpcBrowser.WrpcClient, 'function');
-    assert.strictEqual(typeof wrpcBrowser.WrpcClientProxy, 'function');
     assert.strictEqual(typeof wrpcBrowser.WrpcError, 'function');
     assert.strictEqual(typeof wrpcBrowser.WrpcReadable, 'function');
     assert.strictEqual(typeof wrpcBrowser.WrpcWritable, 'function');

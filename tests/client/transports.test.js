@@ -5,12 +5,11 @@ const assert = require('node:assert/strict');
 
 const { WrpcClient, ClientTransport, isClientTransport } = require('../../src/client.js');
 const { defineRouter, procedure, ClientWsTransport, ClientHttpTransport } = require('../../index.js');
-const { ClientEventTransport } = require('../../src/client/transports.js');
-const { ClientWtTransport } = require('../../src/client/webtransport.js');
 const { ClientSseTransport } = require('../../src/sse/index.js');
 const { ClientRtcTransport } = require('../../src/webrtc/index.js');
 const { ClientBrokerTransport } = require('../../src/broker/index.js');
-const { ClientWorkerTransport } = require('../../src/worker/index.js');
+const { ClientWorkerTransport, ClientEventTransport } = require('../../src/worker/index.js');
+const { ClientWtTransport } = require('../../src/webtransport/index.js');
 const { runTransportContract } = require('./transport-contract.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 

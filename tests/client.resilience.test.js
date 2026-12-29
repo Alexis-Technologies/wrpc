@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { WebsocketServer } = require('#ws');
 const { Server, WrpcClient, defineRouter, procedure, ClientHttpTransport, ClientWsTransport } = require('../index.js');
 const { backoffDelay, jsonParse } = require('../src/utils.js');
-const { ClientEventTransport } = require('../src/client/transports.js');
+const { ClientEventTransport } = require('../src/worker/index.js');
 const { waitFor } = require('./helpers/wait.js');
 
 const noop = () => {};
@@ -364,6 +364,7 @@ describe('heartbeat', () => {
       },
     };
     const client = await WrpcClient.connect('ws://page.test', {
+      transport: ClientEventTransport,
       worker,
       heartbeat: { interval: 20, timeout: 40 },
       reconnect: { minDelay: 5, maxDelay: 5 },
@@ -811,7 +812,10 @@ describe('fallback', () => {
       WrpcClient.connect('ws://x/api', { transport: [ClientWsTransport, 'nope'] }),
       /Unknown transport 'nope'/,
     );
-    await assert.rejects(WrpcClient.connect('ws://x/api', { transport: ['ws', 'event'] }), /cannot contain 'event'/);
+    await assert.rejects(
+      WrpcClient.connect('ws://x/api', { transport: [ClientWsTransport, ClientEventTransport] }),
+      /never in a list/,
+    );
   });
 
   it('should hand a dying candidate over to the next, and the old one goes inert', async (t) => {

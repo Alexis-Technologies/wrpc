@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 
 const { Emitter } = require('../src/utils.js');
 const { WrpcClient, WrpcError } = require('../src/client.js');
+const { ClientEventTransport } = require('../src/worker/index.js');
 const { chunkEncode } = require('../src/chunks.js');
 
 class FakeTransport extends Emitter {
@@ -202,15 +203,8 @@ describe('WrpcClient static online/offline/initialize', () => {
 });
 
 describe('WrpcClient.connect with a Service Worker (event transport)', () => {
-  it('should still return a shared singleton from getInstance (deprecated)', () => {
-    const first = WrpcClient.transport.event.getInstance('worker://app');
-    const second = WrpcClient.transport.event.getInstance('worker://other');
-    assert.strictEqual(first, second);
-  });
-
   it('should require a worker to open a fresh instance', async () => {
-    const EventTransport = WrpcClient.transport.event;
-    const transport = new EventTransport('worker://fresh');
+    const transport = new ClientEventTransport('worker://fresh');
     await assert.rejects(transport.open({}), /Worker not provided/);
   });
 
@@ -218,10 +212,9 @@ describe('WrpcClient.connect with a Service Worker (event transport)', () => {
     const sent = [];
     const worker = { postMessage: (msg) => sent.push(msg) };
 
-    const client = await WrpcClient.connect('worker://shared', { worker });
+    const client = await WrpcClient.connect('worker://shared', { transport: ClientEventTransport, worker });
     assert.strictEqual(client.active, true);
     assert.ok(sent.some((m) => m.type === 'wrpc:connect'));
-    assert.strictEqual(WrpcClient.transport.event.getInstance('worker://shared').active, false, 'not the singleton');
 
     WrpcClient.offline();
     WrpcClient.online();
@@ -261,8 +254,8 @@ describe('WrpcClient.connect with a Service Worker (event transport)', () => {
   it('should give each connect() its own channel with one page and two workers', async (t) => {
     const workerA = fakeWorker('A');
     const workerB = fakeWorker('B');
-    const a = await WrpcClient.connect('local:a', { worker: workerA });
-    const b = await WrpcClient.connect('local:b', { worker: workerB });
+    const a = await WrpcClient.connect('local:a', { transport: ClientEventTransport, worker: workerA });
+    const b = await WrpcClient.connect('local:b', { transport: ClientEventTransport, worker: workerB });
     t.after(() => {
       a.close();
       b.close();
@@ -290,8 +283,8 @@ describe('WrpcClient.connect with a Service Worker (event transport)', () => {
 
   it('should open two channels for two clients of one worker, and close() per client', async (t) => {
     const worker = fakeWorker('W');
-    const first = await WrpcClient.connect('local:w', { worker });
-    const second = await WrpcClient.connect('local:w', { worker });
+    const first = await WrpcClient.connect('local:w', { transport: ClientEventTransport, worker });
+    const second = await WrpcClient.connect('local:w', { transport: ClientEventTransport, worker });
     t.after(() => {
       first.close();
       second.close();
@@ -311,8 +304,7 @@ describe('WrpcClient.connect with a Service Worker (event transport)', () => {
   it('should reach a SharedWorker through its port', async () => {
     const sent = [];
     const worker = { port: { postMessage: (msg) => sent.push(msg) } };
-    const EventTransport = WrpcClient.transport.event;
-    const transport = new EventTransport('worker://shared-worker');
+    const transport = new ClientEventTransport('worker://shared-worker');
     await transport.open({ worker, headers: { a: '1' } });
     assert.strictEqual(sent.length, 1);
     assert.deepStrictEqual(sent[0], { type: 'wrpc:connect', headers: { a: '1' } });
@@ -330,8 +322,7 @@ describe('WrpcClient.connect with a Service Worker (event transport)', () => {
   });
 
   it('should make close() idempotent and safe before open()', async () => {
-    const EventTransport = WrpcClient.transport.event;
-    const transport = new EventTransport('worker://idle');
+    const transport = new ClientEventTransport('worker://idle');
     assert.doesNotThrow(() => transport.close());
     await transport.open({ worker: { postMessage() {} } });
     transport.close();

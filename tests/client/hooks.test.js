@@ -23,6 +23,7 @@ const { browserBuild } = require('../interop/peers.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { createFakeRtc } = require('../webrtc/fake-rtc.js');
 const { FakeSignalHub } = require('../webrtc/fake-signal-hub.js');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 
 const PUBLIC = Object.freeze({ access: 'public' });
 const FAST = Object.freeze({ minDelay: 1, maxDelay: 2, jitter: false });
@@ -121,7 +122,7 @@ const carriers = {
           if (message?.type === 'wrpc:connect') server.rpc.attachPort(transfer[0]);
         },
       };
-      return connectClient(t, 'local:bridge', { transport: 'event', worker, hooks });
+      return connectClient(t, 'local:bridge', { transport: ClientEventTransport, worker, hooks });
     },
   },
   WebTransport: {

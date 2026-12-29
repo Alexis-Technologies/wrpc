@@ -11,7 +11,8 @@ const path = require('node:path');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { WrpcClientProxy, defineRouter, procedure, tracked } = require('../../index.js');
+const { defineRouter, procedure, tracked } = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { ClientSseTransport } = require('../../src/sse/index.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
 const { recorder } = require('../helpers/recorder.js');
@@ -453,7 +454,11 @@ describe('client: retry of a feed behind a worker', () => {
   it('should bring back the feeds of a page whose worker lost its server', async (t) => {
     const first = await boot(t);
     const worker = workerOf(t, { url: first.url, reconnect: { minDelay: 20, maxDelay: 20, jitter: false } });
-    const page = await dial(t, 'ws://page.test', { worker, retry: { attempts: Infinity, minDelay: 10, maxDelay: 20 } });
+    const page = await dial(t, 'ws://page.test', {
+      transport: ClientEventTransport,
+      worker,
+      retry: { attempts: Infinity, minDelay: 10, maxDelay: 20 },
+    });
     page.on('error', () => {});
     const { handle, seen, ended } = listen(page);
     await waitFor(() => seen.length === 1, 'the feed never opened');
@@ -470,7 +475,7 @@ describe('client: retry of a feed behind a worker', () => {
   it('should tell a page without retry that its subscribe went nowhere', async (t) => {
     const { server, url } = await boot(t);
     const worker = workerOf(t, { url, reconnect: { minDelay: 1000, maxDelay: 1000, jitter: false } });
-    const page = await dial(t, 'ws://page.test', { worker });
+    const page = await dial(t, 'ws://page.test', { transport: ClientEventTransport, worker });
     await server.close();
     const { handle, ended } = listen(page);
     await waitFor(() => ended.length > 0, 'the page was told nothing');

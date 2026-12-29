@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 
 const { Server, WrpcClient, defineRouter, procedure, createEventStream } = require('../../index.js');
 const { waitFor } = require('../helpers/wait.js');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 
 const noop = () => {};
 
@@ -139,7 +140,11 @@ describe('cancellation', () => {
         if (message?.type === 'wrpc:connect') server.rpc.attachPort(transfer[0]);
       },
     };
-    const client = await WrpcClient.connect('local:bridge', { transport: 'event', worker, heartbeat: false });
+    const client = await WrpcClient.connect('local:bridge', {
+      transport: ClientEventTransport,
+      worker,
+      heartbeat: false,
+    });
     t.after(() => void client.close());
     await client.load('slow');
 

@@ -22,6 +22,7 @@ const { MIB, drain, outcome } = require('../helpers/streams.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { createFakeRtc } = require('../webrtc/fake-rtc.js');
 const { FakeSignalHub } = require('../webrtc/fake-signal-hub.js');
+const { ClientEventTransport } = require('../../src/worker/index.js');
 
 const router = () =>
   defineRouter({
@@ -108,7 +109,11 @@ describe('the protoarray codec past the WebSocket', () => {
             if (message?.type === 'wrpc:connect') server.rpc.attachPort(transfer[0]);
           },
         };
-        const client = await connectClient(t, 'local:bridge', { transport: 'event', worker, codec: protoarrayCodec() });
+        const client = await connectClient(t, 'local:bridge', {
+          transport: ClientEventTransport,
+          worker,
+          codec: protoarrayCodec(),
+        });
         await exercise(client);
         assert.equal(client.codec.form, form);
         assert.deepEqual(tokensOf(server), [`pa.${form[0]}`]);

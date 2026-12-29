@@ -1,13 +1,11 @@
 'use strict';
 
 // The barrel the rest of the package (and the sse subpath) requires: the
-// core, the transports a url's scheme picks (ws and http), and the Service
-// Worker proxy. Every other transport is a subpath's own: a page pays for it
-// only where it imports it.
+// core and the transports a url's scheme picks, ws and http. Every other
+// transport is a subpath's own: a page pays for it only where it imports it.
 
 const { WrpcClient, WrpcError, ClientTransport, isClientTransport, metaHeaders } = require('./client/core.js');
 const { ClientWsTransport, ClientHttpTransport } = require('./client/transports.js');
-const { WrpcClientProxy } = require('./client/proxy.js');
 
 WrpcClient.initialize();
 
@@ -30,6 +28,5 @@ module.exports = {
   metaHeaders,
   ClientWsTransport,
   ClientHttpTransport,
-  WrpcClientProxy,
   connect,
 };

@@ -11,7 +11,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { ConfigError, ArgumentError, WrpcError, ClientWsTransport } = require('../../index.js');
-const { ClientEventTransport } = require('../../src/client/transports.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { FramingError, TransportError, ClosedError, ProtocolError } = require('../../src/errors.js');
 const { CliError } = require('../../src/cli/types.js');
 const { DeflateError } = require('../../src/deflate/index.js');
@@ -125,7 +125,7 @@ describe('error codes', () => {
   // These threw a bare Error: no code to branch on, and a name that said
   // nothing of what was wrong — the setup, or an argument.
   it('should throw ConfigError or ArgumentError, not a bare Error, for a bad setup or argument', async () => {
-    const { WrpcClient, WrpcClientProxy } = require('../../src/client.js');
+    const { WrpcClient } = require('../../src/client.js');
     const { Emitter } = require('../../src/utils.js');
     const { chunkEncode } = require('../../src/chunks.js');
     const browserChunks = require('../../src/chunks.browser.js');

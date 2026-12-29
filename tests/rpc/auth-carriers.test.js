@@ -9,7 +9,8 @@ const timers = require('node:timers/promises');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure, RpcServer, WrpcClient, WrpcClientProxy } = require('../../index.js');
+const { defineRouter, procedure, RpcServer, WrpcClient } = require('../../index.js');
+const { WrpcClientProxy, ClientEventTransport } = require('../../src/worker/index.js');
 const { bearerTransport } = require('../../src/auth/index.js');
 const { MemoryBroker, attachBrokerRpc, attachConsumers, ClientBrokerTransport } = require('../../src/broker/index.js');
 const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
@@ -120,6 +121,7 @@ describe('per-call auth over the other carriers', () => {
     };
     const page = async (token) => {
       const client = await WrpcClient.connect('ws://page.test', {
+        transport: ClientEventTransport,
         worker,
         heartbeat: false,
         reconnect: false,
