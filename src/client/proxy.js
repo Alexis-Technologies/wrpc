@@ -19,9 +19,9 @@ const {
   noResponder,
   viewOf,
 } = require('./core.js');
-const { Holds } = require('./holds.js');
+const { UNREAD, Holds } = require('./holds.js');
 const { Limits } = require('./limits.js');
-const { LOST, Local } = require('./local.js');
+const { LOST, AWAY, within, Local } = require('./local.js');
 const { Page } = require('./page.js');
 const { PAGES } = require('./pages.js');
 const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
@@ -76,20 +76,9 @@ const scopeOf = (target) => {
   return scope;
 };
 
-// A function of the application's, asked for at most `ms`: one that never
+// What a function handed as `client` is told past its time: one that never
 // answers held every page behind it for good, and was never asked again.
-const within = async (pending, ms) => {
-  let timer = null;
-  const expired = new Promise((resolve, reject) => {
-    timer = setTimeout(() => reject(new ClosedError('The client of the proxy was not there in time')), ms);
-    timer.unref?.();
-  });
-  try {
-    return await Promise.race([pending, expired]);
-  } finally {
-    clearTimeout(timer);
-  }
-};
+const LATE = 'The client of the proxy was not there in time';
 
 // The options of a proxy that is handed its connection: the rest are the
 // connection's, and the client has them already.
@@ -449,7 +438,7 @@ class WrpcClientProxy extends Emitter {
       this.#leave();
     }
     // The function's own throw is a rejection like its promise's.
-    const client = await within(Promise.resolve().then(this.#source), CONNECT_TIMEOUT);
+    const client = await within(Promise.resolve().then(this.#source), CONNECT_TIMEOUT, LATE);
     if (this.#isClosed) throw new ClosedError(CLOSED);
     this.#adopt(client);
   }
@@ -591,7 +580,7 @@ class WrpcClientProxy extends Emitter {
   #drop(id) {
     this.#downloads.delete(id);
     this.#limits.forget(id);
-    if (this.#askers.delete(id)) this.#answer(id, 'Stream is no longer read', 499);
+    if (this.#askers.delete(id)) this.#answer(id, UNREAD, 499);
   }
 
   // A page's answer to an ask that went to several of them: whether it stays
@@ -678,7 +667,7 @@ class WrpcClientProxy extends Emitter {
       for (const entry of this.#pending) {
         this.#stop(entry[0], entry[1].feeds.has(entry[0]), this.#uploads.has(entry[0]));
       }
-      for (const id of this.#askers) this.#answer(id, 'Stream is no longer read', 499);
+      for (const id of this.#askers) this.#answer(id, UNREAD, 499);
       this.#holds.close();
     }
     this.#lose();
@@ -1042,7 +1031,7 @@ class WrpcClientProxy extends Emitter {
     await this.open();
     if (this.#link !== null) return this.#usable();
     if (!this.#connection || !this.#connection.active) {
-      throw new ClosedError('Not connected to server');
+      throw new ClosedError(AWAY);
     }
   }
 
@@ -1051,7 +1040,7 @@ class WrpcClientProxy extends Emitter {
   // client's own, and a page's call does not cut it short.
   async #usable() {
     if (this.#link.phase() === DIALLING) await new Promise((resolve) => this.#parked.push(resolve));
-    if (this.#link?.phase() !== OPEN) throw new ClosedError('Not connected to server');
+    if (this.#link?.phase() !== OPEN) throw new ClosedError(AWAY);
   }
 
   #settle() {

@@ -238,7 +238,7 @@ const ENTRIES = [
   // (Page, Limits, Local: three modules where there was one) — 38,060 B.
   // 38 -> 39 for `pages`: a page's share of the connection, counted from the
   // moment it asks, a page that said nothing let go of and taken back, and
-  // the lines of what the proxy gave up or refused — 39,186 B.
+  // the lines of what the proxy gave up or refused — 39,243 B.
   { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 39 },
   // The procedures a worker runs beside its proxy: the router, the dispatcher
   // and the server's Client — RouterHost, what a WebRTC peer is without its

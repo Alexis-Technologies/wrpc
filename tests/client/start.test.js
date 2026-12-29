@@ -147,6 +147,28 @@ describe('WrpcClient.start', () => {
     ]);
   });
 
+  it('should call a reconnect only what comes after a connection that was usable', async (t) => {
+    const { server, url } = await bootServer(t, { router });
+    const told = [];
+    const { client } = start(t, url, {
+      authenticate: async (_client, info) => {
+        told.push(info.reconnected);
+        if (told.length === 1) throw new Error('the token store is asleep');
+      },
+    });
+    const events = [];
+    for (const name of ['open', 'reconnect', 'close']) client.on(name, () => events.push(name));
+    await waitFor(() => events.includes('open'), 'the hook was not run again');
+    await sleep(20);
+    // The transport opened twice; the client was usable once.
+    assert.deepStrictEqual(told, [false, false]);
+    assert.deepStrictEqual(events, ['close', 'open']);
+    // And what follows a connection that was usable is one.
+    for (const each of server.rpc.clients) each.close();
+    await waitFor(() => events.includes('reconnect'), 'a real reconnect was not called one');
+    assert.strictEqual(told.at(-1), true);
+  });
+
   it('should try a hook that failed again, and sign out where the credential was refused for good', async (t) => {
     const { url } = await bootServer(t, { router });
     let runs = 0;

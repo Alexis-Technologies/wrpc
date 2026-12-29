@@ -754,6 +754,12 @@ class WrpcClient extends Emitter {
   #stableTimer = null;
   #attempt = 0;
   #connected = false;
+  // It has been usable at least once (OPEN): what comes after is a
+  // reconnect. Not `#connected`, which a transport that opened sets — a
+  // client that was started and whose first `authenticate` failed was told
+  // `reconnected: true` by the next attempt, and said 'reconnect', of a
+  // connection there had never been.
+  #wasOpen = false;
   // Made by start(): nobody waits for its first connection, which fails as
   // a reconnect does.
   #isStarted = false;
@@ -1110,6 +1116,7 @@ class WrpcClient extends Emitter {
 
   #move(phase) {
     this.#phase = phase;
+    if (phase === OPEN) this.#wasOpen = true;
     this.#relay?.moved();
   }
 
@@ -1432,7 +1439,7 @@ class WrpcClient extends Emitter {
         this.#attempt = 0;
       }
       this.#startHeartbeat();
-      const reconnected = this.#connected;
+      const reconnected = this.#wasOpen;
       this.#connected = true;
       this.#log.info({ event: reconnected ? 'reconnected' : 'open', url: this.url, attempts });
       this.#otel.recordConnection(1);
@@ -1965,6 +1972,7 @@ class WrpcClient extends Emitter {
     this.#stableTimer = null;
     this.#opened = null;
     this.#connected = false;
+    this.#wasOpen = false;
     this.#attempt = 0;
   }
 

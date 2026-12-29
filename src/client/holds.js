@@ -17,6 +17,9 @@
 
 const { CHUNK_COST, MAX_STREAM_BUFFER, STREAM_IDLE_TIMEOUT } = require('../streams.js');
 
+// What the sender of a stream is told that nobody will read any more.
+const UNREAD = 'Stream is no longer read';
+
 const isBytes = (value) => ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
 
 // Whether `value`, a packet or a part of one, holds `id` in any of its
@@ -125,7 +128,7 @@ class Holds {
 
   // The end of all of them, told to whoever is still sending one.
   close() {
-    for (const pair of this.#entries) this.#tell(pair[0], pair[1], 'Stream is no longer read', 499);
+    for (const pair of this.#entries) this.#tell(pair[0], pair[1], UNREAD, 499);
     this.clear();
   }
 
@@ -185,4 +188,4 @@ class Holds {
   }
 }
 
-module.exports = { Holds };
+module.exports = { UNREAD, Holds };

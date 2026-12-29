@@ -7,37 +7,8 @@ import { ClientTransport, Emitter } from '../client.js';
 import type { WrpcClient, WrpcClientOptions } from '../client.js';
 import type { RouterHost } from './router.js';
 
-export interface WrpcClientProxyOptions extends WrpcClientOptions {
-  /**
-   * The server the worker connects to. Defaults to `self.location`'s origin
-   * with the matching `ws:`/`wss:` scheme — right for a Service Worker on
-   * the site it serves; a SharedWorker proxying to another origin names it.
-   */
-  url?: string;
-  /**
-   * The connection the pages share, instead of one of the proxy's own: a
-   * client the worker's code goes on using itself. One socket then carries
-   * the calls, feeds and streams of the worker and of every page, each its
-   * own, and an event of the server's reaches them all.
-   *
-   * A stream of the server's is handed to whoever is first sent a packet that
-   * contains its id, and held until then within this client's
-   * `maxStreamBuffer`, `maxStreams` and `streamIdleTimeout`. The id is looked
-   * for as text: the server's `generateId` must not be a counter.
-   *
-   * The connection stays the client's: `close()` of the proxy leaves it
-   * open, and every option of a connection — `url`, `reconnect`,
-   * `heartbeat`, `encryption`, `authenticate`, … — is given to the client. Beside
-   * `client` only the proxy's own `router` and `logger` are taken; anything
-   * else is a `ConfigError`.
-   *
-   * Make the proxy in the first turn of the worker, before any `await`: the
-   * `connect` event of the first page finds nobody otherwise. A client of
-   * `WrpcClient.start()` is there at once; a function is asked for one when a
-   * page first needs the server — and again after it failed, or after its
-   * client was closed. It has thirty seconds to answer.
-   */
-  client?: WrpcClient<any> | (() => WrpcClient<any> | Promise<WrpcClient<any>>);
+/** What a proxy takes for itself, whoever its connection is. */
+export interface WrpcClientProxyOwnOptions {
   /**
    * @experimental Procedures that run in this worker: `createRouterHost(router)`
    * of `@alexify/wrpc/worker/router`. A page calls them with the same client,
@@ -67,6 +38,50 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
   };
 }
 
+/** A proxy that dials a connection of its own: the options of that connection are its options. */
+export interface WrpcClientProxyOptions extends WrpcClientOptions, WrpcClientProxyOwnOptions {
+  /**
+   * The server the worker connects to. Defaults to `self.location`'s origin
+   * with the matching `ws:`/`wss:` scheme — right for a Service Worker on
+   * the site it serves; a SharedWorker proxying to another origin names it.
+   */
+  url?: string;
+}
+
+/**
+ * A proxy on a client it is handed: beside `client` it takes what is its own
+ * (`router`, `pages`, `logger`), and every option of a connection is the
+ * client's — here it is refused, by the types and with a `ConfigError`.
+ */
+export interface WrpcClientProxySharedOptions extends WrpcClientProxyOwnOptions {
+  /**
+   * The connection the pages share, instead of one of the proxy's own: a
+   * client the worker's code goes on using itself. One socket then carries
+   * the calls, feeds and streams of the worker and of every page, each its
+   * own, and an event of the server's reaches them all.
+   *
+   * A stream of the server's is handed to whoever is first sent a packet that
+   * contains its id, and held until then within this client's
+   * `maxStreamBuffer`, `maxStreams` and `streamIdleTimeout`. The id is looked
+   * for as text: the server's `generateId` must not be a counter.
+   *
+   * The connection stays the client's: `close()` of the proxy leaves it
+   * open, and every option of a connection — `url`, `reconnect`,
+   * `heartbeat`, `encryption`, `authenticate`, … — is given to the client. Beside
+   * `client` only the proxy's own `router` and `logger` are taken; anything
+   * else is a `ConfigError`.
+   *
+   * Make the proxy in the first turn of the worker, before any `await`: the
+   * `connect` event of the first page finds nobody otherwise. A client of
+   * `WrpcClient.start()` is there at once; a function is asked for one when a
+   * page first needs the server — and again after it failed, or after its
+   * client was closed. It has thirty seconds to answer.
+   */
+  client: WrpcClient<any> | (() => WrpcClient<any> | Promise<WrpcClient<any>>);
+  /** Where the proxy's own lines go: what happens between the pages and the socket. */
+  logger?: WrpcClientOptions['logger'];
+}
+
 /**
  * The worker's half: holds one connection to the server and carries the
  * calls, events, subscriptions and streams of every page that dials it
@@ -85,6 +100,7 @@ export declare class WrpcClientProxy extends Emitter {
    * A worker has one proxy at a time: beside one that is open this throws a
    * `ConfigError`.
    */
+  constructor(options: WrpcClientProxySharedOptions);
   constructor(options?: WrpcClientProxyOptions);
   /** How many pages are connected. */
   readonly pages: number;

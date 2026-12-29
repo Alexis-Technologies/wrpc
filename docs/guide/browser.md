@@ -78,14 +78,14 @@ const client = await connect('https://api.example/api', {
 | --- | --- | ---: |
 | `ClientSseTransport` of `/sse` | [Server-Sent Events](./sse) | 1.5 KB |
 | `ClientWtTransport` of `/wt` | [WebTransport](./wt), and compression per message on it | 7.7 KB |
-| `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 6.8 KB |
+| `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 9.0 KB |
 | `defineHooks` of `/hooks` | [the lifecycle of a client](./hooks#client-hooks), the [rights](./client#checking-a-right-before-calling) it asks | 8.2 KB |
-| `createTelemetry` of `/telemetry` | [spans and metrics](./telemetry#in-a-browser) | 1.7 KB |
+| `createTelemetry` of `/telemetry` | [spans and metrics](./telemetry#in-a-browser) | 1.8 KB |
 
 Forgetting one is an error that names it: `hooks` as a bare object, a `worker`
 without its transport or a `webrtc:` URL without `ClientRtcTransport` is a
 `ConfigError` with the import to add. The rule is the same in Node.js, so a test
-there fails as the page would. A page that takes all five weighs 55.7 KB; in 4.2
+there fails as the page would. A page that takes all five weighs 58.0 KB; in 4.2
 the main entry alone was 50.
 
 ::: warning Server exports are not in the browser build
@@ -115,21 +115,21 @@ the run — it is a ratchet, and it runs in CI's lint job.
 
 | Entry | min | min+gzip | over main | budget |
 | --- | ---: | ---: | ---: | ---: |
-| `@alexify/wrpc` — browser | 85.6 KB | **29.5 KB** | — | 30.0 KB |
-| `@alexify/wrpc/sse` — browser | 79.1 KB | **27.4 KB** | +1.5 KB | 28.0 KB |
+| `@alexify/wrpc` — browser | 86.0 KB | **29.7 KB** | — | 30.0 KB |
+| `@alexify/wrpc/sse` — browser | 79.4 KB | **27.5 KB** | +1.5 KB | 28.0 KB |
 | `@alexify/wrpc/query` | 3.8 KB | **1.4 KB** | +0.8 KB | 2.0 KB |
 | `@alexify/wrpc/auth` | 6.2 KB | **2.7 KB** | +1.4 KB | 3.0 KB |
-| `@alexify/wrpc/hooks` | 98.0 KB | **34.0 KB** | +8.2 KB | 35.0 KB |
+| `@alexify/wrpc/hooks` | 98.4 KB | **34.2 KB** | +8.2 KB | 35.0 KB |
 | `@alexify/wrpc/telemetry` | 5.0 KB | **2.0 KB** | +1.8 KB | 3.0 KB |
 | `@alexify/wrpc/auth/gate` | 23.6 KB | **8.5 KB** | +7.6 KB | 9.0 KB |
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 88.7 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 113.0 KB | **38.3 KB** | +9.0 KB | 39.0 KB |
-| `@alexify/wrpc/worker/router` | 163.5 KB | **56.1 KB** | +46.8 KB | 57.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 273.5 KB | **91.4 KB** | +65.3 KB | 92.0 KB |
-| `@alexify/wrpc/wt` — browser | 98.3 KB | **33.8 KB** | +7.7 KB | 34.0 KB |
-| `@alexify/wrpc` — node | 432.9 KB | 148.4 KB | — | — |
+| `@alexify/wrpc/worker` — browser | 112.9 KB | **38.3 KB** | +9.0 KB | 39.0 KB |
+| `@alexify/wrpc/worker/router` | 164.3 KB | **56.3 KB** | +47.0 KB | 57.0 KB |
+| `@alexify/wrpc/webrtc` — browser | 274.0 KB | **91.5 KB** | +65.3 KB | 92.0 KB |
+| `@alexify/wrpc/wt` — browser | 98.7 KB | **33.9 KB** | +7.7 KB | 34.0 KB |
+| `@alexify/wrpc` — node | 433.3 KB | 148.6 KB | — | — |
 
 The Node-only entries carry no budget because their gzip size is not a shipping
 cost; they are measured so a regression is *visible*, not gated.

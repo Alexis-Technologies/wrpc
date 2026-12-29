@@ -28,10 +28,23 @@ const LOST = Object.freeze({ message: 'The worker lost its connection to the ser
 const INTROSPECT_WAIT = 1000;
 const INTROSPECT = 'system/introspect';
 
-const late = (ms) =>
-  new Promise((resolve, reject) => {
-    setTimeout(() => reject(new ClosedError('Not connected to server')), ms).unref?.();
+// What a page is told of a packet for a server that is not there.
+const AWAY = 'Not connected to server';
+
+// A promise held to `ms`: past them it rejects with a ClosedError of
+// `message`, and its timer is gone with whichever of the two came first.
+const within = async (pending, ms, message) => {
+  let timer = null;
+  const expired = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new ClosedError(message)), ms);
+    timer.unref?.();
   });
+  try {
+    return await Promise.race([pending, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 // What the server and this worker say of the same units, in one: each method
 // and event the worker has is the worker's, and the rest of a unit is the
@@ -234,7 +247,7 @@ class Local {
     this.#merges.set(id, { local, isWhole });
     try {
       const upstream = this.#host.upstream();
-      await (isWhole ? Promise.race([upstream, late(INTROSPECT_WAIT)]) : upstream);
+      await (isWhole ? within(upstream, INTROSPECT_WAIT, AWAY) : upstream);
     } catch (error) {
       if (!isWhole) {
         this.#merges.delete(id);
@@ -247,4 +260,4 @@ class Local {
   }
 }
 
-module.exports = { LOST, Local };
+module.exports = { LOST, AWAY, within, Local };

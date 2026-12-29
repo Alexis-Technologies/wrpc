@@ -17,7 +17,7 @@
 // access 'public' procedures answer, and authorization is the
 // application's, in hooks, from `context.meta.data.peer`.
 
-const { ATTACH, RouterHost } = require('../rpc/host.js');
+const { ATTACH, plainOr, RouterHost } = require('../rpc/host.js');
 const { buildMeta } = require('../rpc/client.js');
 const { isInboundTransport } = require('../rpc/server-transport.js');
 const { ConfigError, ArgumentError } = require('../errors.js');
@@ -61,8 +61,7 @@ class PeerHost extends RouterHost {
     // The roster data first — it is the peer's word — and the facts over it.
     // `delete`, not `claims: undefined`: the key must be absent when there
     // are none, whatever the roster data tried to put there.
-    const plain = data !== null && typeof data === 'object' && !Array.isArray(data);
-    const about = { __proto__: null, ...(plain ? data : {}), peer, room };
+    const about = { __proto__: null, ...plainOr(data), peer, room };
     if (claims === null) delete about.claims;
     else about.claims = Object.freeze({ ...claims });
     Object.freeze(about);

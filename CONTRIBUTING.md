@@ -157,7 +157,12 @@ Checks deliberately **not** in CI — run them by hand:
 - `pnpm test:perf` — the 1 GiB stream memory guard.
 - `node scripts/worker-browser.js` — a page's worker (`WrpcClientProxy` with `client`
   and `router`) in the installed Chrome, as a SharedWorker and as a Service Worker;
-  half a minute. `--serve` leaves the page up for Safari and Firefox.
+  half a minute. Then the two engines it does not drive: `--serve` prints an address
+  and, line by line, what each browser that opens it came to — open it in Safari and
+  in Firefox, twice each (the second tab is a page over workers that are there
+  already), and look for `ALL FINE` under both names. Each check is by a worker's own
+  name for the run, so the browsers may be open at once. Last run for 5.1: Safari 27.2
+  and Firefox 140, every check.
 - `WRPC_RTC=node-datachannel node --test tests/webrtc/node-datachannel.integration.test.js`
   — the WebRTC port contract against a real implementation (the fake in
   `tests/webrtc/fake-rtc.js` is what `pnpm test` runs); needs the native

@@ -48,6 +48,9 @@ const isGate = (value) =>
   typeof value.policyFor === 'function' &&
   typeof value.prepare === 'function';
 const ONCONNECT_STALL_MS = 5000;
+// What a peer said of itself, where it is a bag at all: a peer's roster data,
+// a page's `headers` and `meta` — anything else is nothing.
+const plainOr = (value) => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined);
 // The method a host attaches a connection by: the extending class's to call,
 // which says whose the connection is, and no part of its API.
 const ATTACH = Symbol('wrpc.host.attach');
@@ -354,4 +357,4 @@ class RouterHost extends Emitter {
   }
 }
 
-module.exports = { ATTACH, RouterHost };
+module.exports = { plainOr, ATTACH, RouterHost };

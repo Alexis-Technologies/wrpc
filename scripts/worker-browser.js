@@ -4,7 +4,9 @@
 // (WrpcClientProxy: `client`, `router`) in a real browser:
 //
 //   node scripts/worker-browser.js           in the installed Chrome, headless
-//   node scripts/worker-browser.js --serve   serves the page, for any browser
+//   node scripts/worker-browser.js --serve   serves the page, for any browser:
+//                                            open the address it prints, and it
+//                                            prints what that browser came to
 //
 // Node has no SharedWorker and no Service Worker: what only a browser shows is
 // when a worker hears of its first page, what a port does under load, and what
@@ -25,6 +27,11 @@ const ROOT = path.join(__dirname, '..');
 const PORT = Number(process.env.PORT ?? 41_873);
 const RPC_PORT = PORT + 1;
 const RPC_URL = `ws://127.0.0.1:${RPC_PORT}/api`;
+
+// This run: in the name of its SharedWorker and in the text of its worker, so
+// that a tab left open by the run before it — whose workers live as long as
+// it does — is not what the page of this one talks to.
+const RUN = Date.now().toString(36);
 
 const open = (handler) => procedure({ access: 'public', handler });
 const units = (where) => `({
@@ -51,8 +58,9 @@ const router = defineRouter({
   far: {
     // oxlint-disable-next-line no-eval -- the same source runs in the worker
     ...eval(units('server')),
-    // How many connections the worker that calls has here: the other kind of
-    // worker may be alive beside it, from the last time the page was loaded.
+    // How many connections the worker that calls has here, told by the name it
+    // gave itself: the other kind of worker may be alive beside it, from the
+    // last time the page was loaded, and so may another browser's.
     connections: open(async ({ client, server }) => {
       let count = 0;
       for (const each of server.clients) if (each.meta.data.worker === client.meta.data.worker) count++;
@@ -67,7 +75,7 @@ const WORKER = `
   const { createRouterHost, defineRouter, procedure } = require('./src/worker/router.js');
   const open = (handler) => procedure({ access: 'public', handler });
   const reconnect = { minDelay: 200, maxDelay: 400 };
-  const meta = { worker: self.constructor.name + (self.name ?? '') };
+  const meta = { worker: self.constructor.name + (self.name ?? '') + ' ${RUN} ' + Math.random().toString(36).slice(2) };
   const client = WrpcClient.start('${RPC_URL}', { reconnect, meta, retry: { attempts: Infinity } });
   client.on('error', () => {});
   const near = ${units('worker')};
@@ -95,6 +103,9 @@ const PAGE = `
     line.textContent = text;
     line.style.color = color;
     document.body.append(line);
+    // Said to the script as well: with --serve it prints what a browser it
+    // does not drive came to.
+    fetch('/said', { method: 'POST', body: text }).catch(() => {});
   };
   const check = async (name, expected, run) => {
     let actual = '';
@@ -184,10 +195,9 @@ const PAGE = `
     ticks.near = ticks.far = 0;
     await sleep(600);
     // Twelve in that time at most: a feed that was opened twice says more.
-    await check('a server again: both feeds, each once', [true, true], async () => [
-      ticks.near > 3 && ticks.near < 16,
-      ticks.far > 3 && ticks.far < 16,
-    ]);
+    // The count itself where it is not one feed's, for whoever reads the line.
+    const once = (count) => (count > 3 && count < 16) || count;
+    await check('a server again: both feeds, each once', [true, true], async () => [once(ticks.near), once(ticks.far)]);
     a.client.close();
     await check('a page closed: the other goes on', ['worker', 'server'], async () => [
       await b.client.call('near/where'),
@@ -197,7 +207,7 @@ const PAGE = `
   };
   const main = async () => {
     await server('start');
-    await run('SharedWorker', async () => new SharedWorker('/worker.js', { name: 'shared' }));
+    await run('SharedWorker', async () => new SharedWorker('/worker.js', { name: 'shared-${RUN}' }));
     await navigator.serviceWorker.register('/worker.js');
     await navigator.serviceWorker.ready;
     await run('Service Worker', async () => (await navigator.serviceWorker.ready).active);
@@ -230,6 +240,16 @@ const bundle = async (contents) => {
   return result.outputFiles[0].text;
 };
 
+const isServing = process.argv.includes('--serve');
+
+// Whose line it is, by what the browser calls itself: Chrome says Safari too,
+// and Safari alone says neither of the other two.
+const browserOf = (agent = '') => {
+  if (agent.includes('Firefox/')) return 'firefox';
+  if (agent.includes('Chrome/')) return 'chrome ';
+  return agent.includes('Safari/') ? 'safari ' : 'browser';
+};
+
 let server = null;
 const states = {
   async start() {
@@ -255,6 +275,12 @@ const main = async () => {
   await states.start();
   const scripts = { '/worker.js': await bundle(WORKER), '/page.js': await bundle(PAGE) };
   const site = http.createServer(async (request, response) => {
+    if (request.method === 'POST' && request.url === '/said') {
+      let text = '';
+      for await (const chunk of request.setEncoding('utf8')) text += chunk;
+      if (isServing) console.log(`${browserOf(request.headers['user-agent'])}  ${text}`);
+      return void response.end();
+    }
     if (request.method === 'POST') {
       await states[request.url.slice('/server/'.length)]?.();
       return void response.end();
@@ -265,7 +291,7 @@ const main = async () => {
   });
   await new Promise((resolve) => site.listen(PORT, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${PORT}/`;
-  if (process.argv.includes('--serve')) return void console.log(url);
+  if (isServing) return void console.log(url);
   const { chromium } = require('playwright-core');
   const browser = await chromium.launch({ channel: process.env.WRPC_BROWSER_CHANNEL ?? 'chrome', headless: true });
   try {

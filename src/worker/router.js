@@ -14,7 +14,7 @@
 //
 // One file for both platforms, browser-budgeted.
 
-const { ATTACH, RouterHost } = require('../rpc/host.js');
+const { ATTACH, plainOr, RouterHost } = require('../rpc/host.js');
 const { ServerTransport } = require('../rpc/server-transport.js');
 const {
   buildMeta,
@@ -89,8 +89,6 @@ class PageTransport extends ServerTransport {
     void this.emit('close');
   }
 }
-
-const plainOr = (value) => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined);
 
 // The headers a page declared of itself with its connect, as a handler reads
 // a server's: string values under lower-case names, and within `limit` bytes

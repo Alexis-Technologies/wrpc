@@ -357,6 +357,38 @@ describe('a proxy on a client it was handed', () => {
     assert.deepStrictEqual(sizes, [5 * MIB, 3 * MIB]);
   });
 
+  it('should hand the server’s limit on an upload to the page that sends it, and to nobody else', async (t) => {
+    const { server, client, page } = await boot(t);
+    const a = await page();
+    const b = await page();
+    const errors = [];
+    client.on('error', (error) => errors.push(error));
+    const stream = a.client.createStream('up', 8 * MIB);
+    const stored = a.client.call('files/upload', { id: stream.id });
+    const peer = connections(server)[0];
+    await waitFor(() => peer.streams.has(stream.id), 'the announcement never went up');
+    // What a server says where its carrier cannot pause: how far the upload may go.
+    peer.send({ type: 'stream', id: stream.id, status: 'limit', limit: MIB });
+    const limit = (texts) => texts.filter((text) => text.includes('"status":"limit"'));
+    await waitFor(() => limit(a.texts).length === 1, 'the page that uploads never heard its limit');
+    assert.deepStrictEqual(JSON.parse(limit(a.texts)[0]), {
+      type: 'stream',
+      id: stream.id,
+      status: 'limit',
+      limit: MIB,
+    });
+    assert.deepStrictEqual(limit(b.texts), []);
+    // A limit on a stream nobody uploads is the client's own to read, and nobody's error.
+    peer.send({ type: 'stream', id: 'of-nobody', status: 'limit', limit: 1 });
+    await client.call('chat/echo', 'after it');
+    assert.deepStrictEqual([limit(b.texts), errors], [[], []]);
+    // The page that uploads left: the server stops waiting for its bytes.
+    a.client.close();
+    await assert.rejects(stored);
+    await waitFor(() => peer.streams.size === 0, 'the server waits for bytes of a page that left');
+    assert.strictEqual(await client.call('chat/echo', 'still here'), 'still here');
+  });
+
   it('should refuse a page an id that is the worker’s, or another page’s', async (t) => {
     let next = 0;
     const generateId = () => `id-${next++}`;

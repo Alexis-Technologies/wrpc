@@ -205,7 +205,8 @@ waits its turn under [`retry`](#retrying); a subscription is opened with the
 connection. `load()` needs the server, `use()` with a
 [static introspection](./typed-client) does not. A fallback list is gone through once
 per attempt, from its first transport, until one of them opened. An `authenticate`
-that fails is run again, and one that is refused for good is a
+that fails is run again — told `reconnected: false` until a connection was usable, as
+`'reconnect'` is said only of what follows one — and one that is refused for good is a
 [sign-out](#signing-out). Options that are wrong throw from `start()` itself.
 
 ## Calls
