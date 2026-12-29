@@ -562,6 +562,27 @@ describe('a proxy on a client it was handed', () => {
       assert.strictEqual(await a.client.call('chat/echo', 'first'), 'first');
     });
 
+    it('should send nothing of a page that left meanwhile, and take back what one took back', async (t) => {
+      const seen = { streams: [], started: [], cancelled: [] };
+      const { url } = await bootServer(t, { router: createRouter(seen) });
+      const worker = workerScope(t);
+      const client = WrpcClient.start(url, { heartbeat: false, authenticate: () => sleep(60) });
+      t.after(() => client.close());
+      const proxy = new WrpcClientProxy({ client });
+      t.after(() => proxy.close());
+      const a = await openPage(t, worker);
+      const b = await openPage(t, worker);
+      a.client.call('chat/hang', { name: 'a' }).catch(() => {});
+      const abort = new AbortController();
+      b.client.call('chat/hang', { name: 'b' }, { signal: abort.signal }).catch(() => {});
+      await sleep(10);
+      a.client.close();
+      abort.abort();
+      assert.strictEqual(await b.client.call('chat/echo', 'last'), 'last');
+      assert.ok(!seen.started.includes('a'), 'a call of a page that is gone');
+      assert.deepStrictEqual(seen.cancelled, seen.started);
+    });
+
     it('should ask a function for its client when a page needs it, again after it failed, and once for all', async (t) => {
       const { router, url, port, worker } = await offline(t);
       const made = [];

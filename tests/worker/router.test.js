@@ -457,6 +457,52 @@ describe('a router beside a worker’s proxy', () => {
       }
     });
 
+    it('should keep to itself what is said of a stream of its own', async (t) => {
+      const local = {
+        db: {
+          refuse: procedure({
+            access: 'public',
+            handler: async (context, { id }) => {
+              await context.client.streams.get(id).terminate('Not here', 413);
+            },
+          }),
+          where: define('worker', []).where,
+        },
+      };
+      const { client, open } = await boot(t, { local });
+      const sent = [];
+      for (const name of ['send', 'write']) {
+        const method = client[name];
+        t.mock.method(client, name, (data) => {
+          sent.push(data);
+          return method.call(client, data);
+        });
+      }
+      const { client: page, errors } = await open();
+      const stream = page.createStream('up', SIZE);
+      await stream.write(new Uint8Array(1000));
+      await page.call('db/refuse', { id: stream.id });
+      await waitFor(() => stream.closed, 'the writer was not told');
+      assert.strictEqual(stream.error.code, 413);
+      const abort = new AbortController();
+      const call = page.call('db/where', {}, { signal: abort.signal });
+      await call;
+      abort.abort();
+      await page.call('db/where');
+      assert.deepStrictEqual(sent, [], 'the server heard of it');
+      assert.deepStrictEqual(errors, []);
+    });
+
+    it('should tell the writer of an upload nobody named when the proxy is closed', async (t) => {
+      const { proxy, open } = await boot(t);
+      const { client: page } = await open();
+      const stream = page.createStream('up', SIZE);
+      await page.call('db/where');
+      proxy.close();
+      await waitFor(() => stream.closed, 'its writer waits for good');
+      assert.strictEqual(stream.error.code, 499);
+    });
+
     it('should tell the writer of an upload that is one too many', async (t) => {
       const { open } = await boot(t);
       const { client: page } = await open({ maxOutboundStreams: 1000 });

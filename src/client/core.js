@@ -1179,7 +1179,7 @@ class WrpcClient extends Emitter {
         // — it used to advance with `#connected` still set from the first
         // candidate, so the next one opened as a "reconnect", the hook ran
         // unawaited, and connect() resolved unauthenticated.
-        if (this.#connected || !this.#switchTransport(this.#transportIndex + 1)) throw error;
+        if (this.#connected || !this.#nextTransport()) throw error;
       }
     }
   }
@@ -1189,6 +1189,7 @@ class WrpcClient extends Emitter {
   #dial() {
     const opening = this.#connected ? this.open() : this.#openAny();
     opening.catch((error) => {
+      if (!WrpcClient.connections.has(this)) return;
       // A rejected open never emitted 'close', so nothing else would
       // schedule the next attempt — the loop has to continue here.
       this.#escalate(error, 'reconnect.open');
@@ -1462,7 +1463,8 @@ class WrpcClient extends Emitter {
     });
 
     bind('error', (error) => {
-      this.#escalate(error, 'transport.error');
+      // What an attempt fails with that close() gave up is nobody's.
+      if (WrpcClient.connections.has(this)) this.#escalate(error, 'transport.error');
     });
 
     // The client IS the transport a WrpcWritable holds (createStream), so
@@ -1651,9 +1653,14 @@ class WrpcClient extends Emitter {
     }
   }
 
-  // The next candidate on the fallback list takes over: the dead
-  // transport's listeners come off (a late 'close' from its socket must
-  // not double-drive the new one), the URL is re-spelled for the new
+  // The next candidate on the fallback list takes over, while the client is
+  // not closed. False where there is none.
+  #nextTransport() {
+    return WrpcClient.connections.has(this) && this.#switchTransport(this.#transportIndex + 1);
+  }
+
+  // The dead transport's listeners come off (a late 'close' from its socket
+  // must not double-drive the new one), the URL is re-spelled for the new
   // scheme, and capability loss is loud rather than silent.
   #switchTransport(index) {
     const Transport = this.#transports?.[index];
@@ -1690,7 +1697,7 @@ class WrpcClient extends Emitter {
       // retries are PER CANDIDATE (the counter resets), and the fresh
       // candidate gets an immediate first try — backoff was guarding the
       // old transport's endpoint, not this one.
-      if (this.#connected && this.#switchTransport(this.#transportIndex + 1)) {
+      if (this.#connected && this.#nextTransport()) {
         this.#attempt = 0;
         this.open().catch((error) => {
           this.#escalate(error, 'fallback.open');
@@ -1932,6 +1939,9 @@ class WrpcClient extends Emitter {
   }
 
   close() {
+    // Closed while it connects: the transport's close() is for a connection
+    // that is there, and the attempt used to go on and open behind this.
+    const isDialling = this.#phase === DIALLING;
     this.#resetSession();
     this.#move(IDLE);
     this.#stopHeartbeat();
@@ -1955,6 +1965,7 @@ class WrpcClient extends Emitter {
     this.#failCalls();
     this.#failStreams();
     this.#hooks.closed(toWrpcError(CONNECTION_CLOSED_ERROR));
+    if (isDialling) this.#transport.terminate();
     this.#transport.close();
     // Last, with nothing left to tear down. Closing the client ends every
     // subscription it carried, and a subscription that ended has to say so:

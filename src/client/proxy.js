@@ -489,6 +489,7 @@ class WrpcClientProxy extends Emitter {
   close() {
     for (const page of this.#pages.values()) page.close();
     this.#pages.clear();
+    this.#uploading.close();
     if (this.#isShared) {
       this.#isClosed = true;
       return this.#leave();
@@ -623,11 +624,7 @@ class WrpcClientProxy extends Emitter {
       return void page.packet(viewOf(data) ?? data);
     }
     if (type === 'callback' && page.answers(packet)) return;
-    if (type === 'cancel' || type === 'unsubscribe') {
-      if (page.holds(id)) return void page.packet(data);
-      // Of a call that was answered meanwhile, here or there.
-      if (!this.#pending.has(id)) return;
-    }
+    if ((type === 'cancel' || type === 'unsubscribe') && page.holds(id)) return void page.packet(data);
     if (this.#isLoad(packet)) return this.#introspect(data, packet, port);
     return this.#relayNamed(data, packet, port);
   }
@@ -642,7 +639,8 @@ class WrpcClientProxy extends Emitter {
       return void page.packet(data);
     }
     if (this.#uploading.has(id)) return void (status && this.#uploading.push(id, data, packet));
-    if (status) return page.holds(id) ? void page.packet(data) : this.#relay(data, packet, port);
+    // Of an upload that went up; the router knows what to make of the rest.
+    if (status) return this.#uploads.get(id) === port ? this.#relay(data, packet, port) : void page.packet(data);
     if (this.#uploading.size < MAX_STREAMS) return void this.#uploading.open(id, data, packet, port);
     this.#deny(packet, port, 'Too many open streams', 429);
   }
@@ -682,9 +680,9 @@ class WrpcClientProxy extends Emitter {
     if (Object.keys(local).length === 0) return this.#relay(data, packet, port);
     let isWhole = units !== null;
     if (isWhole) for (const unit of units) if (local[unit] === undefined) isWhole = false;
+    this.#checkId(id, port);
     this.#merges.set(id, { local, isWhole });
     try {
-      this.#checkId(id, port);
       const upstream = this.#upstream();
       await (isWhole ? Promise.race([upstream, late(INTROSPECT_WAIT)]) : upstream);
     } catch (error) {
@@ -694,6 +692,7 @@ class WrpcClientProxy extends Emitter {
       }
       return void port.postMessage(JSON.stringify(this.#merged({ type: 'callback', id, error: LOST })));
     }
+    if (!this.#ports.has(port)) return void this.#merges.delete(id);
     this.#track(packet, port);
     this.#forward(data, packet);
   }
@@ -721,6 +720,7 @@ class WrpcClientProxy extends Emitter {
     if (Array.isArray(packet)) {
       for (const element of packet) if (element?.id) this.#checkId(element.id, port);
       await this.#upstream();
+      if (!this.#ports.has(port)) return;
       for (const element of packet) if (element?.id) this.#track(element, port);
       return void this.#forward(data, packet);
     }
@@ -750,6 +750,9 @@ class WrpcClientProxy extends Emitter {
     if (packet.type === 'callback' && packet.error && this.#parted(packet.id, port)) return;
     if (packet.type === 'call' || packet.type === 'subscribe') this.#checkId(packet.id, port);
     await this.#upstream();
+    // The page left while the connection was being made: nobody would hear the
+    // answer, and nothing would stop what it asked for.
+    if (!this.#ports.has(port)) return;
     this.#track(packet, port);
     this.#forward(data, packet);
   }
@@ -781,8 +784,10 @@ class WrpcClientProxy extends Emitter {
     // its word that it no longer reads a server stream: a slot taken for
     // that id would send the stream's terminate to this page alone, when
     // the stream went to every page.
+    // And what a page takes back holds no slot of its own: its call has one,
+    // or was answered already.
     if (type === 'stream' && packet.status) this.#pending.delete(id);
-    else if (type !== 'callback') this.#pending.set(id, port);
+    else if (type !== 'callback' && type !== 'cancel' && type !== 'unsubscribe') this.#pending.set(id, port);
     if (type === 'subscribe') this.#feeds.add(id);
     else if (type === 'call') this.#calls.add(id);
   }

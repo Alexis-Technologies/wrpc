@@ -45,6 +45,13 @@ pages, workers and servers of an older release go on as they are.
   answer. The worker now passes on the first real answer, and the `501` only once every
   tab has said it.
 
+- **`close()` of a client that was connecting did not stop it.** Called while a reconnect
+  was being made, it returned, and the connection opened behind it: an open socket of a
+  client its owner had closed. The attempt is given up now, and what it fails with is no
+  `'error'`.
+- **A call sent to a worker by a tab that closed before the worker had connected** went to
+  the server all the same, where nothing could stop it.
+
 ### Changed (breaking)
 
 ## [5.0.1] - 2026-12-29

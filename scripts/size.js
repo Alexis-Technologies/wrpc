@@ -355,7 +355,9 @@ const ENTRIES = [
   // The hooks of a client, in the main entry until 5.0: the lifecycle it
   // shares with a server, the order of events, messages read with their
   // payload left as text, and the attempts over the client core.
-  { label: 'hooks (@alexify/wrpc/hooks)', entry: 'src/client/hooks.js', platform: 'browser', budget: 34 },
+  // 34 -> 35: the core in it, with the seam of a worker's proxy and start()
+  // (the sse entry above) — 34,825 B, over by 9.
+  { label: 'hooks (@alexify/wrpc/hooks)', entry: 'src/client/hooks.js', platform: 'browser', budget: 35 },
   // The client's OpenTelemetry writer, in the main entry until 5.0: only a
   // page that measures its calls imports it.
   { label: 'telemetry (@alexify/wrpc/telemetry)', entry: 'src/telemetry/client.js', platform: 'browser', budget: 3 },

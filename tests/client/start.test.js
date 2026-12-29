@@ -160,6 +160,37 @@ describe('WrpcClient.start', () => {
     assert.throws(() => client.api.chat.ticks.subscribe(), { code: 'ALX_ERR_CLOSED' });
   });
 
+  it('should not open behind a close() that came while it was connecting', async (t) => {
+    const { server, url } = await bootServer(t, { router });
+    const { client, errors } = start(t, url);
+    let opened = 0;
+    client.on('open', () => opened++);
+    client.close();
+    await sleep(60);
+    assert.deepStrictEqual([opened, client.active, server.rpc.clients.size], [0, false, 0]);
+    assert.deepStrictEqual(errors, [], 'an attempt its owner gave up is nobody’s error');
+    await client.open();
+    assert.strictEqual(await client.call('chat/echo', 'again'), 'again');
+    // Nor behind one that came while it was connecting again.
+    let closed = 0;
+    client.on('reconnecting', () => {
+      setTimeout(() => {
+        closed++;
+        client.close();
+      }, 21);
+    });
+    for (const each of server.rpc.clients) each.close();
+    await waitFor(() => closed === 1, 'it never went to connect again');
+    await sleep(60);
+    assert.strictEqual(client.active, false);
+    // And one of a list goes on to no other candidate.
+    const second = start(t, url, { transport: [ClientWsTransport, ClientWsTransport] });
+    second.client.on('transport-fallback', () => assert.fail('dialled on'));
+    second.client.close();
+    await sleep(60);
+    assert.strictEqual(second.client.active, false);
+  });
+
   it('should throw for options that are wrong, and leave nothing behind', () => {
     const before = WrpcClient.connections.size;
     assert.throws(() => WrpcClient.start('ftp://host'), { code: 'ALX_ERR_CONFIG' });
