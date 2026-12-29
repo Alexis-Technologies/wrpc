@@ -80,7 +80,7 @@ const client = await connect('https://api.example/api', {
 | `ClientWtTransport` of `/wt` | [WebTransport](./wt), and compression per message on it | 7.7 KB |
 | `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 6.8 KB |
 | `defineHooks` of `/hooks` | [the lifecycle of a client](./hooks#client-hooks), the [rights](./client#checking-a-right-before-calling) it asks | 8.2 KB |
-| `createTelemetry` of `/telemetry` | [spans and metrics](./telemetry#in-a-browser) | 1.8 KB |
+| `createTelemetry` of `/telemetry` | [spans and metrics](./telemetry#in-a-browser) | 1.7 KB |
 
 Forgetting one is an error that names it: `hooks` as a bare object, a `worker`
 without its transport or a `webrtc:` URL without `ClientRtcTransport` is a

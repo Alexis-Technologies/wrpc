@@ -884,7 +884,7 @@ Vite, esbuild with `platform: 'browser'`, Rollup (with
 `@rollup/plugin-node-resolve` and `browser: true`), Parcel, Bun. It contains the client, the streams and the
 chunk helpers, and **no Node builtins** — the server half is not in it.
 
-The main entry is ~29 KB min+gzip in that build; `scripts/size.js` enforces a
+The main entry is under 30 KB min+gzip in that build; `scripts/size.js` enforces a
 budget on it in CI. What a page may not need is a subpath of its own:
 [hooks](./hooks#client-hooks), [telemetry](./telemetry), every transport but
 `ws` and `http`, a worker's proxy. See [Browser & bundling](./browser) for the full table, the
