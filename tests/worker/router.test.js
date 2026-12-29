@@ -344,8 +344,18 @@ describe('a router beside a worker’s proxy', () => {
       assert.strictEqual(server.rpc.clients.size, 0, 'nothing of it was the server’s');
       await page.load('db', 'remote');
       assert.strictEqual((await page.api.remote.where()).where, 'server');
+      // Closed for good: it does not dial again with a page's next packet, and
+      // the page is told by its port.
       proxy.close();
-      assert.strictEqual((await page.call('db/where')).where, 'worker', 'dialled again, as it always was');
+      await waitFor(() => server.rpc.clients.size === 0, 'the connection was left open');
+      await assert.rejects(page.call('remote/where'), { code: 503 });
+      await waitFor(() => !page.active, 'the page was not told that its port is gone');
+      await sleep(30);
+      assert.strictEqual(server.rpc.clients.size, 0, 'a closed proxy dialled by itself');
+      await proxy.open();
+      await page.open();
+      assert.strictEqual((await page.call('db/where')).where, 'worker');
+      assert.strictEqual((await page.call('remote/where')).where, 'server');
     });
   });
 
@@ -555,7 +565,8 @@ describe('a router beside a worker’s proxy', () => {
     assert.strictEqual(host.clients.size, 1);
     proxy.close();
     assert.strictEqual(host.clients.size, 0);
-    await assert.rejects(page.api.db.where(), { code: 503, message: 'The worker closed its proxy' });
+    await assert.rejects(page.call('db/where'), { code: 503 });
+    assert.strictEqual(host.clients.size, 0, 'a closed proxy took the page back');
   });
 
   it('should refuse a router that is no host, and options nobody reads', async (t) => {

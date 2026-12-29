@@ -18,6 +18,7 @@ const { WrpcClientProxy } = require('../../src/worker/index.js');
 const { bootServer, connectClient } = require('../helpers/server.js');
 const { workerScope, openPage } = require('../helpers/worker.js');
 const { waitFor } = require('../helpers/wait.js');
+const { recorder } = require('../helpers/recorder.js');
 
 const MIB = 1024 * 1024;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -378,10 +379,50 @@ describe('a proxy on a client it was handed', () => {
     assert.strictEqual(client.active, true);
     assert.strictEqual(await client.api.chat.echo('still here'), 'still here');
     assert.strictEqual(await read(client, { size: MIB }), MIB);
-    await assert.rejects(a.client.api.chat.echo(1), { code: 503, message: 'The worker closed its proxy' });
+    // The page's port was closed with the proxy: it knows, and dials again.
+    await assert.rejects(a.client.call('chat/echo', 1), { code: 503 });
+    await waitFor(() => !a.client.active, 'the page was not told that its port is gone');
     assert.strictEqual(server.rpc.clients.size, 1);
     await proxy.open();
-    assert.strictEqual(await a.client.api.chat.echo('back'), 'back');
+    await a.client.open();
+    assert.strictEqual(await a.client.call('chat/echo', 'back'), 'back');
+  });
+
+  it('should be the one proxy of its worker until it is closed', async (t) => {
+    const { url, client, proxy } = await boot(t);
+    const another = /another proxy is open in this worker/;
+    assert.throws(() => new WrpcClientProxy({ url }), { code: 'ALX_ERR_CONFIG', message: another });
+    const other = await connectClient(t, url);
+    assert.throws(() => new WrpcClientProxy({ client: other }), { code: 'ALX_ERR_CONFIG', message: another });
+    // Refused before it took the client: that one is free for a proxy of its own.
+    proxy.close();
+    const next = new WrpcClientProxy({ client: other, logger: false });
+    t.after(() => next.close());
+    assert.throws(() => proxy.open(), { code: 'ALX_ERR_CONFIG', message: another });
+    next.close();
+    next.close();
+    await proxy.open();
+    assert.throws(() => next.open(), { code: 'ALX_ERR_CONFIG', message: another });
+    assert.strictEqual(client.active, true);
+  });
+
+  it('should leave the pages to the proxy made after it', async (t) => {
+    const { seen, worker, client, proxy } = await boot(t);
+    const before = await openPage(t, worker);
+    proxy.close();
+    const next = new WrpcClientProxy({ client, logger: false });
+    t.after(() => next.close());
+    const a = await openPage(t, worker);
+    // One answer, and no word of the proxy that was closed in front of it.
+    assert.strictEqual(await a.client.call('chat/echo', 'hi'), 'hi');
+    await sleep(20);
+    assert.deepStrictEqual(a.texts.filter((text) => text.includes('callback')).length, 1);
+    assert.deepStrictEqual(a.errors, []);
+    // The page of the first one dials again, and is the second one's.
+    await waitFor(() => !before.client.active, 'its port was left open');
+    await before.client.open();
+    assert.strictEqual(await before.client.call('chat/echo', 'again'), 'again');
+    assert.deepStrictEqual(seen.started, []);
   });
 
   it('should refuse the pages once the client’s owner closed it', async (t) => {
@@ -619,12 +660,57 @@ describe('a proxy on a client it was handed', () => {
       workerScope(t);
       const wrong = new WrpcClientProxy({ client: async () => ({ call() {} }) });
       await assert.rejects(wrong.open(), { code: 'ALX_ERR_CONFIG' });
+      wrong.close();
       const client = await connectClient(t, url);
       const slow = new WrpcClientProxy({ client: () => sleep(20).then(() => client) });
       const opening = slow.open();
       slow.close();
       await assert.rejects(opening, { code: 'ALX_ERR_CLOSED' });
       new WrpcClientProxy({ client }).close();
+    });
+
+    it('should give up a function that does not answer, and ask it again', async (t) => {
+      const { url } = await bootServer(t, { router: createRouter({ streams: [], started: [], cancelled: [] }) });
+      const worker = workerScope(t);
+      const client = await connectClient(t, url);
+      let asked = 0;
+      const proxy = new WrpcClientProxy({
+        client: () => (++asked === 1 ? new Promise(() => {}) : client),
+        logger: false,
+      });
+      t.after(() => proxy.close());
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const opening = proxy.open();
+      // The function runs a microtask later: its deadline is armed by then.
+      await Promise.resolve();
+      t.mock.timers.tick(30_000);
+      await assert.rejects(opening, { code: 'ALX_ERR_CLOSED', message: /not there in time/ });
+      t.mock.timers.reset();
+      const a = await openPage(t, worker);
+      assert.strictEqual(await a.client.call('chat/echo', 'now'), 'now');
+      assert.strictEqual(asked, 2);
+    });
+
+    it('should keep what a function of the application’s threw in the worker’s log', async (t) => {
+      const worker = workerScope(t);
+      const log = recorder();
+      const failure = new TypeError("Cannot read properties of undefined (reading 'token')");
+      const proxy = new WrpcClientProxy({
+        client: async () => {
+          throw failure;
+        },
+        logger: log.writer,
+      });
+      t.after(() => proxy.close());
+      const a = await openPage(t, worker);
+      await assert.rejects(a.client.call('chat/echo', 1), { code: 503, message: 'Proxy could not forward the call' });
+      assert.strictEqual(log.find('proxy.refused').err, failure);
+      // What wRPC says of itself stays a page's to read.
+      proxy.close();
+      const none = new WrpcClientProxy({ client: async () => ({ call() {} }), logger: false });
+      t.after(() => none.close());
+      const b = await openPage(t, worker);
+      await assert.rejects(b.client.call('chat/echo', 1), { code: 503, message: /options\.client takes a WrpcClient/ });
     });
   });
 });

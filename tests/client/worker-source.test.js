@@ -311,6 +311,42 @@ describe('the worker a page dials', () => {
     });
   });
 
+  describe('a port the worker closed', () => {
+    it('should close at once, and dial again', async (t) => {
+      const worker = fakeWorker('w');
+      closeAll(t, worker);
+      const reconnect = { minDelay: 10, maxDelay: 10, jitter: false };
+      const client = await WrpcClient.connect('ws://page', { transport: ClientEventTransport, worker, reconnect });
+      t.after(() => client.close());
+      client.on('error', noop);
+      assert.strictEqual(await client.call('who/am'), 'w');
+      // The worker's proxy was closed, or let this page go.
+      worker.dialled[0].close();
+      await waitFor(() => worker.dialled.length === 2, 'the page went on posting into a port nobody reads');
+      await waitFor(() => client.active, 'never back');
+      assert.strictEqual(await client.call('who/am'), 'w');
+      // The close of the port before it comes late, and is not the one in use.
+      assert.strictEqual(client.active, true);
+    });
+
+    it('should not take the close of its own port for the worker’s', async (t) => {
+      const worker = fakeWorker('w');
+      closeAll(t, worker);
+      const client = await WrpcClient.connect('ws://page', {
+        transport: ClientEventTransport,
+        worker,
+        reconnect: false,
+      });
+      t.after(() => client.close());
+      client.close();
+      await client.open();
+      // A port tells BOTH ends of its close in Node: the first one's is on its way.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.strictEqual(client.active, true, 'the close of the old port ended the new connection');
+      assert.strictEqual(await client.call('who/am'), 'w');
+    });
+  });
+
   describe('online and offline', () => {
     it('should say online and offline to the worker it dialled last', async (t) => {
       const [old, next] = [fakeWorker('v1', 'activated'), fakeWorker('v2', 'activated')];

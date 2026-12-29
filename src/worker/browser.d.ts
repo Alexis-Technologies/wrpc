@@ -30,7 +30,7 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
    * `connect` event of the first page finds nobody otherwise. A client of
    * `WrpcClient.start()` is there at once; a function is asked for one when a
    * page first needs the server — and again after it failed, or after its
-   * client was closed.
+   * client was closed. It has thirty seconds to answer.
    */
   client?: WrpcClient<any> | (() => WrpcClient<any> | Promise<WrpcClient<any>>);
   /**
@@ -56,8 +56,22 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
  * ```
  */
 export declare class WrpcClientProxy extends Emitter {
+  /**
+   * A worker has one proxy at a time: beside one that is open this throws a
+   * `ConfigError`.
+   */
   constructor(options?: WrpcClientProxyOptions);
+  /**
+   * Connects, where the connection is the proxy's own — a page's first packet
+   * does the same. Also brings back a proxy that was closed.
+   */
   open(): Promise<void>;
+  /**
+   * The end of the proxy, until an `open()`: every page is told `503` for
+   * what it was waiting for and its port is closed — the page dials again, and
+   * finds whoever listens then — and the worker is free for another proxy. A
+   * connection the proxy dialled is closed; a `client` it was handed stays open.
+   */
   close(): void;
 }
 

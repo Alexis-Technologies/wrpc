@@ -27,6 +27,9 @@ class Page {
     this.isWaiting = false;
     // Released: its port said goodbye, or closed.
     this.isGone = false;
+    // What the proxy listens to its port with, kept to be taken off.
+    this.onMessage = null;
+    this.onClose = null;
   }
 
   post(message) {

@@ -10,6 +10,7 @@ const { Emitter, jsonParse } = require('../utils.js');
 const {
   WrpcClient,
   CALL_TIMEOUT,
+  CONNECT_TIMEOUT,
   RELAY,
   DIALLING,
   OPEN,
@@ -27,7 +28,7 @@ const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = r
 const { chunkDecode } = require('../chunks.js');
 const { MAX_STREAMS, isLimit, shown } = require('../streams.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
-const { ConfigError, ArgumentError, WrpcError, ClosedError, ProtocolError, statusIn } = require('../errors.js');
+const { ConfigError, WrpcError, ClosedError, ProtocolError, statusIn } = require('../errors.js');
 
 // How many of the server's asks a worker remembers the pages of (#asks): one
 // a frozen page never answers stays until the connection closes.
@@ -41,6 +42,53 @@ const MAX_ASKS = 1024;
 const PACE_PONG = '{"type":"pong","pace":true}';
 
 const CLOSED = 'The worker closed its proxy';
+// What a page is told where the worker's own failure is not its to read.
+const UNSENT = 'Proxy could not forward the call';
+
+// The listeners of a worker scope, put there once — with its first proxy —
+// and handing every control message (`wrpc:*`, a transferred port riding on
+// `wrpc:connect`) to the ONE proxy that is open in it. On a ServiceWorker
+// (and a dedicated Worker) the bus is `self`; on a SharedWorker it is the
+// per-page port the `connect` event hands over, and that event comes once
+// for a page: listeners that were a proxy's own left the proxy made after it
+// deaf to every page that was there already, while the one that was closed
+// went on answering them. Optional chaining because a page can post anything.
+const SCOPES = new WeakMap();
+
+const scopeOf = (target) => {
+  let scope = SCOPES.get(target);
+  if (scope !== undefined) return scope;
+  scope = { owner: null, control: null };
+  const onControl = (event) => {
+    const type = event.data?.type;
+    if (typeof type === 'string' && type.startsWith('wrpc')) scope.control?.(event);
+  };
+  // Both listeners, no context sniffing: a ServiceWorker never fires
+  // `connect`, a SharedWorker never fires `message` on self.
+  target.addEventListener('message', onControl);
+  target.addEventListener('connect', (event) => {
+    const port = event.ports[0];
+    port.addEventListener('message', onControl);
+    port.start();
+  });
+  SCOPES.set(target, scope);
+  return scope;
+};
+
+// A function of the application's, asked for at most `ms`: one that never
+// answers held every page behind it for good, and was never asked again.
+const within = async (pending, ms) => {
+  let timer = null;
+  const expired = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new ClosedError('The client of the proxy was not there in time')), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([pending, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 // The options of a proxy that is handed its connection: the rest are the
 // connection's, and the client has them already.
@@ -57,6 +105,11 @@ const checkShared = (options) => {
 // The clients that stand behind a proxy: a second one would take the pages'
 // answers of the first for its own.
 const TAKEN = new WeakSet();
+
+const checkClient = (client) => {
+  if (typeof client?.[RELAY] === 'function') return;
+  throw new ConfigError('WrpcClientProxy: options.client takes a WrpcClient, or a function that answers one');
+};
 
 // The field a packet of the server's carries its payload in.
 const PAYLOADS = { __proto__: null, callback: 'result', data: 'data', event: 'data' };
@@ -150,21 +203,14 @@ class WrpcClientProxy extends Emitter {
   // Each page has a half of it, made with its first message, over what the
   // page said of itself.
   #local = null;
-  // The listeners on the connection, kept to be taken off one that is not
-  // this proxy's to close.
+  // The listeners on the connection, kept to be taken off it: one that is
+  // not this proxy's to close, and one it closed — whose `close`, coming
+  // late, would tell the pages of the connection made after it.
   #onDrain = () => this.#unchoke();
   #onClose = () => this.#lose();
-
-  // The control bus: `wrpc:*` objects, a transferred port riding on
-  // `wrpc:connect`. On a ServiceWorker (and a dedicated Worker) it is `self`;
-  // on a SharedWorker it is the per-page port the `connect` event hands
-  // over. Optional chaining because a page can post anything on that port.
-  #onControl = null;
-
-  #control(event) {
-    const type = event.data?.type;
-    if (typeof type === 'string' && type.startsWith('wrpc')) this.#handleEvent(event);
-  }
+  // The worker scope this proxy is the open one of, from its making to its
+  // close() (scopeOf).
+  #scope = null;
 
   constructor(options = {}) {
     super({ warn: emitterWarning(options.logger) });
@@ -190,25 +236,40 @@ class WrpcClientProxy extends Emitter {
     if (typeof self === 'undefined') {
       throw new ConfigError('WrpcClientProxy must run in a worker context');
     }
-    if (options.router !== undefined) this.#local = this.#beside(options.router);
-    if (options.client !== undefined) {
+    const { client } = options;
+    if (client !== undefined) {
       checkShared(options);
+      if (typeof client !== 'function') checkClient(client);
+    }
+    if (options.router !== undefined) this.#local = this.#beside(options.router);
+    // What is wrong with the options is said first; then, and before a client
+    // is taken — a proxy that is refused stands on none — whether this worker
+    // has a proxy already.
+    this.#scope = scopeOf(self);
+    this.#checkScope();
+    if (client !== undefined) {
       this.#isShared = true;
       // A client is taken at once, and not with open(): what the server says
       // from here on may be a page's. And before the pages are listened to —
       // a proxy that is refused must not answer them.
-      if (typeof options.client === 'function') this.#source = options.client;
-      else this.#adopt(options.client);
+      if (typeof client === 'function') this.#source = client;
+      else this.#adopt(client);
     }
-    this.#onControl = (event) => this.#control(event);
-    // Both listeners, no context sniffing: a ServiceWorker never fires
-    // `connect`, a SharedWorker never fires `message` on self.
-    self.addEventListener('message', this.#onControl);
-    self.addEventListener('connect', (event) => {
-      const port = event.ports[0];
-      port.addEventListener('message', this.#onControl);
-      port.start();
-    });
+    this.#claim();
+  }
+
+  // Two proxies in one worker would each take every page: a call ran twice.
+  #checkScope() {
+    const { owner } = this.#scope;
+    if (owner !== null && owner !== this) {
+      throw new ConfigError('WrpcClientProxy: another proxy is open in this worker — close() it first');
+    }
+  }
+
+  // From here on the pages of this worker are this proxy's.
+  #claim() {
+    this.#scope.owner = this;
+    this.#scope.control = (event) => this.#handleEvent(event);
   }
 
   // The router's half of this proxy, over what of the proxy it needs: the
@@ -238,8 +299,14 @@ class WrpcClientProxy extends Emitter {
     });
   }
 
+  // Also what brings a proxy back that was closed: the pages dial again by
+  // themselves, as they do a worker that was replaced.
   open() {
-    this.#isClosed = false;
+    if (this.#isClosed) {
+      this.#checkScope();
+      this.#claim();
+      this.#isClosed = false;
+    }
     this.#opening ??= this.#open().finally(() => {
       this.#opening = null;
     });
@@ -249,9 +316,7 @@ class WrpcClientProxy extends Emitter {
   // Takes its place on the client it was handed. Whether that is connected
   // is the client's own matter: a page's packet waits for it (#upstream).
   #adopt(client) {
-    if (typeof client?.[RELAY] !== 'function') {
-      throw new ConfigError('WrpcClientProxy: options.client takes a WrpcClient, or a function that answers one');
-    }
+    checkClient(client);
     if (TAKEN.has(client)) {
       throw new ConfigError('WrpcClientProxy: options.client stands behind another WrpcClientProxy already');
     }
@@ -288,7 +353,8 @@ class WrpcClientProxy extends Emitter {
       if (WrpcClient.connections.has(this.#client)) return;
       this.#leave();
     }
-    const client = await this.#source();
+    // The function's own throw is a rejection like its promise's.
+    const client = await within(Promise.resolve().then(this.#source), CONNECT_TIMEOUT);
     if (this.#isClosed) throw new ClosedError(CLOSED);
     this.#adopt(client);
   }
@@ -312,7 +378,13 @@ class WrpcClientProxy extends Emitter {
       ws: this.#ws,
       proxy: (data, packet, chunk) => (chunk ? this.#proxyChunk(data) : this.#proxyPacket(data, packet)),
     };
-    this.#connection = await WrpcClient.connect(url, options);
+    const connection = await WrpcClient.connect(url, options);
+    // Closed while it dialled: nobody is left to use what came of it.
+    if (this.#isClosed) {
+      connection.close();
+      throw new ClosedError(CLOSED);
+    }
+    this.#connection = connection;
     // What the pages were waiting for died with the connection, and the
     // client above answers only its OWN calls — a page's went up as raw
     // packets. Each page hears it now, where it used to wait out its
@@ -454,19 +526,42 @@ class WrpcClientProxy extends Emitter {
     if (this.#isLive()) this.#connection.send({ type: 'callback', id, error: { message, code } });
   }
 
+  // The end of this proxy, until an open(): the worker scope is let go of —
+  // another proxy may be made in it — every page is told what will not be
+  // answered any more, and its port is closed, so that the page dials again
+  // and finds whoever listens then. A closed proxy used to keep its
+  // listeners: it answered the pages of the proxy made after it, with a 503
+  // that came before the answer; and one that dialled for itself connected
+  // again with a page's next packet.
   close() {
+    if (this.#isClosed) return;
+    this.#isClosed = true;
+    this.#scope.owner = null;
+    this.#scope.control = null;
     for (const page of this.#pages.values()) {
       page.half?.close();
       page.half = null;
     }
     this.#local?.close();
-    if (this.#isShared) {
-      this.#isClosed = true;
-      return this.#leave();
+    if (this.#isShared) this.#leave();
+    else this.#hangUp();
+    for (const page of this.#pages.values()) {
+      page.isGone = true;
+      page.port.removeEventListener('message', page.onMessage);
+      page.port.removeEventListener('close', page.onClose);
+      page.port.close();
     }
-    this.#limits.clear();
-    if (!this.#connection) return;
-    this.#connection.close();
+    this.#pages.clear();
+  }
+
+  // The end of a connection this proxy dialled for itself.
+  #hangUp() {
+    const connection = this.#connection;
+    this.#lose();
+    if (connection === null) return;
+    connection.off('drain', this.#onDrain);
+    connection.off('close', this.#onClose);
+    connection.close();
     this.#connection = null;
   }
 
@@ -493,32 +588,35 @@ class WrpcClientProxy extends Emitter {
     this.#connection = null;
   }
 
+  // A control message of the worker scope. One that is none — a type nobody
+  // knows, a connect without its port — is a page's mistake and a line: thrown
+  // from here it was an uncaught exception of the worker, for any page to
+  // cause.
   #handleEvent(event) {
     const { type } = event.data;
-    if (type === 'wrpc:connect') {
-      const port = event.ports[0];
-      if (!port) throw new ArgumentError('MessagePort not provided');
-      const page = new Page(port);
-      if (this.#local !== null) page.about = event.data;
-      this.#pages.set(port, page);
-      port.addEventListener('message', (messageEvent) => {
-        // The page's transport says goodbye before it closes its port: a
-        // MessagePort's own `close` is what older engines never fire.
-        if (messageEvent.data?.type === 'wrpc:close') return void this.#release(page);
-        // A failure to forward — nothing to connect to, a packet that is
-        // none — answers the caller when there is one, instead of leaving
-        // it to its callTimeout, and is never an unhandled rejection.
-        this.#handleMessage(messageEvent, page).catch((error) => this.#refuse(messageEvent.data, page, error));
-      });
-      // Best effort: the page half closing fires `close` here in current
-      // engines (and in Node), so a closed tab does not pin its port — or
-      // the answers it was still waiting for — for the life of the worker.
-      port.addEventListener('close', () => this.#release(page));
-      return void port.start();
-    }
-    if (type === 'wrpc:online') WrpcClient.online();
-    else if (type === 'wrpc:offline') WrpcClient.offline();
-    else throw new ProtocolError(`Unknown event: ${type}`);
+    if (type === 'wrpc:online') return void WrpcClient.online();
+    if (type === 'wrpc:offline') return void WrpcClient.offline();
+    const port = type === 'wrpc:connect' ? event.ports?.[0] : undefined;
+    if (!port) return void this.#log.debug({ event: 'proxy.control', type: shown(type) });
+    const page = new Page(port);
+    if (this.#local !== null) page.about = event.data;
+    this.#pages.set(port, page);
+    page.onMessage = (messageEvent) => {
+      // The page's transport says goodbye before it closes its port: a
+      // MessagePort's own `close` is what older engines never fire.
+      if (messageEvent.data?.type === 'wrpc:close') return void this.#release(page);
+      // A failure to forward — nothing to connect to, a packet that is
+      // none — answers the caller when there is one, instead of leaving
+      // it to its callTimeout, and is never an unhandled rejection.
+      this.#handleMessage(messageEvent, page).catch((error) => this.#refuse(messageEvent.data, page, error));
+    };
+    // Best effort: the page half closing fires `close` here in current
+    // engines (and in Node), so a closed tab does not pin its port — or
+    // the answers it was still waiting for — for the life of the worker.
+    page.onClose = () => this.#release(page);
+    port.addEventListener('message', page.onMessage);
+    port.addEventListener('close', page.onClose);
+    port.start();
   }
 
   async #handleMessage(event, page) {
@@ -778,8 +876,14 @@ class WrpcClientProxy extends Emitter {
   // and nothing for the page's `retry` to go by. The rest has no caller.
   #refuse(data, page, error) {
     const parsed = parsePacket(data);
-    const code = statusIn(error) ?? 503;
-    const message = typeof error?.message === 'string' ? error.message : 'Proxy could not forward the call';
+    const status = statusIn(error);
+    const code = status ?? 503;
+    // What wRPC says of itself is a page's to read. Anything else is the
+    // worker's own failure — a function of the application's that threw —
+    // and its text stays in the worker's log, as a server keeps a 500's.
+    const isOwn = status !== undefined || (typeof error?.code === 'string' && error.code.startsWith('ALX_ERR_'));
+    const message = isOwn && typeof error.message === 'string' ? error.message : UNSENT;
+    if (!isOwn) this.#log.error({ event: 'proxy.refused', err: error });
     // Every call of a batch is a call that could not be forwarded.
     for (const packet of Array.isArray(parsed) ? parsed : [parsed]) {
       if (!packet || typeof packet.id !== 'string') continue;

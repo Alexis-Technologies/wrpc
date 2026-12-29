@@ -51,6 +51,25 @@ pages, workers and servers of an older release go on as they are.
   `'error'`.
 - **A call sent to a worker by a tab that closed before the worker had connected** went to
   the server all the same, where nothing could stop it.
+- **A `WrpcClientProxy` that was closed went on listening to its worker.** A proxy made
+  after it shared every page with it: a call was refused with the closed one's `503` in
+  front of its answer, and under a SharedWorker the new proxy never heard of the pages that
+  were there already. Two proxies that were both open ran each call twice.
+  [`close()`](./docs/guide/browser.md#closing-the-proxy) is the end of a proxy now: the
+  pages are told `503` for what they waited for and their ports are closed, so that they
+  dial again; `open()` brings it back; and a second proxy beside one that is open is a
+  `ConfigError`. **A proxy with a `url` no longer connects again by itself** when a page
+  sends its next packet after `close()` — call `open()`.
+- **A page behind a worker did not notice that the worker had closed its port**, and
+  posted into it until its heartbeat missed, forty seconds later. Where the browser says
+  so (`close` of a `MessagePort`) the page's connection closes at once, and reconnects.
+- **A message to a worker that was no control message of wRPC's threw in the worker**: a
+  `wrpc:` type nobody knows, or a `wrpc:connect` without its port, was an uncaught
+  exception that any page could cause. It is a debug line, `proxy.control`.
+- **A function handed to a proxy as `client` that never answered** held every page behind
+  it until each call's own timeout, and was never asked again. It is given thirty seconds,
+  and asked again by the next packet. What such a function throws is no longer a page's to
+  read: the page hears `503`, the worker's log the error (`proxy.refused`).
 
 ### Changed (breaking)
 

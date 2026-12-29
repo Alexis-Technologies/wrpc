@@ -302,8 +302,8 @@ sending every tab a copy, as described above.
 **The connection stays the client's.** Its options — `reconnect`, `heartbeat`,
 `encryption`, `authenticate`, `headers` and the rest — are the client's, and next to
 `client` the proxy takes none of them: `new WrpcClientProxy({ client, heartbeat })`
-is a `ConfigError`. `proxy.close()` stops what the pages had running and leaves the
-client open. While the client is making a connection a page's call waits for it, past
+is a `ConfigError`. [`proxy.close()`](#closing-the-proxy) stops what the pages had running
+and leaves the client open. While the client is making a connection a page's call waits for it, past
 `authenticate` too; between two attempts it is refused at once with `503`, and
 [`retry`](./client#retrying) on the page's client brings it back. So it is with a
 feed.
@@ -311,7 +311,8 @@ feed.
 **It starts without a server.** [`WrpcClient.start()`](./client#start) is there at
 once and connects when it can. `client` also takes a function, asked for a client
 when a page first needs the server, and again after it failed:
-`new WrpcClientProxy({ client: () => connect(url) })`.
+`new WrpcClientProxy({ client: () => connect(url) })`. It has thirty seconds to answer;
+past them the pages that waited are refused with `503`, and the next packet asks again.
 
 One connection is one session: a page that signs in signs in the worker and every
 other page. And it is one connection to the server's
@@ -398,6 +399,18 @@ without one downloads none of it, which is why `router` takes
 `createRouterHost(router)` and not the router: a bare `defineRouter()` there is a
 `ConfigError` that names the import. The subpath is
 [`@experimental`](../reference/stability).
+
+### Closing the proxy {#closing-the-proxy}
+
+`proxy.close()` is the end of it. Every page is told `503` for what it was waiting
+for, its port is closed, and the worker is free for another proxy; a connection the
+proxy dialled itself is closed, one it was handed stays open. A page dials again by
+itself — at once where its browser tells a page that its port was closed, at the
+heartbeat it misses where not — and finds whoever listens then. `proxy.open()` brings
+the same proxy back.
+
+A worker has one proxy at a time: `new WrpcClientProxy()` beside one that is open is a
+`ConfigError`, because both would take every page and each call would run twice.
 
 ### When the worker is replaced
 

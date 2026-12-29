@@ -168,6 +168,13 @@ class ClientEventTransport extends ClientTransport {
       }
       this.emit('message', data);
     });
+    // The worker closed this port — its proxy was closed, or let the page go:
+    // the page dials again at once, where its engine says so, and not at the
+    // heartbeat it misses. Only of the port in use: a close of the one before
+    // it comes late.
+    port1.addEventListener('close', () => {
+      if (this.#port === port1) this.terminate();
+    });
     port1.start();
     // Declared headers travel in the connect message for the port's
     // consumer. The built-in proxy (client/proxy.js) ignores them — its own
