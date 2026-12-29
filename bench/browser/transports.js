@@ -65,7 +65,7 @@ const drain = async (readable) => {
 // The in-page host the webrtc row calls: the same three procedures the Node
 // Server answers (bench/support/transport-api.js), on a PeerHost.
 const pageRouter = () => {
-  const { defineRouter, procedure } = wrpc.webrtc;
+  const { defineRouter, procedure } = wrpc;
   return defineRouter({
     bench: {
       echo: procedure({ access: 'public', handler: async (_context, args) => args }),

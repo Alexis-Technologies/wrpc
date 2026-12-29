@@ -123,7 +123,7 @@ const transports = async () => {
       kinds: (process.env.WRPC_BENCH_KINDS?.split(',') ?? ['ws', 'wt', 'webrtc']).filter((kind) => kind !== 'wt' || wt),
       wsUrl: `ws://127.0.0.1:${port}/`,
       wtUrl: wt?.url,
-      wtHash: wt ? JSON.parse(fs.readFileSync(path.join(HERE, 'certs', 'wt-cert.json'), 'utf8')).hash : null,
+      wtHash: wt ? wt.hash : null,
     };
     const results = await tab.evaluate((given) => globalThis.wrpcTransports(given), config);
     const header = [

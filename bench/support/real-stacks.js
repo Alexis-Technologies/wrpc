@@ -69,10 +69,11 @@ const bootH3 = async () => {
 // to dial it, and how to take it down.
 const bootWt = async (server) => {
   const { acceptSessions, ClientWtTransport } = require('../../src/webtransport/index.js');
-  const { h3, port, WebTransport, serverCertificateHashes } = await bootH3();
+  const { h3, port, WebTransport, serverCertificateHashes, hash } = await bootH3();
   const acceptor = acceptSessions(server, h3.sessionStream('/api'));
   return {
     url: `https://127.0.0.1:${port}/api`,
+    hash,
     options: { transport: ClientWtTransport, wt: { WebTransport, serverCertificateHashes } },
     stop: async () => {
       await acceptor.stop();
