@@ -78,14 +78,14 @@ const client = await connect('https://api.example/api', {
 | --- | --- | ---: |
 | `ClientSseTransport` of `/sse` | [Server-Sent Events](./sse) | 1.5 KB |
 | `ClientWtTransport` of `/wt` | [WebTransport](./wt), and compression per message on it | 7.7 KB |
-| `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 5.6 KB |
+| `ClientEventTransport`, `WrpcClientProxy` of `/worker` | [one connection for every tab](#workers-service-worker-and-sharedworker) | 6.8 KB |
 | `defineHooks` of `/hooks` | [the lifecycle of a client](./hooks#client-hooks), the [rights](./client#checking-a-right-before-calling) it asks | 8.2 KB |
 | `createTelemetry` of `/telemetry` | [spans and metrics](./telemetry#in-a-browser) | 1.8 KB |
 
 Forgetting one is an error that names it: `hooks` as a bare object, a `worker`
 without its transport or a `webrtc:` URL without `ClientRtcTransport` is a
 `ConfigError` with the import to add. The rule is the same in Node.js, so a test
-there fails as the page would. A page that takes all five weighs 52.1 KB; in 4.2
+there fails as the page would. A page that takes all five weighs 55.7 KB; in 4.2
 the main entry alone was 50.
 
 ::: warning Server exports are not in the browser build
@@ -125,8 +125,9 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 88.7 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 102.2 KB | **34.8 KB** | +5.6 KB | 35.0 KB |
-| `@alexify/wrpc/webrtc` — browser | 273.1 KB | **91.2 KB** | +65.1 KB | 92.0 KB |
+| `@alexify/wrpc/worker` — browser | 106.1 KB | **35.9 KB** | +6.8 KB | 37.0 KB |
+| `@alexify/wrpc/worker/router` | 163.5 KB | **56.1 KB** | +46.8 KB | 57.0 KB |
+| `@alexify/wrpc/webrtc` — browser | 273.4 KB | **91.3 KB** | +65.2 KB | 92.0 KB |
 | `@alexify/wrpc/wt` — browser | 98.2 KB | **33.8 KB** | +7.7 KB | 34.0 KB |
 | `@alexify/wrpc` — node | 432.7 KB | 148.4 KB | — | — |
 
@@ -135,7 +136,8 @@ cost; they are measured so a regression is *visible*, not gated.
 
 **Over main** is what a page that has the main entry pays for the entry beside
 it: `/hooks`, `/wt`, `/worker`, `/sse` and `/webrtc` stand on the client core,
-which their own numbers repeat and a page's bundle holds once. [`@alexify/wrpc/deflate`](./compression#deflate)
+which their own numbers repeat and a page's bundle holds once. `/worker/router` is a
+[worker's](#worker-procedures) and no page's. [`@alexify/wrpc/deflate`](./compression#deflate)
 and [`@alexify/wrpc/encryption`](./encryption) sit outside every other entry:
 only a page that imports them pays for them. The [WebRTC](./webrtc) entry is a client
 **and** a server (a peer serves a router), which is what its budget buys.
@@ -314,6 +316,88 @@ when a page first needs the server, and again after it failed:
 One connection is one session: a page that signs in signs in the worker and every
 other page. And it is one connection to the server's
 [limits](./security#resource-limits): the calls, feeds and streams of all of them count together.
+
+### Procedures in the worker {#worker-procedures}
+
+A worker can answer some of the calls itself. `router` takes the host of a router
+that runs beside the proxy, and a page calls its procedures as it calls the
+server's — one client, one protocol, the same errors, checks, timeouts and hooks:
+
+```js
+// wrpc-worker.js
+import { WrpcClient } from '@alexify/wrpc';
+import { WrpcClientProxy } from '@alexify/wrpc/worker';
+import { createRouterHost, defineRouter, procedure } from '@alexify/wrpc/worker/router';
+
+const drafts = {
+  save: procedure({ handler: async (context, draft) => db.put('drafts', draft) }),
+  changes: procedure({ handler: async function* () { yield* db.watch('drafts') } }),
+};
+const host = createRouterHost(defineRouter({ drafts }), { trust: 'port' });
+
+const client = WrpcClient.start('wss://api.example.com/api');
+new WrpcClientProxy({ client, router: host });
+```
+
+```js
+// a page: nothing in it says where a procedure runs
+await client.load('drafts', 'chat');
+await client.api.drafts.save({ text: 'hello' }); // in the worker
+await client.api.chat.say({ text: 'hello' }); // at the server
+```
+
+**They need no server.** A call that runs in the worker is answered while the server
+is away, before there was one, and through an outage; one that is the server's is
+refused with `503`. It works under a proxy with a `url` as well.
+
+**What the router has is the worker's.** It is decided procedure by procedure, by
+the whole target and its version: with `chat/draft` in the worker, `chat/say` still
+goes to the server, and where both have a procedure the worker's is the one that
+runs. An event of a page goes by the same rule, to the handler in the unit's `on`. A
+batch is taken apart. The worker's own calls through `client` are always the
+server's.
+
+**`load()` tells a page of both**, in one answer. When the server cannot be asked, or
+refuses to say, the worker's units are answered alone — as long as they are all the
+page asked for; one that is only the server's fails the `load()`. So load them apart:
+
+```js
+await client.load('drafts'); // offline too
+client.load('chat').catch(showOffline);
+```
+
+A unit that is split between the two and loaded without a server has only the
+worker's half, until the page loads it again.
+
+**Binary streams run both ways.** An upload waits in the worker for the call that
+names it, and goes where that call goes; up to 64 MiB wait at once. A download of the
+worker's own goes to the page that asked, no faster than the page takes it.
+
+**The worker speaks to its pages** through the host: `host.broadcast('drafts/changed',
+data)` reaches every one of them, `host.to(room)` those a procedure put in a
+[room](./rooms), and `context.client.ask()` asks the page that called.
+
+#### Who is calling
+
+What reaches a worker is a page of its origin, or whoever such a page handed a port
+to. That is not a user, and the host does not take it for one. Without `trust` there
+is no session: only procedures with `access: 'public'` answer, and the default,
+`access: 'session'`, is a `403`. `trust: 'port'` says that being a page of this worker
+is enough, and gives each page a frozen session of its own,
+`{ token, data: { page } }`. What a page declares about itself (`headers`, `meta`) is in
+`context.meta`, and is its own word.
+
+Where a procedure has to know the user, give the host the same
+[per-call gate](./auth#per-call-checks) a server has: `auth: createAuthGate(policy, {
+level: 'host' })` of `@alexify/wrpc/auth/gate` judges the `credential` in each packet of a
+page.
+
+The router costs a worker that has one 47 KB min+gzip on top
+of its proxy: it is the server's own, with everything a procedure can declare. A worker
+without one downloads none of it, which is why `router` takes
+`createRouterHost(router)` and not the router: a bare `defineRouter()` there is a
+`ConfigError` that names the import. The subpath is
+[`@experimental`](../reference/stability).
 
 ### When the worker is replaced
 

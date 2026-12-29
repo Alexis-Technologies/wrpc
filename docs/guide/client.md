@@ -869,7 +869,9 @@ there is no server: with [`retry`](#retrying) on the **page's** client they
 come back by themselves. A worker of 4.1 or older drops the second kind without
 a word, so update the page and the worker together.
 
-This is also how a purely local backend — one fronting `IndexedDB`, say —
+The worker can answer calls itself, with a server or without one: `router` takes
+[procedures that run in the worker](./browser#worker-procedures), and the page calls them
+like any other. This is also how a purely local backend — one fronting `IndexedDB`, say —
 joins a client that otherwise talks to remote services over `ws`/`http`/`wt`;
 see [Multiple backends](./multiple-backends#a-local-backend-behind-a-worker)
 for the combined picture.

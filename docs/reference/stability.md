@@ -29,7 +29,7 @@ there from a shim at the package root).
 
 ## `@experimental` carve-outs
 
-Six areas are marked `@experimental` in the `.d.ts` files and may change in
+Seven areas are marked `@experimental` in the `.d.ts` files and may change in
 a **minor** (described in the CHANGELOG):
 
 - the **telemetry** writer shapes and metric set (the `telemetry` option and
@@ -66,8 +66,8 @@ a **minor** (described in the CHANGELOG):
   and moving there in 5.0 changed nothing about that;
 - **the procedures of a worker**: the `@alexify/wrpc/worker/router` subpath and the
   `router` option of `WrpcClientProxy` that takes its host
-  ([Procedures in the worker](../guide/browser#worker-procedures)). The proxy's
-  `client` option and `WrpcClient.start()` are stable.
+  ([Procedures in the worker](../guide/browser#worker-procedures)), until applications
+  have run on them. The proxy's `client` option and `WrpcClient.start()` are stable.
 
 ## The wire protocol's own, stronger promise
 

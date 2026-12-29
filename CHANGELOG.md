@@ -11,8 +11,9 @@ narrower promise — see
 
 ## [Unreleased]
 
-One connection for a worker and the pages behind it. The wire has not changed: pages,
-workers and servers of an older release go on as they are.
+One connection for a worker and the pages behind it, and one protocol for a page: its
+client calls what runs in the worker as it calls the server. The wire has not changed:
+pages, workers and servers of an older release go on as they are.
 
 ### Added
 
@@ -24,6 +25,14 @@ workers and servers of an older release go on as they are.
   and an event reaches the pages and the worker's listeners. The connection stays the
   client's, with all its options: `authenticate`, `headers` and a codec work behind a
   worker for the first time. `client` also takes a function that answers one.
+- **Procedures that run in the worker**
+  ([`@alexify/wrpc/worker/router`](./docs/guide/browser.md#worker-procedures),
+  `@experimental`): `new WrpcClientProxy({ client, router: createRouterHost(router) })`
+  answers a page's calls, feeds, events and streams itself where the router has the
+  procedure, and sends the rest on. They need no server, `load()` tells a page of both in
+  one answer, and errors, checks, timeouts, hooks and the per-call `auth` gate are the
+  server's own. A page is nobody until the host says otherwise (`trust: 'port'`). The
+  router is 47 KB min+gzip in the worker that has one, and nothing in any other.
 - **[`WrpcClient.start(url, options)`](./docs/guide/client.md#start)** answers a client at
   once and makes its first connection behind it, by the reconnect cycle: for a worker or
   a page that has to start without a server, where `connect()` rejects.

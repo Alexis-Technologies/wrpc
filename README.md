@@ -146,9 +146,10 @@ then gzipped):
 | `@alexify/wrpc/broker/nats` | 39.5 KB | 14.8 KB | — | — |
 | `@alexify/wrpc/broker/amqp` | 43.4 KB | 16.0 KB | — | — |
 | `@alexify/wrpc/broker/kafka` | 36.7 KB | 13.7 KB | — | — |
-| `@alexify/wrpc/worker` — browser (one connection for every tab) | 102.2 KB | **34.8 KB** | +5.6 KB | 35.0 KB |
-| `@alexify/wrpc/worker` — node (worker threads) | 472.2 KB | 162.0 KB | — | — |
+| `@alexify/wrpc/worker` — browser (one connection for every tab) | 106.1 KB | **35.9 KB** | +6.8 KB | 37.0 KB |
+| `@alexify/wrpc/worker` — node (worker threads) | 476.1 KB | 163.2 KB | — | — |
 | `@alexify/wrpc/worker/piscina` | 81.3 KB | 29.1 KB | — | — |
+| `@alexify/wrpc/worker/router` (procedures that run in a page's worker) | 163.5 KB | **56.1 KB** | +46.8 KB | 57.0 KB |
 | `@alexify/wrpc/sse` — browser (client transport) | 78.9 KB | **27.4 KB** | +1.5 KB | 28.0 KB |
 | `@alexify/wrpc/sse` — node | 197.5 KB | 68.5 KB | — | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.8 KB | **1.4 KB** | +0.8 KB | 2.0 KB |
@@ -160,8 +161,8 @@ then gzipped):
 | `@alexify/wrpc/protoarray` (the protoarray packet codec) | 88.7 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser (primitives, sessions, HPKE, E2EE) | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
 | `@alexify/wrpc/encryption` — node | 49.1 KB | 17.8 KB | — | — |
-| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 273.1 KB | **91.2 KB** | +65.1 KB | 92.0 KB |
-| `@alexify/wrpc/webrtc` — node | 287.3 KB | 96.0 KB | — | — |
+| `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 273.4 KB | **91.3 KB** | +65.2 KB | 92.0 KB |
+| `@alexify/wrpc/webrtc` — node | 287.6 KB | 96.1 KB | — | — |
 | `@alexify/wrpc/wt` — browser (client transport) | 98.2 KB | **33.8 KB** | +7.7 KB | 34.0 KB |
 | `@alexify/wrpc/wt` — node (client and server) | 138.9 KB | 47.8 KB | — | — |
 
@@ -331,6 +332,7 @@ See [Logging](https://wrpc.vercel.app/guide/logging) and
 | `@alexify/wrpc/hooks` | `defineHooks` — for a server, a router and a client | [Hooks](https://wrpc.vercel.app/guide/hooks) |
 | `@alexify/wrpc/telemetry` | `createTelemetry` — for a server and a client | [OpenTelemetry](https://wrpc.vercel.app/guide/telemetry) |
 | `@alexify/wrpc/worker` | `WrpcClientProxy`, `ClientEventTransport` — [one connection for every tab](https://wrpc.vercel.app/guide/browser#workers-service-worker-and-sharedworker), all a browser gets; in Node also `createWorkers`, `serveWorker`, `ClientWorkerTransport`, `transfer` (experimental) | [Worker threads](https://wrpc.vercel.app/guide/workers) |
+| `@alexify/wrpc/worker/router` | `createRouterHost`, `defineRouter`, `procedure`, `tracked`, `createEventLog` — procedures that run in a page's worker, beside the server's (experimental) | [Procedures in the worker](https://wrpc.vercel.app/guide/browser#worker-procedures) |
 | `@alexify/wrpc/broker` | `MemoryBroker`, `brokerFeed`, `attachConsumers`, `createPublisher`, `attachBrokerRpc`, `ClientBrokerTransport`, `isBroker`, `TopicTails`, `encodeToken` (experimental) | [Message brokers](https://wrpc.vercel.app/guide/brokers) |
 | `@alexify/wrpc/broker/{redis,nats,amqp,kafka}` | `createRedisBroker`, `createNatsBroker`, `createAmqpBroker`, `createKafkaBroker` — every client injected (experimental) | [Redis](https://wrpc.vercel.app/guide/brokers/redis) · [NATS](https://wrpc.vercel.app/guide/brokers/nats) · [RabbitMQ](https://wrpc.vercel.app/guide/brokers/amqp) · [Kafka](https://wrpc.vercel.app/guide/brokers/kafka) |
 | `@alexify/wrpc/sse` | `SseChannels`, `ServerSseTransport`, `ClientSseTransport`, `SseParser` | [Server-Sent Events](https://wrpc.vercel.app/guide/sse) |
