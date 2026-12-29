@@ -41,7 +41,6 @@ const { typedRest, Payloads } = require('./payloads.js');
 const { ClientHooks, OVER } = require('./hooks.js');
 const { JSON_FORM, Input, arrivedAs, formOf } = require('../lifecycle.js');
 const { readMessage, payloadOf } = require('../raw.js');
-const { createClientTelemetry } = require('../telemetry/client.js');
 const {
   META_HEADER,
   META_PREFIX,
@@ -57,6 +56,23 @@ const {
   CODEC_TYPE,
   ROOMS_LEFT,
 } = require('../wire.js');
+
+// What a client without telemetry reports to. The writer is
+// @alexify/wrpc/telemetry's, handed over as a value (createTelemetry).
+const noop = () => {};
+const NO_TELEMETRY = Object.freeze({
+  enabled: false,
+  recordConnection: noop,
+  recordReconnect: noop,
+  recordHeartbeat: noop,
+  recordRefresh: noop,
+  inject: noop,
+});
+const telemetryOf = (telemetry) => {
+  if (!telemetry) return NO_TELEMETRY;
+  if (typeof telemetry.client === 'function') return telemetry.client();
+  throw new ConfigError("WrpcClient: options.telemetry takes createTelemetry({ api }) ('@alexify/wrpc/telemetry')");
+};
 
 // How many cancelled calls a client remembers the ids of (see #cancel).
 const MAX_CANCELLED = 1024;
@@ -893,7 +909,7 @@ class WrpcClient extends Emitter {
     // Off by default, unlike the server: a client that printed on every
     // reconnect would be noise in a browser console nobody asked for.
     this.#log = createLoggerWriter(logger);
-    this.#otel = createClientTelemetry(telemetry);
+    this.#otel = telemetryOf(telemetry);
     if (callTimeout) this.#callTimeout = timeoutOf('callTimeout', callTimeout);
     const { streamIdleTimeout, streamHoldTimeout, maxStreams, maxStreamBuffer, maxOutboundStreams } = options;
     if (maxOutboundStreams !== undefined) {
@@ -3597,6 +3613,7 @@ module.exports = {
   WrpcError,
   WRPC_V1,
   WRPC_V2,
+  telemetryOf,
   CALL_TIMEOUT,
   META_MAX,
   unref,

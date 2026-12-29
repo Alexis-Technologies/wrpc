@@ -4,7 +4,13 @@
 // work is part of. Beside src/telemetry/server.js and not in it: that file is
 // in the browser's bundles, and no browser has these.
 
-const { SETTER, hasMethod, resolvePropagation, resolveTracerAndMeter } = require('../telemetry/shared.js');
+const {
+  SETTER,
+  hasMethod,
+  telemetryOptions,
+  resolvePropagation,
+  resolveTracerAndMeter,
+} = require('../telemetry/shared.js');
 
 const noop = () => {};
 const OFF = Object.freeze({ threads: noop, active: noop, queued: noop, waited: noop, died: noop, refused: noop });
@@ -18,7 +24,8 @@ const guarded = (record) => {
   }
 };
 
-const meterOf = (telemetry) => {
+const meterOf = (given) => {
+  const telemetry = telemetryOptions(given);
   if (typeof telemetry !== 'object' || telemetry === null) return null;
   try {
     return resolveTracerAndMeter(telemetry).meter;
@@ -32,7 +39,8 @@ const meterOf = (telemetry) => {
  * What writes down the trace that is active where it is called, for a thread
  * to go on with — or answers null where there is none.
  */
-const createCarrier = (telemetry) => {
+const createCarrier = (given) => {
+  const telemetry = telemetryOptions(given);
   const isGiven = typeof telemetry === 'object' && telemetry !== null;
   const propagator = isGiven ? resolvePropagation(telemetry) : null;
   if (propagator === null) return () => null;

@@ -1952,11 +1952,12 @@ export interface WrpcClientOptions {
    */
   logger?: WrpcLogger | boolean;
   /**
-   * Off unless a tracer, a meter, or the OTel api module is supplied. With a
+   * `createTelemetry({ api })` of `@alexify/wrpc/telemetry`. Off without it,
+   * and unless a tracer, a meter, or the OTel api module is supplied. With a
    * propagator, outgoing packets carry `tp`/`ts` so the server's span becomes
    * a child of this client's.
    */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | null;
   /** Jitter source; injectable so tests can pin the backoff schedule. */
   random?: () => number;
   /**
@@ -2111,6 +2112,17 @@ export interface WrpcTelemetryApi {
   metrics?: { getMeter(name: string, version?: string): WrpcMeter };
   propagation?: WrpcPropagation;
   context?: WrpcContextApi;
+}
+
+/**
+ * @experimental What `createTelemetry()` of `@alexify/wrpc/telemetry` makes of
+ * {@link WrpcTelemetryOptions}: the `telemetry` option of a client, and of a
+ * server just as well.
+ */
+export interface WrpcTelemetry {
+  readonly options: WrpcTelemetryOptions;
+  /** The writer of one client: what `connect()` asks for. */
+  client(): object;
 }
 
 /**

@@ -23,6 +23,7 @@
 const { Emitter, normalizeWaterMarks, isNegotiatedCodec } = require('../utils.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { createServerTelemetry } = require('../telemetry/server.js');
+const { telemetryOf } = require('../client/core.js');
 const { isRtcAdapter, createW3cAdapter } = require('./port.js');
 const { RtcLink, DEFAULT_CHANNELS, normalizeChannels } = require('./link.js');
 const { normalizeBackpressure } = require('./transport.js');
@@ -118,6 +119,8 @@ class WrpcPeer extends Emitter {
     if (typeof client !== 'object' || client === null) {
       throw new ConfigError('WrpcPeer: options.client must be an object');
     }
+    // What its clients would refuse, said here and not at the first link.
+    telemetryOf(client.telemetry);
     if (typeof host !== 'object' || host === null) throw new ConfigError('WrpcPeer: options.host must be an object');
     if (assertions !== null) {
       if (typeof signaler.assert !== 'function') {

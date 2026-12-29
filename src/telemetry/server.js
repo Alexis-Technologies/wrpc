@@ -12,6 +12,7 @@ const {
   SETTER,
   hasMethod,
   resolvePropagation,
+  telemetryOptions,
   resolveTracerAndMeter,
   DISABLED,
   targetAttributes,
@@ -44,7 +45,8 @@ const buildCallAttributes = (client, packet, target, includeIdentity) => {
   return attributes;
 };
 
-const createServerTelemetry = (telemetry) => {
+const createServerTelemetry = (given) => {
+  const telemetry = telemetryOptions(given);
   if (!telemetry || typeof telemetry !== 'object') return DISABLED;
 
   let tracer = null;

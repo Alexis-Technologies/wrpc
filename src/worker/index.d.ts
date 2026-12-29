@@ -28,6 +28,7 @@ import type {
   RpcServer,
   RpcServerOptions,
   WrpcLogger,
+  WrpcTelemetry,
   WrpcTelemetryOptions,
 } from '../../index.js';
 
@@ -216,7 +217,7 @@ export interface Workers extends Emitter, ProcedureWorkers {
 export interface WorkersOptions {
   logger?: WrpcLogger | boolean;
   /** Counts what the groups do (`wrpc.worker.*`); the servers of the threads have options of their own. */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
   /** Where the sessions of the threads' servers are kept; default the memory of the thread that creates the groups. */
   sessions?: SessionStore;
   /**

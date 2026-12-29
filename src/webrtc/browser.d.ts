@@ -12,6 +12,7 @@ import {
   WrpcNegotiatedCodec,
   WrpcLogger,
   WrpcLogWriter,
+  WrpcTelemetry,
   WrpcTelemetryOptions,
   WrpcWritable,
 } from '../client.js';
@@ -437,7 +438,7 @@ export interface PeerHostOptions extends Omit<SettingsLevel, 'codec'>, QueueLeve
   auth?: AuthGate | null;
   instanceId?: string | null;
   /** The same injection RpcServer takes: spans for answered calls, the connection gauge, the rtc instruments. */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
 }
 
 /**
@@ -779,7 +780,7 @@ export interface WrpcPeerOptions {
    * `wrpc.rtc.ice_restarts`). The client half of each link takes its own
    * through `client.telemetry`.
    */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
 }
 
 export type PeerLinkState = 'connecting' | 'open' | 'reconnecting' | 'closed';

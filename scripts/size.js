@@ -327,6 +327,9 @@ const ENTRIES = [
   // which this entry loads for its one ConfigError. Measured 2,083 B against
   // 2,048 — 35 B over a budget that had 11 B left.
   { label: 'auth strategies (@alexify/wrpc/auth)', entry: 'src/auth/index.js', platform: 'browser', budget: 3 },
+  // The client's OpenTelemetry writer, in the main entry until 5.0: only a
+  // page that measures its calls imports it.
+  { label: 'telemetry (@alexify/wrpc/telemetry)', entry: 'src/telemetry/client.js', platform: 'browser', budget: 3 },
   // The per-call auth gate (src/auth/gate.js + its policy), a subpath of its
   // own: a host that is handed one — a WebRTC PeerHost in a page — imports
   // it, and the token stores of `./auth` do not carry its 4 KB. 5 -> 6 for

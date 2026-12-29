@@ -66,6 +66,9 @@
       "auth/gate": [
         "./src/auth/gate.d.ts"
       ],
+      "telemetry": [
+        "./src/telemetry/client.d.ts"
+      ],
       "deflate": [
         "./src/deflate/index.d.ts"
       ],
@@ -161,6 +164,10 @@
     "./auth/gate": {
       "types": "./src/auth/gate.d.ts",
       "default": "./src/auth/gate.js"
+    },
+    "./telemetry": {
+      "types": "./src/telemetry/client.d.ts",
+      "default": "./src/telemetry/client.js"
     },
     "./deflate": {
       "types": "./src/deflate/index.d.ts",

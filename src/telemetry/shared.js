@@ -77,6 +77,13 @@ const resolvePropagation = (telemetry) => {
 const hasMethod = (value, name) => typeof value?.[name] === 'function';
 
 /**
+ * The options in what a server's `telemetry` was given: the value of
+ * `createTelemetry` (./client.js), which its clients take, or the bare
+ * options, which a server has always taken.
+ */
+const telemetryOptions = (telemetry) => (hasMethod(telemetry, 'client') ? telemetry.options : telemetry);
+
+/**
  * Two injection modes:
  * - `{ api }` — the @opentelemetry/api module, from which wrpc derives its
  *   own tracer and meter so spans carry the right instrumentation scope.
@@ -245,6 +252,7 @@ module.exports = {
   GETTER,
   resolvePropagation,
   hasMethod,
+  telemetryOptions,
   resolveTracerAndMeter,
   targetAttributes,
   startSpanWith,

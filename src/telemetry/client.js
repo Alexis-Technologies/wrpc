@@ -1,8 +1,9 @@
 'use strict';
 
-// The client half. Smaller than the server's by design: a client owns one
-// connection, so there is no fan-out, no rooms and no sessions to count.
-// Browser-reachable, which is why it does not require the server half.
+// @alexify/wrpc/telemetry — `createTelemetry(options)`, what the `telemetry`
+// option of either end takes. It brings the client's writer; a server has
+// its own (./server.js) and takes the options alone. Browser-reachable, which
+// is why it does not require the server half.
 
 const {
   SPAN_KIND_CLIENT,
@@ -213,4 +214,11 @@ const createClientTelemetry = (telemetry) => {
   };
 };
 
-module.exports = { createClientTelemetry };
+/**
+ * `options` as the `telemetry` of a client, a server or both: `client()` is
+ * a client's writer over them, made per client; a server reads `options`
+ * (telemetryOptions in ./shared.js).
+ */
+const createTelemetry = (options) => Object.freeze({ options, client: () => createClientTelemetry(options) });
+
+module.exports = { createTelemetry };

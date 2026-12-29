@@ -33,6 +33,7 @@ import {
   WrpcWritable,
   WrpcLogger,
   WrpcLogWriter,
+  WrpcTelemetry,
   WrpcTelemetryOptions,
   WrpcCodec,
   WrpcNegotiatedCodec,
@@ -481,7 +482,7 @@ export interface RpcServerOptions extends Omit<SettingsLevel, 'codec'>, QueueLev
   /** Defaults to the global console; `false` silences the server. */
   logger?: WrpcLogger | boolean;
   /** Off unless a tracer, a meter, or the OTel api module is supplied. */
-  telemetry?: WrpcTelemetryOptions | null;
+  telemetry?: WrpcTelemetry | WrpcTelemetryOptions | null;
   /**
    * Carries room events between instances. Optional: without one, rooms
    * work identically inside a single instance.
