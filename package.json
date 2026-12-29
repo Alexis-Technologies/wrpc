@@ -92,6 +92,9 @@
       ],
       "worker/piscina": [
         "./src/worker/piscina/index.d.ts"
+      ],
+      "worker/router": [
+        "./src/worker/router.d.ts"
       ]
     }
   },
@@ -219,6 +222,10 @@
     "./worker/piscina": {
       "types": "./src/worker/piscina/index.d.ts",
       "default": "./src/worker/piscina/index.js"
+    },
+    "./worker/router": {
+      "types": "./src/worker/router.d.ts",
+      "default": "./src/worker/router.js"
     },
     "./package.json": "./package.json"
   },

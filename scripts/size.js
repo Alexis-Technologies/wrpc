@@ -228,7 +228,15 @@ const ENTRIES = [
   // 33 -> 35 for a proxy on a client it was handed (`client`): one socket for
   // the worker's own code and its pages, the streams of the server's held
   // until a packet says whose they are (src/client/holds.js) — 35,204 B.
-  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 35 },
+  // 35 -> 37 for the pages' packets that run in the worker (`router`): told
+  // from the server's, their uploads held like the server's streams, and one
+  // answer of the two to load() — 36,790 B. The router itself is the entry
+  // below, a value the proxy knows by a symbol.
+  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 37 },
+  // The procedures a worker runs beside its proxy: the router, the dispatcher
+  // and the server's Client — RouterHost, what a WebRTC peer is without its
+  // peers. For a worker that has some.
+  { label: 'worker router (@alexify/wrpc/worker/router)', entry: 'src/worker/router.js', platform: 'browser', budget: 57 },
   { label: 'worker threads — node (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
   {
     label: 'worker threads over Piscina (@alexify/wrpc/worker/piscina)',

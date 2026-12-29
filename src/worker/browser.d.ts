@@ -5,6 +5,7 @@
 
 import { ClientTransport, Emitter } from '../client.js';
 import type { WrpcClient, WrpcClientOptions } from '../client.js';
+import type { RouterHost } from './router.js';
 
 export interface WrpcClientProxyOptions extends WrpcClientOptions {
   /**
@@ -22,8 +23,8 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
    * The connection stays the client's: `close()` of the proxy leaves it
    * open, and every option of a connection — `url`, `reconnect`,
    * `heartbeat`, `encryption`, `authenticate`, … — is given to the client. Beside
-   * `client` only the proxy's own `logger` is taken; anything else is a
-   * `ConfigError`.
+   * `client` only the proxy's own `router` and `logger` are taken; anything
+   * else is a `ConfigError`.
    *
    * Make the proxy in the first turn of the worker, before any `await`: the
    * `connect` event of the first page finds nobody otherwise. A client of
@@ -32,6 +33,13 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
    * client was closed.
    */
   client?: WrpcClient<any> | (() => WrpcClient<any> | Promise<WrpcClient<any>>);
+  /**
+   * @experimental Procedures that run in this worker: `createRouterHost(router)`
+   * of `@alexify/wrpc/worker/router`. A page calls them with the same client,
+   * and `load()` tells it of both. A procedure the router has is never the
+   * server's; every other goes on to the server. They answer without one.
+   */
+  router?: RouterHost;
 }
 
 /**

@@ -31,8 +31,9 @@ class Holds {
   #timer = null;
   #onDrop;
 
-  // `onDrop(id, message, code, isTold)` hears of every stream that is given
-  // up. `isTold`: its sender is still sending it and asked to hear (`cancel`).
+  // `onDrop(id, { message, code, isTold, owner })` hears of every stream that is
+  // given up. `isTold`: its sender is still sending it and asked to hear
+  // (`cancel`).
   constructor(onDrop) {
     this.#onDrop = onDrop;
   }
@@ -131,7 +132,9 @@ class Holds {
   }
 
   #tell(id, entry, message, code) {
-    if (!entry.isFailed) this.#onDrop(id, message, code, entry.isAsking && !entry.isEnded);
+    if (entry.isFailed) return;
+    const isTold = entry.isAsking && !entry.isEnded;
+    this.#onDrop(id, { message, code, isTold, owner: entry.owner });
   }
 
   // Given up, and not forgotten: a reader that comes late is handed a stream

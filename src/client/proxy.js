@@ -19,6 +19,7 @@ const {
   viewOf,
 } = require('./core.js');
 const { Holds } = require('./holds.js');
+const { PAGES } = require('./pages.js');
 const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
 const { chunkDecode } = require('../chunks.js');
 const { MAX_STREAMS, isLimit, shown } = require('../streams.js');
@@ -52,7 +53,7 @@ const LOST = Object.freeze({ message: 'The worker lost its connection to the ser
 
 // The options of a proxy that is handed its connection: the rest are the
 // connection's, and the client has them already.
-const SHARED_KEYS = new Set(['client', 'logger']);
+const SHARED_KEYS = new Set(['client', 'router', 'logger']);
 
 const checkShared = (options) => {
   for (const key of Object.keys(options)) {
@@ -65,6 +66,33 @@ const checkShared = (options) => {
 // The clients that stand behind a proxy: a second one would take the pages'
 // answers of the first for its own.
 const TAKEN = new WeakSet();
+
+// How long a page that asks what units there are waits for the server's word
+// on ones this worker has itself: a server that cannot be reached must not
+// hold up what runs without it.
+const INTROSPECT_WAIT = 1000;
+const INTROSPECT = 'system/introspect';
+
+const late = (ms) =>
+  new Promise((resolve, reject) => {
+    setTimeout(() => reject(new ClosedError('Not connected to server')), ms).unref?.();
+  });
+
+// What the server and this worker say of the same units, in one: each method
+// and event the worker has is the worker's, and the rest of a unit is the
+// server's.
+const mergeUnits = (theirs, ours) => {
+  const units = { ...theirs };
+  for (const unit of Object.keys(ours)) {
+    const own = ours[unit];
+    const other = units[unit] ?? {};
+    const merged = { ...other, ...own };
+    if (other.on && own.on) merged.on = { ...other.on, ...own.on };
+    if (other.emits && own.emits) merged.emits = { ...other.emits, ...own.emits };
+    units[unit] = merged;
+  }
+  return units;
+};
 
 // The field a packet of the server's carries its payload in.
 const PAYLOADS = { __proto__: null, callback: 'result', data: 'data', event: 'data' };
@@ -161,10 +189,25 @@ class WrpcClientProxy extends Emitter {
   #parked = [];
   // The streams of the server's nobody was told of yet, on a connection the
   // worker's own code reads streams of too.
-  #holds = new Holds((id, message, code, isTold) => {
+  #holds = new Holds((id, { message, code, isTold }) => {
     this.#log.debug({ event: 'proxy.stream.unclaimed', id: shown(id), code });
     if (isTold) this.#answer(id, message, code);
   });
+  // The router that runs beside this proxy (`router`), or null: what of a
+  // page's packets is its own never waits for a server. Each page has a half
+  // of it, made with its first message, over what the page said of itself.
+  #local = null;
+  #pages = new Map();
+  #abouts = new WeakMap();
+  // The uploads of the pages nobody was told of yet: a call names the stream
+  // it takes, and only the call says whether it runs here or at the server.
+  #uploading = new Holds((id, { message, code, isTold, owner }) => {
+    this.#log.debug({ event: 'proxy.stream.unclaimed', id: shown(id), code });
+    if (isTold) owner.postMessage(JSON.stringify({ type: 'callback', id, error: { message, code } }));
+  });
+  // What the router has of the units a page asked the server for, by the id
+  // of the page's call.
+  #merges = new Map();
   // The listeners on the connection, kept to be taken off one that is not
   // this proxy's to close.
   #onDrain = () => this.#unchoke();
@@ -199,6 +242,13 @@ class WrpcClientProxy extends Emitter {
     this.#url = url;
     if (typeof self === 'undefined') {
       throw new ConfigError('WrpcClientProxy must run in a worker context');
+    }
+    if (options.router !== undefined) {
+      this.#local = options.router?.[PAGES] ?? null;
+      if (this.#local === null) {
+        const instead = "takes createRouterHost(router) ('@alexify/wrpc/worker/router')";
+        throw new ConfigError(`WrpcClientProxy: options.router ${instead}`);
+      }
     }
     if (options.client !== undefined) {
       checkShared(options);
@@ -310,7 +360,9 @@ class WrpcClientProxy extends Emitter {
     for (const entry of this.#pending) {
       const id = entry[0];
       if (this.#feeds.has(id)) entry[1].postMessage(JSON.stringify({ type: 'end', id, error }));
-      else if (this.#calls.has(id)) entry[1].postMessage(JSON.stringify({ type: 'callback', id, error }));
+      else if (this.#calls.has(id)) {
+        entry[1].postMessage(JSON.stringify(this.#merged({ type: 'callback', id, error })));
+      }
     }
     // A server stream will send no more: its readable ends now instead of
     // waiting for bytes forever.
@@ -331,6 +383,7 @@ class WrpcClientProxy extends Emitter {
     this.#downloads.clear();
     this.#askers.clear();
     this.#asks.clear();
+    this.#merges.clear();
     this.#holds.clear();
     this.#forgetLimits();
   }
@@ -343,6 +396,9 @@ class WrpcClientProxy extends Emitter {
   #release(port) {
     if (!this.#ports.delete(port)) return;
     this.#waiting.delete(port);
+    this.#pages.get(port)?.close();
+    this.#pages.delete(port);
+    this.#uploading.drop(port);
     const connection = this.#connection;
     const live = connection !== null && connection.active;
     for (const entry of this.#pending) {
@@ -350,6 +406,7 @@ class WrpcClientProxy extends Emitter {
       const id = entry[0];
       this.#pending.delete(id);
       this.#calls.delete(id);
+      this.#merges.delete(id);
       const feed = this.#feeds.delete(id);
       const upload = this.#uploads.delete(id);
       if (live) this.#stop(id, feed, upload);
@@ -430,6 +487,8 @@ class WrpcClientProxy extends Emitter {
   }
 
   close() {
+    for (const page of this.#pages.values()) page.close();
+    this.#pages.clear();
     if (this.#isShared) {
       this.#isClosed = true;
       return this.#leave();
@@ -469,6 +528,7 @@ class WrpcClientProxy extends Emitter {
       const port = event.ports[0];
       if (!port) throw new ArgumentError('MessagePort not provided');
       this.#ports.add(port);
+      if (this.#local !== null) this.#abouts.set(port, event.data);
       port.addEventListener('message', (messageEvent) => {
         // The page's transport says goodbye before it closes its port: a
         // MessagePort's own `close` is what older engines never fire.
@@ -504,11 +564,154 @@ class WrpcClientProxy extends Emitter {
       if (packet.pace === true) return this.#ack(port);
       if (packet.v === undefined) return void port.postMessage('{"type":"pong"}');
       if (packet.v === 2) this.#modern.add(port);
+      // Here, and not with its first call: an event of the router's own is for
+      // every page there is.
+      if (this.#local !== null && !this.#isClosed) this.#pageOf(port);
       // `pace`: a stream's limit is carried both ways from here (#limit,
       // #proxyStream), so the page may ask for one and say its own.
       return void port.postMessage('{"type":"pong","v":2,"pace":true}');
     }
-    if (packet.type === 'pong') return;
+    if (packet.type === 'pong') return void this.#pages.get(port)?.pong();
+    if (this.#local === null || this.#isClosed) return this.#relay(data, packet, port);
+    if (!Array.isArray(packet)) return this.#route(data, packet, port);
+    // A batch goes up without the calls that run here — and whole, as it came,
+    // where there are none.
+    const rest = [];
+    for (const element of packet) {
+      const isHere = element && (this.#isHere(element) || this.#isLoad(element));
+      if (!isHere) rest.push(element);
+      else this.#spawn(this.#route(JSON.stringify(element), element, port), element, port);
+    }
+    if (rest.length === packet.length) return this.#relayNamed(data, packet, port);
+    if (rest.length > 0) return this.#relayNamed(JSON.stringify(rest), rest, port);
+  }
+
+  // Runs what a page's message was taken apart into: a part that fails is
+  // answered as a message of its own.
+  #spawn(work, packet, port) {
+    work.catch((error) => this.#refuse(JSON.stringify(packet), port, error));
+  }
+
+  // Whether what a packet asks for is the router's own.
+  #isHere({ type, method, name }) {
+    const target = type === 'event' ? name : method;
+    if (type !== 'call' && type !== 'subscribe' && type !== 'event') return false;
+    return typeof target === 'string' && this.#local.has(type, target);
+  }
+
+  #isLoad({ type, id, method }) {
+    return type === 'call' && method === INTROSPECT && Boolean(id);
+  }
+
+  // A page's half of the router; a new one for a page the host let go of.
+  #pageOf(port) {
+    let page = this.#pages.get(port);
+    if (page === undefined || page.isGone) {
+      page = this.#local.open((data) => port.postMessage(data), this.#modern.has(port) ? 2 : 1, this.#abouts.get(port));
+      this.#pages.set(port, page);
+    }
+    return page;
+  }
+
+  // A packet of a page beside a router: run here, or sent on.
+  async #route(data, packet, port) {
+    const { type, id } = packet;
+    const page = this.#pageOf(port);
+    if (type === 'stream') return this.#routeStream(data, packet, port);
+    if (this.#isHere(packet)) {
+      this.#nameUploads(data, packet, port, true);
+      return void page.packet(viewOf(data) ?? data);
+    }
+    if (type === 'callback' && page.answers(packet)) return;
+    if (type === 'cancel' || type === 'unsubscribe') {
+      if (page.holds(id)) return void page.packet(data);
+      // Of a call that was answered meanwhile, here or there.
+      if (!this.#pending.has(id)) return;
+    }
+    if (this.#isLoad(packet)) return this.#introspect(data, packet, port);
+    return this.#relayNamed(data, packet, port);
+  }
+
+  // An upload waits until a packet names it; what a page says of a stream
+  // goes where the stream came from.
+  async #routeStream(data, packet, port) {
+    const { id, status } = packet;
+    const page = this.#pageOf(port);
+    if (status === 'limit') {
+      if (this.#downloads.has(id)) return this.#limit(packet, port);
+      return void page.packet(data);
+    }
+    if (this.#uploading.has(id)) return void (status && this.#uploading.push(id, data, packet));
+    if (status) return page.holds(id) ? void page.packet(data) : this.#relay(data, packet, port);
+    if (this.#uploading.size < MAX_STREAMS) return void this.#uploading.open(id, data, packet, port);
+    this.#deny(packet, port, 'Too many open streams', 429);
+  }
+
+  #relayNamed(data, packet, port) {
+    this.#nameUploads(data, packet, port, false);
+    return this.#relay(data, packet, port);
+  }
+
+  // Hands the uploads a page's packet names to whoever runs the packet, in
+  // front of it.
+  #nameUploads(data, packet, port, isHere) {
+    if (this.#uploading.size === 0) return;
+    const ids = this.#uploading.named(data, packet, port);
+    if (ids === null) return;
+    const page = this.#pageOf(port);
+    for (const id of ids) {
+      for (const message of this.#uploading.take(id)) {
+        const isChunk = message.packet === null;
+        if (isHere && isChunk) page.chunk(message.data);
+        else if (isHere) page.packet(message.data);
+        else if (isChunk) this.#spawn(this.#upload(message.data, port), null, port);
+        else this.#spawn(this.#relay(message.data, message.packet, port), message.packet, port);
+      }
+    }
+  }
+
+  // What units there are, asked for by a page's load(): the router's own and
+  // the server's in one answer (#merged). Where the server has no word — it is
+  // away, or it refuses — the router's stand alone, as long as they are all
+  // the page asked for.
+  async #introspect(data, packet, port) {
+    const { id, args } = packet;
+    // Anything but a list asks for all there is, as it does of a server.
+    const units = Array.isArray(args) ? args : null;
+    const local = this.#local.introspect(units);
+    if (Object.keys(local).length === 0) return this.#relay(data, packet, port);
+    let isWhole = units !== null;
+    if (isWhole) for (const unit of units) if (local[unit] === undefined) isWhole = false;
+    this.#merges.set(id, { local, isWhole });
+    try {
+      this.#checkId(id, port);
+      const upstream = this.#upstream();
+      await (isWhole ? Promise.race([upstream, late(INTROSPECT_WAIT)]) : upstream);
+    } catch (error) {
+      if (!isWhole) {
+        this.#merges.delete(id);
+        throw error;
+      }
+      return void port.postMessage(JSON.stringify(this.#merged({ type: 'callback', id, error: LOST })));
+    }
+    this.#track(packet, port);
+    this.#forward(data, packet);
+  }
+
+  // The server's answer to a page's load() with what the router has of the
+  // same units; any other answer as it is.
+  #merged(packet) {
+    const merge = this.#merges.get(packet.id);
+    if (merge === undefined) return packet;
+    this.#merges.delete(packet.id);
+    if (packet.error && !merge.isWhole) return packet;
+    const theirs = packet.error ? {} : this.#whole(packet).result;
+    if (packet.error) this.#log.debug({ event: 'proxy.introspect.partial', units: Object.keys(merge.local) });
+    return { type: 'callback', id: packet.id, result: mergeUnits(theirs, merge.local) };
+  }
+
+  // What the server is to hear of a page.
+  async #relay(data, packet, port) {
     // A batch — the page's `batch: true` — is its calls in one frame: each
     // is this page's like a call sent alone, and the frame goes up whole.
     // And an event carries no id, by protocol: it is forwarded, answered by
@@ -533,7 +736,7 @@ class WrpcClientProxy extends Emitter {
       // sent. Not this page's upload, whatever its id — both ends make ids.
       if (packet.status === 'limit') return this.#limit(packet, port);
       if (!packet.status) {
-        if (this.#isTaken(packet.id, port)) return this.#deny(packet, port);
+        if (this.#isTaken(packet.id, port)) return this.#deny(packet, port, 'The id of the stream is taken', 400);
         this.#uploads.set(packet.id, port);
         if (packet.cancel === true) this.#hearing.add(packet.id);
       } else if (this.#uploads.get(packet.id) === port) {
@@ -565,10 +768,9 @@ class WrpcClientProxy extends Emitter {
     if (this.#isTaken(id, port)) throw new WrpcError(`Call ${shown(id)} is already in flight`, { code: 400 });
   }
 
-  #deny({ id, cancel }, port) {
-    if (cancel !== true) return;
-    const error = { message: `Stream ${shown(id)} is already open`, code: 400 };
-    port.postMessage(JSON.stringify({ type: 'callback', id, error }));
+  // An upload is refused where its writer listens for it.
+  #deny({ id, cancel }, port, message, code) {
+    if (cancel === true) port.postMessage(JSON.stringify({ type: 'callback', id, error: { message, code } }));
   }
 
   // Whose answer the packet's id is from now on.
@@ -623,13 +825,21 @@ class WrpcClientProxy extends Emitter {
   // page is told of a worker that cannot connect by the calls it refuses,
   // not by a writer parked for good.
   async #ack(port) {
-    try {
-      await this.#upstream();
-    } catch {
-      // Nothing to wait for: the page goes on, into packets that are refused.
+    // Beside a router nothing of a page's may be for the server at all.
+    if (this.#local === null || this.#isUploading(port)) {
+      try {
+        await this.#upstream();
+      } catch {
+        // Nothing to wait for: the page goes on, into packets that are refused.
+      }
     }
     if (this.#choked) return void this.#waiting.add(port);
     port.postMessage(PACE_PONG);
+  }
+
+  #isUploading(port) {
+    for (const owner of this.#uploads.values()) if (owner === port) return true;
+    return false;
   }
 
   // The socket drained, or is gone: every page that waited for it goes on.
@@ -667,9 +877,13 @@ class WrpcClientProxy extends Emitter {
   // the same await as the packets around it; anything else is nobody's.
   async #upload(data, port) {
     const view = viewOf(data);
-    if (view === null || this.#uploads.get(chunkDecode(view).id) !== port) {
-      throw new ProtocolError('Invalid JSON packet');
+    const id = view === null ? null : chunkDecode(view).id;
+    if (id !== null && this.#local !== null) {
+      if (this.#uploading.has(id)) return void this.#uploading.push(id, view, null);
+      const page = this.#pages.get(port);
+      if (page !== undefined && page.holds(id)) return void page.chunk(view);
     }
+    if (id === null || this.#uploads.get(id) !== port) throw new ProtocolError('Invalid JSON packet');
     await this.#upstream();
     this.#write(view);
   }
@@ -931,7 +1145,8 @@ class WrpcClientProxy extends Emitter {
     // left, the data of a feed it unsubscribed — is nobody's, and used to go
     // to every page.
     if (!port) return;
-    this.#post(port, data, parsed);
+    if (this.#merges.has(id)) port.postMessage(JSON.stringify(this.#merged(parsed)));
+    else this.#post(port, data, parsed);
     // `end` is a subscription's terminal packet, so it releases its slot the
     // same way a callback does — otherwise every subscription a page opens
     // pins a port reference in the worker for the life of the connection.

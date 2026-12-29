@@ -11,7 +11,7 @@ const callback = (id, result) => ({ type: 'callback', id, result });
 
 const setup = () => {
   const dropped = [];
-  const holds = new Holds((id, message, code, isTold) => dropped.push([id, code, isTold]));
+  const holds = new Holds((id, { code, isTold }) => dropped.push([id, code, isTold]));
   const open = (id, { cancel, owner } = {}) => {
     const packet = announcement(id, cancel);
     holds.open(id, JSON.stringify(packet), packet, owner);
