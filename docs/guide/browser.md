@@ -116,7 +116,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | Entry | min | min+gzip | over main | budget |
 | --- | ---: | ---: | ---: | ---: |
 | `@alexify/wrpc` — browser | 84.1 KB | **29.0 KB** | — | 30.0 KB |
-| `@alexify/wrpc/sse` — browser | 77.5 KB | **26.8 KB** | +1.5 KB | 27.0 KB |
+| `@alexify/wrpc/sse` — browser | 77.6 KB | **26.9 KB** | +1.5 KB | 27.0 KB |
 | `@alexify/wrpc/query` | 3.8 KB | **1.4 KB** | +0.8 KB | 2.0 KB |
 | `@alexify/wrpc/auth` | 6.2 KB | **2.7 KB** | +1.4 KB | 3.0 KB |
 | `@alexify/wrpc/hooks` | 96.5 KB | **33.5 KB** | +8.2 KB | 34.0 KB |
@@ -125,7 +125,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 88.6 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 94.2 KB | **32.1 KB** | +3.5 KB | 33.0 KB |
+| `@alexify/wrpc/worker` — browser | 94.3 KB | **32.1 KB** | +3.5 KB | 33.0 KB |
 | `@alexify/wrpc/webrtc` — browser | 271.7 KB | **90.7 KB** | +65.1 KB | 91.0 KB |
 | `@alexify/wrpc/wt` — browser | 96.8 KB | **33.3 KB** | +7.7 KB | 34.0 KB |
 | `@alexify/wrpc` — node | 431.3 KB | 147.9 KB | — | — |

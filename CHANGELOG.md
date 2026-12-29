@@ -13,6 +13,19 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [5.0.1] - 2026-12-29
+
+### Fixed
+
+- **`connect(url, { worker })` without its transport named the wrong class.** The
+  advice went by the scheme of the URL, which behind a worker is only a label:
+  `worker://…` was told to take `ClientWorkerTransport`, the client of a Node.js
+  thread that a browser does not even get from `@alexify/wrpc/worker`; `broker://…`
+  and `webrtc:…` were told to take their own, and `local:…` was named no class at all.
+  A name of before 5.0 next to `worker` was answered with the class of that name. The
+  `ConfigError` names `ClientEventTransport` for every URL and every name now, as it
+  did for a `ws(s):` or `http(s):` URL. Since 5.0.0; only the message has changed.
+
 ## [5.0.0] - 2026-12-29
 
 The main browser entry is **29 KB** min+gzip where it was 50. What a page may never
@@ -7020,7 +7033,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.1...HEAD
+[5.0.1]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.0...v5.0.1
 [5.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...v5.0.0
 [4.2.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...v4.2.1
 [4.2.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.1.1...v4.2.0

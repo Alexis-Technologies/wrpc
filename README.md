@@ -146,11 +146,11 @@ then gzipped):
 | `@alexify/wrpc/broker/nats` | 39.5 KB | 14.8 KB | — | — |
 | `@alexify/wrpc/broker/amqp` | 43.4 KB | 16.0 KB | — | — |
 | `@alexify/wrpc/broker/kafka` | 36.7 KB | 13.7 KB | — | — |
-| `@alexify/wrpc/worker` — browser (one connection for every tab) | 94.2 KB | **32.1 KB** | +3.5 KB | 33.0 KB |
-| `@alexify/wrpc/worker` — node (worker threads) | 464.2 KB | 159.3 KB | — | — |
+| `@alexify/wrpc/worker` — browser (one connection for every tab) | 94.3 KB | **32.1 KB** | +3.5 KB | 33.0 KB |
+| `@alexify/wrpc/worker` — node (worker threads) | 464.3 KB | 159.4 KB | — | — |
 | `@alexify/wrpc/worker/piscina` | 81.3 KB | 29.1 KB | — | — |
-| `@alexify/wrpc/sse` — browser (client transport) | 77.5 KB | **26.8 KB** | +1.5 KB | 27.0 KB |
-| `@alexify/wrpc/sse` — node | 196.1 KB | 68.0 KB | — | — |
+| `@alexify/wrpc/sse` — browser (client transport) | 77.6 KB | **26.9 KB** | +1.5 KB | 27.0 KB |
+| `@alexify/wrpc/sse` — node | 196.2 KB | 68.0 KB | — | — |
 | `@alexify/wrpc/query` (TanStack bindings) | 3.8 KB | **1.4 KB** | +0.8 KB | 2.0 KB |
 | `@alexify/wrpc/auth` (token strategies) | 6.2 KB | **2.7 KB** | +1.4 KB | 3.0 KB |
 | `@alexify/wrpc/hooks` (the hooks of a client) | 96.5 KB | **33.5 KB** | +8.2 KB | 34.0 KB |
@@ -163,7 +163,7 @@ then gzipped):
 | `@alexify/wrpc/webrtc` — browser (peer, link, mesh, assertions) | 271.7 KB | **90.7 KB** | +65.1 KB | 91.0 KB |
 | `@alexify/wrpc/webrtc` — node | 285.9 KB | 95.4 KB | — | — |
 | `@alexify/wrpc/wt` — browser (client transport) | 96.8 KB | **33.3 KB** | +7.7 KB | 34.0 KB |
-| `@alexify/wrpc/wt` — node (client and server) | 137.5 KB | 47.2 KB | — | — |
+| `@alexify/wrpc/wt` — node (client and server) | 137.6 KB | 47.3 KB | — | — |
 
 The Node-only rows are reported for visibility into what each subpath pulls in
 — they never ship to a browser, and the adapter rows include the whole core

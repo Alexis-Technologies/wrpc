@@ -80,8 +80,10 @@ every tab, `worker` a [thread](./workers#service) of a Node.js process.
 
 A transport nobody gave is refused, not guessed: a `broker://`, `worker://` or
 `webrtc:` URL without its class is a `ConfigError` that names the class and the
-import, and so are `wt` options without `ClientWtTransport`. Only an `https:`
-URL says nothing of SSE: without `ClientSseTransport` it means plain requests.
+import, and so are `wt` options without `ClientWtTransport`. Next to `worker`
+the class is always `ClientEventTransport`: the URL is a label there, and its
+scheme picks nothing. Only an `https:` URL says nothing of SSE: without
+`ClientSseTransport` it means plain requests.
 
 A class of your own goes in the same place. It has `open()`, `close()`,
 `write()` and `on()`, and extending an exported class is the short way to them;
