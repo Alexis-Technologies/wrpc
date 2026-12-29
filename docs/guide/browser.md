@@ -85,8 +85,8 @@ const client = await connect('https://api.example/api', {
 Forgetting one is an error that names it: `hooks` as a bare object, a `worker`
 without its transport or a `webrtc:` URL without `ClientRtcTransport` is a
 `ConfigError` with the import to add. The rule is the same in Node.js, so a test
-there fails as the page would. A page that takes all five weighs about what the
-main entry alone did in 4.2 (50 KB).
+there fails as the page would. A page that takes all five weighs 52.1 KB; in 4.2
+the main entry alone was 50.
 
 ::: warning Server exports are not in the browser build
 `Server`, `RpcServer`, `defineRouter`, `procedure`, `RoomRegistry`,

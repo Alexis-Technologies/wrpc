@@ -62,8 +62,9 @@ needs no change at all.
 
 ### Upgrading from 4.2
 
-Every one of these throws a `ConfigError` with the import to add, in Node.js as in a
-browser, so a test run finds them all; TypeScript finds them before that.
+What is spelled the old way throws a `ConfigError` with the import to add, in Node.js as
+in a browser, so a test run finds it; TypeScript finds it before that, and a bundler the
+import that moved.
 
 | 4.2 | 5.0 |
 | --- | --- |
