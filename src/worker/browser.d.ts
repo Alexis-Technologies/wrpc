@@ -26,9 +26,12 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
    * `ConfigError`.
    *
    * Make the proxy in the first turn of the worker, before any `await`: the
-   * `connect` event of the first page finds nobody otherwise.
+   * `connect` event of the first page finds nobody otherwise. A client of
+   * `WrpcClient.start()` is there at once; a function is asked for one when a
+   * page first needs the server — and again after it failed, or after its
+   * client was closed.
    */
-  client?: WrpcClient<any>;
+  client?: WrpcClient<any> | (() => WrpcClient<any> | Promise<WrpcClient<any>>);
 }
 
 /**

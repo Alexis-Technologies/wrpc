@@ -153,7 +153,10 @@ expectType<WrpcClientProxy>(new WrpcClientProxy({ url: 'wss://api.example.com', 
 expectAssignable<WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
 declare const shared: WrpcClient<{ chat: { say(text: string): void } }>;
 expectType<WrpcClientProxy>(new WrpcClientProxy({ client: shared, logger: false }));
+expectType<WrpcClientProxy>(new WrpcClientProxy({ client: WrpcClient.start('wss://api.example.com') }));
+expectType<WrpcClientProxy>(new WrpcClientProxy({ client: () => connect('wss://api.example.com') }));
 expectError(new WrpcClientProxy({ client: 'wss://api.example.com' }));
+expectError(new WrpcClientProxy({ client: connect('wss://api.example.com') }));
 expectType<'event'>(ClientEventTransport.kind);
 declare const tab: SharedWorker;
 connect('wss://api.example.com', { transport: ClientEventTransport, worker: tab });

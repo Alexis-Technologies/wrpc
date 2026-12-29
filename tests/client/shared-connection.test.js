@@ -8,7 +8,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { defineRouter, procedure, ClientHttpTransport } = require('../../index.js');
+const { defineRouter, procedure, WrpcClient, ClientWsTransport, ClientHttpTransport } = require('../../index.js');
 const { defineHooks } = require('../../src/client/hooks.js');
 const { protoarrayCodec } = require('../../src/protoarray/index.js');
 const { Schema } = require('@alexify/metaschema');
@@ -141,6 +141,28 @@ describe('a proxy on a client it was handed', () => {
     assert.strictEqual(await client.api.chat.ask(), 'page');
     client.respond('chat/name', async () => 'worker');
     assert.strictEqual(await client.api.chat.ask(), 'worker');
+  });
+
+  it('should give the server the answer of the page that has one, not the first 501', async (t) => {
+    const { seen, client, page } = await boot(t);
+    const pages = [await page(), await page(), await page()];
+    await assert.rejects(client.api.chat.ask(), { code: 501 });
+    pages[1].client.respond('chat/name', async () => sleep(20).then(() => 'b'));
+    assert.strictEqual(await client.api.chat.ask(), 'b');
+    // An answer that is an error is an answer.
+    pages[1].client.unrespond('chat/name');
+    pages[2].client.respond('chat/name', async () => {
+      throw Object.assign(new Error('not now'), { code: 409 });
+    });
+    await assert.rejects(client.api.chat.ask(), { code: 409 });
+    // The one page that could still answer leaves instead.
+    pages[2].client.unrespond('chat/name');
+    pages[2].client.respond('chat/name', () => new Promise(() => {}));
+    const asked = client.api.chat.ask();
+    await sleep(20);
+    pages[2].client.close();
+    await assert.rejects(asked, { code: 501 });
+    assert.deepStrictEqual(seen.cancelled, []);
   });
 
   it('should answer an ask itself while there is no page', async (t) => {
@@ -433,7 +455,6 @@ describe('a proxy on a client it was handed', () => {
         message: /before it opens/,
       });
       late.close();
-      const { WrpcClient, ClientWsTransport } = require('../../index.js');
       const early = new WrpcClient(url, new ClientWsTransport(url), {
         codec: protoarrayCodec({ protoarray, binary, contract }),
         heartbeat: false,
@@ -503,5 +524,100 @@ describe('a proxy on a client it was handed', () => {
     assert.throws(() => new WrpcClientProxy({ client }), { code: 'ALX_ERR_CONFIG', message: /another/ });
     proxy.close();
     new WrpcClientProxy({ client, logger: false, url: undefined }).close();
+  });
+
+  describe('before there is a connection', () => {
+    const offline = async (t) => {
+      const seen = { streams: [], started: [], cancelled: [] };
+      const router = createRouter(seen);
+      const { server, url, port } = await bootServer(t, { router });
+      await server.close();
+      return { router, url, port, worker: workerScope(t) };
+    };
+
+    it('should take a client of start(), and serve the pages once there is a server', async (t) => {
+      const { router, url, port, worker } = await offline(t);
+      const client = WrpcClient.start(url, { heartbeat: false, reconnect: RECONNECT });
+      client.on('error', () => {});
+      t.after(() => client.close());
+      const proxy = new WrpcClientProxy({ client });
+      t.after(() => proxy.close());
+      const a = await openPage(t, worker, { retry: RETRY });
+      await assert.rejects(a.client.call('chat/echo', 1, { retry: false }), { code: 503 });
+      const patient = a.client.call('chat/echo', 'waited');
+      const { server } = await bootServer(t, { router, port });
+      assert.strictEqual(await patient, 'waited');
+      assert.strictEqual(server.rpc.clients.size, 1);
+    });
+
+    it('should hold the first call of a page while the first connection is being made', async (t) => {
+      const { url } = await bootServer(t, { router: createRouter({ streams: [], started: [], cancelled: [] }) });
+      const worker = workerScope(t);
+      const authenticate = () => sleep(50);
+      const client = WrpcClient.start(url, { heartbeat: false, reconnect: RECONNECT, authenticate });
+      t.after(() => client.close());
+      const proxy = new WrpcClientProxy({ client });
+      t.after(() => proxy.close());
+      const a = await openPage(t, worker);
+      assert.strictEqual(await a.client.call('chat/echo', 'first'), 'first');
+    });
+
+    it('should ask a function for its client when a page needs it, again after it failed, and once for all', async (t) => {
+      const { router, url, port, worker } = await offline(t);
+      const made = [];
+      const dial = t.mock.fn(async () => {
+        const client = await connectClient(t, url);
+        made.push(client);
+        return client;
+      });
+      const proxy = new WrpcClientProxy({ client: dial });
+      t.after(() => proxy.close());
+      assert.strictEqual(dial.mock.callCount(), 0);
+      const a = await openPage(t, worker);
+      await assert.rejects(a.client.call('chat/echo', 1), { code: 503 });
+      await assert.rejects(proxy.open());
+      assert.strictEqual(dial.mock.callCount(), 2);
+      const { server } = await bootServer(t, { router, port });
+      const calls = [a.client.call('chat/echo', 1), a.client.call('chat/echo', 2)];
+      assert.deepStrictEqual(await Promise.all(calls), [1, 2]);
+      assert.strictEqual(dial.mock.callCount(), 3);
+      assert.strictEqual(server.rpc.clients.size, 1);
+      // Closed by its owner: the next packet asks for another.
+      made[0].close();
+      await waitFor(() => !made[0].active, 'never closed');
+      assert.strictEqual(await a.client.call('chat/echo', 3), 3);
+      assert.strictEqual(dial.mock.callCount(), 4);
+      proxy.close();
+      assert.strictEqual(made[1].active, true);
+      await assert.rejects(a.client.call('chat/echo', 4), { code: 503 });
+      assert.strictEqual(dial.mock.callCount(), 4);
+    });
+
+    it('should refuse a function that answers no client, and let go of one that comes after close()', async (t) => {
+      const { url } = await bootServer(t, { router: createRouter({ streams: [], started: [], cancelled: [] }) });
+      workerScope(t);
+      const wrong = new WrpcClientProxy({ client: async () => ({ call() {} }) });
+      await assert.rejects(wrong.open(), { code: 'ALX_ERR_CONFIG' });
+      const client = await connectClient(t, url);
+      const slow = new WrpcClientProxy({ client: () => sleep(20).then(() => client) });
+      const opening = slow.open();
+      slow.close();
+      await assert.rejects(opening, { code: 'ALX_ERR_CLOSED' });
+      new WrpcClientProxy({ client }).close();
+    });
+  });
+});
+
+describe('a proxy that dials for itself', () => {
+  it('should give the server the answer of the page that has one, not the first 501', async (t) => {
+    const { url } = await bootServer(t, { router: createRouter({ streams: [], started: [], cancelled: [] }) });
+    const worker = workerScope(t);
+    const proxy = new WrpcClientProxy({ url, logger: false });
+    t.after(() => proxy.close());
+    const a = await openPage(t, worker);
+    const b = await openPage(t, worker);
+    await assert.rejects(a.client.call('chat/ask'), { code: 501 });
+    b.client.respond('chat/name', async () => sleep(10).then(() => 'b'));
+    assert.strictEqual(await a.client.call('chat/ask'), 'b');
   });
 });

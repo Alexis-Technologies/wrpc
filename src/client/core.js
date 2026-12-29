@@ -120,7 +120,9 @@ const hasHooks = (options) => {
 const RELAY = Symbol('wrpc.relay');
 // Where a connection stands, for that proxy: a page's call goes up on one that
 // is OPEN, waits for one that is DIALLING, and is refused between two attempts.
-const PHASE = { IDLE: 0, DIALLING: 1, OPEN: 2 };
+const IDLE = 0;
+const DIALLING = 1;
+const OPEN = 2;
 
 // How many cancelled calls a client remembers the ids of (see #cancel).
 const MAX_CANCELLED = 1024;
@@ -752,6 +754,9 @@ class WrpcClient extends Emitter {
   #stableTimer = null;
   #attempt = 0;
   #connected = false;
+  // Made by start(): nobody waits for its first connection, which fails as
+  // a reconnect does.
+  #isStarted = false;
   // The authenticate hook and the settling of the first connect's afterOpen
   // run — open() awaits it so connect() returns an authenticated client.
   #authenticate = null;
@@ -788,8 +793,8 @@ class WrpcClient extends Emitter {
   // the traffic is its pages' never reaches the client itself.
   #relay = null;
   // Whether the connection may be used — open, and past `authenticate` and the
-  // onConnect hooks — is being made, or neither: PHASE.
-  #phase = PHASE.IDLE;
+  // onConnect hooks — is being made, or neither.
+  #phase = IDLE;
   #options = {};
 
   get active() {
@@ -1152,10 +1157,21 @@ class WrpcClient extends Emitter {
   // to burn first, because nothing was ever connected to recover. Only the
   // last candidate's rejection is connect()'s.
   static async #openOrClose(client) {
+    try {
+      await client.#openAny();
+      return client;
+    } catch (error) {
+      client.close();
+      throw error;
+    }
+  }
+
+  // One try of each candidate there is, for a client that has not been
+  // connected yet.
+  async #openAny() {
     for (;;) {
       try {
-        await client.open();
-        return client;
+        return await this.open();
       } catch (error) {
         // A candidate that never opened hands over to the next. A hook that
         // refused AFTER the transport opened is the application's verdict
@@ -1163,13 +1179,22 @@ class WrpcClient extends Emitter {
         // — it used to advance with `#connected` still set from the first
         // candidate, so the next one opened as a "reconnect", the hook ran
         // unawaited, and connect() resolved unauthenticated.
-        const beforeOpen = !client.#connected;
-        client.#resetSession();
-        if (beforeOpen && client.#advanceTransport()) continue;
-        client.close();
-        throw error;
+        if (this.#connected || !this.#switchTransport(this.#transportIndex + 1)) throw error;
       }
     }
+  }
+
+  // An attempt nobody waits for: what fails is said, and tried again. Until
+  // the first one that opened, each is a round of all the candidates.
+  #dial() {
+    const opening = this.#connected ? this.open() : this.#openAny();
+    opening.catch((error) => {
+      // A rejected open never emitted 'close', so nothing else would
+      // schedule the next attempt — the loop has to continue here.
+      this.#escalate(error, 'reconnect.open');
+      if (!this.#connected && this.#transportIndex > 0) this.#switchTransport(0);
+      this.#scheduleReconnect();
+    });
   }
 
   // A client that was handed `encryption` never speaks plaintext: every
@@ -1228,6 +1253,23 @@ class WrpcClient extends Emitter {
   }
 
   static async connect(url, options = {}) {
+    return WrpcClient.#openOrClose(WrpcClient.#create(url, options));
+  }
+
+  /**
+   * A client that is there at once, its first connection made behind it by
+   * the cycle that makes every later one: a server that cannot be reached is
+   * a reconnect to come, where connect() rejects. Throws for options that are
+   * wrong; what an attempt fails with is an 'error'.
+   */
+  static start(url, options = {}) {
+    const client = WrpcClient.#create(url, options);
+    client.#isStarted = true;
+    client.#dial();
+    return client;
+  }
+
+  static #create(url, options) {
     // The port to a worker is in-process; the hop that leaves the machine
     // is the one WrpcClientProxy opens, and that is where the option goes.
     if (options.worker && options.encryption) {
@@ -1239,8 +1281,7 @@ class WrpcClient extends Emitter {
     const candidates = WrpcClient.#candidates(url, options);
     for (const Transport of candidates) WrpcClient.#checkEncryption(options, Transport);
     const Transport = candidates[0];
-    const client = new WrpcClient(url, new Transport(mapScheme(url, Transport)), options);
-    return WrpcClient.#openOrClose(client);
+    return new WrpcClient(url, new Transport(mapScheme(url, Transport)), options);
   }
 
   // An 'error' with no listener throws by design (see Emitter), which is
@@ -1377,11 +1418,12 @@ class WrpcClient extends Emitter {
       // Lifecycle emits are async (listeners may be): a throwing listener
       // must surface through #escalate, not as an unhandled rejection.
       if (!this.#authenticate && !this.#renewal.carries && !this.#hooks.has('onConnect')) {
-        this.#move(PHASE.OPEN);
+        this.#move(OPEN);
         this.emit('open').catch((error) => this.#escalate(error, 'listener.open'));
         this.#payloads.opened();
         this.#renewal.reconnected();
         if (reconnected) this.#restore(attempts).catch((error) => this.#escalate(error, 'reconnect.restore'));
+        else this.#openFeeds();
         return;
       }
       const settled = this.#afterOpen(reconnected, attempts);
@@ -1398,7 +1440,7 @@ class WrpcClient extends Emitter {
       clearTimeout(this.#stableTimer);
       this.#stableTimer = null;
       this.#stopHeartbeat();
-      this.#move(PHASE.IDLE);
+      this.#move(IDLE);
       this.#renewal.disconnected();
       // The reconnect opens every feed, once and behind the credential it
       // presents: no pause goes on, and none begins before that.
@@ -1500,7 +1542,7 @@ class WrpcClient extends Emitter {
       // The credential was refused, not the moment: the next reconnect would
       // present the same one, for ever. Signed out, on a connection that is
       // good for public methods. A first connect rejects to its caller.
-      if (reconnected && this.#renewal.isFatal(error)) {
+      if ((reconnected || this.#isStarted) && this.#renewal.isFatal(error)) {
         this.#renewal.reconnected();
         this.#renewal.signOut('authenticate', error);
         return void (await this.#announce(reconnected, attempts));
@@ -1528,11 +1570,12 @@ class WrpcClient extends Emitter {
     // 'open' now means USABLE: a listener that fires a session-gated call
     // finds the credential already presented. Still not awaited — a listener
     // is an observer, and one that throws must not take the restore with it.
-    this.#move(PHASE.OPEN);
+    this.#move(OPEN);
     this.emit('open').catch((error) => this.#escalate(error, 'listener.open'));
     // A new connection agreed on nothing yet: everything held is offered.
     this.#payloads.opened();
     if (reconnected) await this.#restore(attempts);
+    else this.#openFeeds();
   }
 
   // A connection that failed its credential or its restore never proved
@@ -1547,12 +1590,17 @@ class WrpcClient extends Emitter {
     this.#stableTimer = null;
   }
 
-  async #restore(attempts) {
-    // Each subscription is re-opened from the last eventId it saw, so the
-    // server can replay what was missed instead of starting over. A feed
-    // that yields untracked values has no eventId and simply resumes live.
+  // Each subscription is re-opened from the last eventId it saw, so the
+  // server can replay what was missed instead of starting over. A feed
+  // that yields untracked values has no eventId and simply resumes live.
+  #openFeeds() {
     const subscriptions = Array.from(this.#subscriptions.values());
     for (const record of subscriptions) this.#openSubscription(record);
+    return subscriptions;
+  }
+
+  async #restore(attempts) {
+    const subscriptions = this.#openFeeds();
     const units = Array.from(this.#loaded);
     try {
       if (units.length > 0) await this.load(...units);
@@ -1607,10 +1655,10 @@ class WrpcClient extends Emitter {
   // transport's listeners come off (a late 'close' from its socket must
   // not double-drive the new one), the URL is re-spelled for the new
   // scheme, and capability loss is loud rather than silent.
-  #advanceTransport() {
-    const Transport = this.#transports?.[this.#transportIndex + 1];
+  #switchTransport(index) {
+    const Transport = this.#transports?.[index];
     if (Transport === undefined) return false;
-    this.#transportIndex++;
+    this.#transportIndex = index;
     const from = this.#transportKind();
     const to = kindOf(Transport);
     this.#unbindTransport();
@@ -1642,7 +1690,7 @@ class WrpcClient extends Emitter {
       // retries are PER CANDIDATE (the counter resets), and the fresh
       // candidate gets an immediate first try — backoff was guarding the
       // old transport's endpoint, not this one.
-      if (this.#advanceTransport()) {
+      if (this.#connected && this.#switchTransport(this.#transportIndex + 1)) {
         this.#attempt = 0;
         this.open().catch((error) => {
           this.#escalate(error, 'fallback.open');
@@ -1670,12 +1718,7 @@ class WrpcClient extends Emitter {
     // Not unref'd: see the note on `unref` above.
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
-      this.open().catch((error) => {
-        // A rejected open never emitted 'close', so nothing else would
-        // schedule the next attempt — the loop has to continue here.
-        this.#escalate(error, 'reconnect.open');
-        this.#scheduleReconnect();
-      });
+      this.#dial();
     }, delay);
     return true;
   }
@@ -1807,18 +1850,18 @@ class WrpcClient extends Emitter {
 
   open() {
     WrpcClient.connections.add(this);
-    if (this.#phase === PHASE.IDLE) this.#phase = PHASE.DIALLING;
+    if (this.#phase === IDLE) this.#phase = DIALLING;
     const opening = this.#open();
     // Told first, and not instead: the rejection is the caller's.
     opening.catch(() => {
-      if (this.#phase === PHASE.DIALLING) this.#move(PHASE.IDLE);
+      if (this.#phase === DIALLING) this.#move(IDLE);
     });
     return opening;
   }
 
   async #open() {
     // A fresh options object per open, never a mutation: #options belongs
-    // to the application, and #advanceTransport keeps rebuilding candidates
+    // to the application, and #switchTransport keeps rebuilding candidates
     // from the pristine url.
     let options = this.#options;
     if (this.#headers || this.#meta) {
@@ -1890,7 +1933,7 @@ class WrpcClient extends Emitter {
 
   close() {
     this.#resetSession();
-    this.#move(PHASE.IDLE);
+    this.#move(IDLE);
     this.#stopHeartbeat();
     this.#renewal.disconnected();
     // Anything still queued leaves before the socket does; a call whose
@@ -3228,7 +3271,9 @@ class WrpcClient extends Emitter {
   }
 
   #openSubscription(record) {
-    record.isDue = false;
+    // Asked for before the first connection there is: opened with it.
+    record.isDue = !this.#connected && WrpcClient.connections.has(this);
+    if (record.isDue) return;
     if (this.#isAttempted(record.permit)) return void this.#hooks.openFeed(record);
     const subscribe = { type: 'subscribe', id: record.id, method: record.target, args: record.args };
     const packet = this.#payloads.typed(subscribe, 'a', record.target, record.args);
@@ -3417,7 +3462,8 @@ module.exports = {
   WRPC_V1,
   WRPC_V2,
   RELAY,
-  PHASE,
+  DIALLING,
+  OPEN,
   hasTelemetry,
   hasHooks,
   CALL_TIMEOUT,

@@ -7,7 +7,17 @@
 // client's RELAY method and nothing else.
 
 const { Emitter, jsonParse } = require('../utils.js');
-const { WrpcClient, CALL_TIMEOUT, RELAY, PHASE, hasTelemetry, normalizeReconnect, viewOf } = require('./core.js');
+const {
+  WrpcClient,
+  CALL_TIMEOUT,
+  RELAY,
+  DIALLING,
+  OPEN,
+  hasTelemetry,
+  normalizeReconnect,
+  noResponder,
+  viewOf,
+} = require('./core.js');
 const { Holds } = require('./holds.js');
 const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
 const { chunkDecode } = require('../chunks.js');
@@ -24,6 +34,10 @@ const { ConfigError, ArgumentError, WrpcError, ClosedError, ProtocolError, statu
 const LIMIT_AGE = 30_000;
 const LIMIT_TICK = 10_000;
 
+// How many of the server's asks a worker remembers the pages of (#asks): one
+// a frozen page never answers stays until the connection closes.
+const MAX_ASKS = 1024;
+
 // The answer to a page's pacing ping (#ack): it says `pace`, as the ping
 // did. A page's heartbeat is answered at once with a pong that does not —
 // and one of those arriving while this one is held back for a full socket
@@ -31,6 +45,7 @@ const LIMIT_TICK = 10_000;
 // of its pong, closed a port that was alive.
 const PACE_PONG = '{"type":"pong","pace":true}';
 
+const CLOSED = 'The worker closed its proxy';
 // What a page is told of everything it was waiting for on a connection that
 // is gone.
 const LOST = Object.freeze({ message: 'The worker lost its connection to the server', code: 503 });
@@ -97,6 +112,9 @@ class WrpcClientProxy extends Emitter {
   // not be reached, answers — a page of an older release reports such an
   // answer as a callback nobody waited for.
   #hearing = new Set();
+  // The asks of the server's that went to several pages, by id: which of them
+  // have not answered yet, and whether one was heard (#isSpoken).
+  #asks = new Map();
   // How far each page that reads a server stream said it may be sent, and
   // when: download id -> port -> { limit, at }. What goes upstream is the
   // least of them (#say) — the stream reaches every page that holds it, and
@@ -131,9 +149,11 @@ class WrpcClientProxy extends Emitter {
   #choked = false;
   #waiting = new Set();
   #url = undefined;
-  // The client this proxy was handed (`client`), and — while it stands on
-  // it — what it reaches of it (RELAY in core.js). Null for a proxy that
-  // dials for itself: `#link` is what tells the two apart.
+  // Whether the connection is another's (`client`): the client this proxy was
+  // handed, or the function that answers one (`#source`), and — while it
+  // stands on it — what it reaches of it (RELAY in core.js).
+  #isShared = false;
+  #source = null;
   #client = null;
   #link = null;
   #isClosed = false;
@@ -182,11 +202,12 @@ class WrpcClientProxy extends Emitter {
     }
     if (options.client !== undefined) {
       checkShared(options);
-      this.#client = options.client;
-      // At once, and not with open(): what the server says from here on may
-      // be a page's. And before the pages are listened to — a proxy that is
-      // refused must not answer them.
-      this.#adopt();
+      this.#isShared = true;
+      // A client is taken at once, and not with open(): what the server says
+      // from here on may be a page's. And before the pages are listened to —
+      // a proxy that is refused must not answer them.
+      if (typeof options.client === 'function') this.#source = options.client;
+      else this.#adopt(options.client);
     }
     this.#onControl = (event) => this.#control(event);
     // Both listeners, no context sniffing: a ServiceWorker never fires
@@ -200,6 +221,7 @@ class WrpcClientProxy extends Emitter {
   }
 
   open() {
+    this.#isClosed = false;
     this.#opening ??= this.#open().finally(() => {
       this.#opening = null;
     });
@@ -208,10 +230,9 @@ class WrpcClientProxy extends Emitter {
 
   // Takes its place on the client it was handed. Whether that is connected
   // is the client's own matter: a page's packet waits for it (#upstream).
-  #adopt() {
-    const client = this.#client;
+  #adopt(client) {
     if (typeof client?.[RELAY] !== 'function') {
-      throw new ConfigError('WrpcClientProxy: options.client takes a WrpcClient');
+      throw new ConfigError('WrpcClientProxy: options.client takes a WrpcClient, or a function that answers one');
     }
     if (TAKEN.has(client)) {
       throw new ConfigError('WrpcClientProxy: options.client stands behind another WrpcClientProxy already');
@@ -232,17 +253,30 @@ class WrpcClientProxy extends Emitter {
     }
     TAKEN.add(client);
     this.#link = link;
+    this.#client = client;
     this.#connection = client;
     client.on('drain', this.#onDrain);
     client.on('close', this.#onClose);
   }
 
-  async #open() {
-    if (this.#client !== null) {
-      this.#isClosed = false;
-      if (this.#link === null) this.#adopt();
+  // A function is asked for its client when there is none — by open(), and
+  // by the first packet for the server — and again once its owner closed that.
+  async #openShared() {
+    if (this.#source === null) {
+      if (this.#link === null) this.#adopt(this.#client);
       return;
     }
+    if (this.#link !== null) {
+      if (WrpcClient.connections.has(this.#client)) return;
+      this.#leave();
+    }
+    const client = await this.#source();
+    if (this.#isClosed) throw new ClosedError(CLOSED);
+    this.#adopt(client);
+  }
+
+  async #open() {
+    if (this.#isShared) return this.#openShared();
     if (this.#connection) {
       if (this.#connection.active) return;
       await this.#connection.open();
@@ -296,6 +330,7 @@ class WrpcClientProxy extends Emitter {
     this.#hearing.clear();
     this.#downloads.clear();
     this.#askers.clear();
+    this.#asks.clear();
     this.#holds.clear();
     this.#forgetLimits();
   }
@@ -323,6 +358,13 @@ class WrpcClientProxy extends Emitter {
       if (entry[1] !== port) continue;
       this.#uploads.delete(entry[0]);
       this.#hearing.delete(entry[0]);
+    }
+    // The page an ask was waiting for: with nobody left to ask, that is said.
+    for (const entry of this.#asks) {
+      const ask = entry[1];
+      if (!ask.waiting.delete(port) || ask.waiting.size > 0) continue;
+      this.#asks.delete(entry[0]);
+      if (!ask.isAnswered) this.#sayNobody(entry[0], ask.name);
     }
     // What this page said of a server stream no longer holds it back: the
     // readers that are left are the ones to wait for.
@@ -358,6 +400,27 @@ class WrpcClientProxy extends Emitter {
     if (this.#askers.delete(id)) this.#answer(id, 'Stream is no longer read', 499);
   }
 
+  // A page's answer to an ask that went to several of them: whether it stays
+  // here. The first page that HAS an answer gives the server its answer; one
+  // without a responder says 501 at once, and used to be that first one, so
+  // a server that asked two tabs heard that nobody could tell. The 501 goes
+  // up once it is the word of them all.
+  #isSpoken({ id, error }, port) {
+    const ask = this.#asks.get(id);
+    if (ask === undefined) return false;
+    ask.waiting.delete(port);
+    const isLast = ask.waiting.size === 0;
+    if (isLast) this.#asks.delete(id);
+    if (ask.isAnswered || (error?.code === 501 && !isLast)) return true;
+    ask.isAnswered = true;
+    return false;
+  }
+
+  #sayNobody(id, name) {
+    const { message, code } = noResponder(name);
+    this.#answer(id, message, code);
+  }
+
   // The worker's own word on a server stream, said as a page says it: a
   // `callback` error on the stream's id.
   #answer(id, message, code) {
@@ -367,7 +430,10 @@ class WrpcClientProxy extends Emitter {
   }
 
   close() {
-    if (this.#client !== null) return this.#leave();
+    if (this.#isShared) {
+      this.#isClosed = true;
+      return this.#leave();
+    }
     this.#forgetLimits();
     if (!this.#connection) return;
     this.#connection.close();
@@ -378,7 +444,6 @@ class WrpcClientProxy extends Emitter {
   // on it is stopped, they are told as they are told of a lost one, and the
   // client goes on for the code it belongs to.
   #leave() {
-    this.#isClosed = true;
     if (this.#link === null) return;
     const client = this.#connection;
     if (client.active) {
@@ -476,6 +541,7 @@ class WrpcClientProxy extends Emitter {
         this.#hearing.delete(packet.id);
       }
     }
+    if (packet.type === 'callback' && this.#isSpoken(packet, port)) return;
     // A page's word that it no longer reads a server stream is that page's
     // alone while another one reads it (#parted): not the server's to hear.
     if (packet.type === 'callback' && packet.error && this.#parted(packet.id, port)) return;
@@ -575,7 +641,7 @@ class WrpcClientProxy extends Emitter {
 
   // The connection the pages' traffic goes up on, opened if it is not.
   async #upstream() {
-    if (this.#isClosed) throw new ClosedError('The worker closed its proxy');
+    if (this.#isClosed) throw new ClosedError(CLOSED);
     await this.open();
     if (this.#link !== null) return this.#usable();
     if (!this.#connection || !this.#connection.active) {
@@ -587,8 +653,8 @@ class WrpcClientProxy extends Emitter {
   // attempt under way. Between two attempts it rejects — the pause is the
   // client's own, and a page's call does not cut it short.
   async #usable() {
-    if (this.#link.phase() === PHASE.DIALLING) await new Promise((resolve) => this.#parked.push(resolve));
-    if (this.#link?.phase() !== PHASE.OPEN) throw new ClosedError('Not connected to server');
+    if (this.#link.phase() === DIALLING) await new Promise((resolve) => this.#parked.push(resolve));
+    if (this.#link?.phase() !== OPEN) throw new ClosedError('Not connected to server');
   }
 
   #settle() {
@@ -852,7 +918,13 @@ class WrpcClientProxy extends Emitter {
     }
     if (!parsed || Array.isArray(parsed)) return void this.#broadcast(data, parsed);
     const { type, id } = parsed;
-    if (type === 'event') return void this.#broadcast(data, parsed);
+    if (type === 'event') {
+      if (typeof id === 'string' && id !== '' && this.#ports.size > 1) {
+        if (this.#asks.size >= MAX_ASKS) this.#asks.delete(this.#asks.keys().next().value);
+        this.#asks.set(id, { name: parsed.name, waiting: new Set(this.#ports), isAnswered: false });
+      }
+      return void this.#broadcast(data, parsed);
+    }
     const port = this.#pending.get(id);
     if (type === 'stream') return void this.#proxyStream(data, parsed, port);
     // Anything with an id nobody waits for — the callback of a page that

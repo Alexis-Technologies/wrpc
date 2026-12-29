@@ -1,0 +1,170 @@
+'use strict';
+
+// WrpcClient.start(): a client that is there before its first connection is,
+// and is not given up when that one cannot be made.
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  defineRouter,
+  procedure,
+  WrpcClient,
+  WrpcError,
+  ClientWsTransport,
+  ClientHttpTransport,
+} = require('../../index.js');
+const { bootServer } = require('../helpers/server.js');
+const { waitFor } = require('../helpers/wait.js');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const RECONNECT = { minDelay: 20, maxDelay: 20, jitter: false };
+
+const router = defineRouter({
+  chat: {
+    echo: procedure({ access: 'public', handler: async (_context, args) => args }),
+    ticks: procedure({
+      access: 'public',
+      handler: async function* () {
+        for (let i = 0; i < 1000; i++) {
+          yield i;
+          await sleep(5);
+        }
+      },
+    }),
+  },
+});
+
+// A port nobody listens on yet, and a server on it later.
+const freePort = async (t) => {
+  const { server, port } = await bootServer(t, { router });
+  await server.close();
+  return port;
+};
+
+const start = (t, url, options = {}) => {
+  const client = WrpcClient.start(url, { heartbeat: false, reconnect: RECONNECT, ...options });
+  const errors = [];
+  client.on('error', (error) => errors.push(error));
+  t.after(() => client.close());
+  return { client, errors };
+};
+
+describe('WrpcClient.start', () => {
+  it('should answer a client at once, and connect it', async (t) => {
+    const { url } = await bootServer(t, { router });
+    const { client, errors } = start(t, url);
+    assert.ok(client instanceof WrpcClient);
+    assert.strictEqual(client.active, false);
+    let opened = 0;
+    let reconnected = 0;
+    client.on('open', () => opened++);
+    client.on('reconnect', () => reconnected++);
+    await waitFor(() => client.active, 'never connected');
+    await client.load('chat');
+    assert.strictEqual(await client.api.chat.echo(1), 1);
+    assert.deepStrictEqual([opened, reconnected, errors.length], [1, 0, 0]);
+  });
+
+  it('should go on trying until there is a server, and open then what was asked for before', async (t) => {
+    const port = await freePort(t);
+    const { client, errors } = start(t, `ws://127.0.0.1:${port}/api`, {
+      retry: { attempts: Infinity, minDelay: 5, maxDelay: 10 },
+    });
+    client.use({ chat: { echo: {}, ticks: { kind: 'subscription' } } });
+    const values = [];
+    const ends = [];
+    client.api.chat.ticks.subscribe({}, { onData: (value) => values.push(value), onError: (e) => ends.push(e) });
+    const dropped = client.api.chat.ticks.subscribe({}, { onData: () => assert.fail('unsubscribed') });
+    assert.strictEqual(dropped.unsubscribe(), true);
+    await assert.rejects(client.call('chat/echo', 1, { retry: false }), { code: 503 });
+    const patient = client.api.chat.echo('waited');
+    await waitFor(() => client.attempt > 2, 'it gave up');
+    assert.ok(errors.length > 0);
+    await bootServer(t, { router, port });
+    assert.strictEqual(await patient, 'waited');
+    await waitFor(() => values.length > 2, 'the feed never opened');
+    assert.deepStrictEqual(values.slice(0, 3), [0, 1, 2]);
+    assert.deepStrictEqual(ends, []);
+  });
+
+  it('should try each transport of a list in every round, and settle on the one that opens', async (t) => {
+    const port = await freePort(t);
+    class DeafTransport extends ClientWsTransport {
+      static kind = 'deaf';
+      open() {
+        return Promise.reject(new Error('deaf'));
+      }
+    }
+    const { client } = start(t, `http://127.0.0.1:${port}/api`, { transport: [DeafTransport, ClientHttpTransport] });
+    const kinds = [];
+    client.on('transport-fallback', ({ to }) => kinds.push(to));
+    await waitFor(() => client.active, 'plain requests open without a server');
+    assert.deepStrictEqual(kinds, ['http']);
+    const both = start(t, `ws://127.0.0.1:${port}/api`, { transport: [DeafTransport, ClientWsTransport] });
+    const turns = [];
+    both.client.on('transport-fallback', ({ to }) => turns.push(to));
+    await waitFor(() => turns.length > 4, 'the list was gone through once');
+    assert.deepStrictEqual(turns.slice(0, 4), ['ws', 'deaf', 'ws', 'deaf']);
+    await bootServer(t, { router, port });
+    await waitFor(() => both.client.active, 'never connected');
+    assert.strictEqual(turns.at(-1), 'ws');
+  });
+
+  it('should end with reconnect-failed once its retries are spent, the list gone through each time', async (t) => {
+    const port = await freePort(t);
+    const { client } = start(t, `ws://127.0.0.1:${port}/api`, { reconnect: { ...RECONNECT, retries: 2 } });
+    let failed = null;
+    client.on('reconnect-failed', (info) => (failed = info));
+    await waitFor(() => failed !== null, 'it never gave up');
+    assert.deepStrictEqual(failed, { attempts: 2 });
+    const once = start(t, `ws://127.0.0.1:${port}/api`, { reconnect: false });
+    let ended = 0;
+    once.client.on('reconnect-failed', () => ended++);
+    await waitFor(() => ended === 1, 'it never said so');
+  });
+
+  it('should try a hook that failed again, and sign out where the credential was refused for good', async (t) => {
+    const { url } = await bootServer(t, { router });
+    let runs = 0;
+    const flaky = start(t, url, {
+      authenticate: async () => {
+        if (++runs < 3) throw new Error('the token store is asleep');
+      },
+    });
+    let opened = 0;
+    flaky.client.on('open', () => opened++);
+    await waitFor(() => opened === 1, 'the hook was not run again');
+    assert.strictEqual(runs, 3);
+    const refused = start(t, url, {
+      authenticate: async () => {
+        throw new WrpcError('No such user', { code: 401, details: { reason: 'unknown', signOut: true } });
+      },
+    });
+    let signedOut = 0;
+    refused.client.on('signed-out', () => signedOut++);
+    await waitFor(() => signedOut === 1, 'it kept presenting it');
+    assert.strictEqual(refused.client.signedOut, true);
+    assert.strictEqual(await refused.client.call('chat/echo', 'public'), 'public');
+  });
+
+  it('should be over with close(), connected or not', async (t) => {
+    const port = await freePort(t);
+    const { client } = start(t, `ws://127.0.0.1:${port}/api`);
+    const opens = t.mock.method(client, 'open');
+    client.close();
+    await sleep(80);
+    assert.strictEqual(opens.mock.callCount(), 0);
+    assert.strictEqual(WrpcClient.connections.has(client), false);
+    client.use({ chat: { ticks: { kind: 'subscription' } } });
+    assert.throws(() => client.api.chat.ticks.subscribe(), { code: 'ALX_ERR_CLOSED' });
+  });
+
+  it('should throw for options that are wrong, and leave nothing behind', () => {
+    const before = WrpcClient.connections.size;
+    assert.throws(() => WrpcClient.start('ftp://host'), { code: 'ALX_ERR_CONFIG' });
+    assert.throws(() => WrpcClient.start('ws://host', { transport: 'ws' }), { code: 'ALX_ERR_CONFIG' });
+    assert.throws(() => WrpcClient.start('ws://host', { callTimeout: '7' }), { code: 'ALX_ERR_CONFIG' });
+    assert.strictEqual(WrpcClient.connections.size, before);
+  });
+});
