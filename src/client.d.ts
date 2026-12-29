@@ -158,6 +158,11 @@ export interface WrpcNegotiatedCodec {
   why?(source: object): unknown;
   /** A client's schemas of the payloads it may type, by key. */
   contract?(): Map<string, WrpcCompiledPayload | null>;
+  /**
+   * What types the payloads of one client: made as the client is, over what
+   * it says of its connection. A codec without it types none on a client.
+   */
+  clientPayloads?(host: object): object;
   /** The host's level of the `codec` setting. */
   readonly settings?: object;
 }

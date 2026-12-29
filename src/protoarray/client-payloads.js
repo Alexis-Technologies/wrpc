@@ -7,12 +7,12 @@
 // types. Every key offered is readable from then on; one is written typed
 // once the pong took it.
 //
-// The client owns the connection and the packets, and hands this a small
-// `host`: `table()` the current connection's payload table or null,
-// `offers()` whether this connection may agree on any (a persistent one,
-// never behind a worker proxy, which forwards the server's packets to its
-// pages as they are), `compiles()` and `compile(snapshot)` the negotiated
-// codec's, `send(packet)` and `debug(entry)`.
+// The codec brings it (`clientPayloads` in ./index.js), so a client without
+// one carries none of it. The client owns the connection and the packets,
+// and hands this a small `host`: `table()` the current connection's payload
+// table or null, `offers()` whether this connection may agree on any (a
+// persistent one, never behind a worker proxy, which forwards the server's
+// packets to its pages as they are), `send(packet)` and `debug(entry)`.
 //
 // A key is `<part>:<target>` and is built only where it is used: a call on
 // a connection that types nothing reads its table's size, and writes no
@@ -21,27 +21,23 @@
 const { TYPED_IN, TYPED_OUT } = require('../wire.js');
 const { WrpcError } = require('../errors.js');
 
-// A REST result written by its schema: the body names the schema's id
-// (`; schema=<id>`), held to the one this client read it with.
-const typedRest = (compiled, res) => {
-  if (!res.type.includes(`schema=${compiled.id}`)) {
-    throw new WrpcError('A typed REST result of another schema', { code: 500, expose: true });
-  }
-  try {
-    return compiled.decode(JSON.parse(res.text));
-  } catch (cause) {
-    throw new WrpcError('Invalid typed result', { code: 500, cause });
-  }
-};
-
-class Payloads {
-  #host = null;
+class ClientPayloads {
+  #host;
+  #compile;
   #schemas = new Map();
   // The offers whose pong has not come yet, in the order their pings left.
   #offers = [];
 
-  constructor(host) {
+  /**
+   * `compile(source)` is the codec's, `contract` the schemas its option of
+   * that name holds, compiled, by payload key.
+   */
+  constructor(host, compile, contract) {
     this.#host = host;
+    this.#compile = compile;
+    for (const entry of contract) {
+      if (entry[1] !== null) this.#schemas.set(entry[0], entry[1]);
+    }
   }
 
   /** The schema this client holds of `part` of `target`, or undefined. */
@@ -50,25 +46,16 @@ class Payloads {
     return this.#schemas.get(`${part}:${target}`);
   }
 
-  /** The schemas a negotiated codec's `contract` holds, by payload key. */
-  learnContract(codec) {
-    if (typeof codec.contract !== 'function') return;
-    for (const entry of codec.contract()) {
-      if (entry[1] !== null) this.#schemas.set(entry[0], entry[1]);
-    }
-  }
-
   /**
    * The schemas of a unit's typed payloads, from the snapshots its
    * introspection carried (`introspection: { snapshots: true }`), compiled
    * by the codec's injected protoarray — and offered, on a live connection.
    */
   learnUnit(unit, instance, active) {
-    if (!this.#host.compiles()) return;
     const learnt = [];
     const learn = (key, snapshot) => {
       if (snapshot === undefined || this.#schemas.has(key)) return;
-      const compiled = this.#host.compile(snapshot);
+      const compiled = this.#compile(snapshot);
       if (compiled === null) return;
       this.#schemas.set(key, compiled);
       learnt.push(key);
@@ -178,6 +165,21 @@ class Payloads {
     }
   }
 
+  /**
+   * A REST result written by `compiled`: the body names the schema's id
+   * (`; schema=<id>`), held to the one this client read it with.
+   */
+  rest(compiled, res) {
+    if (!res.type.includes(`schema=${compiled.id}`)) {
+      throw new WrpcError('A typed REST result of another schema', { code: 500, expose: true });
+    }
+    try {
+      return compiled.decode(JSON.parse(res.text));
+    } catch (cause) {
+      throw new WrpcError('Invalid typed result', { code: 500, cause });
+    }
+  }
+
   /** The connection's table of typed payloads, or null. */
   get table() {
     return this.#host.table();
@@ -190,4 +192,4 @@ class Payloads {
   }
 }
 
-module.exports = { typedRest, Payloads };
+module.exports = { ClientPayloads };

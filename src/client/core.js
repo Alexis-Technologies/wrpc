@@ -37,7 +37,6 @@ const {
 } = require('../streams.js');
 const { createLoggerWriter, emitterWarning } = require('../logging.js');
 const { pause, Renewal } = require('./renewal.js');
-const { typedRest, Payloads } = require('./payloads.js');
 const { ClientHooks, OVER } = require('./hooks.js');
 const { JSON_FORM, Input, arrivedAs, formOf } = require('../lifecycle.js');
 const { readMessage, payloadOf } = require('../raw.js');
@@ -73,6 +72,21 @@ const telemetryOf = (telemetry) => {
   if (typeof telemetry.client === 'function') return telemetry.client();
   throw new ConfigError("WrpcClient: options.telemetry takes createTelemetry({ api }) ('@alexify/wrpc/telemetry')");
 };
+
+// What a client whose codec types no payloads asks (protocol.md#typed-payloads):
+// every payload is as it is. The other half comes with the codec that has one
+// (`clientPayloads` of @alexify/wrpc/protoarray's).
+const asItIs = (packet, part, target, value) => value;
+const NO_PAYLOADS = Object.freeze({
+  table: null,
+  schemaOf: noop,
+  learnUnit: noop,
+  opened: noop,
+  agreed: noop,
+  typed: (packet) => packet,
+  projected: asItIs,
+  untyped: asItIs,
+});
 
 // How many cancelled calls a client remembers the ids of (see #cancel).
 const MAX_CANCELLED = 1024;
@@ -713,17 +727,10 @@ class WrpcClient extends Emitter {
   // A codec negotiated per connection (@alexify/wrpc/protoarray), or null:
   // each transport offers its tokens and opens the one the server picked.
   #negotiated = null;
-  // Typed payloads (protocol.md#typed-payloads), in src/client/payloads.js:
-  // the schemas this client holds, their offer and what the connection
-  // agreed on. It is handed what only the client knows of its connection.
-  #payloads = new Payloads({
-    table: () => this.#transport?.codec?.payloads ?? null,
-    offers: () => !this.#proxyPacket && Boolean(this.#transport.persistent),
-    compiles: () => typeof this.#negotiated?.compile === 'function',
-    compile: (snapshot) => this.#negotiated.compile(snapshot),
-    send: (packet) => this.send(packet),
-    debug: (entry) => this.#log.debug(entry),
-  });
+  // Typed payloads (protocol.md#typed-payloads), the codec's own: the schemas
+  // this client holds, their offer and what the connection agreed on. It is
+  // handed what only the client knows of its connection.
+  #payloads = NO_PAYLOADS;
   // Binary attachments (attachments.js): on by default, `attachments:
   // false` sends every packet as JSON as revision 1 did.
   #attachments = true;
@@ -950,7 +957,14 @@ class WrpcClient extends Emitter {
     if (codec !== undefined && codec !== null) {
       if (isNegotiatedCodec(codec)) {
         this.#negotiated = codec;
-        this.#payloads.learnContract(codec);
+        if (typeof codec.clientPayloads === 'function') {
+          this.#payloads = codec.clientPayloads({
+            table: () => this.#transport?.codec?.payloads ?? null,
+            offers: () => !this.#proxyPacket && Boolean(this.#transport.persistent),
+            send: (packet) => this.send(packet),
+            debug: (entry) => this.#log.debug(entry),
+          });
+        }
       } else if (!isCodec(codec)) {
         throw new ConfigError(
           'WrpcClient: options.codec must provide encode(packet)/decode(text), a rest section, or both — or be a negotiated codec (protoarrayCodec)',
@@ -3139,14 +3153,14 @@ class WrpcClient extends Emitter {
     // which a retry and a breaker would take for the network's.
     const isDone = res.status >= 200 && res.status < 300;
     if (typed !== undefined && isDone && res.type?.startsWith(CODEC_TYPE)) {
-      const parse = (text) => typedRest(typed, { ...res, text });
+      const parse = (text) => this.#payloads.rest(typed, { ...res, text });
       return attempt === null
         ? parse(res.text)
         : attempt.receive(Input.raw('result', formOfRest('typed', parse), res.text));
     }
     if (res.own !== undefined && res.status !== 204) {
-      const asItIs = formOfRest('raw', (own) => own);
-      return attempt === null ? res.own : attempt.receive(Input.raw('result', asItIs, res.own));
+      const raw = formOfRest('raw', (own) => own);
+      return attempt === null ? res.own : attempt.receive(Input.raw('result', raw, res.own));
     }
     let parsed = undefined;
     if (attempt === null) {

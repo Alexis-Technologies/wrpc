@@ -19,6 +19,7 @@ const { ConfigError } = require('../errors.js');
 const history = require('./snapshots.js');
 const { openForm, connectionOf, payloadIndex } = require('./forms.js');
 const { isCompiled, utf8Schema, createTable, STATELESS } = require('./payloads.js');
+const { ClientPayloads } = require('./client-payloads.js');
 
 const FORMS = ['text', 'binary'];
 const BROADCAST_PREFIX = 'wrpc-pa:';
@@ -267,16 +268,21 @@ const protoarrayCodec = (options = {}) => {
     return compiled;
   };
 
+  // A client's schemas of the payloads it may type, by key, compiled — empty
+  // without a contract.
+  const contracted = () => {
+    const out = new Map();
+    if (contract !== null) for (const entry of contract) out.set(entry[0], compile(entry[1]));
+    return out;
+  };
+
   return {
     name: 'protoarray',
     forms: Object.freeze(forms.slice()),
     settings: settingsOfOptions(options),
-    /** A client's schemas of the payloads it may type, by key, compiled — empty without a contract. */
-    contract() {
-      const out = new Map();
-      if (contract !== null) for (const entry of contract) out.set(entry[0], compile(entry[1]));
-      return out;
-    },
+    contract: contracted,
+    /** The typed payloads of one client, over what it says of its connection (./client-payloads.js). */
+    clientPayloads: (host) => new ClientPayloads(host, compile, contracted()),
     /** A payload's schema, compiled, or null where it cannot be (protocol.md#typed-payloads). */
     compile,
     /**

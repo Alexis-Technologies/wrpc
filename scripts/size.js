@@ -385,11 +385,13 @@ const ENTRIES = [
   // offer (58 KiB a connection became 0.15) — 20,488 B against 20,480.
   // 21 -> 22: a packet read with its payload left as it arrived, in both
   // forms, for a host with a preParsing hook — 21,702 B against 21,504.
+  // 22 -> 23 (5.0): the client's half of typed payloads, which was the main
+  // entry's until then — 22,616 B against 22,528.
   {
     label: 'protoarray codec (@alexify/wrpc/protoarray)',
     entry: 'src/protoarray/index.js',
     platform: 'browser',
-    budget: 22,
+    budget: 23,
   },
   {
     label: 'encryption — browser (@alexify/wrpc/encryption)',
