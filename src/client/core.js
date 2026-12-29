@@ -757,6 +757,11 @@ class WrpcClient extends Emitter {
   // Made by start(): nobody waits for its first connection, which fails as
   // a reconnect does.
   #isStarted = false;
+  // Closed by its owner since the last open(): an attempt that was under way
+  // is over, whatever it comes to. Not the same as being out of
+  // `connections`, where a transport that broke its word is as well
+  // (#refuseUnsealed) and the next one is still to be tried.
+  #isClosed = false;
   // The authenticate hook and the settling of the first connect's afterOpen
   // run — open() awaits it so connect() returns an authenticated client.
   #authenticate = null;
@@ -1189,7 +1194,7 @@ class WrpcClient extends Emitter {
   #dial() {
     const opening = this.#connected ? this.open() : this.#openAny();
     opening.catch((error) => {
-      if (!WrpcClient.connections.has(this)) return;
+      if (this.#isClosed) return;
       // A rejected open never emitted 'close', so nothing else would
       // schedule the next attempt — the loop has to continue here.
       this.#escalate(error, 'reconnect.open');
@@ -1464,7 +1469,7 @@ class WrpcClient extends Emitter {
 
     bind('error', (error) => {
       // What an attempt fails with that close() gave up is nobody's.
-      if (WrpcClient.connections.has(this)) this.#escalate(error, 'transport.error');
+      if (!this.#isClosed) this.#escalate(error, 'transport.error');
     });
 
     // The client IS the transport a WrpcWritable holds (createStream), so
@@ -1656,7 +1661,7 @@ class WrpcClient extends Emitter {
   // The next candidate on the fallback list takes over, while the client is
   // not closed. False where there is none.
   #nextTransport() {
-    return WrpcClient.connections.has(this) && this.#switchTransport(this.#transportIndex + 1);
+    return !this.#isClosed && this.#switchTransport(this.#transportIndex + 1);
   }
 
   // The dead transport's listeners come off (a late 'close' from its socket
@@ -1857,6 +1862,7 @@ class WrpcClient extends Emitter {
 
   open() {
     WrpcClient.connections.add(this);
+    this.#isClosed = false;
     if (this.#phase === IDLE) this.#phase = DIALLING;
     const opening = this.#open();
     // Told first, and not instead: the rejection is the caller's.
@@ -1942,6 +1948,7 @@ class WrpcClient extends Emitter {
     // Closed while it connects: the transport's close() is for a connection
     // that is there, and the attempt used to go on and open behind this.
     const isDialling = this.#phase === DIALLING;
+    this.#isClosed = true;
     this.#resetSession();
     this.#move(IDLE);
     this.#stopHeartbeat();
