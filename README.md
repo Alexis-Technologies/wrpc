@@ -146,7 +146,7 @@ then gzipped):
 | `@alexify/wrpc/broker/nats` | 39.7 KB | 14.9 KB | — | — |
 | `@alexify/wrpc/broker/amqp` | 43.5 KB | 16.0 KB | — | — |
 | `@alexify/wrpc/broker/kafka` | 36.8 KB | 13.8 KB | — | — |
-| `@alexify/wrpc/worker` — browser (one connection for every tab) | 112.9 KB | **38.3 KB** | +9.0 KB | 39.0 KB |
+| `@alexify/wrpc/worker` — browser (one connection for every tab) | 113.0 KB | **38.3 KB** | +9.0 KB | 39.0 KB |
 | `@alexify/wrpc/worker` — node (worker threads) | 482.8 KB | 165.6 KB | — | — |
 | `@alexify/wrpc/worker/piscina` | 81.4 KB | 29.1 KB | — | — |
 | `@alexify/wrpc/worker/router` (procedures that run in a page's worker) | 164.3 KB | **56.3 KB** | +47.0 KB | 57.0 KB |

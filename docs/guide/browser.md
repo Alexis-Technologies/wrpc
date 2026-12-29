@@ -125,7 +125,7 @@ the run — it is a ratchet, and it runs in CI's lint job.
 | `@alexify/wrpc/deflate` | 12.4 KB | **4.9 KB** | +4.1 KB | 5.0 KB |
 | `@alexify/wrpc/protoarray` | 88.7 KB | **22.1 KB** | +19.7 KB | 23.0 KB |
 | `@alexify/wrpc/encryption` — browser | 34.5 KB | **12.5 KB** | +10.9 KB | 13.0 KB |
-| `@alexify/wrpc/worker` — browser | 112.9 KB | **38.3 KB** | +9.0 KB | 39.0 KB |
+| `@alexify/wrpc/worker` — browser | 113.0 KB | **38.3 KB** | +9.0 KB | 39.0 KB |
 | `@alexify/wrpc/worker/router` | 164.3 KB | **56.3 KB** | +47.0 KB | 57.0 KB |
 | `@alexify/wrpc/webrtc` — browser | 274.0 KB | **91.5 KB** | +65.3 KB | 92.0 KB |
 | `@alexify/wrpc/wt` — browser | 98.7 KB | **33.9 KB** | +7.7 KB | 34.0 KB |

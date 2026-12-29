@@ -11,6 +11,10 @@ narrower promise — see
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+## [5.1.0] - 2026-12-29
+
 One connection for a worker and the pages behind it, and one protocol for a page: its
 client calls what runs in the worker as it calls the server. The wire has not changed:
 pages, workers and servers of an older release go on as they are.
@@ -25,17 +29,20 @@ pages, workers and servers of an older release go on as they are.
   `maxStreams` and `streamIdleTimeout`, and no other page is sent a byte of it —
   and an event reaches the pages and the worker's listeners. The id is found as text,
   so a server behind such a worker keeps the default UUID for its stream ids, or another
-  that occurs nowhere else: [not a counter](./docs/guide/production.md#identifiers). The connection stays the
-  client's, with all its options: `authenticate`, `headers` and a codec work behind a
-  worker for the first time. `client` also takes a function that answers one.
+  that occurs nowhere else: [not a counter](./docs/guide/production.md#identifiers). The
+  connection stays the client's, with all its options: `authenticate`, `headers` and a
+  codec work behind a worker for the first time. `client` also takes a function that
+  answers one: asked when a page first needs the server, for thirty seconds at most, and
+  again after it failed.
 - **Procedures that run in the worker**
   ([`@alexify/wrpc/worker/router`](./docs/guide/browser.md#worker-procedures),
   `@experimental`): `new WrpcClientProxy({ client, router: createRouterHost(router) })`
   answers a page's calls, feeds, events and streams itself where the router has the
   procedure, and sends the rest on. They need no server, `load()` tells a page of both in
   one answer, and errors, checks, timeouts, hooks and the per-call `auth` gate are the
-  server's own. A page is nobody until the host says otherwise (`trust: 'port'`). The
-  router is 47 KB min+gzip in the worker that has one, and nothing in any other.
+  server's own. A page is nobody until the host says otherwise (`trust: 'port'`), and
+  the host logs to the console unless told otherwise, as a server does. The router is
+  47 KB min+gzip in the worker that has one, and nothing in any other.
 - **[`pages`](./docs/guide/browser.md#pages) of a `WrpcClientProxy`**, with a `url` or a
   `client`: what one tab may have on the connection — `maxCalls`, `maxSubscriptions`,
   `maxStreams`, refused with a `429` in the worker — so that a tab cannot take the share of
@@ -60,7 +67,6 @@ pages, workers and servers of an older release go on as they are.
   at once, and the first word won: with two tabs open the server heard that nobody could
   answer. The worker now passes on the first real answer, and the `501` only once every
   tab has said it.
-
 - **`close()` of a client that was connecting did not stop it.** Called while a reconnect
   was being made, it returned, and the connection opened behind it: an open socket of a
   client its owner had closed. The attempt is given up now, and what it fails with is no
@@ -85,13 +91,7 @@ pages, workers and servers of an older release go on as they are.
   so (`close` of a `MessagePort`) the page's connection closes at once, and reconnects.
 - **A message to a worker that was no control message of wRPC's threw in the worker**: a
   `wrpc:` type nobody knows, or a `wrpc:connect` without its port, was an uncaught
-  exception that any page could cause. It is a debug line, `proxy.control`.
-- **A function handed to a proxy as `client` that never answered** held every page behind
-  it until each call's own timeout, and was never asked again. It is given thirty seconds,
-  and asked again by the next packet. What such a function throws is no longer a page's to
-  read: the page hears `503`, the worker's log the error (`proxy.refused`).
-
-### Changed (breaking)
+  exception that any page could cause. It is a line of the proxy's now, `proxy.control`.
 
 ## [5.0.1] - 2026-12-29
 
@@ -7113,7 +7113,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.1...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.1.0...HEAD
+[5.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.1...v5.1.0
 [5.0.1]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.0...v5.0.1
 [5.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...v5.0.0
 [4.2.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...v4.2.1
