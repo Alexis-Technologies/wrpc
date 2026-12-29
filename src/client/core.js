@@ -63,9 +63,12 @@ const NO_TELEMETRY = Object.freeze({
   recordRefresh: noop,
   inject: noop,
 });
-const telemetryOf = (telemetry) => {
-  if (!telemetry) return NO_TELEMETRY;
-  if (typeof telemetry.client === 'function') return telemetry.client();
+// Whether a client was handed one; refuses the bare options, whose writer it
+// does not have. Asked at construction by who makes its clients later, too
+// (WrpcPeer, WrpcClientProxy).
+const hasTelemetry = ({ telemetry }) => {
+  if (!telemetry) return false;
+  if (typeof telemetry.client === 'function') return true;
   throw new ConfigError("WrpcClient: options.telemetry takes createTelemetry({ api }) ('@alexify/wrpc/telemetry')");
 };
 
@@ -905,7 +908,7 @@ class WrpcClient extends Emitter {
     // Off by default, unlike the server: a client that printed on every
     // reconnect would be noise in a browser console nobody asked for.
     this.#log = createLoggerWriter(logger);
-    this.#otel = telemetryOf(telemetry);
+    this.#otel = hasTelemetry(options) ? telemetry.client() : NO_TELEMETRY;
     if (callTimeout) this.#callTimeout = timeoutOf('callTimeout', callTimeout);
     const { streamIdleTimeout, streamHoldTimeout, maxStreams, maxStreamBuffer, maxOutboundStreams } = options;
     if (maxOutboundStreams !== undefined) {
@@ -3333,7 +3336,7 @@ module.exports = {
   WrpcError,
   WRPC_V1,
   WRPC_V2,
-  telemetryOf,
+  hasTelemetry,
   hasHooks,
   CALL_TIMEOUT,
   REQUEST_TIMEOUT_ERROR,

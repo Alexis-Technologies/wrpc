@@ -6,7 +6,7 @@
 // which is why it lives in its own module.
 
 const { Emitter, jsonParse } = require('../utils.js');
-const { WrpcClient, CALL_TIMEOUT, normalizeReconnect, viewOf } = require('./core.js');
+const { WrpcClient, CALL_TIMEOUT, hasTelemetry, normalizeReconnect, viewOf } = require('./core.js');
 const { isAttachmentsFrame, decodeAttachments, hasBytes, encodeAttachments } = require('../attachments.js');
 const { chunkDecode } = require('../chunks.js');
 const { MAX_STREAMS, isLimit, shown } = require('../streams.js');
@@ -128,7 +128,7 @@ class WrpcClientProxy extends Emitter {
     // The proxy rebuilds its own options bag, so anything not forwarded here
     // is silently lost on the connection it owns.
     this.#logger = logger;
-    this.#telemetry = telemetry ?? null;
+    this.#telemetry = hasTelemetry(options) ? telemetry : null;
     // The hop that leaves the machine is this worker's, so session
     // encryption (createEncryption) is configured here, not on the page.
     this.#encryption = encryption ?? null;

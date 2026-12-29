@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 
 const { RpcServer, connect, defineRouter, procedure } = require('../index.js');
 const { createTelemetry } = require('../src/telemetry/client.js');
-const { createWorkers } = require('../src/worker/index.js');
+const { createWorkers, WrpcClientProxy } = require('../src/worker/index.js');
 const { PeerHost, WrpcPeer } = require('../src/webrtc/index.js');
 const { bootServer, connectClient } = require('./helpers/server.js');
 const { createMetrics } = require('./helpers/metrics.js');
@@ -47,6 +47,7 @@ describe('createTelemetry', () => {
     const options = { signaler: new FakeSignalHub().signaler('a'), rtc: fake.adapter, logger: false };
     assert.throws(() => new WrpcPeer({ ...options, client: { telemetry } }), refusal);
     fake.world.close();
+    assert.throws(() => new WrpcClientProxy({ telemetry }), refusal);
   });
 
   it('should be nothing at all where it is left out', async (t) => {
