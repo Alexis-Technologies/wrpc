@@ -4,7 +4,7 @@
 // file.
 
 import { ClientTransport, Emitter } from '../client.js';
-import type { WrpcClientOptions } from '../client.js';
+import type { WrpcClient, WrpcClientOptions } from '../client.js';
 
 export interface WrpcClientProxyOptions extends WrpcClientOptions {
   /**
@@ -13,6 +13,22 @@ export interface WrpcClientProxyOptions extends WrpcClientOptions {
    * the site it serves; a SharedWorker proxying to another origin names it.
    */
   url?: string;
+  /**
+   * The connection the pages share, instead of one of the proxy's own: a
+   * client the worker's code goes on using itself. One socket then carries
+   * the calls, feeds and streams of the worker and of every page, each its
+   * own, and an event of the server's reaches them all.
+   *
+   * The connection stays the client's: `close()` of the proxy leaves it
+   * open, and every option of a connection — `url`, `reconnect`,
+   * `heartbeat`, `encryption`, `authenticate`, … — is given to the client. Beside
+   * `client` only the proxy's own `logger` is taken; anything else is a
+   * `ConfigError`.
+   *
+   * Make the proxy in the first turn of the worker, before any `await`: the
+   * `connect` event of the first page finds nobody otherwise.
+   */
+  client?: WrpcClient<any>;
 }
 
 /**

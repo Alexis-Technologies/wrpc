@@ -1,0 +1,507 @@
+'use strict';
+
+// One connection for a worker's own code and for the pages behind it:
+// WrpcClientProxy standing on a WrpcClient it was handed (`client`), against
+// a real server. Whose an answer, an event, a feed and — the hard one — a
+// binary stream is, and what each of the two may do to the other.
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+
+const { defineRouter, procedure, ClientHttpTransport } = require('../../index.js');
+const { defineHooks } = require('../../src/client/hooks.js');
+const { protoarrayCodec } = require('../../src/protoarray/index.js');
+const { Schema } = require('@alexify/metaschema');
+const protoarray = require('@alexify/protoarray');
+const binary = require('@alexify/protoarray/binary');
+const { WrpcClientProxy } = require('../../src/worker/index.js');
+const { bootServer, connectClient } = require('../helpers/server.js');
+const { workerScope, openPage } = require('../helpers/worker.js');
+const { waitFor } = require('../helpers/wait.js');
+
+const MIB = 1024 * 1024;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const RETRY = { attempts: 1000, minDelay: 10, maxDelay: 20 };
+const RECONNECT = { minDelay: 30, maxDelay: 30, jitter: false };
+
+const createRouter = (seen) => {
+  const open = (handler) => procedure({ access: 'public', handler });
+  return defineRouter({
+    files: {
+      // Opens a stream and answers with its id: before the bytes are out, or
+      // (`late`) once all of them are.
+      download: open(async (context, { size, late = false, bytes = false }) => {
+        const stream = context.client.createStream('file', size);
+        const pump = stream.writeAll(Buffer.alloc(size, 7)).then(() => stream.end());
+        pump.catch(() => {});
+        if (late) await pump;
+        seen.streams.push(stream);
+        return bytes ? { id: stream.id, tag: Buffer.from('tag') } : { id: stream.id };
+      }),
+      upload: open(async (context, { id }) => {
+        let size = 0;
+        for await (const chunk of context.client.streams.get(id)) size += chunk.length;
+        return size;
+      }),
+      announce: open(async (context, { size }) => {
+        const stream = context.client.createStream('file', size);
+        context.client.sendEvent('files/ready', { id: stream.id });
+        await stream.writeAll(Buffer.alloc(size, 7));
+        stream.end();
+      }),
+    },
+    chat: {
+      echo: open(async (context, args) => args),
+      whoami: open(async (context) => context.client.data?.user ?? null),
+      signIn: open(async (context, { user }) => {
+        context.client.data ??= {};
+        context.client.data.user = user;
+      }),
+      say: open(async (context, args) => context.server.broadcast('chat/said', args)),
+      hang: open((context, { name }) => {
+        seen.started.push(name);
+        return new Promise((resolve) => {
+          context.signal.addEventListener('abort', () => {
+            seen.cancelled.push(name);
+            resolve();
+          });
+        });
+      }),
+      ticks: open(async function* () {
+        for (let i = 0; ; i++) {
+          yield i;
+          await sleep(5);
+        }
+      }),
+      ask: open(async (context) => context.client.ask('chat/name', {}, { timeout: 1000 })),
+    },
+  });
+};
+
+const boot = async (t, { client: options = {}, server: serverOptions = {}, proxy: proxyOptions = {} } = {}) => {
+  const seen = { streams: [], started: [], cancelled: [] };
+  const router = createRouter(seen);
+  const { server, url, port } = await bootServer(t, { router, ...serverOptions });
+  const worker = workerScope(t);
+  const client = await connectClient(t, url, { reconnect: RECONNECT, ...options });
+  client.on('error', () => {});
+  const proxy = new WrpcClientProxy({ client, ...proxyOptions });
+  t.after(() => proxy.close());
+  await client.load('files', 'chat');
+  const page = async (pageOptions) => {
+    const opened = await openPage(t, worker, pageOptions);
+    await opened.client.load('files', 'chat');
+    return opened;
+  };
+  return { seen, router, server, url, port, worker, client, proxy, page };
+};
+
+const read = async (client, args) => {
+  const { id } = await client.api.files.download(args);
+  let size = 0;
+  for await (const chunk of client.getStream(id)) size += chunk.length;
+  return size;
+};
+
+const connections = (server) => [...server.rpc.clients];
+
+describe('a proxy on a client it was handed', () => {
+  it('should be one client to the server, whoever calls', async (t) => {
+    const { server, client, page } = await boot(t);
+    const a = await page();
+    const b = await page();
+    const answers = await Promise.all([
+      client.api.chat.echo('worker'),
+      a.client.api.chat.echo('a'),
+      b.client.api.chat.echo('b'),
+    ]);
+    assert.deepStrictEqual(answers, ['worker', 'a', 'b']);
+    assert.strictEqual(server.rpc.clients.size, 1);
+    await client.api.chat.signIn({ user: 'marcus' });
+    assert.strictEqual(await a.client.api.chat.whoami(), 'marcus', 'one session for all of them');
+  });
+
+  it('should say an event to the pages and to the worker', async (t) => {
+    const { client, page } = await boot(t);
+    const a = await page();
+    const b = await page();
+    const heard = [];
+    for (const [name, each] of Object.entries({ worker: client, a: a.client, b: b.client })) {
+      each.api.chat.on('said', (data) => heard.push(`${name}:${data.text}`));
+    }
+    await a.client.api.chat.say({ text: 'hi' });
+    await waitFor(() => heard.length === 3, 'somebody did not hear it');
+    assert.deepStrictEqual(heard.sort(), ['a:hi', 'b:hi', 'worker:hi']);
+  });
+
+  it('should ask the worker before its pages, and the pages where it has no answer', async (t) => {
+    const { client, page } = await boot(t);
+    const a = await page();
+    a.client.respond('chat/name', async () => 'page');
+    assert.strictEqual(await client.api.chat.ask(), 'page');
+    client.respond('chat/name', async () => 'worker');
+    assert.strictEqual(await client.api.chat.ask(), 'worker');
+  });
+
+  it('should answer an ask itself while there is no page', async (t) => {
+    const { client } = await boot(t);
+    await assert.rejects(client.api.chat.ask(), { code: 501 });
+  });
+
+  describe('a stream of the server’s', () => {
+    const SIZE = 4 * MIB;
+
+    for (const late of [false, true]) {
+      const when = late ? 'after the whole stream' : 'before its bytes';
+      it(`should be the worker’s that asked, with nothing of it to a page — answered ${when}`, async (t) => {
+        const { client, page } = await boot(t);
+        const a = await page();
+        const b = await page();
+        assert.strictEqual(await read(client, { size: SIZE, late }), SIZE);
+        await a.client.api.chat.echo(1);
+        await b.client.api.chat.echo(1);
+        assert.deepStrictEqual([a.bytes, b.bytes], [0, 0]);
+        assert.ok(!a.texts.some((text) => text.includes('"stream"')), 'not even its announcement');
+      });
+
+      it(`should be the page’s that asked, and no other’s — answered ${when}`, async (t) => {
+        const { client, page } = await boot(t);
+        const a = await page();
+        const b = await page();
+        assert.strictEqual(await read(a.client, { size: SIZE, late }), SIZE);
+        await b.client.api.chat.echo(1);
+        assert.ok(a.bytes >= SIZE);
+        assert.strictEqual(b.bytes, 0);
+        assert.throws(() => client.getStream('none'), /is not initialized/);
+      });
+    }
+
+    it('should go apart when several are read at once', async (t) => {
+      const { client, page } = await boot(t);
+      const a = await page();
+      const b = await page();
+      const sizes = await Promise.all([
+        read(client, { size: 3 * MIB }),
+        read(a.client, { size: 2 * MIB, late: true }),
+        read(b.client, { size: MIB }),
+        read(b.client, { size: 0 }),
+      ]);
+      assert.deepStrictEqual(sizes, [3 * MIB, 2 * MIB, MIB, 0]);
+    });
+
+    it('should be found by an id in an answer that holds bytes', async (t) => {
+      const { client, page } = await boot(t);
+      const a = await page();
+      assert.strictEqual(await read(a.client, { size: MIB, bytes: true }), MIB);
+      assert.strictEqual(await read(client, { size: MIB, bytes: true }), MIB);
+    });
+
+    it('should go with an event to the worker that listens for it, and to the pages where it does not', async (t) => {
+      const { client, page } = await boot(t);
+      const a = await page();
+      const heard = [];
+      const listen = (name, each) => {
+        each.api.files.on('ready', async ({ id }) => {
+          let size = 0;
+          for await (const chunk of each.getStream(id)) size += chunk.length;
+          heard.push([name, size]);
+        });
+      };
+      listen('page', a.client);
+      await a.client.api.files.announce({ size: MIB });
+      await waitFor(() => heard.length === 1, 'the page read nothing');
+      a.client.api.files.off('ready');
+      listen('worker', client);
+      await a.client.api.files.announce({ size: MIB });
+      await waitFor(() => heard.length === 2, 'the worker read nothing');
+      assert.deepStrictEqual(heard, [
+        ['page', MIB],
+        ['worker', MIB],
+      ]);
+    });
+
+    it('should be stopped at the server when the page that reads it leaves, and be nobody’s error', async (t) => {
+      const { seen, client, page } = await boot(t);
+      const errors = [];
+      client.on('error', (error) => errors.push(error));
+      const a = await page();
+      const { id } = await a.client.api.files.download({ size: 64 * MIB });
+      const reader = a.client.getStream(id)[Symbol.asyncIterator]();
+      await reader.next();
+      a.client.close();
+      await waitFor(() => seen.streams[0].closed, 'the server went on sending');
+      await client.api.chat.echo(1);
+      assert.deepStrictEqual(errors, []);
+    });
+
+    it('should be handed to nobody when its call was taken back before it was answered', async (t) => {
+      const { client, page } = await boot(t);
+      const a = await page();
+      const abort = new AbortController();
+      const call = client.api.files.download({ size: MIB, late: true }, { signal: abort.signal });
+      abort.abort();
+      await assert.rejects(call, { code: 499 });
+      assert.strictEqual(await read(client, { size: MIB }), MIB);
+      assert.strictEqual(a.bytes, 0);
+    });
+
+    it('should be refused past what a worker holds open, and leave the rest alone', async (t) => {
+      const { seen, client, page } = await boot(t, { server: { maxOutboundStreams: 1000 } });
+      const a = await page();
+      const calls = [];
+      for (let i = 0; i < 300; i++) calls.push(a.client.api.files.download({ size: 10_000_000 }));
+      await Promise.all(calls);
+      await waitFor(() => seen.streams.filter((stream) => stream.closed).length >= 44, 'none of them was refused');
+      assert.strictEqual(await client.api.chat.echo('fine'), 'fine');
+    });
+  });
+
+  it('should carry an upload of either, each held to its own limit', async (t) => {
+    const { client, page } = await boot(t);
+    const a = await page();
+    const upload = async (each, size) => {
+      const stream = each.createStream('up', size);
+      const received = each.api.files.upload({ id: stream.id });
+      await stream.writeAll(new Uint8Array(size));
+      stream.end();
+      return received;
+    };
+    const sizes = await Promise.all([upload(client, 5 * MIB), upload(a.client, 3 * MIB)]);
+    assert.deepStrictEqual(sizes, [5 * MIB, 3 * MIB]);
+  });
+
+  it('should refuse a page an id that is the worker’s, or another page’s', async (t) => {
+    let next = 0;
+    const generateId = () => `id-${next++}`;
+    const { client, worker, seen, page } = await boot(t, { client: { generateId } });
+    const a = await page({ generateId: () => 'same' });
+    const b = await page({ generateId: () => 'same' });
+    void a.client.api.chat.hang({ name: 'a' }).catch(() => {});
+    await waitFor(() => seen.started.length === 1, 'the call never started');
+    await assert.rejects(b.client.api.chat.echo(1), { code: 400, message: /already in flight/ });
+    const handle = b.client.api.chat.ticks.subscribe({}, { onError: (error) => b.errors.push(error) });
+    await waitFor(() => handle.closed, 'the feed was opened under a call’s id');
+    assert.strictEqual(b.errors.at(-1).code, 400);
+    // The worker's own id is the next one its generator makes.
+    const taken = `id-${next}`;
+    void client.api.chat.hang({ name: 'worker' }).catch(() => {});
+    await waitFor(() => seen.started.length === 2, 'the call never started');
+    const c = await openPage(t, worker, { generateId: () => taken });
+    await assert.rejects(c.client.call('chat/echo', 1), { code: 400, message: /already in flight/ });
+  });
+
+  it('should bring both back after the connection was lost, each feed once', async (t) => {
+    const { router, server, port, client, page } = await boot(t, { client: { retry: RETRY } });
+    const a = await page({ retry: RETRY });
+    const values = { worker: [], a: [] };
+    client.api.chat.ticks.subscribe({}, { onData: (value) => values.worker.push(value) });
+    a.client.api.chat.ticks.subscribe({}, { onData: (value) => values.a.push(value) });
+    await waitFor(() => values.worker.length > 2 && values.a.length > 2, 'the feeds never ran');
+    await server.close();
+    await waitFor(() => !client.active, 'the client never noticed');
+    await assert.rejects(a.client.call('chat/echo', 1, { retry: false }), { code: 503 });
+    const { server: again } = await bootServer(t, { router, port });
+    await waitFor(() => client.active, 'the client never came back');
+    values.worker.length = 0;
+    values.a.length = 0;
+    await waitFor(() => values.worker.length > 5 && values.a.length > 5, 'a feed did not come back');
+    assert.strictEqual(new Set(values.worker).size, values.worker.length);
+    assert.strictEqual(new Set(values.a).size, values.a.length);
+    assert.deepStrictEqual(
+      connections(again).map((each) => each.subscriptions.size),
+      [2],
+    );
+  });
+
+  it('should keep a page’s call behind the client’s authenticate, on a reconnect as well', async (t) => {
+    const authenticate = async (client) => {
+      await sleep(40);
+      await client.call('chat/signIn', { user: 'marcus' });
+    };
+    const { server, client, page } = await boot(t, { client: { authenticate } });
+    const a = await page({ retry: { ...RETRY, on: [503] } });
+    assert.strictEqual(await a.client.api.chat.whoami(), 'marcus');
+    let reopened = 0;
+    client.on('open', () => reopened++);
+    for (const each of connections(server)) each.close();
+    await waitFor(() => client.active && reopened === 0, 'never opened again');
+    // The socket is open and the hook at work: what a page sends now waits.
+    assert.strictEqual(await a.client.api.chat.whoami(), 'marcus');
+    assert.strictEqual(reopened, 1);
+  });
+
+  it('should take back what a page that left had running, and nothing else', async (t) => {
+    const { server, seen, client, page } = await boot(t);
+    const a = await page();
+    const b = await page();
+    for (const [name, each] of Object.entries({ worker: client, a: a.client, b: b.client })) {
+      each.api.chat.hang({ name }).catch(() => {});
+      each.api.chat.ticks.subscribe({}, { onData: () => {} });
+    }
+    await waitFor(() => seen.started.length === 3, 'the calls never started');
+    a.client.close();
+    await waitFor(() => seen.cancelled.length === 1, 'nothing was taken back');
+    await waitFor(() => connections(server)[0].subscriptions.size === 2, 'its feed is still open');
+    assert.deepStrictEqual(seen.cancelled, ['a']);
+  });
+
+  it('should let go of the client at close(), and leave it open', async (t) => {
+    const { server, seen, client, proxy, page } = await boot(t);
+    const a = await page();
+    const call = a.client.api.chat.hang({ name: 'a' });
+    await waitFor(() => seen.started.length === 1, 'the call never started');
+    proxy.close();
+    await assert.rejects(call, { code: 503 });
+    await waitFor(() => seen.cancelled.length === 1, 'the call ran on at the server');
+    assert.strictEqual(client.active, true);
+    assert.strictEqual(await client.api.chat.echo('still here'), 'still here');
+    assert.strictEqual(await read(client, { size: MIB }), MIB);
+    await assert.rejects(a.client.api.chat.echo(1), { code: 503, message: 'The worker closed its proxy' });
+    assert.strictEqual(server.rpc.clients.size, 1);
+    await proxy.open();
+    assert.strictEqual(await a.client.api.chat.echo('back'), 'back');
+  });
+
+  it('should refuse the pages once the client’s owner closed it', async (t) => {
+    const { client, page } = await boot(t);
+    const a = await page();
+    client.close();
+    await waitFor(() => !client.active, 'never closed');
+    await assert.rejects(a.client.api.chat.echo(1), { code: 503 });
+    await client.open();
+    assert.strictEqual(await a.client.api.chat.echo('again'), 'again');
+  });
+
+  it('should not cut the client’s own pause between two attempts short', async (t) => {
+    const { server, client, page } = await boot(t, { client: { reconnect: { minDelay: 60_000, jitter: false } } });
+    const a = await page();
+    const attempts = t.mock.method(client, 'open');
+    await server.close();
+    await waitFor(() => !client.active, 'the client never noticed');
+    await assert.rejects(a.client.api.chat.echo(1), { code: 503, message: 'Not connected to server' });
+    assert.strictEqual(attempts.mock.callCount(), 0);
+  });
+
+  describe('the codec of the client', () => {
+    const json = { encode: (packet) => `~${JSON.stringify(packet)}`, decode: (text) => JSON.parse(text.slice(1)) };
+    const codecs = {
+      'a static one': () => [json, json],
+      'a negotiated one, as text': () => [protoarrayCodec({ forms: ['text'] }), protoarrayCodec({ forms: ['text'] })],
+      'a negotiated one, binary': () => [
+        protoarrayCodec({ forms: ['binary'] }),
+        protoarrayCodec({ forms: ['binary'] }),
+      ],
+    };
+    for (const [name, make] of Object.entries(codecs)) {
+      it(`should be written for a page, which speaks JSON — ${name}`, async (t) => {
+        const [codec, own] = make();
+        const { client, page } = await boot(t, { client: { codec: own }, server: { codec } });
+        const a = await page({ batch: true });
+        assert.notStrictEqual(client.codec, null);
+        assert.deepStrictEqual(await Promise.all([a.client.api.chat.echo(1), a.client.api.chat.echo({ b: 2 })]), [
+          1,
+          { b: 2 },
+        ]);
+        assert.strictEqual(await read(a.client, { size: MIB }), MIB);
+        assert.strictEqual(await read(client, { size: MIB, late: true }), MIB);
+        const heard = [];
+        a.client.api.chat.on('said', (data) => heard.push(data));
+        const values = [];
+        a.client.api.chat.ticks.subscribe({}, { onData: (value) => values.push(value) });
+        await client.api.chat.say({ text: 'hi' });
+        await waitFor(() => heard.length === 1 && values.length > 2, 'the page did not hear it');
+        assert.deepStrictEqual(heard, [{ text: 'hi' }]);
+        assert.ok(!a.texts.some((text) => text.startsWith('~') || text.startsWith('[')));
+      });
+    }
+
+    // The payloads a connection types are typed for the calls of a page as
+    // well, which holds none of the schemas.
+    it('should type no payload beside a proxy, and take no proxy once it does', async (t) => {
+      const Person = new Schema('Person', { name: 'string' });
+      const router = defineRouter(
+        { users: { get: procedure({ access: 'public', output: Person, handler: async () => ({ name: 'Ada' }) }) } },
+        { codec: { payloads: true } },
+      );
+      const codec = protoarrayCodec({ protoarray, binary });
+      const { url } = await bootServer(t, { router, codec });
+      const contract = { 'r:users/get': protoarray.Schema.from(Person) };
+      const worker = workerScope(t);
+      const late = await connectClient(t, url, { codec: protoarrayCodec({ protoarray, binary, contract }) });
+      assert.throws(() => new WrpcClientProxy({ client: late }), {
+        code: 'ALX_ERR_CONFIG',
+        message: /before it opens/,
+      });
+      late.close();
+      const { WrpcClient, ClientWsTransport } = require('../../index.js');
+      const early = new WrpcClient(url, new ClientWsTransport(url), {
+        codec: protoarrayCodec({ protoarray, binary, contract }),
+        heartbeat: false,
+        reconnect: false,
+      });
+      t.after(() => early.close());
+      const proxy = new WrpcClientProxy({ client: early });
+      t.after(() => proxy.close());
+      await early.open();
+      const a = await openPage(t, worker);
+      assert.deepStrictEqual(await a.client.call('users/get'), { name: 'Ada' });
+      assert.deepStrictEqual(await early.call('users/get'), { name: 'Ada' });
+      assert.strictEqual(early.codec.payloads.size, 0);
+    });
+  });
+
+  it('should take apart the batch a request/response connection answers, each for its own page', async (t) => {
+    const seen = { streams: [], started: [], cancelled: [] };
+    const { origin } = await bootServer(t, { router: createRouter(seen) });
+    const worker = workerScope(t);
+    const client = await connectClient(t, `${origin}/api`, { transport: ClientHttpTransport, batch: true });
+    const proxy = new WrpcClientProxy({ client });
+    t.after(() => proxy.close());
+    const a = await openPage(t, worker, { batch: true });
+    const own = [client.call('chat/echo', 'w1'), client.call('chat/echo', 'w2')];
+    const pages = [a.client.call('chat/echo', 'a1'), a.client.call('chat/echo', { bytes: Buffer.from('a2') })];
+    assert.deepStrictEqual(await Promise.all(own), ['w1', 'w2']);
+    const answers = await Promise.all(pages);
+    assert.strictEqual(answers[0], 'a1');
+  });
+
+  it('should hand a page a whole answer when the client reads payloads apart, for its hooks', async (t) => {
+    const parsed = [];
+    const hooks = defineHooks({ preParsing: (context, payload) => void parsed.push(payload) });
+    for (const codec of [undefined, protoarrayCodec()]) {
+      await t.test(codec ? 'under a codec' : 'as JSON', async (t2) => {
+        const { client, page } = await boot(t2, { client: { hooks, codec }, server: { codec } });
+        const a = await page();
+        assert.deepStrictEqual(await a.client.api.chat.echo({ deep: [1] }), { deep: [1] });
+        assert.deepStrictEqual(await client.api.chat.echo({ own: 1 }), { own: 1 });
+      });
+    }
+    assert.ok(parsed.length > 0);
+  });
+
+  it('should refuse the options that are the client’s, and a client that is none', async (t) => {
+    const { client, proxy } = await boot(t);
+    const refused = {
+      url: 'ws://x',
+      callTimeout: 1,
+      reconnect: false,
+      heartbeat: false,
+      encryption: {},
+      ws: {},
+      authenticate: () => {},
+      headers: {},
+    };
+    for (const [key, value] of Object.entries(refused)) {
+      assert.throws(() => new WrpcClientProxy({ client, [key]: value }), {
+        code: 'ALX_ERR_CONFIG',
+        message: new RegExp(`options\\.${key} belongs to the client`),
+      });
+    }
+    for (const other of [null, {}, 'ws://x', Promise.resolve(client)]) {
+      assert.throws(() => new WrpcClientProxy({ client: other }), { code: 'ALX_ERR_CONFIG', message: /takes a/ });
+    }
+    assert.throws(() => new WrpcClientProxy({ client }), { code: 'ALX_ERR_CONFIG', message: /another/ });
+    proxy.close();
+    new WrpcClientProxy({ client, logger: false, url: undefined }).close();
+  });
+});

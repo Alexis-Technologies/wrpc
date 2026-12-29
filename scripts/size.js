@@ -225,7 +225,10 @@ const ENTRIES = [
   { label: 'kafka broker (@alexify/wrpc/broker/kafka)', entry: 'src/broker/kafka/index.js', platform: 'node' },
   // One connection for every tab: the proxy a worker runs and the transport of
   // its pages, in the main entry until 5.0, over the client core.
-  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 33 },
+  // 33 -> 35 for a proxy on a client it was handed (`client`): one socket for
+  // the worker's own code and its pages, the streams of the server's held
+  // until a packet says whose they are (src/client/holds.js) — 35,204 B.
+  { label: 'worker — browser (@alexify/wrpc/worker)', entry: 'src/worker/browser.js', platform: 'browser', budget: 35 },
   { label: 'worker threads — node (@alexify/wrpc/worker)', entry: 'src/worker/index.js', platform: 'node' },
   {
     label: 'worker threads over Piscina (@alexify/wrpc/worker/piscina)',
@@ -322,7 +325,10 @@ const ENTRIES = [
   // its `principal`, over by 41 (the main entry stands at 49.5 KB of 50).
   // 52 -> 27 (5.0): with the main entry's, and without the ws and http
   // transports it used to bundle for the registry they were in.
-  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 27 },
+  // 27 -> 28: the core a worker's proxy may stand on beside the client's own
+  // code (RELAY in src/client/core.js), in every entry with a client in it —
+  // 27,909 B against 27,648. The main entry took it within its 30.
+  { label: 'sse — browser (@alexify/wrpc/sse)', entry: 'src/sse/client.js', platform: 'browser', budget: 28 },
   { label: 'sse — node (@alexify/wrpc/sse)', entry: 'src/sse/index.js', platform: 'node' },
   { label: 'query bindings (@alexify/wrpc/query)', entry: 'src/query/index.js', platform: 'browser', budget: 2 },
   // Browser-reachable like query (stores + bearerAuth ship to pages), and
@@ -596,7 +602,8 @@ const ENTRIES = [
   // (`maxHeldArgs`), and an option nobody reads refused — 97,678 B against 97,280.
   // 96 -> 91 (5.0): the client core of a peer without the hooks and the
   // telemetry of a client, which `options.client` takes as values.
-  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 91 },
+  // 91 -> 92: that core again (sse above) — 93,307 B against 93,184.
+  { label: 'webrtc — browser (@alexify/wrpc/webrtc)', entry: 'src/webrtc/browser.js', platform: 'browser', budget: 92 },
   { label: 'webrtc — node (@alexify/wrpc/webrtc)', entry: 'src/webrtc/index.js', platform: 'node' },
   // The client transport, in the main entry until 5.0: the client core and
   // the framing, the stream mux and the per-message compression over it.

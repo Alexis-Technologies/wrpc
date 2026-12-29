@@ -1,7 +1,7 @@
 import { expectAssignable, expectError, expectType } from 'tsd';
 import { MessagePort, Worker } from 'node:worker_threads';
 
-import { MemorySessionStore, RpcServer, Server, connect, defineRouter, procedure } from '../index.js';
+import { MemorySessionStore, RpcServer, Server, WrpcClient, connect, defineRouter, procedure } from '../index.js';
 import {
   ClientEventTransport,
   ClientWorkerTransport,
@@ -151,6 +151,9 @@ expectError(threads.pool('cpu').run(7));
 // One connection for every tab: what a browser gets of this subpath, in Node too
 expectType<WrpcClientProxy>(new WrpcClientProxy({ url: 'wss://api.example.com', callTimeout: 7000 }));
 expectAssignable<WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
+declare const shared: WrpcClient<{ chat: { say(text: string): void } }>;
+expectType<WrpcClientProxy>(new WrpcClientProxy({ client: shared, logger: false }));
+expectError(new WrpcClientProxy({ client: 'wss://api.example.com' }));
 expectType<'event'>(ClientEventTransport.kind);
 declare const tab: SharedWorker;
 connect('wss://api.example.com', { transport: ClientEventTransport, worker: tab });
