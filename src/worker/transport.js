@@ -139,8 +139,9 @@ class ClientWorkerTransport extends ClientTransport {
   // A call taken back — cancelled, or past its timeout — may be one no signal
   // reaches: the group finds out whether its thread still answers.
   send(packet) {
-    super.send(packet);
+    const isAccepted = super.send(packet);
     if (packet.type === 'cancel') this.#ticket?.overdue();
+    return isAccepted;
   }
 
   write(data) {
