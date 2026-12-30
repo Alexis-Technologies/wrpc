@@ -42,6 +42,22 @@ const freePort = async (t) => {
   return port;
 };
 
+// Refused, and says nothing of it: what its client says is the client's own.
+class DeafTransport extends ClientWsTransport {
+  static kind = 'deaf';
+  open() {
+    return Promise.reject(new Error('deaf'));
+  }
+}
+
+// What a client logs above info, as `level:event`.
+const listening = () => {
+  const lines = [];
+  const level = (name) => (entry) => lines.push(`${name}:${entry.event}`);
+  const logger = { debug: () => {}, info: () => {}, warn: level('warn'), error: level('error'), child: () => logger };
+  return { lines, logger };
+};
+
 const start = (t, url, options = {}) => {
   const client = WrpcClient.start(url, { heartbeat: false, reconnect: RECONNECT, ...options });
   const errors = [];
@@ -90,12 +106,6 @@ describe('WrpcClient.start', () => {
 
   it('should try each transport of a list in every round, and settle on the one that opens', async (t) => {
     const port = await freePort(t);
-    class DeafTransport extends ClientWsTransport {
-      static kind = 'deaf';
-      open() {
-        return Promise.reject(new Error('deaf'));
-      }
-    }
     const { client } = start(t, `http://127.0.0.1:${port}/api`, { transport: [DeafTransport, ClientHttpTransport] });
     const kinds = [];
     client.on('transport-fallback', ({ to }) => kinds.push(to));
@@ -125,26 +135,79 @@ describe('WrpcClient.start', () => {
   });
 
   it('should say an attempt that failed once', async (t) => {
+    // No port is dialled here. One that was free a moment ago may be another
+    // suite's to listen on by now: an attempt is then answered, and what was
+    // counted is the port, not the client.
+    class LoudTransport extends ClientWsTransport {
+      static kind = 'loud';
+      // As a socket fails: a turn after it was asked, said and then refused.
+      async open() {
+        await null;
+        const error = new Error('loud');
+        this.emit('error', error);
+        throw error;
+      }
+    }
+    const cycle = async (Transport) => {
+      const { lines, logger } = listening();
+      const { client, errors } = start(t, 'ws://nobody.invalid/api', {
+        transport: Transport,
+        reconnect: { ...RECONNECT, retries: 2 },
+        logger,
+      });
+      let failed = 0;
+      client.on('reconnect-failed', () => failed++);
+      await waitFor(() => failed === 1, 'it never gave up');
+      return { lines, errors: errors.length };
+    };
+    // Three attempts: each was two lines and two 'error' events, the
+    // transport's and the reconnect cycle's of the same failure.
+    assert.deepStrictEqual(await cycle(LoudTransport), {
+      lines: ['error:transport.error', 'error:transport.error', 'error:transport.error', 'warn:reconnect.failed'],
+      errors: 3,
+    });
+    // And one whose transport announced nothing is the cycle's to say.
+    assert.deepStrictEqual(await cycle(DeafTransport), {
+      lines: ['warn:reconnect.open', 'warn:reconnect.open', 'warn:reconnect.open', 'warn:reconnect.failed'],
+      errors: 3,
+    });
+  });
+
+  it('should say a socket that was refused once, whatever answers on its port', async (t) => {
     const port = await freePort(t);
-    const lines = [];
-    const level = (name) => (entry) => lines.push(`${name}:${entry.event}`);
-    const logger = { debug: () => {}, info: () => {}, warn: level('warn'), error: level('error'), child: () => logger };
+    // The attempts are counted where they fail, not assumed: three, unless
+    // somebody listens on the port for a moment and one of them opens.
+    let refused = 0;
+    class CountedTransport extends ClientWsTransport {
+      async open(options) {
+        try {
+          return await super.open(options);
+        } catch (error) {
+          refused++;
+          throw error;
+        }
+      }
+    }
+    const { lines, logger } = listening();
     const { client, errors } = start(t, `ws://127.0.0.1:${port}/api`, {
+      transport: CountedTransport,
       reconnect: { ...RECONNECT, retries: 2 },
       logger,
     });
     let failed = 0;
     client.on('reconnect-failed', () => failed++);
     await waitFor(() => failed === 1, 'it never gave up');
-    // Three attempts: each was two lines and two 'error' events, the
-    // transport's and the reconnect cycle's of the same failure.
-    assert.strictEqual(errors.length, 3);
-    assert.deepStrictEqual(lines, [
-      'error:transport.error',
-      'error:transport.error',
-      'error:transport.error',
-      'warn:reconnect.failed',
-    ]);
+    // The two lines an attempt may be said in; whatever else a server that
+    // happened to answer made the client say is not this test's.
+    const said = lines.filter((line) => line.endsWith(':transport.error') || line.endsWith(':reconnect.open'));
+    const told = `${refused} attempts were refused: ${errors.length} 'error' events, lines ${lines.join(', ')}`;
+    assert.ok(refused > 0, told);
+    assert.strictEqual(errors.length, refused, told);
+    assert.deepStrictEqual(
+      said,
+      Array.from({ length: refused }, () => 'error:transport.error'),
+      told,
+    );
   });
 
   it('should call a reconnect only what comes after a connection that was usable', async (t) => {
