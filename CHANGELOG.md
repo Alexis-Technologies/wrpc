@@ -13,7 +13,7 @@ narrower promise — see
 
 ### Changed (breaking)
 
-## [5.1.0] - 2026-12-29
+## [5.1.0] - 2026-12-30
 
 One connection for a worker and the pages behind it, and one protocol for a page: its
 client calls what runs in the worker as it calls the server. The wire has not changed:
