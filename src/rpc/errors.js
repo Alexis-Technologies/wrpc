@@ -8,6 +8,8 @@
 
 const { STATUS_CODES } = require('../status.js');
 const { statusIn } = require('../errors.js');
+// The limiter of a line a peer can cause in a loop: handed on from its leaf.
+const { LOUD_INTERVAL, lineLevels } = require('../line-levels.js');
 
 // A peer-controlled string on its way into a log line — a method, an id,
 // a packet type: bounded before it becomes a record, because the line is
@@ -19,15 +21,6 @@ const { statusIn } = require('../errors.js');
 // stream's name in src/streams.js). Anything that is not a string passes
 // through as it is.
 const CONTROL = /\p{Cc}|\u2028|\u2029/gu;
-
-// The level of a line about something a PEER did and can do in a loop — a
-// refusal, a malformed frame, an envelope that does not open: a warning the
-// first time a key is seen, debug for `interval` after it. Whoever can send
-// one can send it as fast as the link takes it, and a line per message made
-// the log the thing that fell over. `max` bounds the keys where a peer has a
-// say in them (a channel, a sender): past it the table starts over, which
-// costs a repeated warning, never memory. One table per call.
-const LOUD_INTERVAL = 10_000;
 
 // What the peer is told. 4xx messages are written for the caller
 // (validation, quotas, refusals) and travel as-is; a 5xx message is a server
@@ -116,17 +109,6 @@ const clip = (text, max = 128) => {
   if (typeof text !== 'string') return text;
   return (text.length > max ? `${text.slice(0, max)}…` : text).replace(CONTROL, ' ');
 };
-const lineLevels = (interval = LOUD_INTERVAL, max = 0) => {
-  const said = new Map();
-  return (key) => {
-    const now = Date.now();
-    const last = said.get(key);
-    if (last !== undefined && now - last < interval) return 'debug';
-    if (max > 0 && last === undefined && said.size >= max) said.clear();
-    said.set(key, now);
-    return 'warn';
-  };
-};
 
 // The level of a line about what a PEER did — or about what its packets
 // made this side do, over and over: `warn` for the first of a kind on a
@@ -142,6 +124,7 @@ const levelFor = (client, kind) => {
 
 module.exports = {
   LOUD_INTERVAL,
+  lineLevels,
   publicErrorMessage,
   publicErrorDetails,
   wireError,
@@ -151,6 +134,5 @@ module.exports = {
   codeOf,
   isError,
   clip,
-  lineLevels,
   levelFor,
 };

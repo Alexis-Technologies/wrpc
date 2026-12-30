@@ -20,7 +20,7 @@ This file holds what is true of the whole repository, each folder's `CLAUDE.md` 
 | `src/deflate/` | the pure-JS DEFLATE codec (`./deflate`) |
 | `src/adapters/` | uWebSockets.js, fastify, express (`./uws`, `./fastify`, `./express`) |
 | `src/protoarray/` | the protoarray codec (`./protoarray`) |
-| `src/worker/` | worker threads (`./worker`, `./worker/piscina`) |
+| `src/worker/` | worker threads (`./worker`, `./worker/piscina`), a page's worker (`./worker/router`) |
 | `src/sse/` | Server-Sent Events as a transport (`./sse`) |
 | `src/scaling/`, `src/engine/`, `src/telemetry/`, `src/query/`, `src/auth/`, `src/cli/` | one short file each |
 | `tests/` | the runner, the shared helpers and contract suites, the warnings, which devDependency is whose |
@@ -74,8 +74,8 @@ The layout of the sibling `mailer`: the root holds the main entry only (`index.j
 - `./ws` → `src/websocket/ws.js`; `./engine` → `src/engine/index.js`; `./uws`, `./fastify`, `./express` → `src/adapters/<name>.js`; `./scaling` → `src/scaling/index.js`; `./wt` → `src/webtransport/index.js`; `./worker` → `src/worker/index.js`; `./broker` → `src/broker/index.js`, `./broker/<name>` → `src/broker/<name>/index.js`.
 - **The main browser entry is a client over ws and http** (since 5.0). The rest is a subpath's, handed to `connect()` as a VALUE: `src/client/CLAUDE.md`.
 - Five subpaths have a `browser` condition: `./sse` (→ `src/sse/client.js`, without the channel registry), `./wt` (→ `src/client/webtransport.js`), `./worker` (→ `src/worker/browser.js`), `./webrtc` (→ `src/webrtc/browser.js`) and `./encryption` (→ `src/encryption/browser.js`).
-- `./hooks`, `./telemetry`, `./query`, `./auth`, `./auth/gate`, `./deflate`, `./protoarray` are browser-reachable with NO `browser` condition: one file serves both platforms, and `scripts/size.js` bundles each with `platform: 'browser'` under its own budget to keep that true. `./deflate` and `./encryption` are deliberately outside every other entry — only a page that injects them pays for them.
-- `bin/wrpc.js` → `src/cli/types.js` — the `wrpc` command (`package.json#bin`). A shim on purpose: the logic lives under `src/` so the c8 thresholds cover it. Needs the shebang, the executable bit, and `bin/` in both `files` and the lint/format targets.
+- `./hooks`, `./telemetry`, `./query`, `./auth`, `./auth/gate`, `./deflate`, `./protoarray`, `./worker/router` are browser-reachable with NO `browser` condition: one file serves both platforms, and `scripts/size.js` bundles each with `platform: 'browser'` under a budget to keep that true. `./deflate` and `./encryption` are outside every other entry on purpose: only a page that injects them pays.
+- `bin/wrpc.js` → `src/cli/types.js` — the `wrpc` command (`package.json#bin`), a shim: under `src/` the c8 thresholds cover the logic. Needs the shebang, the executable bit, and `bin/` in both `files` and the lint/format targets.
 - Platform-specific code lives in matched pairs swapped via `package.json#browser`; the list is in `src/CLAUDE.md`.
 
 ## Conventions

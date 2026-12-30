@@ -331,6 +331,25 @@ other, and exclusive ones in the queue (`wrpc.worker.queue.wait`). `null` is a
 thread that is no `Worker` of the group's: one over Piscina, whose own
 `threads` say it, or the very thread that created the groups.
 
+## What a worker's proxy holds {#proxy}
+
+A [worker's proxy](./browser#workers-service-worker-and-sharedworker) has no meter of
+its own: a worker is a browser's, and its numbers are two readings. `proxy.pages` is how
+many pages are connected, `proxy.held` what waits in the worker until a packet says whose
+it is — `{ streams, bytes }`, the server's streams on a
+[shared connection](./browser#shared-connection) and the pages' uploads beside a
+[router](./browser#worker-procedures):
+
+```js
+meter.createObservableGauge('app.proxy.pages').addCallback((result) => result.observe(proxy.pages));
+meter.createObservableGauge('app.proxy.held', { unit: 'By' }).addCallback((result) => {
+  result.observe(proxy.held.bytes);
+});
+```
+
+Bytes that stay held are a server that writes streams whose ids no packet names; the
+proxy says each one it gives up as [`proxy.stream.unclaimed`](./logging).
+
 ## Units
 
 `rpc.server.duration` and `rpc.client.duration` are in **milliseconds**,

@@ -1,7 +1,7 @@
 import { expectAssignable, expectError, expectType } from 'tsd';
 import { MessagePort, Worker } from 'node:worker_threads';
 
-import { MemorySessionStore, RpcServer, Server, connect, defineRouter, procedure } from '../index.js';
+import { MemorySessionStore, RpcServer, Server, WrpcClient, connect, defineRouter, procedure } from '../index.js';
 import {
   ClientEventTransport,
   ClientWorkerTransport,
@@ -17,6 +17,7 @@ import { wrpcFastify } from '../src/adapters/fastify.js';
 import { MemoryBackplane } from '../src/scaling/index.js';
 import type {
   WrpcClientProxyOptions,
+  WrpcClientProxySharedOptions,
   WorkerContext,
   WorkerEntry,
   WorkerPool,
@@ -151,6 +152,27 @@ expectError(threads.pool('cpu').run(7));
 // One connection for every tab: what a browser gets of this subpath, in Node too
 expectType<WrpcClientProxy>(new WrpcClientProxy({ url: 'wss://api.example.com', callTimeout: 7000 }));
 expectAssignable<WrpcClientProxyOptions>({ ws: { maxHighWaterMark: 65536 } });
+declare const shared: WrpcClient<{ chat: { say(text: string): void } }>;
+expectType<WrpcClientProxy>(new WrpcClientProxy({ client: shared, logger: false }));
+expectType<WrpcClientProxy>(new WrpcClientProxy({ client: WrpcClient.start('wss://api.example.com') }));
+expectType<WrpcClientProxy>(new WrpcClientProxy({ client: () => connect('wss://api.example.com') }));
+expectError(new WrpcClientProxy({ client: 'wss://api.example.com' }));
+expectError(new WrpcClientProxy({ client: connect('wss://api.example.com') }));
+// The options of a connection are its client's: beside `client` they are refused.
+expectError(new WrpcClientProxy({ client: shared, heartbeat: true }));
+expectError(new WrpcClientProxy({ client: shared, url: 'wss://api.example.com' }));
+expectError(new WrpcClientProxy({ client: shared, authenticate: async () => {} }));
+expectAssignable<WrpcClientProxySharedOptions>({ client: shared, logger: false, pages: { maxCalls: 100 } });
+// What is the proxy's own goes with either connection.
+const limited = new WrpcClientProxy({
+  url: 'wss://api.example.com',
+  pages: { maxSubscriptions: 32, idleTimeout: 120_000 },
+});
+expectType<WrpcClientProxy>(new WrpcClientProxy({ client: shared, pages: { maxCalls: 100, maxStreams: 8 } }));
+expectError(new WrpcClientProxy({ client: shared, pages: { maxCalls: '100' } }));
+expectError(new WrpcClientProxy({ pages: { maxCals: 100 } }));
+expectType<number>(limited.pages);
+expectType<{ streams: number; bytes: number }>(limited.held);
 expectType<'event'>(ClientEventTransport.kind);
 declare const tab: SharedWorker;
 connect('wss://api.example.com', { transport: ClientEventTransport, worker: tab });

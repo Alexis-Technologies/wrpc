@@ -20,9 +20,12 @@ const {
   serveWorker,
   ClientWorkerTransport,
   ClientEventTransport,
+  WrpcClientProxy,
 } = require('../../src/worker/index.js');
+const { createRouterHost } = require('../../src/worker/router.js');
 const { createAuthGate } = require('../../src/auth/gate.js');
 const { bootServer, connectClient, waitFor } = require('../helpers/server.js');
+const { workerScope, openPage } = require('../helpers/worker.js');
 const { createFakeWt } = require('../wt/fake-web-transport.js');
 const { createFakeRtc } = require('../webrtc/fake-rtc.js');
 const { FakeSignalHub } = require('../webrtc/fake-signal-hub.js');
@@ -139,6 +142,20 @@ const carriers = {
         },
       };
       return overClient(await connectClient(t, 'local:bridge', { transport: ClientEventTransport, worker }));
+    },
+  },
+  // Behind a worker's proxy, in the worker: there is no server at all.
+  "a worker's own router": {
+    // A method it does not have is the server's.
+    unknown: false,
+    async open(t, { router, hooks, observerTimeout, auth }) {
+      const worker = workerScope(t);
+      const options = { hooks, observerTimeout, logger: false };
+      if (auth) options.auth = createAuthGate(auth, { level: 'host' });
+      const client = () => Promise.reject(new Error('nothing here is for a server'));
+      const proxy = new WrpcClientProxy({ client, router: createRouterHost(router, options) });
+      t.after(() => proxy.close());
+      return overClient((await openPage(t, worker)).client);
     },
   },
   'another thread, a session': {

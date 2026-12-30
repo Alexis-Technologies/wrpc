@@ -116,6 +116,15 @@ them unique across the cluster. Short ids measurably shrink per-packet bytes on
 chatty connections; UUIDs are the safe default when you have not thought about
 it.
 
+::: warning Not a counter for stream ids behind a worker
+A worker that [shares its connection](./browser#shared-connection) with its tabs
+hands a server's stream to whoever is first sent a packet that **contains its id**.
+An id like `5` is in almost every packet: the stream goes to the wrong tab, and the
+one that asked for it is told the stream does not exist. Where browsers reach this
+server through such a worker, keep the default, or return ids that occur nowhere
+else — a cuid, a ulid, a prefixed random string.
+:::
+
 The option is checked once, at construction, by calling it. That first id is
 not thrown away — it becomes the `instanceId` when you did not pass one — so a
 counter-based generator still starts where you expect.
@@ -124,7 +133,7 @@ counter-based generator still starts where you expect.
 
 | Id | Generator | Notes |
 | -- | --------- | ----- |
-| `instanceId`, client ids, context uuids, server stream ids, REST packet ids | `generateId` on the server | One option covers all of them |
+| `instanceId`, client ids, context uuids, server stream ids, REST packet ids | `generateId` on the server | One option covers all of them. A stream id is also what a [worker that shares its connection](./browser#shared-connection) routes the stream by: not a counter there |
 | Cluster boot epoch | `generateId` on the server | Fresh per boot; that is the point |
 | [SSE](./sse) channel id | `generateId` on the server | Server-minted and never read from the request. An *identifier*, not a credential: the channel's secret is drawn by the server separately, so a counter is fine here |
 | Packet, subscription and stream ids on the client | `generateId` on the [client](./client) | Also the [broker transport's](./brokers/rpc) session and correlation ids |

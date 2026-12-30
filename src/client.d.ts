@@ -808,6 +808,23 @@ export class WrpcClient<Api = UntypedApi> extends Emitter {
    * with a type argument.
    */
   static connect<Api = UntypedApi>(url: string, options?: WrpcClientOptions): Promise<WrpcClient<Api>>;
+  /**
+   * A client that is there at once: its first connection is made behind it,
+   * by the cycle that makes every later one, so a server that cannot be
+   * reached is a reconnect to come where {@link WrpcClient.connect} rejects.
+   * For what has to start without a server — a worker, a page opened offline.
+   *
+   * Until `'open'` a call is what it is during an outage — a 503, or, under
+   * `retry`, one that is tried again — and a subscription opens with the
+   * connection. `load()` needs one; `use()` does not. Options that are wrong
+   * throw here; what an attempt fails with is an `'error'`.
+   *
+   * ```js
+   * const client = WrpcClient.start(url, { retry: { attempts: Infinity } });
+   * client.on('open', () => client.load('chat'));
+   * ```
+   */
+  static start<Api = UntypedApi>(url: string, options?: WrpcClientOptions): WrpcClient<Api>;
 
   url: string;
   /**

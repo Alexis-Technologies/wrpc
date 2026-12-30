@@ -35,7 +35,13 @@ const MAIN = 'index.browser.js';
 const ELSEWHERE = {
   './wt': ['client/webtransport.js', 'webtransport/channel.js', 'webtransport/framing.js', 'webtransport/streams.js'],
   './hooks': ['client/hooks.js', 'client/attempts.js', 'lifecycle.js', 'event-order.js', 'raw.js'],
-  './worker': ['worker/browser.js', 'client/proxy.js', 'client/event-transport.js'],
+  './worker': [
+    'worker/browser.js',
+    'client/proxy.js',
+    'client/holds.js',
+    'client/pages.js',
+    'client/event-transport.js',
+  ],
   './telemetry': ['telemetry/client.js', 'telemetry/shared.js'],
   './protoarray': ['protoarray/index.js', 'protoarray/client-payloads.js'],
   './sse': ['sse/client.js'],

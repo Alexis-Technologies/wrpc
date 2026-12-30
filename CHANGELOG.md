@@ -13,6 +13,86 @@ narrower promise — see
 
 ### Changed (breaking)
 
+## [5.1.0] - 2026-12-30
+
+One connection for a worker and the pages behind it, and one protocol for a page: its
+client calls what runs in the worker as it calls the server. The wire has not changed:
+pages, workers and servers of an older release go on as they are.
+
+### Added
+
+- **`new WrpcClientProxy({ client })`** stands on a `WrpcClient` the worker's own code
+  uses as well, where a proxy could only dial a connection of its own: a worker with a
+  local database had two sockets. Answers, feeds and
+  [binary streams](./docs/guide/browser.md#shared-connection) go to whoever asked —
+  a stream is held until a packet names it, within the client's own `maxStreamBuffer`,
+  `maxStreams` and `streamIdleTimeout`, and no other page is sent a byte of it —
+  and an event reaches the pages and the worker's listeners. The id is found as text,
+  so a server behind such a worker keeps the default UUID for its stream ids, or another
+  that occurs nowhere else: [not a counter](./docs/guide/production.md#identifiers). The
+  connection stays the client's, with all its options: `authenticate`, `headers` and a
+  codec work behind a worker for the first time. `client` also takes a function that
+  answers one: asked when a page first needs the server, for thirty seconds at most, and
+  again after it failed.
+- **Procedures that run in the worker**
+  ([`@alexify/wrpc/worker/router`](./docs/guide/browser.md#worker-procedures),
+  `@experimental`): `new WrpcClientProxy({ client, router: createRouterHost(router) })`
+  answers a page's calls, feeds, events and streams itself where the router has the
+  procedure, and sends the rest on. They need no server, `load()` tells a page of both in
+  one answer, and errors, checks, timeouts, hooks and the per-call `auth` gate are the
+  server's own. A page is nobody until the host says otherwise (`trust: 'port'`), and
+  the host logs to the console unless told otherwise, as a server does. The router is
+  47 KB min+gzip in the worker that has one, and nothing in any other.
+- **[`pages`](./docs/guide/browser.md#pages) of a `WrpcClientProxy`**, with a `url` or a
+  `client`: what one tab may have on the connection — `maxCalls`, `maxSubscriptions`,
+  `maxStreams`, refused with a `429` in the worker — so that a tab cannot take the share of
+  the worker's own work on a connection the server counts as one; and `idleTimeout`, after
+  which a tab that said nothing is let go of: told `503` for what it had, stopped at the
+  server, and taken back with its next packet. A tab that vanished without a goodbye, on a
+  browser that does not report a closed port, kept its calls and feeds until the worker
+  ended. Nothing of it applies unless it is said.
+- **`proxy.pages` and `proxy.held`** of a `WrpcClientProxy`: how many pages are connected,
+  and the streams and bytes that wait in the worker until a packet says whose they are —
+  [two readings for a gauge](./docs/guide/telemetry.md#proxy). What a proxy gives up or
+  refuses is a line now, a warning the first time and debug for ten seconds after it:
+  `proxy.stream.unclaimed`, `proxy.stream.capacity`, `proxy.refused`.
+- **[`WrpcClient.start(url, options)`](./docs/guide/client.md#start)** answers a client at
+  once and makes its first connection behind it, by the reconnect cycle: for a worker or
+  a page that has to start without a server, where `connect()` rejects.
+
+### Fixed
+
+- **A question of the server's (`client.ask()`) that reached several tabs behind a worker
+  was answered by the wrong one.** Every tab gets it, one without a `respond()` says `501`
+  at once, and the first word won: with two tabs open the server heard that nobody could
+  answer. The worker now passes on the first real answer, and the `501` only once every
+  tab has said it.
+- **`close()` of a client that was connecting did not stop it.** Called while a reconnect
+  was being made, it returned, and the connection opened behind it: an open socket of a
+  client its owner had closed. The attempt is given up now, and what it fails with is no
+  `'error'`.
+- **A call sent to a worker by a tab that closed before the worker had connected** went to
+  the server all the same, where nothing could stop it.
+- **An attempt to connect that failed was said twice**: the transport's `'error'` and the
+  reconnect cycle's of the same failure, two lines and two `'error'` events for each
+  attempt. It is one, the transport's; `reconnect.open` is said, at `warn`, only for an
+  attempt whose transport announced nothing.
+- **A `WrpcClientProxy` that was closed went on listening to its worker.** A proxy made
+  after it shared every page with it: a call was refused with the closed one's `503` in
+  front of its answer, and under a SharedWorker the new proxy never heard of the pages that
+  were there already. Two proxies that were both open ran each call twice.
+  [`close()`](./docs/guide/browser.md#closing-the-proxy) is the end of a proxy now: the
+  pages are told `503` for what they waited for and their ports are closed, so that they
+  dial again; `open()` brings it back; and a second proxy beside one that is open is a
+  `ConfigError`. **A proxy with a `url` no longer connects again by itself** when a page
+  sends its next packet after `close()` — call `open()`.
+- **A page behind a worker did not notice that the worker had closed its port**, and
+  posted into it until its heartbeat missed, forty seconds later. Where the browser says
+  so (`close` of a `MessagePort`) the page's connection closes at once, and reconnects.
+- **A message to a worker that was no control message of wRPC's threw in the worker**: a
+  `wrpc:` type nobody knows, or a `wrpc:connect` without its port, was an uncaught
+  exception that any page could cause. It is a line of the proxy's now, `proxy.control`.
+
 ## [5.0.1] - 2026-12-29
 
 ### Fixed
@@ -7033,7 +7113,8 @@ only by adapter tests; never a runtime dependency).
   the code (zero dependencies, `.d.ts`/`tsd` pairing, the uws teardown trap
   that wedges `node --test`), and the manual release checklist.
 
-[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.1...HEAD
+[Unreleased]: https://github.com/Alexis-Technologies/wrpc/compare/v5.1.0...HEAD
+[5.1.0]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.1...v5.1.0
 [5.0.1]: https://github.com/Alexis-Technologies/wrpc/compare/v5.0.0...v5.0.1
 [5.0.0]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.1...v5.0.0
 [4.2.1]: https://github.com/Alexis-Technologies/wrpc/compare/v4.2.0...v4.2.1

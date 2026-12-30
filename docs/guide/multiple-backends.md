@@ -16,8 +16,8 @@ flowchart LR
   B -->|ws| SvcB["Service B"]
   C -->|wt / ws fallback| SvcC["Service C"]
   D -->|MessagePort| W["SharedWorker"]
-  W -->|wRPC, event transport| SvcD["Local server"]
-  W -.-> IDB[("IndexedDB")]
+  W -->|its own procedures| IDB[("IndexedDB")]
+  W -.->|everything else, one socket| SvcD["Server"]
 ```
 
 Several **accounts** of one backend are the same answer one level down — a
@@ -100,43 +100,37 @@ const qb = createQueryUtils(await svcB, { queryClient, prefix: ['svcB'] });
 ## A local backend behind a worker
 
 The [`event` transport](./client#workers) is what makes a fourth kind of
-backend possible: one that isn't across the network at all, but behind a
-`SharedWorker` (or a Service Worker) living on the same page. The worker
-holds one real connection and every tab reaches it over a `MessagePort` —
-useful for a backend backed by `IndexedDB`, where you want exactly one
-writer, not one per tab.
+backend possible: one that isn't across the network at all, but in a
+`SharedWorker` (or a Service Worker) of the same page — a database over
+`IndexedDB`, where you want exactly one writer, not one per tab. The worker runs the
+procedures itself:
 
 ```js
 // idb-worker.js — runs inside the SharedWorker
 import { WrpcClientProxy } from '@alexify/wrpc/worker';
+import { createRouterHost, defineRouter } from '@alexify/wrpc/worker/router';
 
-const proxy = new WrpcClientProxy({ url: 'ws://localhost:4000/api', callTimeout: 7000 });
-await proxy.open();
+const router = createRouterHost(defineRouter({ notes }), { trust: 'port' });
+new WrpcClientProxy({ url: 'wss://api.example.com/api', router });
 ```
 
 ```js
 // the page — one more client, alongside svcA/svcB/svcC. The URL is not used
-// to open anything here (the worker already knows where to connect) — it
-// only labels the client, so any string that names the backend will do.
+// to open anything here — it only labels the client, so any string that names
+// the backend will do.
 import { ClientEventTransport } from '@alexify/wrpc/worker';
 
 const shared = new SharedWorker('/idb-worker.js', { name: 'wrpc-idb' });
 const svcD = await connect('local:idb', { transport: ClientEventTransport, worker: shared });
 ```
 
-::: warning `WrpcClientProxy` relays; it does not host your router
-The proxy is a forwarder: it opens its own `WrpcClient` to a real
-[`RpcServer`](./server) and shuttles packets between that connection and
-every page's `MessagePort`. `RpcServer`/`attachPort` require Node built-ins
-(`node:crypto` for [cluster](./cluster) auth, among others) and are not part
-of the [browser bundle](./browser) — a `SharedWorker` cannot run one
-in-process. If "local IndexedDB" means logic that never leaves the browser
-(no server process behind it), keep that worker as a plain
-`postMessage`/`IndexedDB` module; reach for the `event` transport when there
-*is* a real wRPC server the worker should hold one shared connection to —
-typically `localhost` in a desktop shell (Electron, Tauri) or during
-development.
-:::
+Often it need not be a backend of its own. The worker answers what its router has and
+sends every other call on to the server at `url`, over one connection for all the
+tabs, so the client of the local database is the client of the API as well — see
+[Procedures in the worker](./browser#worker-procedures). The server is dialled by the
+first packet that is for it: a worker whose pages call nothing else never opens a
+connection. Without a router the proxy only relays, to a real server — on `localhost`,
+say, in a desktop shell (Electron, Tauri).
 
 Each `connect()` with a `worker` opens its **own** `MessageChannel`, so one page
 can reach several worker-backed backends at once — each client has its own

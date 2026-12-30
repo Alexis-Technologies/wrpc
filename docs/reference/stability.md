@@ -10,7 +10,7 @@ holds for contributors.
 `@alexify/wrpc` and its subpaths (`/ws`, `/engine`, `/uws`, `/fastify`,
 `/express`, `/scaling`, `/sse`, `/query`, `/auth`, `/auth/gate`, `/hooks`, `/telemetry`, `/deflate`, `/webrtc`,
 `/wt`, `/protoarray`, `/encryption`, `/broker`, `/broker/redis`, `/broker/nats`,
-`/broker/amqp`, `/broker/kafka`, `/worker`, `/worker/piscina`), as typed by the hand-maintained `.d.ts`
+`/broker/amqp`, `/broker/kafka`, `/worker`, `/worker/router`, `/worker/piscina`), as typed by the hand-maintained `.d.ts`
 beside each entry, is stable under semver — except where a subpath is listed
 under the carve-outs below. The entries live under `src/` and `exports`
 names them, but a deep import into `src/` is **not** addressable and not
@@ -29,7 +29,7 @@ there from a shim at the package root).
 
 ## `@experimental` carve-outs
 
-Six areas are marked `@experimental` in the `.d.ts` files and may change in
+Seven areas are marked `@experimental` in the `.d.ts` files and may change in
 a **minor** (described in the CHANGELOG):
 
 - the **telemetry** writer shapes and metric set (the `telemetry` option and
@@ -63,7 +63,11 @@ a **minor** (described in the CHANGELOG):
   until they have been through real deployments. **Not** in this list are the two
   classes a browser gets of that subpath, `WrpcClientProxy` and
   `ClientEventTransport`: one connection for every tab has been stable since 1.0,
-  and moving there in 5.0 changed nothing about that.
+  and moving there in 5.0 changed nothing about that;
+- **the procedures of a worker**: the `@alexify/wrpc/worker/router` subpath and the
+  `router` option of `WrpcClientProxy` that takes its host
+  ([Procedures in the worker](../guide/browser#worker-procedures)), until applications
+  have run on them. The proxy's `client` option and `WrpcClient.start()` are stable.
 
 ## The wire protocol's own, stronger promise
 

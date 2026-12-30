@@ -27,6 +27,8 @@ class ClientPayloads {
   #schemas = new Map();
   // The offers whose pong has not come yet, in the order their pings left.
   #offers = [];
+  /** Whether this connection was offered any: the server may answer typed from then on. */
+  isOffered = false;
 
   /**
    * `compile(source)` is the codec's, `contract` the schemas its option of
@@ -87,6 +89,7 @@ class ClientPayloads {
   /** A new connection agreed on nothing yet: everything held is offered. */
   opened() {
     this.#offers = [];
+    this.isOffered = false;
     this.offer(null);
   }
 
@@ -110,6 +113,7 @@ class ClientPayloads {
     }
     if (offer.length === 0) return;
     this.#offers.push({ table, keys: entries });
+    this.isOffered = true;
     try {
       this.#host.send({ type: 'ping', pt: offer });
     } catch {

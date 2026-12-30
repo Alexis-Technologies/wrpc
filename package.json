@@ -1,6 +1,6 @@
 {
   "name": "@alexify/wrpc",
-  "version": "5.0.1",
+  "version": "5.1.0",
   "description": "wRPC (Web RPC): a fast, zero-dependency RPC protocol for Node.js and browsers - one router over WebSocket, HTTP, SSE, REST, WebTransport and WebRTC, plus message brokers - typed client, subscriptions, rooms, cluster, binary streams, compression and encryption",
   "type": "commonjs",
   "main": "index.js",
@@ -92,6 +92,9 @@
       ],
       "worker/piscina": [
         "./src/worker/piscina/index.d.ts"
+      ],
+      "worker/router": [
+        "./src/worker/router.d.ts"
       ]
     }
   },
@@ -219,6 +222,10 @@
     "./worker/piscina": {
       "types": "./src/worker/piscina/index.d.ts",
       "default": "./src/worker/piscina/index.js"
+    },
+    "./worker/router": {
+      "types": "./src/worker/router.d.ts",
+      "default": "./src/worker/router.js"
     },
     "./package.json": "./package.json"
   },

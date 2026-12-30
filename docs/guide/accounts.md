@@ -79,6 +79,11 @@ import { WrpcClientProxy } from '@alexify/wrpc/worker';
 new WrpcClientProxy({ url: 'wss://api.example.com/api' }).open();
 ```
 
+A worker with work of its own on the server
+[shares its client](./browser#shared-connection) with the pages instead
+(`new WrpcClientProxy({ client })`). The session is then one for all of them: a page
+that signs the connection in, or out, does it for the worker too.
+
 Behind a worker the connection is the worker's, so each page presents its
 credential in every packet (`perCall: true`): the server checks it per call,
 and [what outlives a call](./auth#what-outlives-the-call) — a watch, a room a

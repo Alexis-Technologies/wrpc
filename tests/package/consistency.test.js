@@ -206,16 +206,16 @@ const CALL_SPREADS = {
     'return this.#target().to(...rooms);': 'its own rest parameter',
     'return this.#target().except(...clients);': 'its own rest parameter',
   },
+  'src/rpc/host.js': {
+    'return this.#target().to(...rooms);': 'its own rest parameter',
+    'return this.#target().except(...clients);': 'its own rest parameter',
+  },
   'src/scaling/sessions.js': {
     'const result = await client.set(key(token), value, ...args);': 'three options at most, built two lines above',
   },
   'src/server.js': {
     'return this.rpc.to(...rooms);': 'its own rest parameter',
     'return this.rpc.except(...clients);': 'its own rest parameter',
-  },
-  'src/webrtc/host.js': {
-    'return this.#target().to(...rooms);': 'its own rest parameter',
-    'return this.#target().except(...clients);': 'its own rest parameter',
   },
   'src/webrtc/peer-link.js': { 'return this.#remote.load(...units);': 'its own rest parameter' },
   'src/worker/context.js': {
@@ -994,6 +994,7 @@ describe('the docs', () => {
       /\bescalate\(\s*\w+,\s*'([^'\n]+)'/g, // the client's #escalate(error, event)
       /\bevent = '([^'\n]+)'/g, // …and its default
       /#say\(\s*'[^'\n]+',\s*'([^'\n]+)'/g, // the renewal's #say(name, event, payload)
+      /\bline\(\s*'([^'\n]+)'/g, // a worker proxy's #line(event, fields), and its host's
       /\brunDelivery\([^)]*?'([^'\n]+)'/g, // the adapters' handler-crash tail
       /\brefuseCall\([^)\n]*?'([^'\n]+)'\)/g, // the dispatcher's refusals
       /\bevent: [^,'\n]+ \? '([^'\n]+)' : '[^'\n]+'/g, // a name chosen by a condition…

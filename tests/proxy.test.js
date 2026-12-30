@@ -189,12 +189,53 @@ describe('WrpcClientProxy', () => {
     proxy.close();
   });
 
-  it('should throw on an unknown wrpc event type', () => {
+  it('should say a line of a control message that is none, and go on', async () => {
     savedSelf = globalThis.self;
     globalThis.self = createSwEnv();
-    const proxy = new WrpcClientProxy();
-    assert.throws(() => globalThis.self.dispatch({ data: { type: 'wrpc:bogus' } }), /Unknown event: wrpc:bogus/);
+    const log = recorder();
+    const proxy = new WrpcClientProxy({ logger: log.writer });
+    // Thrown out of the listener, each was an uncaught exception of the worker.
+    assert.doesNotThrow(() => globalThis.self.dispatch({ data: { type: 'wrpc:bogus' } }));
+    assert.doesNotThrow(() => globalThis.self.dispatch({ data: { type: 'wrpc:connect' }, ports: [] }));
+    assert.doesNotThrow(() => globalThis.self.dispatch({ data: { type: 'wrpc:connect' } }));
+    assert.deepStrictEqual(
+      log.all('proxy.control').map(({ type }) => type),
+      ['wrpc:bogus', 'wrpc:connect', 'wrpc:connect'],
+    );
+    const { port1, port2 } = new MessageChannel();
+    const received = [];
+    port1.onmessage = (event) => received.push(event.data);
+    globalThis.self.dispatch({ data: { type: 'wrpc:connect' }, ports: [port2] });
+    port1.postMessage(JSON.stringify({ type: 'ping' }));
+    await until(() => received.length === 1);
     proxy.close();
+    port1.close();
+  });
+
+  it('should hear the pages of a SharedWorker that were there before it was made', async () => {
+    savedSelf = globalThis.self;
+    globalThis.self = createSwEnv();
+    const first = new WrpcClientProxy();
+    // The `connect` event of a page comes once, to whoever listens then.
+    const conn = new MessageChannel();
+    globalThis.self.dispatch({ ports: [conn.port2] }, 'connect');
+    first.close();
+    const second = new WrpcClientProxy();
+    await second.open();
+    const socket = MockWebSocket.last;
+    const page = new MessageChannel();
+    const received = [];
+    page.port1.onmessage = (event) => received.push(event.data);
+    conn.port1.postMessage({ type: 'wrpc:connect' }, [page.port2]);
+    page.port1.postMessage(JSON.stringify({ type: 'ping' }));
+    page.port1.postMessage(JSON.stringify({ type: 'call', id: 'late-1', method: 'x/y', args: {} }));
+    await until(() => socket.sentData?.length === 1);
+    assert.strictEqual(JSON.parse(socket.sentData[0]).id, 'late-1', 'the proxy that was closed took the page');
+    assert.strictEqual(MockWebSocket.last, socket, 'the proxy that was closed dialled again');
+    assert.deepStrictEqual(received, ['{"type":"pong"}'], 'one proxy answers, and only one');
+    second.close();
+    page.port1.close();
+    conn.port1.close();
   });
 
   it('should reuse the existing connection on subsequent open() calls', async () => {
@@ -1265,6 +1306,34 @@ describe('WrpcClientProxy', () => {
         pages[1].port1.postMessage(limitOf('d-8', 9500));
         await until(() => limitsSent(upstream, 'd-8').length === 3);
         assert.deepStrictEqual(limitsSent(upstream, 'd-8'), [500, 500, 9500]);
+      } finally {
+        close();
+      }
+    });
+
+    it('should say nothing for a page that held a stream and went silent, once the page beside it left', async (t) => {
+      const { pages, upstream, close } = await stage(2);
+      try {
+        t.mock.timers.enable({ apis: ['Date'] });
+        upstream.dispatchMessage(
+          JSON.stringify({ type: 'stream', id: 'd-9', name: 'big.bin', size: 1 << 20, pace: true }),
+        );
+        await tick();
+        pages[0].port1.postMessage(limitOf('d-9', 500));
+        await until(() => limitsSent(upstream, 'd-9').length === 1);
+        pages[1].port1.postMessage(limitOf('d-9', 9000));
+        await until(() => limitsSent(upstream, 'd-9').length === 2);
+        // The page whose limit holds the stream has said nothing since, and
+        // the worker's own clock was not there to look (a worker that slept).
+        // Now the reader beside it leaves: nobody is left whose word to say.
+        t.mock.timers.setTime(Date.now() + 31_000);
+        pages[1].port1.postMessage({ type: 'wrpc:close' });
+        for (let i = 0; i < 4; i++) await tick();
+        assert.deepStrictEqual(limitsSent(upstream, 'd-9'), [500, 500]);
+        // And it comes back with its next word.
+        pages[0].port1.postMessage(limitOf('d-9', 700));
+        await until(() => limitsSent(upstream, 'd-9').length === 3);
+        assert.deepStrictEqual(limitsSent(upstream, 'd-9'), [500, 500, 700]);
       } finally {
         close();
       }

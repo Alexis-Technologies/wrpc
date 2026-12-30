@@ -155,6 +155,14 @@ Checks deliberately **not** in CI — run them by hand:
   whose client lost the server instead of failing the whole run; the verdict
   is the sum and fails if the groups add up to fewer than the 517 cases.
 - `pnpm test:perf` — the 1 GiB stream memory guard.
+- `node scripts/worker-browser.js` — a page's worker (`WrpcClientProxy` with `client`
+  and `router`) in the installed Chrome, as a SharedWorker and as a Service Worker;
+  half a minute. Then the two engines it does not drive: `--serve` prints an address
+  and, line by line, what each browser that opens it came to — open it in Safari and
+  in Firefox, twice each (the second tab is a page over workers that are there
+  already), and look for `ALL FINE` under both names. Each check is by a worker's own
+  name for the run, so the browsers may be open at once. Last run for 5.1: Safari 27.2
+  and Firefox 140, every check.
 - `WRPC_RTC=node-datachannel node --test tests/webrtc/node-datachannel.integration.test.js`
   — the WebRTC port contract against a real implementation (the fake in
   `tests/webrtc/fake-rtc.js` is what `pnpm test` runs); needs the native
@@ -170,7 +178,7 @@ Checks deliberately **not** in CI — run them by hand:
 
 ## Stability and deprecation
 
-The published surface is stable under semver, with six carve-outs marked
+The published surface is stable under semver, with seven carve-outs marked
 `@experimental` in the `.d.ts` files (the consumer-facing list is
 [docs/reference/stability.md](./docs/reference/stability.md#experimental-carve-outs);
 `tests/package/consistency.test.js` keeps the two counts equal):
@@ -196,7 +204,9 @@ The published surface is stable under semver, with six carve-outs marked
   of threads, the `worker` option of a procedure and the `workers` option
   that runs it, and `ClientWorkerTransport` — until they have been
   through real deployments; not `WrpcClientProxy` and `ClientEventTransport`,
-  which a browser gets of the same subpath and which are stable.
+  which a browser gets of the same subpath and which are stable;
+- the **procedures of a worker** — `@alexify/wrpc/worker/router` and the `router`
+  option of `WrpcClientProxy` — until applications have run on them.
 
 An `@experimental` API may change in a minor release, with the change
 described in the CHANGELOG. Everything else follows the usual rule: removal
